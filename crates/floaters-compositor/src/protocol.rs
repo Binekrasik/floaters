@@ -1,0 +1,1045 @@
+//! Wayland transactions and desktop state share the calloop owner thread.
+//! Mapped windows enter policy only after a committed buffer; KMS retains submitted buffer guards.
+use crate::{backend::NativeBackend, input::Interaction, scene::Decoration};
+use floaters_core::{Rect, SizeConstraints, WindowId, WindowManager};
+use smithay::{
+    backend::{
+        allocator::dmabuf::Dmabuf,
+        renderer::{
+            ImportDma,
+            utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+        },
+    },
+    desktop::{
+        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, find_popup_root_surface,
+    },
+    input::{
+        Seat, SeatHandler, SeatState,
+        pointer::{CursorImageStatus, Focus, PointerHandle},
+    },
+    reexports::{
+        calloop::{Interest, LoopHandle},
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel,
+        },
+        wayland_server::{
+            Client, DisplayHandle, Resource,
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+        },
+    },
+    utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            self, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes,
+        },
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
+        drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
+        output::OutputHandler,
+        pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint},
+        relative_pointer::RelativePointerManagerState,
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                set_data_device_focus,
+            },
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+            XdgShellState,
+            decoration::{XdgDecorationHandler, XdgDecorationState},
+        },
+        shm::{ShmHandler, ShmState},
+        xdg_activation::{
+            XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+        },
+    },
+};
+use std::{
+    collections::VecDeque,
+    os::fd::OwnedFd,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct ManagedWindow {
+    pub(crate) id: WindowId,
+    pub(crate) external_id: u64,
+    pub(crate) surface: ToplevelSurface,
+    pub(crate) decoration: Decoration,
+}
+#[derive(PartialEq)]
+struct PolicyScene {
+    output: floaters_core::OutputId,
+    area: Rect,
+    workspace: floaters_core::WorkspaceId,
+    windows: Vec<(WindowId, Rect, floaters_core::Placement, bool)>,
+}
+impl PolicyScene {
+    fn new(policy: &WindowManager, output: floaters_core::OutputId, area: Rect) -> Self {
+        Self {
+            output,
+            area,
+            workspace: policy.workspace(),
+            windows: policy
+                .windows()
+                .filter(|window| window.output() == output && policy.is_visible(window.id()))
+                .map(|window| {
+                    (
+                        window.id(),
+                        window.geometry(),
+                        window.placement(),
+                        policy.focused() == Some(window.id()),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+pub(crate) struct State {
+    pub(crate) display: DisplayHandle,
+    pub(crate) handle: LoopHandle<'static, Self>,
+    compositor: CompositorState,
+    shell: XdgShellState,
+    pub(crate) layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
+    pub(crate) layers: Vec<crate::layers::Layer>,
+    shm: ShmState,
+    seats: SeatState<Self>,
+    data_device: DataDeviceState,
+    dmabuf: DmabufState,
+    activation: XdgActivationState,
+    pub(crate) syncobj: Option<DrmSyncobjState>,
+    pub(crate) seat: Seat<Self>,
+    pub(crate) cursor: CursorImageStatus,
+    pub(crate) default_cursor: crate::cursor::DefaultCursor,
+    pub(crate) pointer_sample: Option<Duration>,
+    cursor_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
+    pub(crate) latency: crate::latency::Diagnostics,
+    pub(crate) pointer_settings: crate::cli::PointerSettings,
+    pub(crate) title_font: Option<ab_glyph::FontArc>,
+    pub(crate) pointer_location: Point<f64, Logical>,
+    pub(crate) policy: WindowManager,
+    pub(crate) windows: std::collections::HashMap<WindowId, ManagedWindow>,
+    output_scenes: Vec<PolicyScene>,
+    surface_count: usize,
+    pending_windows: Vec<ToplevelSurface>,
+    pub(crate) popups: PopupManager,
+    pub(crate) backend: Option<NativeBackend>,
+    pub(crate) native_input: Option<smithay::backend::libinput::LibinputInputBackend>,
+    pub(crate) input_pending: bool,
+    pub(crate) nested: Option<crate::nested::NestedBackend>,
+    pub(crate) running: bool,
+    pub(crate) desktop_windows: Vec<WindowId>,
+    pub(crate) window_cycle: crate::actions::WindowCycle,
+    pub(crate) test_input: bool,
+    pub(crate) ipc_clients: usize,
+    next_window_id: u64,
+    pub(crate) clock: Clock<Monotonic>,
+    pub(crate) interaction: Option<Interaction>,
+    pub(crate) caption_grab: Option<(WindowId, crate::actions::Action)>,
+    pub(crate) shortcut_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
+}
+impl State {
+    pub(crate) fn new(
+        display: DisplayHandle,
+        seat_name: &str,
+        handle: LoopHandle<'static, Self>,
+    ) -> anyhow::Result<Self> {
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&display, seat_name);
+        seat.add_keyboard(smithay::input::keyboard::XkbConfig::default(), 600, 25)?;
+        seat.add_pointer();
+        XdgDecorationState::new::<Self>(&display);
+        RelativePointerManagerState::new::<Self>(&display);
+
+        let clock = Clock::<Monotonic>::new();
+        Ok(Self {
+            compositor: CompositorState::new::<Self>(&display),
+            shell: XdgShellState::new::<Self>(&display),
+            layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(
+                &display,
+            ),
+            layers: Vec::new(),
+            shm: ShmState::new::<Self>(&display, vec![]),
+            data_device: DataDeviceState::new::<Self>(&display),
+            dmabuf: DmabufState::new(),
+            activation: XdgActivationState::new::<Self>(&display),
+            display,
+            handle,
+            seats: seat_state,
+            seat,
+            cursor: CursorImageStatus::default_named(),
+            default_cursor: crate::cursor::DefaultCursor::default(),
+            pointer_sample: None,
+            cursor_bounds: Some(smithay::utils::Rectangle::new(
+                (0, 0).into(),
+                (8, 18).into(),
+            )),
+            latency: crate::latency::Diagnostics::default(),
+            pointer_settings: crate::cli::PointerSettings::default(),
+            title_font: crate::text::load_font(),
+            pointer_location: (0.0, 0.0).into(),
+            policy: WindowManager::new(512),
+            windows: std::collections::HashMap::new(),
+            output_scenes: Vec::new(),
+            surface_count: 0,
+            pending_windows: Vec::new(),
+            popups: PopupManager::default(),
+            backend: None,
+            native_input: None,
+            input_pending: false,
+            nested: None,
+            running: true,
+            desktop_windows: Vec::new(),
+            window_cycle: crate::actions::WindowCycle::default(),
+            test_input: false,
+            ipc_clients: 0,
+            next_window_id: 1,
+            clock,
+            syncobj: None,
+            interaction: None,
+            caption_grab: None,
+            shortcut_keys: std::collections::HashSet::new(),
+            input_serials: VecDeque::with_capacity(64),
+        })
+    }
+    pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
+        if let Some(backend) = &self.backend {
+            backend.areas().collect()
+        } else {
+            self.nested
+                .as_ref()
+                .map(|backend| vec![(backend.id, backend.area())])
+                .unwrap_or_default()
+        }
+    }
+    pub(crate) fn request_redraw(&mut self) {
+        if let Some(nested) = &mut self.nested {
+            nested.dirty = true;
+            nested.window.request_redraw();
+        }
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                output.schedule.request();
+            }
+        }
+    }
+    pub(crate) fn request_cursor_update(
+        &mut self,
+        old: Option<smithay::utils::Rectangle<i32, Logical>>,
+    ) {
+        let new = crate::cursor::bounds(&self.cursor, self.pointer_location);
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                let Some(mode) = output.output.current_mode() else {
+                    continue;
+                };
+                let area =
+                    smithay::utils::Rectangle::new(output.origin.into(), mode.size.to_logical(1));
+                if crate::cursor::affects(area, old, new)
+                    || crate::cursor::affects(area, self.cursor_bounds, new)
+                {
+                    output.schedule.request_cursor();
+                }
+            }
+        }
+        self.cursor_bounds = new;
+        if let Some(nested) = &mut self.nested {
+            nested.dirty = true;
+            nested.window.request_redraw();
+        }
+    }
+    pub(crate) fn request_output_redraw(&mut self, id: floaters_core::OutputId) {
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                if output.id == id {
+                    output.schedule.request();
+                }
+            }
+        }
+        if let Some(nested) = &mut self.nested {
+            nested.dirty = true;
+            nested.window.request_redraw();
+        }
+    }
+    fn committed_output(&self, surface: &WlSurface) -> Option<floaters_core::OutputId> {
+        let mut root = surface.clone();
+        while let Some(parent) = compositor::get_parent(&root) {
+            root = parent;
+        }
+        if let Some(popup) = self.popups.find_popup(&root) {
+            root = find_popup_root_surface(&popup).ok()?;
+        }
+        self.window_id(&root)
+            .and_then(|id| self.policy.window(id).map(floaters_core::Window::output))
+    }
+    pub(crate) fn window_id(&self, surface: &WlSurface) -> Option<WindowId> {
+        self.windows
+            .values()
+            .find(|window| window.surface.wl_surface() == surface)
+            .map(|window| window.id)
+    }
+    pub(crate) fn focus(&mut self, id: WindowId) {
+        if let Err(error) = self.policy.focus(id) {
+            tracing::debug!(?error, "focus rejected");
+            return;
+        }
+        self.configure_windows();
+    }
+    pub(crate) fn reconcile_focus(&mut self) {
+        let focused = self.exclusive_layer_focus().or_else(|| {
+            self.policy
+                .focused()
+                .and_then(|id| self.windows.get(&id))
+                .map(|window| window.surface.wl_surface().clone())
+        });
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.current_focus() != focused
+        {
+            keyboard.set_focus(self, focused, SERIAL_COUNTER.next_serial());
+        }
+    }
+    pub(crate) fn configure_windows(&mut self) {
+        self.reconcile_focus();
+        for id in self.windows.keys() {
+            self.configure_window(*id);
+        }
+        let scenes: Vec<_> = self
+            .output_areas()
+            .into_iter()
+            .map(|(output, area)| PolicyScene::new(&self.policy, output, area))
+            .collect();
+        for scene in &scenes {
+            if !self.output_scenes.contains(scene) {
+                self.request_output_redraw(scene.output);
+            }
+        }
+        self.output_scenes = scenes;
+    }
+    fn configure_window(&self, id: WindowId) {
+        let Some(managed) = self.windows.get(&id) else {
+            return;
+        };
+        let Some(window) = self.policy.window(managed.id) else {
+            return;
+        };
+        let geometry = window.geometry();
+        let title_height = crate::scene::title_height(&managed.surface, window.placement());
+        managed.surface.with_pending_state(|pending| {
+            if matches!(window.placement(), floaters_core::Placement::Fullscreen) {
+                pending.states.set(xdg_toplevel::State::Fullscreen);
+            } else {
+                pending.states.unset(xdg_toplevel::State::Fullscreen);
+            }
+            pending.size = Some(
+                (
+                    i32::try_from(geometry.width()).expect("validated policy width"),
+                    i32::try_from(geometry.height())
+                        .expect("validated policy height")
+                        .saturating_sub(title_height)
+                        .max(1),
+                )
+                    .into(),
+            );
+            if self.policy.focused() == Some(managed.id) {
+                pending.states.set(xdg_toplevel::State::Activated);
+            } else {
+                pending.states.unset(xdg_toplevel::State::Activated);
+            }
+            if matches!(window.placement(), floaters_core::Placement::Maximized) {
+                pending.states.set(xdg_toplevel::State::Maximized);
+            } else {
+                pending.states.unset(xdg_toplevel::State::Maximized);
+            }
+        });
+        managed.surface.send_pending_configure();
+    }
+    pub(crate) fn configure_interaction(
+        &mut self,
+        id: WindowId,
+        old_output: floaters_core::OutputId,
+    ) {
+        self.configure_window(id);
+        let new_output = self.policy.window(id).map(floaters_core::Window::output);
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                if output.id == old_output || Some(output.id) == new_output {
+                    output.schedule.request();
+                }
+            }
+        }
+        if let Some(nested) = &mut self.nested {
+            nested.dirty = true;
+            nested.window.request_redraw();
+        }
+    }
+    pub(crate) fn remap_pending_windows(&mut self) {
+        let pending = self.pending_windows.clone();
+        for window in pending {
+            self.map_or_unmap(window.wl_surface());
+        }
+    }
+    pub(crate) fn dmabuf_global(
+        &mut self,
+        formats: impl IntoIterator<Item = smithay::backend::allocator::Format>,
+    ) {
+        self.dmabuf.create_global::<Self>(&self.display, formats);
+    }
+    pub(crate) fn map_or_unmap(&mut self, surface: &WlSurface) {
+        let mapped = compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .is_some_and(|state| state.lock().is_ok_and(|state| state.buffer().is_some()))
+        });
+        if !mapped {
+            if let Some(id) = self.window_id(surface) {
+                let window = self.windows.remove(&id).expect("mapped window");
+                if let Err(error) = self.policy.remove_window(window.id) {
+                    tracing::error!(?error, "unmap policy failed");
+                }
+                self.pending_windows.push(window.surface);
+                self.configure_windows();
+            }
+            return;
+        }
+        let Some(index) = self
+            .pending_windows
+            .iter()
+            .position(|window| window.wl_surface() == surface)
+        else {
+            return;
+        };
+        let Some((output, area)) = self.output_areas().into_iter().next() else {
+            return;
+        };
+        let surface = self.pending_windows.remove(index);
+        let cached = compositor::with_states(surface.wl_surface(), |states| {
+            *states.cached_state.get::<SurfaceCachedState>().current()
+        });
+        let bbox = smithay::desktop::utils::bbox_from_surface_tree(surface.wl_surface(), (0, 0));
+        let size = cached.geometry.unwrap_or(bbox).size;
+        let width = u32::try_from(size.w.max(1))
+            .unwrap_or(800)
+            .min(area.width());
+        let height = u32::try_from(size.h.max(1))
+            .unwrap_or(600)
+            .saturating_add(
+                u32::try_from(crate::scene::title_height(
+                    &surface,
+                    floaters_core::Placement::Floating,
+                ))
+                .expect("nonnegative title height"),
+            )
+            .min(area.height());
+        let geometry = Rect::new(
+            area.x().saturating_add(48),
+            area.y().saturating_add(64),
+            width,
+            height,
+        )
+        .unwrap_or(area);
+        match self
+            .policy
+            .create_window(output, self.policy.workspace(), geometry)
+        {
+            Ok(id) => {
+                let Some(next_id) = self.next_window_id.checked_add(1) else {
+                    surface.send_close();
+                    self.running = false;
+                    return;
+                };
+                let external_id = self.next_window_id;
+                self.next_window_id = next_id;
+                self.windows.insert(
+                    id,
+                    ManagedWindow {
+                        id,
+                        external_id,
+                        surface,
+                        decoration: Decoration::new(self.title_font.clone()),
+                    },
+                );
+                self.update_constraints(id);
+                self.focus(id);
+            }
+            Err(error) => {
+                tracing::warn!(?error, "cannot manage toplevel");
+                surface.send_close();
+            }
+        }
+    }
+    fn update_constraints(&mut self, id: WindowId) {
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        let cached = compositor::with_states(window.surface.wl_surface(), |states| {
+            *states.cached_state.get::<SurfaceCachedState>().current()
+        });
+        let title = u32::try_from(crate::scene::title_height(
+            &window.surface,
+            self.policy
+                .window(id)
+                .expect("managed window has policy")
+                .placement(),
+        ))
+        .expect("nonnegative title height");
+        let constraints = SizeConstraints::new(
+            u32::try_from(cached.min_size.w).unwrap_or(0),
+            u32::try_from(cached.min_size.h)
+                .unwrap_or(0)
+                .saturating_add(title),
+            u32::try_from(cached.max_size.w)
+                .ok()
+                .filter(|size| *size > 0),
+            u32::try_from(cached.max_size.h)
+                .ok()
+                .filter(|size| *size > 0)
+                .map(|height| height.saturating_add(title)),
+        );
+        match constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
+        {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(?error, "client size constraints rejected"),
+        }
+    }
+    pub(crate) fn record_input_serial(&mut self, serial: Serial, surface: Option<WlSurface>) {
+        let Some(client) = surface.and_then(|surface| surface.client()) else {
+            return;
+        };
+        if self.input_serials.len() == 64 {
+            self.input_serials.pop_front();
+        }
+        self.input_serials
+            .push_back((serial, client.id(), Instant::now()));
+    }
+    pub(crate) fn authorized_serial(&self, serial: Serial, surface: &WlSurface) -> bool {
+        let Some(client) = surface.client() else {
+            return false;
+        };
+        self.input_serials.iter().any(|(seen, owner, created)| {
+            *seen == serial && *owner == client.id() && created.elapsed() < Duration::from_secs(5)
+        })
+    }
+}
+impl BufferHandler for State {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client
+            .get_data::<ClientState>()
+            .expect("listener inserts ClientState")
+            .compositor
+    }
+    fn new_surface(&mut self, surface: &WlSurface) {
+        self.surface_count = self.surface_count.saturating_add(1);
+        if let Some(client) = surface.client() {
+            let count = client
+                .get_data::<ClientState>()
+                .expect("listener inserts client state")
+                .surfaces
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if count >= 1024 || self.surface_count > 8192 {
+                self.display
+                    .backend_handle()
+                    .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                return;
+            }
+        }
+        compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
+            let acquire = compositor::with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<DrmSyncobjCachedState>()
+                    .pending()
+                    .acquire_point
+                    .clone()
+            });
+            if let Some(acquire) = acquire {
+                match acquire.generate_blocker() {
+                    Ok((blocker, source)) => {
+                        let client = surface.client();
+                        let display = state.display.clone();
+                        match state.handle.insert_source(source, move |(), (), state| {
+                            if let Some(client) = &client {
+                                state
+                                    .client_compositor_state(client)
+                                    .blocker_cleared(state, &display);
+                            }
+                            Ok(())
+                        }) {
+                            Ok(_) => compositor::add_blocker(surface, blocker),
+                            Err(error) => {
+                                tracing::error!(?error, "register explicit acquire fence");
+                                if let Some(client) = surface.client() {
+                                    state.display.backend_handle().kill_client(
+                                        client.id(),
+                                        DisconnectReason::ConnectionClosed,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(?error, "create explicit acquire blocker");
+                        if let Some(client) = surface.client() {
+                            state
+                                .display
+                                .backend_handle()
+                                .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                        }
+                    }
+                }
+                return;
+            }
+            let dmabuf = compositor::with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                match attributes.pending().buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
+                    _ => None,
+                }
+            });
+            if let Some(dmabuf) = dmabuf
+                && let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ)
+            {
+                let client = surface.client();
+                let display = state.display.clone();
+                match state.handle.insert_source(source, move |(), _, state| {
+                    if let Some(client) = &client {
+                        state
+                            .client_compositor_state(client)
+                            .blocker_cleared(state, &display);
+                    }
+                    Ok(())
+                }) {
+                    Ok(_) => compositor::add_blocker(surface, blocker),
+                    Err(error) => {
+                        tracing::error!(?error, "register DMA-BUF readiness");
+                        if let Some(client) = surface.client() {
+                            state
+                                .display
+                                .backend_handle()
+                                .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.surface_count = self.surface_count.saturating_sub(1);
+        if let Some(client) = surface.client() {
+            client
+                .get_data::<ClientState>()
+                .expect("listener inserts client state")
+                .surfaces
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let mut depth = 0;
+        let mut ancestor = Some(parent.clone());
+        while let Some(surface) = ancestor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            ancestor = compositor::get_parent(&surface);
+        }
+        let mut descendants = vec![(surface.clone(), depth)];
+        let mut valid = true;
+        while let Some((surface, depth)) = descendants.pop() {
+            if depth > 64 {
+                valid = false;
+                break;
+            }
+            descendants.extend(
+                compositor::get_children(&surface)
+                    .into_iter()
+                    .map(|child| (child, depth + 1)),
+            );
+        }
+        if valid {
+            return;
+        }
+        if let Some(client) = surface.client() {
+            self.display
+                .backend_handle()
+                .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+        }
+    }
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        if self.commit_layer(surface) {
+            return;
+        }
+        self.popups.commit(surface);
+        self.map_or_unmap(surface);
+        if let Some(id) = self.window_id(surface) {
+            self.update_constraints(id);
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = compositor::get_parent(&root) {
+            root = parent;
+        }
+        if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == &root) {
+            self.request_cursor_update(self.cursor_bounds);
+            // Cursor commits can request callbacks even when the plane image and position are unchanged.
+            if let Some(backend) = &mut self.backend {
+                for output in &mut backend.outputs {
+                    if output.schedule.cursor_dirty() {
+                        output.schedule.request();
+                    }
+                }
+            }
+        } else if let Some(id) = self.committed_output(surface) {
+            self.request_output_redraw(id);
+        }
+    }
+}
+impl ShmHandler for State {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+impl SeatHandler for State {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seats
+    }
+    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        set_data_device_focus(
+            &self.display,
+            &self.seat,
+            focused.and_then(Resource::client),
+        );
+    }
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let old = crate::cursor::bounds(&self.cursor, self.pointer_location);
+        self.cursor = image;
+        self.request_cursor_update(old);
+    }
+}
+impl SelectionHandler for State {
+    type SelectionUserData = ();
+}
+impl DataDeviceHandler for State {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device
+    }
+}
+impl ClientDndGrabHandler for State {}
+impl ServerDndGrabHandler for State {
+    fn send(&mut self, _mime: String, _fd: OwnedFd, _seat: Seat<Self>) {}
+}
+impl OutputHandler for State {}
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf
+    }
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        if self
+            .backend
+            .as_mut()
+            .is_some_and(|backend| backend.renderer.import_dmabuf(&dmabuf, None).is_ok())
+            || self
+                .nested
+                .as_mut()
+                .is_some_and(|backend| backend.renderer.import_dmabuf(&dmabuf, None).is_ok())
+        {
+            if let Err(error) = notifier.successful::<Self>() {
+                tracing::warn!(?error, "client vanished during DMA-BUF import");
+            }
+        } else {
+            notifier.failed();
+        }
+    }
+}
+impl DrmSyncobjHandler for State {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.syncobj.as_mut()
+    }
+}
+impl XdgShellHandler for State {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.shell
+    }
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        if self
+            .windows
+            .len()
+            .saturating_add(self.pending_windows.len())
+            >= 512
+        {
+            surface.send_close();
+            return;
+        }
+        surface.with_pending_state(|pending| {
+            pending.size = Some((800, 600).into());
+        });
+        surface.send_configure();
+        self.pending_windows.push(surface);
+    }
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        surface.with_pending_state(|pending| pending.geometry = positioner.get_geometry());
+        if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
+            tracing::debug!(?error, "popup disappeared");
+        }
+        if let Err(error) = surface.send_configure() {
+            tracing::debug!(?error, "popup configure rejected");
+        }
+    }
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if Seat::<Self>::from_resource(&seat) != Some(self.seat.clone()) {
+            return;
+        }
+        let popup = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        if !self.authorized_serial(serial, &root) {
+            return;
+        }
+        let seat = self.seat.clone();
+        match self.popups.grab_popup::<Self>(root, popup, &seat, serial) {
+            Ok(grab) => {
+                if let Some(keyboard) = seat.get_keyboard() {
+                    keyboard.set_focus(self, grab.current_grab(), serial);
+                    keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+                }
+                if let Some(pointer) = seat.get_pointer() {
+                    pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Clear);
+                }
+            }
+            Err(error) => tracing::debug!(?error, "popup grab rejected"),
+        }
+    }
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        surface.with_pending_state(|pending| pending.geometry = positioner.get_geometry());
+        surface.send_repositioned(token);
+    }
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            if let Err(error) = self.policy.maximize(id) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            if let Err(error) = self.policy.restore(id) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            if let Err(error) = self.policy.set_fullscreen(id, true) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            if let Err(error) = self.policy.set_fullscreen(id, false) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            if let Err(error) = self.policy.minimize(id) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if Seat::<Self>::from_resource(&seat) == Some(self.seat.clone()) {
+            self.start_client_interaction(surface.wl_surface(), serial, None);
+        }
+    }
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        if Seat::<Self>::from_resource(&seat) == Some(self.seat.clone())
+            && let Some(edge) = crate::input::resize_edge(edges)
+        {
+            self.start_client_interaction(surface.wl_surface(), serial, Some(edge));
+        }
+    }
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.pending_windows.retain(|pending| pending != &surface);
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            self.windows.remove(&id);
+            if let Err(error) = self.policy.remove_window(id) {
+                tracing::error!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+}
+impl XdgDecorationHandler for State {
+    fn new_decoration(&mut self, surface: ToplevelSurface) {
+        self.request_mode(surface, Mode::ServerSide);
+    }
+    fn request_mode(&mut self, surface: ToplevelSurface, _mode: Mode) {
+        surface.with_pending_state(|pending| pending.decoration_mode = Some(Mode::ServerSide));
+        surface.send_pending_configure();
+    }
+    fn unset_mode(&mut self, surface: ToplevelSurface) {
+        self.request_mode(surface, Mode::ServerSide);
+    }
+}
+impl PointerConstraintsHandler for State {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint {
+                    constraint.activate();
+                }
+            });
+        }
+    }
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        if pointer.current_focus().as_ref() == Some(surface)
+            && let Some(origin) = self.surface_origin(surface)
+        {
+            self.pointer_location = origin + location;
+        }
+    }
+}
+impl XdgActivationHandler for State {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.activation
+    }
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        data.serial.as_ref().is_some_and(|(serial, seat)| {
+            Seat::<Self>::from_resource(seat) == Some(self.seat.clone())
+                && data.surface.as_ref().is_some_and(|surface| {
+                    self.authorized_serial(*serial, surface)
+                        && self
+                            .seat
+                            .get_keyboard()
+                            .and_then(|keyboard| keyboard.current_focus())
+                            .as_ref()
+                            == Some(surface)
+                })
+        })
+    }
+    fn request_activation(
+        &mut self,
+        token: XdgActivationToken,
+        data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        self.activation.remove_token(&token);
+        if data.timestamp.elapsed() < Duration::from_secs(5)
+            && let Some(id) = self.window_id(&surface)
+        {
+            self.focus(id);
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct ClientState {
+    compositor: CompositorClientState,
+    surfaces: std::sync::atomic::AtomicUsize,
+}
+impl ClientData for ClientState {
+    fn initialized(&self, _id: ClientId) {}
+    fn disconnected(&self, _id: ClientId, _reason: DisconnectReason) {}
+}
+pub(crate) fn client_data() -> Arc<ClientState> {
+    Arc::new(ClientState::default())
+}
+smithay::delegate_compositor!(State);
+smithay::delegate_shm!(State);
+smithay::delegate_seat!(State);
+smithay::delegate_data_device!(State);
+smithay::delegate_xdg_shell!(State);
+smithay::delegate_xdg_decoration!(State);
+smithay::delegate_output!(State);
+smithay::delegate_dmabuf!(State);
+smithay::delegate_drm_syncobj!(State);
+smithay::delegate_relative_pointer!(State);
+smithay::delegate_pointer_constraints!(State);
+smithay::delegate_xdg_activation!(State);
+smithay::delegate_presentation!(State);
+
+#[cfg(test)]
+mod policy_scene_tests {
+    use super::*;
+    #[test]
+    fn policy_mutations_only_change_the_outputs_that_display_the_windows() {
+        let mut policy = WindowManager::new(512);
+        let left = floaters_core::OutputId(1);
+        let right = floaters_core::OutputId(2);
+        let area_left = Rect::new(0, 0, 800, 600).unwrap();
+        let area_right = Rect::new(800, 0, 800, 600).unwrap();
+        policy.add_output(left, area_left).unwrap();
+        policy.add_output(right, area_right).unwrap();
+        let a = policy
+            .create_window(left, policy.workspace(), Rect::new(0, 0, 400, 300).unwrap())
+            .unwrap();
+        let b = policy
+            .create_window(
+                left,
+                policy.workspace(),
+                Rect::new(10, 10, 400, 300).unwrap(),
+            )
+            .unwrap();
+        policy.focus(a).unwrap();
+        let before_left = PolicyScene::new(&policy, left, area_left);
+        let before_right = PolicyScene::new(&policy, right, area_right);
+        policy.focus(b).unwrap();
+        assert!(before_left != PolicyScene::new(&policy, left, area_left));
+        assert!(before_right == PolicyScene::new(&policy, right, area_right));
+        policy.remove_window(b).unwrap();
+        let remaining = PolicyScene::new(&policy, left, area_left);
+        assert!(before_left != remaining);
+        assert_eq!(remaining.windows.len(), 1);
+        assert_eq!(remaining.windows[0].0, a);
+        assert!(before_right == PolicyScene::new(&policy, right, area_right));
+    }
+}
+
+#[cfg(test)]
+mod tests;

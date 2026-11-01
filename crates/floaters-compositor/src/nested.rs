@@ -1,0 +1,432 @@
+//! A Vulkan Wayland client backend integrated with the compositor's calloop owner.
+use crate::{
+    cli::Options,
+    protocol::{State, client_data},
+    scene::Scene,
+};
+use anyhow::{Context, Result};
+use floaters_core::{OutputId, Rect};
+use floaters_vulkan::VulkanRenderer;
+use smithay::{
+    backend::renderer::{
+        Bind, ImportDma, damage::OutputDamageTracker, sync::SyncPoint, utils::Buffer,
+    },
+    desktop::utils::{send_frames_surface_tree, surface_primary_scanout_output},
+    input::pointer::AxisFrame,
+    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::{EventLoop as CompositorLoop, Interest, Mode, PostAction, generic::Generic},
+        wayland_server::Display,
+    },
+    utils::Transform,
+    wayland::socket::ListeningSocketSource,
+};
+use std::{
+    os::fd::AsFd,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop},
+    platform::{
+        pump_events::{EventLoopExtPumpEvents, PumpStatus},
+        scancode::PhysicalKeyExtScancode,
+        wayland::EventLoopBuilderExtWayland,
+    },
+    window::{Window, WindowId},
+};
+
+pub(crate) struct NestedBackend {
+    pub(crate) renderer: VulkanRenderer,
+    pub(crate) window: Rc<Window>,
+    pub(crate) output: Output,
+    pub(crate) id: OutputId,
+    pub(crate) dirty: bool,
+    damage: OutputDamageTracker,
+    pending: Vec<(SyncPoint, Vec<Buffer>)>,
+    callback_deadline: Duration,
+}
+impl NestedBackend {
+    pub(crate) fn area(&self) -> Rect {
+        let mode = self
+            .output
+            .current_mode()
+            .expect("nested output has a mode");
+        Rect::new(
+            0,
+            0,
+            u32::try_from(mode.size.w).expect("positive mode width"),
+            u32::try_from(mode.size.h).expect("positive mode height"),
+        )
+        .expect("validated nested mode")
+    }
+}
+#[derive(Default)]
+struct Application {
+    state: Option<State>,
+    window: Option<Rc<Window>>,
+    failure: Option<anyhow::Error>,
+    started: Option<Instant>,
+}
+impl ApplicationHandler for Application {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        match event_loop.create_window(
+            Window::default_attributes()
+                .with_title("Floaters · Ctrl+Alt+Delete to exit")
+                .with_inner_size(winit::dpi::LogicalSize::new(1280, 800)),
+        ) {
+            Ok(window) => {
+                window.set_cursor_visible(false);
+                self.window = Some(Rc::new(window));
+            }
+            Err(error) => {
+                self.failure = Some(error.into());
+                event_loop.exit();
+            }
+        }
+    }
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        let time = u32::try_from(
+            self.started
+                .map_or(Duration::ZERO, |start| start.elapsed())
+                .as_millis()
+                % (u128::from(u32::MAX) + 1),
+        )
+        .expect("timestamp reduced to u32");
+        match event {
+            WindowEvent::CloseRequested => state.running = false,
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                let result = state.resize_nested(size.width, size.height);
+                if let Err(error) = result {
+                    self.failure = Some(error);
+                    state.running = false;
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                state.motion((position.x, position.y).into(), time);
+            }
+            WindowEvent::MouseInput {
+                state: pressed,
+                button,
+                ..
+            } => {
+                let code = match button {
+                    MouseButton::Left => 0x110,
+                    MouseButton::Right => 0x111,
+                    MouseButton::Middle => 0x112,
+                    MouseButton::Back => 0x113,
+                    MouseButton::Forward => 0x114,
+                    MouseButton::Other(code) => u32::from(code),
+                };
+                state.button(
+                    code,
+                    if pressed == ElementState::Pressed {
+                        smithay::backend::input::ButtonState::Pressed
+                    } else {
+                        smithay::backend::input::ButtonState::Released
+                    },
+                    time,
+                );
+            }
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+                if let Some(code) = event
+                    .physical_key
+                    .to_scancode()
+                    .and_then(|code| code.checked_add(8))
+                {
+                    state.keyboard_input(
+                        code.into(),
+                        if event.state == ElementState::Pressed {
+                            smithay::backend::input::KeyState::Pressed
+                        } else {
+                            smithay::backend::input::KeyState::Released
+                        },
+                        time,
+                    );
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 15.0, f64::from(y) * 15.0),
+                    MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
+                };
+                if let Some(pointer) = state.seat.get_pointer() {
+                    pointer.axis(
+                        state,
+                        AxisFrame::new(time)
+                            .source(smithay::backend::input::AxisSource::Wheel)
+                            .value(smithay::backend::input::Axis::Horizontal, -x)
+                            .value(smithay::backend::input::Axis::Vertical, -y),
+                    );
+                    pointer.frame(state);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(nested) = &mut state.nested {
+                    nested.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        if let Err(error) = state.display.flush_clients() {
+            self.failure = Some(error.into());
+            state.running = false;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The main owner initializes and drives both the parent and child display loops"
+)]
+pub(crate) fn run(options: &Options) -> Result<()> {
+    let mut compositor_loop =
+        CompositorLoop::<State>::try_new().context("create nested compositor event loop")?;
+    let mut host_loop = EventLoop::builder()
+        .with_wayland()
+        .build()
+        .context("connect to parent Wayland compositor")?;
+    let mut application = Application {
+        started: Some(Instant::now()),
+        ..Application::default()
+    };
+    host_loop.pump_app_events(Some(Duration::ZERO), &mut application);
+    if let Some(error) = application.failure.take() {
+        return Err(error);
+    }
+    let window = application
+        .window
+        .as_ref()
+        .context("parent Wayland compositor did not create a window")?
+        .clone();
+    let mut display = Display::<State>::new().context("create nested Wayland display")?;
+    let handle = compositor_loop.handle();
+    let mut state = State::new(display.handle(), "floaters-nested", handle.clone())?;
+    let renderer =
+        VulkanRenderer::new_window(Rc::clone(&window)).context("create Vulkan Wayland renderer")?;
+    if let Some(fd) = renderer.presentation_fd()? {
+        use std::io::Read;
+        handle
+            .insert_source(
+                Generic::new(std::fs::File::from(fd), Interest::READ, Mode::Level),
+                |_, file, _| {
+                    let mut io = &**file;
+                    let _notification = io.read(&mut [0u8; 8]);
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)
+            .context("register presentation wakeups")?;
+    }
+    state.dmabuf_global(renderer.dmabuf_formats().iter().copied());
+    let output = Output::new(
+        "Wayland-1".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Floaters".into(),
+            model: "Vulkan Wayland window".into(),
+        },
+    );
+    output.create_global::<State>(&display.handle());
+    let damage = OutputDamageTracker::from_output(&output);
+    state.nested = Some(NestedBackend {
+        renderer,
+        window,
+        output,
+        id: OutputId(1),
+        dirty: true,
+        damage,
+        pending: Vec::with_capacity(2),
+        callback_deadline: Duration::ZERO,
+    });
+    let size = state
+        .nested
+        .as_ref()
+        .expect("initialized nested backend")
+        .window
+        .inner_size();
+    state.resize_nested(size.width.max(1), size.height.max(1))?;
+    let listener = options
+        .socket
+        .as_deref()
+        .map_or_else(
+            ListeningSocketSource::new_auto,
+            ListeningSocketSource::with_name,
+        )
+        .context("bind nested Wayland socket")?;
+    let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
+    let _shell = crate::companion::Companion::start(options.shell, listener.socket_name())?;
+    tracing::info!(socket = ?listener.socket_name(), device = state.nested.as_ref().map(|nested| nested.renderer.device_name()), "nested compositor ready; Ctrl+Alt+Delete exits");
+    handle
+        .insert_source(listener, |stream, (), state| {
+            if let Err(error) = state.display.insert_client(stream, client_data()) {
+                tracing::warn!(?error, "accept nested client");
+            }
+        })
+        .map_err(|error| error.error)
+        .context("register nested listener")?;
+    for fd in [
+        host_loop.as_fd().try_clone_to_owned()?,
+        display.backend().poll_fd().try_clone_to_owned()?,
+    ] {
+        handle
+            .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, _| {
+                Ok(PostAction::Continue)
+            })
+            .map_err(|error| error.error)
+            .context("register nested readiness")?;
+    }
+    state.test_input = options.test_input;
+    state.latency.enabled = options.latency_trace;
+    application.state = Some(state);
+    loop {
+        if let PumpStatus::Exit(_) =
+            host_loop.pump_app_events(Some(Duration::ZERO), &mut application)
+        {
+            break;
+        }
+        let state = application
+            .state
+            .as_mut()
+            .expect("nested state initialized");
+        if !state.running {
+            break;
+        }
+        let clients_pending = crate::runtime::dispatch_clients(&mut display, state)?;
+        host_loop.pump_app_events(Some(Duration::ZERO), &mut application);
+        let state = application
+            .state
+            .as_mut()
+            .expect("nested state initialized");
+        state.popups.cleanup();
+        display.flush_clients().context("flush nested input")?;
+        state.render_nested()?;
+        display
+            .flush_clients()
+            .context("flush nested frame events")?;
+        let now = Duration::from_micros(state.clock.now().as_micros());
+        let timeout = state
+            .nested
+            .as_ref()
+            .filter(|nested| nested.dirty && nested.callback_deadline > now)
+            .map(|nested| nested.callback_deadline.saturating_sub(now));
+        compositor_loop
+            .dispatch(
+                if clients_pending {
+                    Some(Duration::ZERO)
+                } else {
+                    timeout
+                },
+                state,
+            )
+            .context("dispatch nested events")?;
+    }
+    application.failure.map_or(Ok(()), Err)
+}
+
+impl State {
+    fn resize_nested(&mut self, width: u32, height: u32) -> Result<()> {
+        let area = Rect::new(0, 0, width, height)?;
+        if let Some(nested) = &mut self.nested {
+            let mode = OutputMode {
+                size: (i32::try_from(width)?, i32::try_from(height)?).into(),
+                refresh: 60_000,
+            };
+            nested.output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                None,
+                Some((0, 0).into()),
+            );
+            nested.output.set_preferred(mode);
+            self.policy.add_output(nested.id, area)?;
+        }
+        self.refresh_layers()?;
+        self.configure_windows();
+        Ok(())
+    }
+    fn render_nested(&mut self) -> Result<()> {
+        let Some(nested) = &mut self.nested else {
+            return Ok(());
+        };
+        nested.renderer.reap()?;
+        for timing in nested.renderer.take_timings() {
+            if let Some(execution) = timing.execution {
+                self.latency
+                    .record(crate::latency::Metric::GpuExecution, execution);
+            }
+            self.latency
+                .record(crate::latency::Metric::FenceReady, timing.readiness);
+        }
+        nested.pending.retain(|(sync, _)| !sync.is_reached());
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        if !nested.dirty || nested.pending.len() >= 2 || now < nested.callback_deadline {
+            return Ok(());
+        }
+        let Some(mut target) = nested.renderer.acquire_window()? else {
+            return Ok(());
+        };
+        let scene = Scene {
+            policy: &self.policy,
+            layers: &self.layers,
+            windows: &mut self.windows,
+            cursor: &self.cursor,
+            default_cursor: &mut self.default_cursor,
+            pointer_location: self.pointer_location,
+        };
+        let (elements, surfaces, guards) =
+            scene.elements(&mut nested.renderer, nested.id, (0, 0))?;
+        let age = target.age();
+        let mut framebuffer = nested.renderer.bind(&mut target)?;
+        let attempted = nested.damage.render_output(
+            &mut nested.renderer,
+            &mut framebuffer,
+            age,
+            &elements,
+            [0.035, 0.045, 0.065, 1.0],
+        );
+        let result = match attempted {
+            Err(smithay::backend::renderer::damage::Error::Rendering(
+                floaters_vulkan::Error::CommandCapacity,
+            )) => nested.damage.render_output(
+                &mut nested.renderer,
+                &mut framebuffer,
+                0,
+                &elements,
+                [0.035, 0.045, 0.065, 1.0],
+            ),
+            result => result,
+        }?;
+        crate::runtime::watch_sync(&self.handle, &result.sync)?;
+        let guards = guards
+            .into_iter()
+            .filter(|guard| result.states.element_was_presented(&guard.surface))
+            .map(|guard| guard.buffer)
+            .collect();
+        nested.pending.push((result.sync.clone(), guards));
+        nested.dirty = false;
+        if result.damage.is_none() {
+            nested.callback_deadline = now.saturating_add(Duration::from_nanos(16_666_667));
+        }
+        crate::scene::update_surface_outputs(&surfaces, &nested.output, &result.states);
+        for surface in surfaces {
+            send_frames_surface_tree(
+                &surface,
+                &nested.output,
+                self.clock.now(),
+                None,
+                surface_primary_scanout_output,
+            );
+        }
+        Ok(())
+    }
+}

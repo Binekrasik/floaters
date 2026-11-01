@@ -1,0 +1,451 @@
+//! Single-threaded native event loop. Idle outputs sleep until input, clients or DRM wake it.
+use std::{
+    fs::File,
+    os::fd::{AsFd, OwnedFd},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use smithay::{
+    backend::{
+        drm::{DrmDeviceFd, DrmNode, NodeType},
+        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::ImportDma,
+        session::{
+            Event, Session,
+            libseat::{LibSeatSession, LibSeatSessionNotifier},
+        },
+        udev::UdevBackend,
+    },
+    reexports::{
+        calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, generic::Generic},
+        drm::control::Device,
+        input::Libinput,
+        wayland_server::Display,
+    },
+    utils::DeviceFd,
+    wayland::{
+        drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
+        socket::ListeningSocketSource,
+    },
+};
+
+use crate::{
+    backend::{NativeBackend, select_device},
+    cli::Options,
+    protocol::{State, client_data},
+};
+
+pub(crate) fn watch_sync(
+    handle: &LoopHandle<'static, State>,
+    sync: &smithay::backend::renderer::sync::SyncPoint,
+) -> Result<()> {
+    if sync.is_reached() {
+        return Ok(());
+    }
+    let fd = sync
+        .export()
+        .context("Vulkan completion needs an exportable sync-file")?;
+    handle
+        .insert_source(
+            Generic::new(fd, Interest::READ, Mode::Level),
+            |_, _, state| {
+                if let Some(backend) = &mut state.backend {
+                    for output in &mut backend.outputs {
+                        output.schedule.capacity_available();
+                    }
+                }
+                Ok(PostAction::Remove)
+            },
+        )
+        .map_err(|error| error.error)
+        .context("register Vulkan completion wakeup")?;
+    Ok(())
+}
+
+pub(crate) fn run(options: &Options) -> Result<()> {
+    if options.wayland {
+        return crate::nested::run(options);
+    }
+    if options.check {
+        return probe(options);
+    }
+    let mut event_loop = EventLoop::<State>::try_new().context("create event loop")?;
+    let handle = event_loop.handle();
+    let mut display = Display::<State>::new().context("create Wayland display")?;
+    let (session, notifier) = LibSeatSession::new().context("open local seat")?;
+    if !session.is_active() {
+        bail!("seat is inactive; start Floaters on the active virtual terminal");
+    }
+    let seat_name = session.seat();
+    let mut state = State::new(display.handle(), &seat_name, handle.clone())?;
+    smithay::wayland::presentation::PresentationState::new::<State>(
+        &display.handle(),
+        u32::try_from(state.clock.id() as i32).expect("monotonic clock ID is positive"),
+    );
+    let backend = NativeBackend::new(
+        session.clone(),
+        options.device.as_deref(),
+        options.mode_selection,
+        &handle,
+        &display.handle(),
+    )?;
+    state.dmabuf_global(backend.renderer.dmabuf_formats().iter().copied());
+    if supports_syncobj_eventfd(backend.device.device_fd()) {
+        state.syncobj = Some(DrmSyncobjState::new::<State>(
+            &display.handle(),
+            backend.device.device_fd().clone(),
+        ));
+    }
+    state.backend = Some(backend);
+    state.pointer_settings = options.pointer;
+    state.latency.enabled = options.latency_trace;
+    if let Some(backend) = &mut state.backend {
+        for output in &mut backend.outputs {
+            output.latency.enabled = options.latency_trace;
+        }
+    }
+    state.sync_outputs()?;
+
+    register_native_sources(&handle, session, notifier, &seat_name, &mut state)?;
+
+    let listener = options
+        .socket
+        .as_deref()
+        .map_or_else(
+            ListeningSocketSource::new_auto,
+            ListeningSocketSource::with_name,
+        )
+        .context("bind Wayland socket")?;
+    let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
+    let _shell = crate::companion::Companion::start(options.shell, listener.socket_name())?;
+    tracing::info!(socket = ?listener.socket_name(), "Wayland server listening; Ctrl+Alt+Delete exits");
+    handle
+        .insert_source(listener, |stream, (), state| {
+            if let Err(error) = state.display.insert_client(stream, client_data()) {
+                tracing::warn!(?error, "accept Wayland client");
+            }
+        })
+        .map_err(|error| error.error)
+        .context("register Wayland listener")?;
+    let poll_fd = display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .context("duplicate Wayland poll fd")?;
+    handle
+        .insert_source(
+            Generic::new(poll_fd, Interest::READ, Mode::Level),
+            |_, _, _| Ok(PostAction::Continue),
+        )
+        .map_err(|error| error.error)
+        .context("register Wayland dispatch readiness")?;
+    run_native_loop(&mut event_loop, &mut display, &mut state)
+}
+
+fn run_native_loop(
+    event_loop: &mut EventLoop<'_, State>,
+    display: &mut Display<State>,
+    state: &mut State,
+) -> Result<()> {
+    while state.running {
+        event_loop
+            .dispatch(Some(Duration::ZERO), state)
+            .context("poll native events")?;
+        let clients_pending = dispatch_clients(display, state)?;
+        state.poll_input()?;
+        state.popups.cleanup();
+        display
+            .flush_clients()
+            .context("flush client events before rendering")?;
+        state.render()?;
+        display.flush_clients().context("flush frame events")?;
+        let now = std::time::Duration::from_micros(state.clock.now().as_micros());
+        let deadline = state
+            .backend
+            .as_ref()
+            .filter(|backend| backend.active)
+            .into_iter()
+            .flat_map(|backend| &backend.outputs)
+            .filter_map(|output| output.schedule.deadline(now))
+            .min();
+        let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
+        event_loop
+            .dispatch(
+                if clients_pending || state.input_pending {
+                    Some(Duration::ZERO)
+                } else {
+                    timeout
+                },
+                state,
+            )
+            .context("dispatch native events")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn dispatch_clients(display: &mut Display<State>, state: &mut State) -> Result<bool> {
+    let started = Instant::now();
+    let (_, more) = display
+        .backend()
+        .dispatch_all_clients_bounded(state, 256, Duration::from_millis(1))
+        .context("dispatch bounded Wayland requests")?;
+    state
+        .latency
+        .record(crate::latency::Metric::ClientDispatch, started.elapsed());
+    let now = Duration::from_micros(state.clock.now().as_micros());
+    state.latency.report(now, "event_loop");
+    Ok(more)
+}
+
+impl State {
+    pub(crate) fn poll_input(&mut self) -> Result<()> {
+        let Some(mut input) = self.native_input.take() else {
+            return Ok(());
+        };
+        let result = input.dispatch_new_events(|event, ()| self.process_input(event));
+        self.native_input = Some(input);
+        self.input_pending = result.context("dispatch ready libinput events")? >= 256;
+        self.display.flush_clients().context("flush input batch")?;
+        Ok(())
+    }
+}
+
+fn register_native_sources(
+    handle: &LoopHandle<'static, State>,
+    session: LibSeatSession,
+    notifier: LibSeatSessionNotifier,
+    seat_name: &str,
+    state: &mut State,
+) -> Result<()> {
+    let mut input =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.into());
+    input
+        .udev_assign_seat(seat_name)
+        .map_err(|()| anyhow::anyhow!("assign libinput seat {seat_name}"))?;
+    let mut session_input = input.clone();
+    let backend = LibinputInputBackend::new(input);
+    let fd = backend
+        .as_fd()
+        .try_clone_to_owned()
+        .context("duplicate input poll fd")?;
+    state.native_input = Some(backend);
+    handle
+        .insert_source(
+            Generic::new(fd, Interest::READ, Mode::Level),
+            |_, _, state| {
+                if let Err(error) = state.poll_input() {
+                    tracing::error!(?error, "dispatch input");
+                    state.running = false;
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|error| error.error)
+        .context("register libinput readiness")?;
+    handle
+        .insert_source(notifier, move |event, (), state| {
+            let Some(backend) = &mut state.backend else {
+                return;
+            };
+            match event {
+                Event::PauseSession => {
+                    session_input.suspend();
+                    backend.active = false;
+                    backend.device.pause();
+                    state.interaction = None;
+                    state.caption_grab = None;
+                }
+                Event::ActivateSession => {
+                    if let Err(error) = session_input.resume() {
+                        tracing::error!(?error, "resume libinput");
+                        state.running = false;
+                        return;
+                    }
+                    if let Err(error) = backend.device.activate(false) {
+                        tracing::error!(?error, "resume DRM");
+                        state.running = false;
+                        return;
+                    }
+                    backend.active = true;
+                    for output in &mut backend.outputs {
+                        if let Err(error) = output.scanout.reset_state() {
+                            tracing::error!(?error, "reset output");
+                            state.running = false;
+                        }
+                        output.schedule.resume();
+                    }
+                }
+            }
+        })
+        .map_err(|error| error.error)
+        .context("register seat events")?;
+    handle
+        .insert_source(
+            UdevBackend::new(seat_name).context("monitor DRM hotplug")?,
+            |_, (), state| {
+                if let Err(error) = state.refresh_outputs() {
+                    tracing::error!(?error, "refresh outputs");
+                    state.running = false;
+                }
+            },
+        )
+        .map_err(|error| error.error)
+        .context("register DRM hotplug")?;
+
+    Ok(())
+}
+
+fn probe(options: &Options) -> Result<()> {
+    let path = select_device(options.device.as_deref(), "seat0")?;
+    let node = DrmNode::from_path(&path).context("identify DRM node")?;
+    let render = node
+        .node_with_type(NodeType::Render)
+        .context("GPU has no render node")??;
+    let render_path = render.dev_path().context("render node has no path")?;
+    let renderer = floaters_vulkan::VulkanRenderer::new(&render_path).context("probe Vulkan")?;
+    let fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(
+        File::open(&path).context("open DRM device for probe")?,
+    )));
+    let resources = fd.resource_handles().context("query DRM resources")?;
+    for connector in resources.connectors() {
+        let connector = fd
+            .get_connector(*connector, true)
+            .context("query DRM connector")?;
+        tracing::info!(connector = ?connector.handle(), state = ?connector.state(), modes = connector.modes().len(), "DRM connector");
+    }
+    tracing::info!(
+        device = renderer.device_name(),
+        formats = renderer.dmabuf_formats().iter().count(),
+        "Vulkan probe complete"
+    );
+    Ok(())
+}
+
+impl State {
+    pub(crate) fn refresh_outputs(&mut self) -> Result<()> {
+        let previous = self
+            .backend
+            .as_ref()
+            .map(|backend| {
+                backend
+                    .outputs
+                    .iter()
+                    .map(|output| output.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(backend) = &mut self.backend {
+            backend.refresh_outputs(&self.display)?;
+        }
+        for id in previous {
+            if self
+                .backend
+                .as_ref()
+                .is_some_and(|backend| !backend.outputs.iter().any(|output| output.id == id))
+            {
+                self.policy.remove_output(id)?;
+            }
+        }
+        self.sync_outputs()
+    }
+
+    fn sync_outputs(&mut self) -> Result<()> {
+        let Some(backend) = &self.backend else {
+            return Ok(());
+        };
+        let areas: Vec<_> = backend.areas().collect();
+        for (id, area) in areas {
+            self.policy.add_output(id, area)?;
+        }
+        self.remap_pending_windows();
+        self.refresh_layers()?;
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                output.latency.enabled = self.latency.enabled;
+            }
+        }
+        self.configure_windows();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        sync::Arc,
+    };
+
+    #[test]
+    fn bounded_dispatch_drains_buffered_requests_without_losing_or_reordering_them() -> Result<()> {
+        let mut display = Display::<()>::new()?;
+        let (server, mut client) = UnixStream::pair()?;
+        display.handle().insert_client(server, Arc::new(()))?;
+        let mut requests = Vec::new();
+        for id in 2u32..602 {
+            for word in [1u32, 12 << 16, id] {
+                requests.extend_from_slice(&word.to_ne_bytes());
+            }
+        }
+        client.write_all(&requests)?;
+        let mut dispatched = 0;
+        let mut turns = 0;
+        loop {
+            let (count, more) = display.backend().dispatch_all_clients_bounded(
+                &mut (),
+                37,
+                Duration::from_secs(1),
+            )?;
+            assert!(count <= 37);
+            dispatched += count;
+            turns += 1;
+            if !more {
+                break;
+            }
+            assert!(
+                turns <= 100,
+                "buffered requests must make progress without another socket write"
+            );
+        }
+        assert_eq!(dispatched, 600);
+        assert!(turns > 1);
+        display.flush_clients()?;
+        client.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut replies = vec![0; 600 * 24];
+        client.read_exact(&mut replies)?;
+        for (index, reply) in replies.as_chunks::<24>().0.iter().enumerate() {
+            assert_eq!(
+                u32::from_ne_bytes(reply[..4].try_into()?),
+                u32::try_from(index)? + 2
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn zero_dispatch_budget_retains_work() -> Result<()> {
+        let mut display = Display::<()>::new()?;
+        let (server, mut client) = UnixStream::pair()?;
+        display.handle().insert_client(server, Arc::new(()))?;
+        let bytes: Vec<_> = [1u32, 12 << 16, 2]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        client.write_all(&bytes)?;
+        let (count, more) =
+            display
+                .backend()
+                .dispatch_all_clients_bounded(&mut (), 0, Duration::from_secs(1))?;
+        assert_eq!(count, 0);
+        assert!(more);
+        assert_eq!(
+            display
+                .backend()
+                .dispatch_all_clients_bounded(&mut (), 10, Duration::from_secs(1))?,
+            (1, false)
+        );
+        Ok(())
+    }
+}

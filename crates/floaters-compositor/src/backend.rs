@@ -1,0 +1,282 @@
+//! Native seat, DRM device and per-connector GBM swapchains.
+//! The event loop owns all handles. Rendering never waits for vblank on the input path.
+use crate::{output_modes::ModeSelection, protocol::State, scheduling::Schedule};
+use anyhow::{Context, Result, bail};
+use floaters_core::{OutputId, Rect};
+use floaters_vulkan::VulkanRenderer;
+use smithay::{
+    backend::{
+        allocator::{
+            Fourcc,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+        },
+        drm::{
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType, compositor::DrmCompositor,
+            exporter::gbm::GbmFramebufferExporter,
+        },
+        renderer::Bind,
+        session::{Session, libseat::LibSeatSession},
+        udev::primary_gpu,
+    },
+    desktop::utils::OutputPresentationFeedback,
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::wayland_server::backend::GlobalId,
+    reexports::{
+        calloop::LoopHandle,
+        drm::control::{Device, connector},
+        rustix::fs::OFlags,
+    },
+    utils::{DeviceFd, Transform},
+};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+pub(crate) type Scanout = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    OutputPresentationFeedback,
+    DrmDeviceFd,
+>;
+pub(crate) struct NativeOutput {
+    pub(crate) id: OutputId,
+    pub(crate) output: Output,
+    pub(crate) scanout: Scanout,
+    pub(crate) schedule: Schedule,
+    pub(crate) latency: crate::latency::Diagnostics,
+    pub(crate) timing: Option<crate::latency::FrameTiming>,
+    pub(crate) cursor_only: bool,
+    pub(crate) cursor_plane_disabled: bool,
+    pub(crate) last_submission_id: u64,
+    pub(crate) origin: (i32, i32),
+    pub(crate) global: GlobalId,
+    pub(crate) pending_buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+    pub(crate) rendering_buffers: Vec<(
+        smithay::backend::renderer::sync::SyncPoint,
+        Vec<smithay::backend::renderer::utils::Buffer>,
+    )>,
+    pub(crate) displayed_buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+}
+pub(crate) struct NativeBackend {
+    pub(crate) renderer: VulkanRenderer,
+    pub(crate) device: DrmDevice,
+    pub(crate) outputs: Vec<NativeOutput>,
+    pub(crate) active: bool,
+    gbm: GbmDevice<DrmDeviceFd>,
+    mode_selection: ModeSelection,
+}
+impl NativeBackend {
+    pub(crate) fn new(
+        mut session: LibSeatSession,
+        requested: Option<&Path>,
+        mode_selection: ModeSelection,
+        handle: &LoopHandle<'static, State>,
+        display: &smithay::reexports::wayland_server::DisplayHandle,
+    ) -> Result<Self> {
+        let path = select_device(requested, &session.seat())?;
+        let node = DrmNode::from_path(&path).context("identify DRM device")?;
+        let render_node = node
+            .node_with_type(NodeType::Render)
+            .context("DRM device has no render node")??;
+        let render_path = render_node
+            .dev_path()
+            .context("render node has no device path")?;
+        let renderer = VulkanRenderer::new(&render_path).context("initialize Vulkan renderer")?;
+        let fd = session
+            .open(
+                &path,
+                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+            )
+            .context("open seat DRM device")?;
+        let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+        let (device, notifier) =
+            DrmDevice::new(fd.clone(), true).context("initialize atomic DRM device")?;
+        let gbm = GbmDevice::new(fd).context("initialize GBM")?;
+        handle
+            .insert_source(notifier, |event, metadata, state| match event {
+                DrmEvent::VBlank(crtc) => state.vblank(crtc, *metadata),
+                DrmEvent::Error(error) => tracing::error!(?error, "DRM event failed"),
+            })
+            .map_err(|error| anyhow::anyhow!("register DRM events: {error}"))?;
+        let mut backend = Self {
+            renderer,
+            device,
+            outputs: Vec::new(),
+            active: true,
+            gbm,
+            mode_selection,
+        };
+        backend.refresh_outputs(display)?;
+        if backend.outputs.is_empty() {
+            bail!("no connected outputs with usable CRTCs");
+        }
+        Ok(backend)
+    }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Connector enumeration and CRTC admission share the DRM resource snapshot"
+    )]
+    pub(crate) fn refresh_outputs(
+        &mut self,
+        display: &smithay::reexports::wayland_server::DisplayHandle,
+    ) -> Result<()> {
+        let resources = self
+            .device
+            .resource_handles()
+            .context("enumerate DRM resources")?;
+        let connectors = resources
+            .connectors()
+            .iter()
+            .filter_map(|handle| self.device.get_connector(*handle, true).ok())
+            .filter(|connector| connector.state() == connector::State::Connected)
+            .collect::<Vec<_>>();
+        self.outputs.retain(|output| {
+            let connected = output
+                .scanout
+                .current_connectors()
+                .into_iter()
+                .any(|handle| {
+                    connectors
+                        .iter()
+                        .any(|connector| connector.handle() == handle)
+                });
+            if !connected {
+                display.remove_global::<State>(output.global.clone());
+            }
+            connected
+        });
+        let mut used = self
+            .outputs
+            .iter()
+            .map(|output| output.scanout.crtc())
+            .collect::<HashSet<_>>();
+        for connector in connectors {
+            if self.outputs.iter().any(|output| {
+                output
+                    .scanout
+                    .current_connectors()
+                    .into_iter()
+                    .any(|handle| handle == connector.handle())
+            }) {
+                continue;
+            }
+            if self.outputs.len() >= 16 {
+                tracing::warn!("output limit reached");
+                break;
+            }
+            let Some(mode) = self.mode_selection.select(connector.modes()) else {
+                continue;
+            };
+            let crtc = connector
+                .encoders()
+                .iter()
+                .filter_map(|handle| self.device.get_encoder(*handle).ok())
+                .flat_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()))
+                .find(|crtc| !used.contains(crtc));
+            let Some(crtc) = crtc else {
+                tracing::warn!(connector = ?connector.handle(), "no free compatible CRTC");
+                continue;
+            };
+            let surface = self
+                .device
+                .create_surface(crtc, mode, &[connector.handle()])
+                .context("create DRM output")?;
+            let name = format!("{:?}-{}", connector.interface(), connector.interface_id());
+            let output = Output::new(
+                name,
+                PhysicalProperties {
+                    size: connector
+                        .size()
+                        .map_or((0, 0), |(width, height)| {
+                            (
+                                i32::try_from(width).unwrap_or(0),
+                                i32::try_from(height).unwrap_or(0),
+                            )
+                        })
+                        .into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Unknown".into(),
+                    model: "DRM display".into(),
+                },
+            );
+            let wl_mode = Mode::from(mode);
+            let x = self
+                .outputs
+                .iter()
+                .filter_map(|output| {
+                    output
+                        .output
+                        .current_mode()
+                        .map(|mode| output.origin.0.saturating_add(mode.size.w))
+                })
+                .max()
+                .unwrap_or(0);
+            output.change_current_state(
+                Some(wl_mode),
+                Some(Transform::Normal),
+                None,
+                Some((x, 0).into()),
+            );
+            output.set_preferred(wl_mode);
+            let scanout = DrmCompositor::new(&output, surface, None,
+                GbmAllocator::new(self.gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
+                GbmFramebufferExporter::new(self.gbm.clone(), None),
+                [Fourcc::Argb8888, Fourcc::Abgr8888], <VulkanRenderer as Bind<smithay::backend::allocator::dmabuf::Dmabuf>>::supported_formats(&self.renderer).context("renderer exposes no DMA-BUF render targets")?.iter().copied(), self.device.cursor_size(), Some(self.gbm.clone())).context("create Vulkan-compatible KMS swapchain")?;
+            let global = output.create_global::<State>(display);
+            let id = OutputId(u32::from(crtc));
+            tracing::info!(
+                ?id,
+                connector = %output.name(),
+                width = wl_mode.size.w,
+                height = wl_mode.size.h,
+                refresh_millihertz = wl_mode.refresh,
+                "output connected"
+            );
+            self.outputs.push(NativeOutput {
+                id,
+                output,
+                scanout,
+                schedule: Schedule::default(),
+                latency: crate::latency::Diagnostics::default(),
+                timing: None,
+                cursor_only: false,
+                cursor_plane_disabled: false,
+                last_submission_id: 0,
+                origin: (x, 0),
+                global,
+                pending_buffers: Vec::new(),
+                displayed_buffers: Vec::new(),
+                rendering_buffers: Vec::new(),
+            });
+            if let Some(output) = self.outputs.last_mut() {
+                output.schedule.request();
+            }
+            used.insert(crtc);
+        }
+        Ok(())
+    }
+    pub(crate) fn areas(&self) -> impl Iterator<Item = (OutputId, Rect)> + '_ {
+        self.outputs.iter().filter_map(|output| {
+            let mode = output.output.current_mode()?;
+            Some((
+                output.id,
+                Rect::new(
+                    output.origin.0,
+                    output.origin.1,
+                    u32::try_from(mode.size.w).ok()?,
+                    u32::try_from(mode.size.h).ok()?,
+                )
+                .ok()?,
+            ))
+        })
+    }
+}
+
+pub(crate) fn select_device(requested: Option<&Path>, seat: &str) -> Result<PathBuf> {
+    if let Some(path) = requested {
+        return Ok(path.to_owned());
+    }
+    primary_gpu(seat)
+        .context("query primary GPU")?
+        .context("no DRM GPU found for seat")
+}

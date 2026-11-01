@@ -1,0 +1,209 @@
+//! Parses bounded command-line settings before opening the session or GPU.
+use crate::output_modes::ModeSelection;
+use anyhow::{Result, bail};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PointerSettings {
+    pub(crate) profile: Option<smithay::reexports::input::AccelProfile>,
+    pub(crate) speed: Option<f64>,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Command-line switches control independent settings"
+)]
+pub(crate) struct Options {
+    pub(crate) socket: Option<String>,
+    pub(crate) device: Option<PathBuf>,
+    pub(crate) check: bool,
+    pub(crate) wayland: bool,
+    pub(crate) test_input: bool,
+    pub(crate) mode_selection: ModeSelection,
+    pub(crate) pointer: PointerSettings,
+    pub(crate) latency_trace: bool,
+    pub(crate) shell: bool,
+}
+impl Options {
+    pub(crate) fn parse() -> Result<Option<Self>> {
+        Self::parse_arguments(std::env::args().skip(1))
+    }
+
+    fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Self>> {
+        let mut result = Self {
+            socket: None,
+            device: None,
+            check: false,
+            wayland: false,
+            test_input: false,
+            mode_selection: ModeSelection::Preferred,
+            pointer: PointerSettings::default(),
+            latency_trace: false,
+            shell: false,
+        };
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "--help" | "-h" => {
+                    println!(
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--latency-trace    Report bounded timing samples every five seconds\n--shell            Start the Floaters taskbar and application launcher\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted."
+                    );
+                    return Ok(None);
+                }
+                "--latency-trace" => result.latency_trace = true,
+                "--shell" => result.shell = true,
+                "--pointer-accel" => {
+                    result.pointer.profile = Some(match arguments.next().as_deref() {
+                        Some("flat") => smithay::reexports::input::AccelProfile::Flat,
+                        Some("adaptive") => smithay::reexports::input::AccelProfile::Adaptive,
+                        _ => bail!("--pointer-accel needs flat or adaptive"),
+                    });
+                }
+                "--pointer-speed" => {
+                    let speed: f64 = arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--pointer-speed needs a number"))?
+                        .parse()?;
+                    if !speed.is_finite() || !(-1.0..=1.0).contains(&speed) {
+                        bail!("--pointer-speed must be between -1 and 1");
+                    }
+                    result.pointer.speed = Some(speed);
+                }
+                "--test-input" => result.test_input = true,
+                "--wayland" => result.wayland = true,
+                "--check" => result.check = true,
+                "--max-refresh-rate" => result.mode_selection = ModeSelection::MaxRefreshRate,
+                "--socket" => {
+                    let name = arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--socket needs a name"))?;
+                    if name.is_empty()
+                        || name.len() > 96
+                        || name.contains('/')
+                        || name == "."
+                        || name == ".."
+                    {
+                        bail!("socket name must contain 1–96 characters without path separators");
+                    }
+                    result.socket = Some(name);
+                }
+                "--device" => {
+                    result.device = Some(
+                        arguments
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--device needs a path"))?
+                            .into(),
+                    );
+                }
+                "--backend" => {
+                    let backend = arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--backend needs a value"))?;
+                    match backend.as_str() {
+                        "drm" => result.wayland = false,
+                        "wayland" => result.wayland = true,
+                        _ => bail!("unknown backend {backend:?}; use drm or wayland"),
+                    }
+                }
+                _ => bail!("unknown argument {argument:?}; use --help"),
+            }
+        }
+        if result.wayland && result.check {
+            bail!("--check probes DRM capabilities; omit --wayland for capability checks");
+        }
+        if result.wayland && result.device.is_some() {
+            bail!("--device applies to the DRM backend");
+        }
+        if result.wayland && result.mode_selection == ModeSelection::MaxRefreshRate {
+            bail!("--max-refresh-rate applies to the DRM backend");
+        }
+        if result.wayland && result.pointer != PointerSettings::default() {
+            bail!("pointer acceleration settings apply to the DRM backend");
+        }
+        if result.test_input && !result.wayland {
+            bail!("--test-input requires --backend wayland");
+        }
+        Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModeSelection, Options};
+
+    #[test]
+    fn max_refresh_rate_is_opt_in_for_native_outputs() {
+        let defaults = Options::parse_arguments(std::iter::empty())
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.mode_selection, ModeSelection::Preferred);
+
+        let options = Options::parse_arguments(
+            ["--max-refresh-rate", "--backend", "drm"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.mode_selection, ModeSelection::MaxRefreshRate);
+        assert!(!options.wayland);
+    }
+
+    #[test]
+    fn nested_backend_rejects_max_refresh_rate_in_either_argument_order() {
+        for arguments in [
+            vec!["--wayland", "--max-refresh-rate"],
+            vec!["--max-refresh-rate", "--backend", "wayland"],
+        ] {
+            let error = Options::parse_arguments(arguments.into_iter().map(String::from))
+                .err()
+                .expect("native mode selection requires the DRM backend");
+            assert_eq!(
+                error.to_string(),
+                "--max-refresh-rate applies to the DRM backend"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    #[test]
+    fn pointer_comparison_settings_are_explicit_and_bounded() {
+        for invalid in ["NaN", "inf", "-1.1", "1.1", "oops"] {
+            assert!(
+                Options::parse_arguments(
+                    ["--pointer-speed", invalid].into_iter().map(String::from)
+                )
+                .is_err()
+            );
+        }
+        let options = Options::parse_arguments(
+            [
+                "--pointer-accel",
+                "flat",
+                "--pointer-speed",
+                "-0.5",
+                "--latency-trace",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            options.pointer.profile,
+            Some(smithay::reexports::input::AccelProfile::Flat)
+        );
+        assert_eq!(options.pointer.speed, Some(-0.5));
+        assert!(options.latency_trace);
+        assert!(
+            Options::parse_arguments(
+                ["--wayland", "--pointer-accel", "flat"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
+    }
+}
