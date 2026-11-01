@@ -154,6 +154,9 @@ fn run_native_loop(
             .context("poll native events")?;
         let clients_pending = dispatch_clients(display, state)?;
         state.poll_input()?;
+        if !state.running {
+            break;
+        }
         state.popups.cleanup();
         display
             .flush_clients()
@@ -374,10 +377,46 @@ impl State {
 mod dispatch_tests {
     use super::*;
     use std::{
+        cell::Cell,
         io::{Read, Write},
         os::unix::net::UnixStream,
+        rc::Rc,
         sync::Arc,
     };
+
+    #[test]
+    fn emergency_exit_does_not_dispatch_again() -> Result<()> {
+        use smithay::{
+            backend::input::KeyState,
+            reexports::calloop::timer::{TimeoutAction, Timer},
+        };
+
+        let mut event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let dispatched_after_exit = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&dispatched_after_exit);
+        event_loop.handle().insert_idle(move |state| {
+            for code in [29u32, 56, 111] {
+                state.keyboard_input((code + 8).into(), KeyState::Pressed, 0);
+            }
+            assert!(!state.running, "Ctrl+Alt+Delete must request exit");
+            state
+                .handle
+                .insert_source(Timer::immediate(), move |_, (), _| {
+                    observed.set(true);
+                    TimeoutAction::Drop
+                })
+                .expect("register shutdown watchdog");
+        });
+
+        run_native_loop(&mut event_loop, &mut display, &mut state)?;
+        assert!(
+            !dispatched_after_exit.get(),
+            "shutdown must return before waiting for another native event"
+        );
+        Ok(())
+    }
 
     #[test]
     fn bounded_dispatch_drains_buffered_requests_without_losing_or_reordering_them() -> Result<()> {

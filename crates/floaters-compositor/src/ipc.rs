@@ -34,15 +34,18 @@ impl Drop for Socket {
         }
     }
 }
-#[expect(
-    clippy::too_many_lines,
-    reason = "Connection sources, limits and timeout sources are installed with shared lifecycle ownership"
-)]
 pub(crate) fn listen(handle: &LoopHandle<'static, State>, name: &OsStr) -> Result<Socket> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is required")?;
     let mut filename = name.to_os_string();
     filename.push(".floaters-ipc");
     let path = PathBuf::from(runtime).join(filename);
+    listen_at(handle, path)
+}
+#[expect(
+    clippy::too_many_lines,
+    reason = "Connection sources, limits and timeout sources are installed with shared lifecycle ownership"
+)]
+fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socket> {
     if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_socket())
         && std::os::unix::net::UnixStream::connect(&path)
             .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
@@ -53,7 +56,7 @@ pub(crate) fn listen(handle: &LoopHandle<'static, State>, name: &OsStr) -> Resul
     let socket = Socket { path };
     std::fs::set_permissions(&socket.path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    let connections = handle.clone();
+    // Sources use the state's handle so they cannot keep their own event loop and seat alive.
     handle
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
@@ -76,7 +79,7 @@ pub(crate) fn listen(handle: &LoopHandle<'static, State>, name: &OsStr) -> Resul
                     let mut written = 0;
                     let done = Rc::new(Cell::new(false));
                     let connection_done = Rc::clone(&done);
-                    let registration = connections.insert_source(
+                    let registration = state.handle.insert_source(
                         Generic::new(stream, Interest::BOTH, Mode::Edge),
                         move |ready, stream, state| {
                             let mut io = &**stream;
@@ -145,18 +148,17 @@ pub(crate) fn listen(handle: &LoopHandle<'static, State>, name: &OsStr) -> Resul
                         }
                     };
                     state.ipc_clients += 1;
-                    let timeouts = connections.clone();
-                    if let Err(error) = connections.insert_source(
+                    if let Err(error) = state.handle.insert_source(
                         Timer::from_duration(Duration::from_secs(2)),
                         move |_, (), state| {
                             if !done.replace(true) {
-                                timeouts.remove(token);
+                                state.handle.remove(token);
                                 state.ipc_clients = state.ipc_clients.saturating_sub(1);
                             }
                             TimeoutAction::Drop
                         },
                     ) {
-                        connections.remove(token);
+                        state.handle.remove(token);
                         state.ipc_clients = state.ipc_clients.saturating_sub(1);
                         tracing::warn!(?error, "register IPC timeout");
                     }
@@ -378,4 +380,54 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn listener_does_not_keep_event_loop_alive() -> Result<()> {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let weak = event_loop.handle().downgrade();
+        let directory =
+            std::env::temp_dir().join(format!("floaters-ipc-listener-{}", std::process::id()));
+        std::fs::create_dir(&directory)?;
+        let socket = listen_at(&event_loop.handle(), directory.join("ipc"))?;
+
+        drop(event_loop);
+        let released = weak.expired();
+        drop(socket);
+        std::fs::remove_dir(directory)?;
+        assert!(
+            released,
+            "IPC listener must release seat and device sources"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_connection_timeout_does_not_keep_event_loop_alive() -> Result<()> {
+        let mut event_loop = EventLoop::<State>::try_new()?;
+        let weak = event_loop.handle().downgrade();
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let directory =
+            std::env::temp_dir().join(format!("floaters-ipc-timeout-{}", std::process::id()));
+        std::fs::create_dir(&directory)?;
+        let socket = listen_at(&event_loop.handle(), directory.join("ipc"))?;
+        let _client = UnixStream::connect(&socket.path)?;
+        event_loop.dispatch(Some(Duration::ZERO), &mut state)?;
+        assert_eq!(state.ipc_clients, 1);
+
+        drop(event_loop);
+        drop(state);
+        let released = weak.expired();
+        drop(socket);
+        std::fs::remove_dir(directory)?;
+        assert!(released, "IPC timeout must release seat and device sources");
+        Ok(())
+    }
 }
