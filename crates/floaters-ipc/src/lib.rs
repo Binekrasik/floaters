@@ -1,0 +1,162 @@
+//! Versioned, bounded desktop commands and snapshots. Window IDs are opaque and never reused in a session.
+use serde::{Deserialize, Serialize};
+
+/// Current wire contract version.
+pub const VERSION: u32 = 1;
+/// Maximum encoded request bytes, including the trailing newline.
+pub const MAX_REQUEST: usize = 8192;
+/// Maximum encoded response bytes.
+pub const MAX_RESPONSE: usize = 1_048_576;
+
+/// One newline-delimited JSON request per connection.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// Contract version, checked before executing a command.
+    pub version: u32,
+    /// Command to execute.
+    pub command: Command,
+}
+/// Supported desktop operations.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    /// Obtain current windows, outputs and focus after connection or shell restart.
+    Snapshot,
+    /// Apply an action to a window, or to the focused window when omitted.
+    Action {
+        /// Requested operation.
+        action: WindowAction,
+        /// Opaque window ID.
+        window: Option<u64>,
+    },
+    /// Switch the active workspace.
+    Workspace {
+        /// Workspace index, from 0 to 255.
+        index: u8,
+    },
+    /// Stop the compositor cleanly.
+    Exit,
+    /// Inject test events, available only with explicit nested `--test-input` mode.
+    TestInput {
+        /// Input to route through the shared seat handlers.
+        event: TestInput,
+    },
+}
+/// Window actions accepted from the shell and command-line tools.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowAction {
+    /// Focus, raise and unminimize.
+    Activate,
+    /// Request that the application closes.
+    Close,
+    /// Hide without losing placement.
+    Minimize,
+    /// Toggle maximized placement.
+    Maximize,
+    /// Restore floating placement.
+    Restore,
+    /// Toggle fullscreen placement.
+    Fullscreen,
+    /// Place in the left work-area half.
+    SnapLeft,
+    /// Place in the right work-area half.
+    SnapRight,
+    /// Toggle all visible windows out of view.
+    ShowDesktop,
+    /// Focus the next window.
+    Cycle,
+}
+/// Synthetic input for isolated interactive tests.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TestInput {
+    /// Absolute position in nested logical pixels.
+    Motion {
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+    },
+    /// Linux button code and state.
+    Button {
+        /// Linux BTN_* code.
+        code: u32,
+        /// True for press, false for release.
+        pressed: bool,
+    },
+    /// Linux evdev keyboard code and state.
+    Key {
+        /// Linux KEY_* code, before the XKB offset.
+        code: u32,
+        /// True for press, false for release.
+        pressed: bool,
+    },
+}
+/// Response shared by all commands.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    /// Contract version.
+    pub version: u32,
+    /// Error when a command was rejected.
+    pub error: Option<String>,
+    /// Current desktop state when requested.
+    pub snapshot: Option<Snapshot>,
+}
+/// Current desktop state, sufficient to rebuild shell state after a restart.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Active workspace.
+    pub workspace: u8,
+    /// Focused opaque window ID.
+    pub focused: Option<u64>,
+    /// Windows in bottom-to-top stacking order.
+    pub windows: Vec<Window>,
+    /// Connected output logical areas.
+    pub outputs: Vec<Output>,
+    /// Visible layer surfaces, including shell panels and launchers.
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+}
+/// Window metadata without buffer contents or compositor internals.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    /// Session-scoped opaque identity.
+    pub id: u64,
+    /// Application-provided title, bounded to 128 characters.
+    pub title: String,
+    /// Application identity, bounded to 128 characters.
+    pub app_id: String,
+    /// Assigned workspace.
+    pub workspace: u8,
+    /// Assigned output.
+    pub output: u32,
+    /// Current target rectangle, x/y/width/height in logical pixels.
+    pub geometry: [i64; 4],
+    /// Whether the window is minimized.
+    pub minimized: bool,
+    /// Placement name.
+    pub placement: String,
+}
+/// An output and its current logical area.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Output {
+    /// Output identity.
+    pub id: u32,
+    /// Current logical bounds, x/y/width/height.
+    pub geometry: [i64; 4],
+    /// Available normal-window area after panel reservations, in logical pixels.
+    pub work_area: [i64; 4],
+}
+
+/// Mapped layer metadata without surface handles or pixel contents.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer {
+    /// Client-supplied layer namespace, bounded to 128 characters.
+    pub namespace: String,
+    /// Assigned output identity.
+    pub output: u32,
+    /// Global logical x/y/width/height.
+    pub geometry: [i64; 4],
+}
