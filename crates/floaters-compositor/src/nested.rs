@@ -380,7 +380,8 @@ impl State {
             layers: &self.layers,
             windows: &mut self.windows,
             cursor: &self.cursor,
-            default_cursor: &mut self.default_cursor,
+            cursor_theme: &mut self.cursor_theme,
+            drag_icon: self.drag_icon.as_ref(),
             pointer_location: self.pointer_location,
         };
         let (elements, surfaces, guards) =

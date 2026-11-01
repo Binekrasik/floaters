@@ -269,7 +269,8 @@ impl State {
         else {
             return;
         };
-        let old_cursor = crate::cursor::bounds(&self.cursor, self.pointer_location);
+        let old_cursor =
+            crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = (
             position.x.clamp(
                 f64::from(area.x()),

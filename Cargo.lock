@@ -517,6 +517,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winit",
+ "xcursor",
 ]
 
 [[package]]

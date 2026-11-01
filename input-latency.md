@@ -23,17 +23,17 @@ flowchart TD
 
 ## Cursor presentation
 
-The default cursor is a persistent 8 by 18 ARGB memory image with a cached Vulkan texture. Its identity and content commit remain stable across movement and unrelated redraws. Memory storage permits Smithay's GBM cursor upload without making Vulkan resources transferable between threads. Cursor-plane padding is transparent.
+Named cursor frames use persistent ARGB memory images with cached Vulkan textures. Theme lookup and decoding run at startup. Each frame's identity and content commit remain stable across movement and unrelated redraws. Memory storage permits Smithay's GBM cursor upload without making Vulkan resources transferable between threads. Cursor-plane padding is transparent.
 
 `queue_cursor_position` in the local Smithay patch accepts an unchanged element already assigned to a cursor plane. It checks the output scale, transform, image identity, content commit, size and visibility. It copies the owned plane state, changes only the cursor destination, and submits a nonblocking atomic flip with the normal completion event. The current desktop buffers remain retained through cursor-only completions. No legacy cursor ioctl changes Smithay's plane state.
 
-A changed cursor, a hidden cursor, output entry or departure, multiple cursor elements, or unavailable planes uses scene rendering. A rejected cursor position commit disables cursor-plane assignment for that output and uses Vulkan composition. Cursor fallback uses the shared render deadline. Due desktop damage takes precedence over another cursor-only update. Both cursor-only and desktop completions update the output's refresh phase, keeping subsequent submissions paced to the display.
+A changed cursor, a hidden cursor, output entry or departure, multiple cursor elements, an active drag preview, or unavailable planes uses scene rendering. A rejected cursor position commit disables cursor-plane assignment for that output and uses Vulkan composition. Cursor fallback uses the shared render deadline. Due desktop damage takes precedence over another cursor-only update. Both cursor-only and desktop completions update the output's refresh phase, keeping subsequent submissions paced to the display.
 
 Hardware assignment depends on size, format, scaling, transform and driver support. Nonblocking submission does not guarantee an immediate display update. The [kernel KMS documentation](https://docs.kernel.org/gpu/drm-kms.html#standard-plane-properties) describes atomic plane ownership and cursor ioctl restrictions.
 
 ## Output damage and input work
 
-Ordinary motion requests updates only on outputs intersecting the old or new cursor bounds. Bounds include client hotspots and surface-tree extents. The last requested bounds also cover an image that shrinks or becomes hidden. Cross-output overlap requests both outputs.
+Ordinary motion requests updates only on outputs intersecting the old or new cursor bounds. Bounds include theme or client hotspots and surface-tree extents. Drag previews damage the outputs intersecting their old or new bounds. The last requested bounds also cover an image that shrinks or becomes hidden. Cross-output overlap requests both outputs.
 
 Dragging configures the affected window and damages its old and new outputs. Mapped client commits, subsurfaces and popups request their owning output. Mapping, focus and desktop-wide actions retain their own redraw requests.
 

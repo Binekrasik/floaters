@@ -290,7 +290,7 @@ fn retain_buffers(surface: &WlSurface, buffers: &mut Vec<SurfaceBuffer>) {
 pub(crate) fn cursor_elements(
     renderer: &mut VulkanRenderer,
     image: &smithay::input::pointer::CursorImageStatus,
-    default_cursor: &mut crate::cursor::DefaultCursor,
+    cursor_theme: &mut crate::cursor::ThemedCursor,
     pointer_location: Point<f64, Logical>,
     origin: (i32, i32),
 ) -> Result<(Vec<SceneElement>, Vec<SurfaceBuffer>)> {
@@ -304,7 +304,7 @@ pub(crate) fn cursor_elements(
                 .and_then(|data| data.lock().ok())
                 .map_or(Point::from((0, 0)), |attributes| attributes.hotspot)
         });
-        if crate::cursor::bounds(image, pointer_location).is_none() {
+        if crate::cursor::bounds(image, cursor_theme, pointer_location).is_none() {
             return Ok((elements, guards));
         }
         let pointer = pointer_location.to_i32_round::<i32>();
@@ -333,7 +333,7 @@ pub(crate) fn cursor_elements(
         retain_buffers(surface, &mut guards);
     } else if !matches!(*image, smithay::input::pointer::CursorImageStatus::Hidden) {
         elements.push(
-            default_cursor
+            cursor_theme
                 .element(
                     renderer,
                     (
@@ -352,7 +352,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
     pub(crate) cursor: &'a smithay::input::pointer::CursorImageStatus,
-    pub(crate) default_cursor: &'a mut crate::cursor::DefaultCursor,
+    pub(crate) cursor_theme: &'a mut crate::cursor::ThemedCursor,
+    pub(crate) drag_icon: Option<&'a crate::cursor::DragIcon>,
     pub(crate) pointer_location: Point<f64, Logical>,
 }
 impl Scene<'_> {
@@ -369,7 +370,7 @@ impl Scene<'_> {
         let (cursor_elements, cursor_guards) = cursor_elements(
             renderer,
             scene.cursor,
-            scene.default_cursor,
+            scene.cursor_theme,
             scene.pointer_location,
             origin,
         )?;
@@ -380,6 +381,20 @@ impl Scene<'_> {
         }
         elements.extend(cursor_elements);
         guards.extend(cursor_guards);
+        if let Some(icon) = scene.drag_icon
+            && let Some(location) = icon.location(scene.pointer_location, origin)
+            && icon.bounds(scene.pointer_location).is_some()
+        {
+            elements.extend(surface_elements(
+                renderer,
+                &icon.surface,
+                location,
+                (1.0, 1.0),
+                Kind::Unspecified,
+            ));
+            retain_buffers(&icon.surface, &mut guards);
+            surfaces.push(icon.surface.clone());
+        }
         let (layer_elements, layer_surfaces, layer_guards) =
             scene.layer_elements(renderer, output_id, origin, true);
         elements.extend(layer_elements);
@@ -483,8 +498,13 @@ pub(crate) fn update_surface_outputs(
     states: &RenderElementStates,
 ) {
     for root in surfaces {
-        let cursor = smithay::wayland::compositor::get_role(root)
-            == Some(smithay::wayland::seat::CURSOR_IMAGE_ROLE);
+        let pointer_attached = matches!(
+            smithay::wayland::compositor::get_role(root),
+            Some(
+                smithay::wayland::seat::CURSOR_IMAGE_ROLE
+                    | smithay::wayland::selection::data_device::DND_ICON_ROLE
+            )
+        );
         with_surfaces_surface_tree(root, |surface, data| {
             update_surface_primary_scanout_output(
                 surface,
@@ -492,8 +512,8 @@ pub(crate) fn update_surface_outputs(
                 data,
                 states,
                 |current, current_state, next, next_state| {
-                    // Windows, popups and layers belong to one policy output; cursor trees can span outputs.
-                    if cursor {
+                    // Pointer-attached trees can span outputs; policy surfaces belong to one output.
+                    if pointer_attached {
                         default_primary_scanout_output_compare(
                             current,
                             current_state,
@@ -565,11 +585,12 @@ impl State {
                 continue;
             }
             if output.schedule.cursor_dirty()
+                && self.drag_icon.is_none()
                 && !output.schedule.desktop_due(now)
                 && output.update_cursor(
                     &mut backend.renderer,
                     &self.cursor,
-                    &mut self.default_cursor,
+                    &mut self.cursor_theme,
                     self.pointer_location,
                     self.pointer_sample,
                     now,
@@ -588,7 +609,8 @@ impl State {
                     layers: &self.layers,
                     windows: &mut self.windows,
                     cursor: &self.cursor,
-                    default_cursor: &mut self.default_cursor,
+                    cursor_theme: &mut self.cursor_theme,
+                    drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
                 },
                 self.pointer_sample,
@@ -693,7 +715,7 @@ impl NativeOutput {
         &mut self,
         renderer: &mut VulkanRenderer,
         cursor: &smithay::input::pointer::CursorImageStatus,
-        default_cursor: &mut crate::cursor::DefaultCursor,
+        cursor_theme: &mut crate::cursor::ThemedCursor,
         pointer_location: Point<f64, Logical>,
         pointer_sample: Option<Duration>,
         now: Duration,
@@ -701,7 +723,7 @@ impl NativeOutput {
         let (elements, _) = cursor_elements(
             renderer,
             cursor,
-            default_cursor,
+            cursor_theme,
             pointer_location,
             self.origin,
         )?;

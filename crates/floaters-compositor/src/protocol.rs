@@ -18,14 +18,17 @@ use smithay::{
         pointer::{CursorImageStatus, Focus, PointerHandle},
     },
     reexports::{
-        calloop::{Interest, LoopHandle},
+        calloop::{
+            Interest, LoopHandle, RegistrationToken,
+            timer::{TimeoutAction, Timer},
+        },
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel,
         },
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason},
-            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+            protocol::{wl_buffer, wl_data_source::WlDataSource, wl_seat, wl_surface::WlSurface},
         },
     },
     utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial},
@@ -35,6 +38,7 @@ use smithay::{
             self, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
             SurfaceAttributes,
         },
+        cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
         output::OutputHandler,
@@ -114,7 +118,10 @@ pub(crate) struct State {
     pub(crate) syncobj: Option<DrmSyncobjState>,
     pub(crate) seat: Seat<Self>,
     pub(crate) cursor: CursorImageStatus,
-    pub(crate) default_cursor: crate::cursor::DefaultCursor,
+    pub(crate) cursor_theme: crate::cursor::ThemedCursor,
+    pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
+    drag_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
+    cursor_animation: Option<RegistrationToken>,
     pub(crate) pointer_sample: Option<Duration>,
     cursor_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
     pub(crate) latency: crate::latency::Diagnostics,
@@ -155,9 +162,13 @@ impl State {
         seat.add_pointer();
         XdgDecorationState::new::<Self>(&display);
         RelativePointerManagerState::new::<Self>(&display);
+        CursorShapeManagerState::new::<Self>(&display);
 
         let clock = Clock::<Monotonic>::new();
-        Ok(Self {
+        let cursor_theme = crate::cursor::ThemedCursor::default();
+        let cursor = CursorImageStatus::default_named();
+        let cursor_bounds = crate::cursor::bounds(&cursor, &cursor_theme, (0.0, 0.0).into());
+        let mut state = Self {
             compositor: CompositorState::new::<Self>(&display),
             shell: XdgShellState::new::<Self>(&display),
             layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(
@@ -172,13 +183,13 @@ impl State {
             handle,
             seats: seat_state,
             seat,
-            cursor: CursorImageStatus::default_named(),
-            default_cursor: crate::cursor::DefaultCursor::default(),
+            cursor,
+            cursor_theme,
+            drag_icon: None,
+            drag_bounds: None,
+            cursor_animation: None,
             pointer_sample: None,
-            cursor_bounds: Some(smithay::utils::Rectangle::new(
-                (0, 0).into(),
-                (8, 18).into(),
-            )),
+            cursor_bounds,
             latency: crate::latency::Diagnostics::default(),
             pointer_settings: crate::cli::PointerSettings::default(),
             title_font: crate::text::load_font(),
@@ -205,7 +216,9 @@ impl State {
             caption_grab: None,
             shortcut_keys: std::collections::HashSet::new(),
             input_serials: VecDeque::with_capacity(64),
-        })
+        };
+        state.arm_cursor_animation();
+        Ok(state)
     }
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
         if let Some(backend) = &self.backend {
@@ -232,7 +245,11 @@ impl State {
         &mut self,
         old: Option<smithay::utils::Rectangle<i32, Logical>>,
     ) {
-        let new = crate::cursor::bounds(&self.cursor, self.pointer_location);
+        let new = crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
+        let drag = self
+            .drag_icon
+            .as_ref()
+            .and_then(|icon| icon.bounds(self.pointer_location));
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
                 let Some(mode) = output.output.current_mode() else {
@@ -245,12 +262,42 @@ impl State {
                 {
                     output.schedule.request_cursor();
                 }
+                if crate::cursor::affects(area, self.drag_bounds, drag) {
+                    output.schedule.request();
+                }
             }
         }
         self.cursor_bounds = new;
+        self.drag_bounds = drag;
         if let Some(nested) = &mut self.nested {
             nested.dirty = true;
             nested.window.request_redraw();
+        }
+    }
+
+    fn arm_cursor_animation(&mut self) {
+        if let Some(timer) = self.cursor_animation.take() {
+            self.handle.remove(timer);
+        }
+        if !matches!(self.cursor, CursorImageStatus::Named(_)) {
+            return;
+        }
+        let Some(delay) = self.cursor_theme.frame_delay() else {
+            return;
+        };
+        match self
+            .handle
+            .insert_source(Timer::from_duration(delay), |_, (), state| {
+                let old = state.cursor_bounds;
+                state.cursor_theme.advance();
+                state.request_cursor_update(old);
+                state
+                    .cursor_theme
+                    .frame_delay()
+                    .map_or(TimeoutAction::Drop, TimeoutAction::ToDuration)
+            }) {
+            Ok(timer) => self.cursor_animation = Some(timer),
+            Err(error) => tracing::warn!(error = ?error.error, "register cursor animation"),
         }
     }
     pub(crate) fn request_output_redraw(&mut self, id: floaters_core::OutputId) {
@@ -636,6 +683,17 @@ impl CompositorHandler for State {
     }
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surface_count = self.surface_count.saturating_sub(1);
+        if self
+            .drag_icon
+            .as_ref()
+            .is_some_and(|icon| &icon.surface == surface)
+        {
+            self.drag_icon = None;
+            self.request_cursor_update(self.cursor_bounds);
+        }
+        if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == surface) {
+            self.cursor_image(&self.seat.clone(), CursorImageStatus::default_named());
+        }
         if let Some(client) = surface.client() {
             client
                 .get_data::<ClientState>()
@@ -690,7 +748,26 @@ impl CompositorHandler for State {
         while let Some(parent) = compositor::get_parent(&root) {
             root = parent;
         }
-        if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == &root) {
+        let drag_commit = self
+            .drag_icon
+            .as_ref()
+            .is_some_and(|icon| icon.surface == root);
+        if drag_commit && let Some(icon) = &mut self.drag_icon {
+            if surface == &icon.surface {
+                let delta = compositor::with_states(surface, |states| {
+                    states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .buffer_delta
+                        .take()
+                })
+                .unwrap_or_default();
+                icon.offset.x = icon.offset.x.saturating_add(delta.x);
+                icon.offset.y = icon.offset.y.saturating_add(delta.y);
+            }
+            self.request_cursor_update(self.cursor_bounds);
+        } else if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == &root) {
             self.request_cursor_update(self.cursor_bounds);
             // Cursor commits can request callbacks even when the plane image and position are unchanged.
             if let Some(backend) = &mut self.backend {
@@ -725,8 +802,16 @@ impl SeatHandler for State {
         );
     }
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        let old = crate::cursor::bounds(&self.cursor, self.pointer_location);
+        if matches!((&self.cursor, &image), (CursorImageStatus::Named(old), CursorImageStatus::Named(new)) if old == new)
+        {
+            return;
+        }
+        let old = self.cursor_bounds;
+        if let CursorImageStatus::Named(icon) = &image {
+            self.cursor_theme.select(*icon);
+        }
         self.cursor = image;
+        self.arm_cursor_animation();
         self.request_cursor_update(old);
     }
 }
@@ -738,7 +823,26 @@ impl DataDeviceHandler for State {
         &self.data_device
     }
 }
-impl ClientDndGrabHandler for State {}
+impl ClientDndGrabHandler for State {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.drag_icon = icon.map(|surface| crate::cursor::DragIcon {
+            surface,
+            offset: (0, 0).into(),
+        });
+        self.request_cursor_update(self.cursor_bounds);
+    }
+
+    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        self.drag_icon = None;
+        self.request_cursor_update(self.cursor_bounds);
+    }
+}
+impl smithay::wayland::tablet_manager::TabletSeatHandler for State {}
 impl ServerDndGrabHandler for State {
     fn send(&mut self, _mime: String, _fd: OwnedFd, _seat: Seat<Self>) {}
 }
@@ -993,6 +1097,7 @@ pub(crate) fn client_data() -> Arc<ClientState> {
 smithay::delegate_compositor!(State);
 smithay::delegate_shm!(State);
 smithay::delegate_seat!(State);
+smithay::delegate_cursor_shape!(State);
 smithay::delegate_data_device!(State);
 smithay::delegate_xdg_shell!(State);
 smithay::delegate_xdg_decoration!(State);

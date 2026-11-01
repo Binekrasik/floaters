@@ -6,6 +6,8 @@ The native backend connects libseat, libinput, DRM/KMS, GBM and Vulkan through c
 
 Window controls include click focus, title-bar dragging, server-border resizing, functional caption buttons, maximize/restore/minimize requests, fullscreen, edge/corner snapping, keyboard window cycling, workspaces and show desktop. Negotiated server decorations have cached title text and caption glyphs. Pointer coordinates follow content scaling, and client cursors use their hotspots.
 
+Cursor themes use `XCURSOR_THEME` and `XCURSOR_SIZE` when set, then the user's GTK 4 or GTK 3 cursor preferences, then the `default` Xcursor theme at size 24. Theme lookup follows Xcursor search paths and inheritance. Named cursors support `cursor-shape-v1`, hotspots and animation. Theme images load at startup; Vulkan textures are cached as frames are used. Client-provided drag previews follow the pointer above windows and panels, with surface offsets, subsurfaces and frame callbacks. Previews clear when the drag ends or its surface is destroyed.
+
 Each native output admits one outstanding presentation. Rendering uses presentation timestamps, observed frame readiness and a safety margin. Stable hardware cursors have a separate atomic position path and share the desktop render deadline so cursor flips preserve application refresh slots. Input events flush in bounded batches before composition. Idle outputs have no recurring repaint timer. These mechanisms do not constitute a measured latency result. [input-latency.md](input-latency.md) describes input delivery, cursor presentation, timing diagnostics and comparison settings.
 
 ## Build
@@ -125,6 +127,12 @@ python3 scripts/visual-smoke.py
 
 ```sh
 python3 scripts/visual-smoke.py --release --shell
+```
+
+The cursor smoke test checks GTK drag-preview placement and movement, drop data transfer and client-disconnect cleanup with pixel assertions. It requires Python Pillow and GTK 3 PyGObject in addition to Cage and grim:
+
+```sh
+python3 scripts/cursor-smoke.py
 ```
 
 The offscreen pixel test checks solid colors and texture sampling against the actual GPU:

@@ -20,6 +20,7 @@ smithay = { workspace = true, features = ["backend_drm", "backend_gbm", "backend
 anyhow = "1"
 tracing.workspace = true
 winit.workspace = true
+xcursor = "=0.3.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]

@@ -65,7 +65,7 @@ Backdrop blur is optional and deferred until basic effects meet their budget. Un
 
 ## Protocols, configuration, and extension
 
-The first native slice supports xdg-shell, shared-memory and DMA-BUF buffers, seats, outputs, decorations, frame callbacks, and presentation feedback. Later work covers clipboard and drag-and-drop, relative pointers and constraints, activation, fractional scaling and viewports, layer shell, text input, and XWayland.
+The compositor supports xdg-shell, shared-memory and DMA-BUF buffers, seats, outputs, decorations, frame callbacks, native presentation feedback, clipboard, client-initiated drag-and-drop previews, named cursor shapes, relative pointer events, activation and layer shell. Complete pointer constraints, fractional scaling and viewports, text input and XWayland remain planned protocol work.
 
 Configuration is typed and validated before application; reload atomically replaces a valid configuration. Themes contain colors, dimensions, and animation parameters rather than executable scripts. The initial design has no runtime plugin ABI. Crate boundaries provide extension points without plugin lifetime and compatibility costs.
 

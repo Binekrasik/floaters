@@ -1,4 +1,6 @@
-//! Persistent ARGB cursor storage and output intersection, owned by the protocol thread.
+//! Themed ARGB cursors and pointer-attached surface bounds, owned by the protocol thread.
+mod theme;
+
 use floaters_vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::{
     backend::{
@@ -12,36 +14,165 @@ use smithay::{
             utils::CommitCounter,
         },
     },
-    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
     wayland::compositor::with_states,
 };
+use std::{collections::HashMap, time::Duration};
 
-pub(crate) struct DefaultCursor {
+pub(crate) struct ThemedCursor {
+    cursors: HashMap<CursorIcon, Vec<CursorFrame>>,
+    current: CursorIcon,
+    frame: usize,
+}
+struct CursorFrame {
     pixels: MemoryBuffer,
     texture: Option<TextureBuffer<VulkanTexture>>,
+    size: smithay::utils::Size<i32, Buffer>,
+    hotspot: Point<i32, Logical>,
+    delay: Duration,
 }
-impl Default for DefaultCursor {
+impl Default for ThemedCursor {
     fn default() -> Self {
-        let pixels = [255, 245, 240, 255].repeat(8 * 18);
+        use CursorIcon::{
+            Alias, AllResize, AllScroll, Cell, ColResize, ContextMenu, Copy, Crosshair, Default,
+            DndAsk, EResize, EwResize, Grab, Grabbing, Help, Move, NResize, NeResize, NeswResize,
+            NoDrop, NotAllowed, NsResize, NwResize, NwseResize, Pointer, Progress, RowResize,
+            SResize, SeResize, SwResize, Text, VerticalText, WResize, Wait, ZoomIn, ZoomOut,
+        };
+        let theme = theme::Theme::desktop();
+        let mut cursors: HashMap<_, Vec<_>> = [
+            Default,
+            ContextMenu,
+            Help,
+            Pointer,
+            Progress,
+            Wait,
+            Cell,
+            Crosshair,
+            Text,
+            VerticalText,
+            Alias,
+            Copy,
+            Move,
+            NoDrop,
+            NotAllowed,
+            Grab,
+            Grabbing,
+            EResize,
+            NResize,
+            NeResize,
+            NwResize,
+            SResize,
+            SeResize,
+            SwResize,
+            WResize,
+            EwResize,
+            NsResize,
+            NeswResize,
+            NwseResize,
+            ColResize,
+            RowResize,
+            AllScroll,
+            ZoomIn,
+            ZoomOut,
+            DndAsk,
+            AllResize,
+        ]
+        .into_iter()
+        .map(|icon| {
+            let frames = theme
+                .load(icon)
+                .unwrap_or_default()
+                .into_iter()
+                .map(CursorFrame::from_image)
+                .collect();
+            (icon, frames)
+        })
+        .collect();
+        let default = cursors.entry(Default).or_default();
+        if default.is_empty() {
+            tracing::warn!("cursor theme has no default pointer; using built-in arrow");
+            default.push(CursorFrame::fallback());
+        }
         Self {
-            pixels: MemoryBuffer::from_slice(&pixels, Fourcc::Argb8888, (8, 18)),
-            texture: None,
+            cursors,
+            current: CursorIcon::Default,
+            frame: 0,
         }
     }
 }
-impl DefaultCursor {
+impl ThemedCursor {
+    pub(crate) fn select(&mut self, icon: CursorIcon) {
+        if self.current == icon {
+            return;
+        }
+        self.current = icon;
+        self.frame = 0;
+    }
+
+    fn frames(&self) -> &[CursorFrame] {
+        self.cursors
+            .get(&self.current)
+            .filter(|frames| !frames.is_empty())
+            .unwrap_or_else(|| {
+                self.cursors
+                    .get(&CursorIcon::Default)
+                    .expect("default cursor is always loaded")
+            })
+    }
+
+    fn frame(&self) -> &CursorFrame {
+        self.frames()
+            .get(self.frame)
+            .expect("frame index belongs to selected cursor")
+    }
+
+    pub(crate) fn frame_delay(&self) -> Option<Duration> {
+        (self.frames().len() > 1).then(|| self.frame().delay)
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.frame = (self.frame + 1) % self.frames().len();
+    }
+
+    fn bounds(&self, position: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+        let frame = self.frame();
+        let location = (
+            position.x.checked_sub(frame.hotspot.x)?,
+            position.y.checked_sub(frame.hotspot.y)?,
+        );
+        Some(Rectangle::new(
+            location.into(),
+            frame.size.to_logical(1, Transform::Normal),
+        ))
+    }
+
     pub(crate) fn element(
         &mut self,
         renderer: &mut VulkanRenderer,
         location: Point<f64, Physical>,
     ) -> Result<MemoryCursorElement, floaters_vulkan::Error> {
-        if self.texture.is_none() {
-            self.texture = Some(TextureBuffer::from_memory(
+        let key = if self
+            .cursors
+            .get(&self.current)
+            .is_some_and(|frames| !frames.is_empty())
+        {
+            self.current
+        } else {
+            CursorIcon::Default
+        };
+        let frame = self
+            .cursors
+            .get_mut(&key)
+            .and_then(|frames| frames.get_mut(self.frame))
+            .expect("selected cursor frame exists");
+        if frame.texture.is_none() {
+            frame.texture = Some(TextureBuffer::from_memory(
                 renderer,
-                &self.pixels,
+                &frame.pixels,
                 Fourcc::Argb8888,
-                (8, 18),
+                frame.size,
                 false,
                 1,
                 Transform::Normal,
@@ -50,16 +181,107 @@ impl DefaultCursor {
         }
         Ok(MemoryCursorElement {
             texture: TextureRenderElement::from_texture_buffer(
-                location,
-                self.texture.as_ref().expect("cursor texture initialized"),
+                location - frame.hotspot.to_f64().to_physical(1.0),
+                frame.texture.as_ref().expect("cursor texture initialized"),
                 None,
                 None,
                 None,
                 Kind::Cursor,
             ),
-            pixels: self.pixels.clone(),
+            pixels: frame.pixels.clone(),
         })
     }
+}
+
+impl CursorFrame {
+    fn from_image(image: xcursor::parser::Image) -> Self {
+        let size = (
+            i32::try_from(image.width).expect("bounded cursor width"),
+            i32::try_from(image.height).expect("bounded cursor height"),
+        )
+            .into();
+        let mut pixels = image.pixels_rgba;
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            *pixel = u32::from_le_bytes(*pixel).to_ne_bytes();
+        }
+        Self {
+            pixels: MemoryBuffer::from_slice(&pixels, Fourcc::Argb8888, size),
+            texture: None,
+            size,
+            hotspot: (
+                i32::try_from(image.xhot).expect("bounded hotspot"),
+                i32::try_from(image.yhot).expect("bounded hotspot"),
+            )
+                .into(),
+            delay: Duration::from_millis(u64::from(image.delay.max(1))),
+        }
+    }
+
+    fn fallback() -> Self {
+        let mut pixels = vec![0u8; 16 * 24 * 4];
+        for y in 0usize..22 {
+            for x in 0..=(y / 2).min(10) {
+                let color = if x == 0 || x == y / 2 || y == 21 {
+                    0xff00_0000u32
+                } else {
+                    0xffff_ffff
+                };
+                pixels[(y * 16 + x) * 4..(y * 16 + x + 1) * 4]
+                    .copy_from_slice(&color.to_ne_bytes());
+            }
+        }
+        Self {
+            pixels: MemoryBuffer::from_slice(&pixels, Fourcc::Argb8888, (16, 24)),
+            texture: None,
+            size: (16, 24).into(),
+            hotspot: (0, 0).into(),
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+pub(crate) struct DragIcon {
+    pub(crate) surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    pub(crate) offset: Point<i32, Logical>,
+}
+
+impl DragIcon {
+    pub(crate) fn location(
+        &self,
+        pointer: Point<f64, Logical>,
+        origin: (i32, i32),
+    ) -> Option<Point<i32, Logical>> {
+        let pointer = pointer.to_i32_round::<i32>();
+        Some(
+            (
+                pointer
+                    .x
+                    .checked_add(self.offset.x)?
+                    .checked_sub(origin.0)?,
+                pointer
+                    .y
+                    .checked_add(self.offset.y)?
+                    .checked_sub(origin.1)?,
+            )
+                .into(),
+        )
+    }
+
+    pub(crate) fn bounds(&self, pointer: Point<f64, Logical>) -> Option<Rectangle<i32, Logical>> {
+        surface_bounds(&self.surface, self.location(pointer, (0, 0))?)
+    }
+}
+
+fn surface_bounds(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    location: Point<i32, Logical>,
+) -> Option<Rectangle<i32, Logical>> {
+    let mut rect = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+    rect.loc.x = rect.loc.x.checked_add(location.x)?;
+    rect.loc.y = rect.loc.y.checked_add(location.y)?;
+    rect.loc.x.checked_add(rect.size.w)?;
+    rect.loc.y.checked_add(rect.size.h)?;
+    Some(rect)
 }
 
 #[derive(Debug)]
@@ -109,6 +331,7 @@ impl RenderElement<VulkanRenderer> for MemoryCursorElement {
 
 pub(crate) fn bounds(
     image: &CursorImageStatus,
+    theme: &ThemedCursor,
     position: Point<f64, Logical>,
 ) -> Option<Rectangle<i32, Logical>> {
     let position = position.to_i32_round::<i32>();
@@ -122,14 +345,16 @@ pub(crate) fn bounds(
                     .and_then(|data| data.lock().ok())
                     .map_or(Point::from((0, 0)), |data| data.hotspot)
             });
-            let mut rect = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
-            rect.loc.x = rect.loc.x.checked_add(position.x.checked_sub(hotspot.x)?)?;
-            rect.loc.y = rect.loc.y.checked_add(position.y.checked_sub(hotspot.y)?)?;
-            rect.loc.x.checked_add(rect.size.w)?;
-            rect.loc.y.checked_add(rect.size.h)?;
-            Some(rect)
+            surface_bounds(
+                surface,
+                (
+                    position.x.checked_sub(hotspot.x)?,
+                    position.y.checked_sub(hotspot.y)?,
+                )
+                    .into(),
+            )
         }
-        CursorImageStatus::Named(_) => Some(Rectangle::new(position, (8, 18).into())),
+        CursorImageStatus::Named(_) => theme.bounds(position),
     }
 }
 
@@ -151,6 +376,39 @@ pub(crate) fn affects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_tracks_frame_geometry_hotspots_and_fallback() {
+        let mut cursor = ThemedCursor::default();
+        let mut first = CursorFrame::fallback();
+        first.hotspot = (3, 5).into();
+        first.delay = Duration::from_millis(30);
+        let mut second = CursorFrame::fallback();
+        second.hotspot = (7, 9).into();
+        second.delay = Duration::from_millis(70);
+        cursor.cursors.insert(CursorIcon::Wait, vec![first, second]);
+        cursor.select(CursorIcon::Wait);
+        assert_eq!(cursor.frame_delay(), Some(Duration::from_millis(30)));
+        assert_eq!(
+            cursor.bounds((100, 100).into()).unwrap().loc,
+            (97, 95).into()
+        );
+        cursor.advance();
+        assert_eq!(cursor.frame_delay(), Some(Duration::from_millis(70)));
+        assert_eq!(
+            cursor.bounds((100, 100).into()).unwrap().loc,
+            (93, 91).into()
+        );
+        cursor.advance();
+        assert_eq!(cursor.frame, 0);
+        cursor.cursors.insert(CursorIcon::Help, Vec::new());
+        cursor.select(CursorIcon::Help);
+        assert_eq!(
+            cursor.frame().size,
+            cursor.cursors[&CursorIcon::Default][0].size
+        );
+    }
+
     #[test]
     fn damage_covers_hotspot_overlap_and_departed_output() {
         let left = Rectangle::new((0, 0).into(), (100, 100).into());
@@ -171,10 +429,10 @@ mod gpu_tests {
     use super::*;
     #[test]
     #[ignore = "requires a Vulkan device with exportable synchronization"]
-    fn default_cursor_reuses_identity_commit_and_argb_storage() -> Result<(), floaters_vulkan::Error>
+    fn cursor_theme_reuses_identity_commit_and_argb_storage() -> Result<(), floaters_vulkan::Error>
     {
         let mut renderer = VulkanRenderer::new_offscreen()?;
-        let mut cursor = DefaultCursor::default();
+        let mut cursor = ThemedCursor::default();
         let first = cursor.element(&mut renderer, (10.0, 20.0).into())?;
         let moved = cursor.element(&mut renderer, (40.0, 50.0).into())?;
         assert_eq!(first.id(), moved.id());
@@ -189,7 +447,7 @@ mod gpu_tests {
         );
         assert!(
             matches!(moved.underlying_storage(&mut renderer), Some(UnderlyingStorage::Memory(buffer))
-            if buffer.format() == Fourcc::Argb8888 && buffer.len() == 8 * 18 * 4)
+            if buffer.format() == Fourcc::Argb8888 && !buffer.is_empty())
         );
         Ok(())
     }
