@@ -8,10 +8,11 @@
     reason = "Vulkan and DMA-BUF FFI are isolated behind owned, validated resources"
 )]
 
+mod priority;
 mod wsi;
 
 use crate::PresentationWindow;
-use crate::{Error, SubmissionTiming};
+use crate::{Error, GpuPriority, SubmissionTiming};
 use ash::{Entry, vk};
 use raw_window_handle::HasDisplayHandle;
 use smithay::{
@@ -583,17 +584,21 @@ impl std::fmt::Debug for Engine {
     }
 }
 impl Engine {
-    pub(super) fn new(node: Option<&Path>) -> Result<Self, Error> {
-        Self::create(node, None)
+    pub(super) fn new(node: Option<&Path>, priority: GpuPriority) -> Result<Self, Error> {
+        Self::create(node, None, priority)
     }
-    pub(super) fn new_window(window: Rc<dyn PresentationWindow>) -> Result<Self, Error> {
-        Self::create(None, Some(window))
+    pub(super) fn new_window(
+        window: Rc<dyn PresentationWindow>,
+        priority: GpuPriority,
+    ) -> Result<Self, Error> {
+        Self::create(None, Some(window), priority)
     }
     fn create(
         node: Option<&Path>,
         window: Option<Rc<dyn PresentationWindow>>,
+        priority: GpuPriority,
     ) -> Result<Self, Error> {
-        let device = create_device(node, window)?;
+        let device = create_device(node, window, priority)?;
         let pipelines = create_pipelines(&device)?;
         let formats = if node.is_some() || device.surface.is_some() {
             query_formats(&device)?
@@ -1601,6 +1606,7 @@ fn memory_type(device: &Device, bits: u32, flags: vk::MemoryPropertyFlags) -> Re
 fn create_device(
     node: Option<&Path>,
     window: Option<Rc<dyn PresentationWindow>>,
+    priority: GpuPriority,
 ) -> Result<Rc<Device>, Error> {
     // SAFETY: ash loads the process Vulkan loader and owns its library lifetime in Instance.
     let entry = unsafe { Entry::load() }?;
@@ -1762,10 +1768,7 @@ fn create_device(
         else {
             continue;
         };
-        let priorities = [1.0];
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities)];
+        let priority_extension = priority::extension(priority, has);
         let mut ext: Vec<_> =
             if requested.is_some() || (surface.is_some() && names.iter().all(|name| has(name))) {
                 names.iter().map(|name| name.as_ptr()).collect()
@@ -1776,19 +1779,27 @@ fn create_device(
             ext.push(ash::khr::swapchain::NAME.as_ptr());
             ext.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
         }
+        if let Some(extension) = priority_extension {
+            ext.push(extension.as_ptr());
+        }
         let mut enabled =
             vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
         let mut enabled_maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
             .swapchain_maintenance1(true);
         let mut info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queues)
             .enabled_extension_names(&ext)
             .push_next(&mut enabled);
         if surface.is_some() {
             info = info.push_next(&mut enabled_maintenance);
         }
-        // SAFETY: Features/extensions were queried, and one existing queue family is requested.
-        let raw = unsafe { instance.raw.create_device(physical, &info, None) }?;
+        let raw = priority::create(
+            &instance.raw,
+            physical,
+            &info,
+            family,
+            priority,
+            priority_extension,
+        )?;
         // SAFETY: Queue zero was requested at device creation.
         let queue = unsafe { raw.get_device_queue(family, 0) };
         // SAFETY: Physical device memory properties are immutable.

@@ -20,6 +20,19 @@ cargo build --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
+## Scheduling under load
+
+Both compositor backends request high system-wide GPU queue priority through `VK_KHR_global_priority` or `VK_EXT_global_priority`. The event-loop thread requests CPU nice level -10 after starting workers and the shell. Application renderers retain normal GPU priority, and shell-launched applications retain the shell's CPU priority. Unfinished client commits wait on event sources while their current surface state remains available for composition. Startup logs report the granted GPU and CPU priorities and warn when permissions or driver support prevent elevation.
+
+On drivers that require `CAP_SYS_NICE` for high GPU priority, grant it to the built compositor executable:
+
+```sh
+sudo setcap cap_sys_nice=ep ./target/release/floaters
+./target/release/floaters --check
+```
+
+The probe should report `compositor GPU scheduling priority="high"`. Reapply the capability after rebuilding the executable. `sudo setcap -r ./target/release/floaters` removes it. Floaters falls back to normal scheduling when elevation is unavailable. GPU preemption, memory pressure and driver stalls still affect presentation; priority does not guarantee every refresh under arbitrary application load.
+
 ## Run inside a Wayland desktop
 
 ```sh

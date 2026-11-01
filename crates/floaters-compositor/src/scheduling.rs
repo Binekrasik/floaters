@@ -2,6 +2,49 @@
 use floaters_render::{FrameScheduler, FrameToken};
 use std::time::Duration;
 
+/// Restores the calling thread's nice level when its event loop exits.
+pub(crate) struct CpuPriority {
+    previous: i32,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Call after creating workers and the shell, so application children keep their ordinary CPU priority.
+pub(crate) fn prioritize_event_loop() -> Option<CpuPriority> {
+    use smithay::reexports::rustix::process::{getpriority_process, setpriority_process};
+
+    let previous = match getpriority_process(None) {
+        Ok(previous) => previous,
+        Err(error) => {
+            tracing::warn!(?error, "read compositor CPU priority");
+            return None;
+        }
+    };
+    let target = previous.min(-10);
+    if let Err(error) = setpriority_process(None, target) {
+        tracing::warn!(
+            ?error,
+            nice = previous,
+            "compositor CPU priority unchanged; raising it requires RLIMIT_NICE or CAP_SYS_NICE"
+        );
+        return None;
+    }
+    tracing::info!(nice = target, "compositor event-loop CPU scheduling");
+    Some(CpuPriority {
+        previous,
+        _thread: std::marker::PhantomData,
+    })
+}
+
+impl Drop for CpuPriority {
+    fn drop(&mut self) {
+        if let Err(error) =
+            smithay::reexports::rustix::process::setpriority_process(None, self.previous)
+        {
+            tracing::warn!(?error, "restore compositor CPU priority");
+        }
+    }
+}
+
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
     pending: Option<FrameToken>,

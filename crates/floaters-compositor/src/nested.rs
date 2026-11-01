@@ -210,8 +210,11 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     let mut display = Display::<State>::new().context("create nested Wayland display")?;
     let handle = compositor_loop.handle();
     let mut state = State::new(display.handle(), "floaters-nested", handle.clone())?;
-    let renderer =
-        VulkanRenderer::new_window(Rc::clone(&window)).context("create Vulkan Wayland renderer")?;
+    let renderer = VulkanRenderer::new_surface_with_priority(
+        window.clone(),
+        floaters_vulkan::GpuPriority::High,
+    )
+    .context("create Vulkan Wayland renderer")?;
     if let Some(fd) = renderer.presentation_fd()? {
         use std::io::Read;
         handle
@@ -288,6 +291,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     state.test_input = options.test_input;
     state.latency.enabled = options.latency_trace;
     application.state = Some(state);
+    let _cpu_priority = crate::scheduling::prioritize_event_loop();
     loop {
         if let PumpStatus::Exit(_) =
             host_loop.pump_app_events(Some(Duration::ZERO), &mut application)

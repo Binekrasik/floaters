@@ -73,6 +73,53 @@ fn client_surface(
     let surface = client.object_from_protocol_id::<WlSurface>(&display.handle(), 4)?;
     Ok((wire, surface))
 }
+
+#[test]
+fn unfinished_client_commit_keeps_its_current_state_and_other_clients_progress()
+-> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut busy_wire, busy) = client_surface(&mut display, &mut state)?;
+    let (mut ready_wire, ready) = client_surface(&mut display, &mut state)?;
+    let fence = compositor::Barrier::new(false);
+    compositor::add_blocker(&busy, fence.clone());
+    let commit = words(&[4, (12 << 16) | 8, 2, 4, (12 << 16) | 3, 6, 4, (8 << 16) | 6]);
+    busy_wire.write_all(&commit)?;
+    ready_wire.write_all(&commit)?;
+    crate::runtime::dispatch_clients(&mut display, &mut state)?;
+    let committed = |surface| {
+        compositor::with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let attributes = attributes.current();
+            (attributes.buffer_scale, attributes.frame_callbacks.len())
+        })
+    };
+    assert_eq!(
+        committed(&busy),
+        (1, 1),
+        "retain the application's ready state"
+    );
+    assert_eq!(
+        committed(&ready),
+        (2, 2),
+        "another client must still commit"
+    );
+    assert!(!fence.is_signaled());
+
+    fence.signal();
+    let client = busy.client().expect("test client is connected");
+    state
+        .client_compositor_state(&client)
+        .blocker_cleared(&mut state, &display.handle());
+    assert_eq!(
+        committed(&busy),
+        (2, 2),
+        "apply the waiting commit once it is ready"
+    );
+    Ok(())
+}
+
 #[test]
 fn pointer_surface_callbacks_follow_visibility_and_nested_has_no_presentation_global()
 -> anyhow::Result<()> {

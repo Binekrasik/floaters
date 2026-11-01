@@ -10,6 +10,16 @@ mod presentation;
 
 pub use presentation::PresentationWindow;
 
+/// System-wide GPU scheduling preference. Elevated priority remains subject to driver permissions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuPriority {
+    /// Ordinary application rendering.
+    #[default]
+    Normal,
+    /// Prefer desktop composition over ordinary application work, falling back when unavailable.
+    High,
+}
+
 use smithay::{
     backend::{
         allocator::{Fourcc, dmabuf::Dmabuf, format::FormatSet},
@@ -134,14 +144,22 @@ impl VulkanRenderer {
     /// # Errors
     /// Returns an error when the node cannot be matched or required Vulkan features are absent.
     pub fn new(render_node: &Path) -> Result<Self, Error> {
-        Self::create(Some(render_node))
+        Self::new_with_priority(render_node, GpuPriority::Normal)
+    }
+    /// Opens the DRM render node with the requested system-wide GPU scheduling preference.
+    /// High priority falls back to normal when unsupported or denied, with a warning in the log.
+    ///
+    /// # Errors
+    /// Returns an error when the node cannot be matched or required Vulkan features are absent.
+    pub fn new_with_priority(render_node: &Path, priority: GpuPriority) -> Result<Self, Error> {
+        Self::create(Some(render_node), priority)
     }
     /// Opens a Vulkan 1.3 device for offscreen rendering without native DMA-BUF requirements.
     ///
     /// # Errors
     /// Returns an error if no device supports the rendering pipeline.
     pub fn new_offscreen() -> Result<Self, Error> {
-        Self::create(None)
+        Self::create(None, GpuPriority::Normal)
     }
     /// Creates a Vulkan Wayland swapchain, retaining the window until GPU and presentation work retire.
     ///
@@ -155,8 +173,19 @@ impl VulkanRenderer {
     /// # Errors
     /// Returns an error if the target or device lacks the required presentation capabilities.
     pub fn new_surface(window: Rc<dyn PresentationWindow>) -> Result<Self, Error> {
+        Self::new_surface_with_priority(window, GpuPriority::Normal)
+    }
+    /// Creates a swapchain with the requested system-wide GPU scheduling preference.
+    /// High priority falls back to normal when unsupported or denied, with a warning in the log.
+    ///
+    /// # Errors
+    /// Returns an error if the target or device lacks the required presentation capabilities.
+    pub fn new_surface_with_priority(
+        window: Rc<dyn PresentationWindow>,
+        priority: GpuPriority,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            engine: ffi::Engine::new_window(window)?,
+            engine: ffi::Engine::new_window(window, priority)?,
             context: ContextId::new(),
             downscale: TextureFilter::Linear,
             upscale: TextureFilter::Linear,
@@ -175,9 +204,9 @@ impl VulkanRenderer {
             .acquire_window()?
             .map(|image| OffscreenBuffer { image }))
     }
-    fn create(node: Option<&Path>) -> Result<Self, Error> {
+    fn create(node: Option<&Path>, priority: GpuPriority) -> Result<Self, Error> {
         Ok(Self {
-            engine: ffi::Engine::new(node)?,
+            engine: ffi::Engine::new(node, priority)?,
             context: ContextId::new(),
             downscale: TextureFilter::Linear,
             upscale: TextureFilter::Linear,

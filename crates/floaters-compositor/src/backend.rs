@@ -81,7 +81,9 @@ impl NativeBackend {
         let render_path = render_node
             .dev_path()
             .context("render node has no device path")?;
-        let renderer = VulkanRenderer::new(&render_path).context("initialize Vulkan renderer")?;
+        let renderer =
+            VulkanRenderer::new_with_priority(&render_path, floaters_vulkan::GpuPriority::High)
+                .context("initialize Vulkan renderer")?;
         let fd = session
             .open(
                 &path,

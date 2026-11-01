@@ -45,6 +45,12 @@ SHM imports reuse one texture per surface and renderer when dimensions and forma
 
 ## Scheduling and diagnostics
 
+The native and nested compositor renderers request global GPU priority `HIGH`, preferring `VK_KHR_global_priority` and accepting `VK_EXT_global_priority`. This is system-wide priority, separate from the queue's device-local floating-point priority. Ordinary application renderers use normal priority. A denied or unavailable priority request retries device creation once at normal priority; unrelated device errors propagate. Startup logs report the result. The [Vulkan global priority specification](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_global_priority.html) describes driver resource allocation and permission checks. On the reference RADV driver, high priority requires `CAP_SYS_NICE`; setup is in [README.md](README.md).
+
+After workers and the shell start, the event-loop thread requests nice level -10, preserving any already higher priority. The other threads and shell-launched applications keep their existing priority. The thread restores its previous nice level when its loop exits. Raising CPU priority requires a sufficient `RLIMIT_NICE` or `CAP_SYS_NICE`; denial logs a warning. The compositor uses the ordinary CPU scheduling class.
+
+Explicit acquire points and implicit DMA-BUF readiness defer client commits through event sources. A waiting commit retains the surface's current state and does not block input or other clients' commits. Vulkan submissions and presentation retirement poll completion without waiting on the event-loop thread. GPU priorities improve scheduling preference but cannot bound GPU preemption, memory eviction or driver delays.
+
 Each output measures scene CPU time, submission CPU time, observed fence readiness and presentation separately. The render budget increases immediately for slower total readiness, decays gradually for cheaper samples, and grows after a missed target refresh. It remains bounded by the output interval and includes a 750 microsecond margin. Sync-file readiness, DRM events and the nested presentation worker wake the event loop. Fence checks never block; their timing includes event-loop delay.
 
 Vulkan timestamp queries measure command-buffer execution where the graphics queue supports timestamps. These intervals can include GPU synchronization stalls. Query pools belong to the two submission slots and are read only after the corresponding fence signals. Completed timing storage holds at most 64 submissions.
@@ -75,6 +81,8 @@ cargo build --release --locked --workspace --bins --examples
 Capture idle desktop, dragging, CPU load, GPU load and simultaneous mixed-refresh output runs separately. Physical comparisons need the same mouse and display settings and an external input-to-photon measurement.
 
 ## Verification
+
+GPU-priority tests cover ordinary application queues, KHR and EXT extension selection, a single normal-priority retry after denial or exhaustion, and preserving unrelated device errors. A surface regression holds one client's commit behind an unsignaled blocker, checks that its current state remains available while another client's commit progresses, and applies the waiting state after release.
 
 Regression tests cover shared cursor and desktop deadlines, pending movement, preserved desktop damage, cursor-only refresh pacing, idle transitions, readiness budgeting, reset, output intersections, bounded request draining, request order, zero dispatch budgets and fixed-size statistics. A deterministic scheduler test requires all 165 desktop refresh slots during one simulated second with 2,000 Hz and 8,000 Hz motion, including client damage arriving one millisecond after vblank. This tests admission without measuring native FPS or per-event input processing costs. GPU tests cover cursor identity/storage, solid and textured rendering, partial uploads preserving surrounding pixels, and completed timestamp queries. The isolated visual smoke test exercises real Vulkan and GTK SHM clients with Vulkan validation enabled.
 

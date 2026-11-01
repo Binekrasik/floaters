@@ -9,6 +9,7 @@ license.workspace = true
 ash.workspace = true
 smithay = { workspace = true, features = ["backend_drm", "wayland_frontend"] }
 thiserror.workspace = true
+tracing.workspace = true
 libc = "0.2"
 winit.workspace = true
 ash-window = "=0.13.0"

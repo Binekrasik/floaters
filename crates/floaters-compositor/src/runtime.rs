@@ -140,6 +140,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register Wayland dispatch readiness")?;
+    let _cpu_priority = crate::scheduling::prioritize_event_loop();
     run_native_loop(&mut event_loop, &mut display, &mut state)
 }
 
@@ -306,7 +307,11 @@ fn probe(options: &Options) -> Result<()> {
         .node_with_type(NodeType::Render)
         .context("GPU has no render node")??;
     let render_path = render.dev_path().context("render node has no path")?;
-    let renderer = floaters_vulkan::VulkanRenderer::new(&render_path).context("probe Vulkan")?;
+    let renderer = floaters_vulkan::VulkanRenderer::new_with_priority(
+        &render_path,
+        floaters_vulkan::GpuPriority::High,
+    )
+    .context("probe Vulkan")?;
     let fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(
         File::open(&path).context("open DRM device for probe")?,
     )));

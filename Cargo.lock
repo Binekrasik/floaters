@@ -569,6 +569,7 @@ dependencies = [
  "raw-window-handle",
  "smithay",
  "thiserror 2.0.21",
+ "tracing",
  "winit",
 ]
 
