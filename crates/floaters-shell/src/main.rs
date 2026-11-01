@@ -191,13 +191,7 @@ impl Shell {
             self.show_error("Too many application launches in progress".into());
             return;
         }
-        match app
-            .target
-            .command()
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .spawn()
-        {
+        match app.target.command().env_remove("WAYLAND_SOCKET").spawn() {
             Ok(child) => {
                 self.launches.push(Launch {
                     child,

@@ -3,13 +3,10 @@ use crate::{actions::Action, protocol::State};
 use anyhow::{Context, Result};
 use floaters_core::{Placement, Snap, WorkspaceId};
 use floaters_ipc::{Command, Request, Response, Snapshot, TestInput, VERSION, WindowAction};
-use smithay::{
-    reexports::calloop::{
-        Interest, LoopHandle, Mode, PostAction,
-        generic::Generic,
-        timer::{TimeoutAction, Timer},
-    },
-    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
+use smithay::reexports::calloop::{
+    Interest, LoopHandle, Mode, PostAction,
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
 };
 use std::os::unix::fs::FileTypeExt;
 use std::{
@@ -283,29 +280,7 @@ fn snapshot(state: &State) -> Snapshot {
         .windows()
         .filter_map(|window| {
             let managed = state.windows.get(&window.id())?;
-            let (title, app_id) = with_states(managed.surface.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .and_then(|data| data.lock().ok())
-                    .map(|data| {
-                        (
-                            data.title
-                                .as_deref()
-                                .unwrap_or("")
-                                .chars()
-                                .take(128)
-                                .collect(),
-                            data.app_id
-                                .as_deref()
-                                .unwrap_or("")
-                                .chars()
-                                .take(128)
-                                .collect(),
-                        )
-                    })
-                    .unwrap_or_default()
-            });
+            let (title, app_id) = managed.surface.metadata();
             let rect = window.geometry();
             Some(floaters_ipc::Window {
                 id: managed.external_id,

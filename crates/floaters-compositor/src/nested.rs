@@ -8,9 +8,7 @@ use anyhow::{Context, Result};
 use floaters_core::{OutputId, Rect};
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
-    backend::renderer::{
-        Bind, ImportDma, damage::OutputDamageTracker, sync::SyncPoint, utils::Buffer,
-    },
+    backend::renderer::{Bind, damage::OutputDamageTracker, sync::SyncPoint, utils::Buffer},
     desktop::utils::{send_frames_surface_tree, surface_primary_scanout_output},
     input::pointer::AxisFrame,
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
@@ -229,7 +227,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .map_err(|error| error.error)
             .context("register presentation wakeups")?;
     }
-    state.dmabuf_global(renderer.dmabuf_formats().iter().copied());
+    state.dmabuf_global(&renderer)?;
     let output = Output::new(
         "Wayland-1".into(),
         PhysicalProperties {
@@ -267,7 +265,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .context("bind nested Wayland socket")?;
     let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
-    let _shell = crate::companion::Companion::start(options.shell, listener.socket_name())?;
+    let x11_display = state.start_xwayland(options.xwayland)?;
+    let _shell = crate::companion::Companion::start(
+        options.shell,
+        listener.socket_name(),
+        x11_display.as_deref(),
+    )?;
     tracing::info!(socket = ?listener.socket_name(), device = state.nested.as_ref().map(|nested| nested.renderer.device_name()), "nested compositor ready; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {
@@ -383,6 +386,7 @@ impl State {
             policy: &self.policy,
             layers: &self.layers,
             windows: &mut self.windows,
+            x11_popups: &self.xwayland.popups,
             cursor: &self.cursor,
             cursor_theme: &mut self.cursor_theme,
             drag_icon: self.drag_icon.as_ref(),

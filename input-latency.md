@@ -43,6 +43,14 @@ Ready input is sampled before client work and again before each output scene. Li
 
 SHM imports reuse one texture per surface and renderer when dimensions and format match. They copy the bounding rectangle of clipped buffer damage into retained CPU pixels and upload only that rectangle. New textures receive the full buffer. Texture and staging owners retain resources through GPU completion. GPU submission capacity stays at two; exhausted slots defer desktop work until completion readiness while preserving damage and cursor requests.
 
+## X11 rendering
+
+Xwayland receives DMA-BUF version 4 feedback containing the Vulkan render device and supported formats. This permits accelerated Glamor and direct-rendering GLX. Its buffers enter the same import, acquire-fence, presentation-feedback and native scanout paths as Wayland buffers. The compositor adds no X11-specific staging copy, recurring frame timer or presentation queue. Buffer compatibility and native plane assignment still determine whether KMS can scan a buffer directly.
+
+Smithay reads XWM events on an owned worker with a five-event channel. Calloop dispatches at most six queued XWM events per turn and wakes again for remaining work. Window management stays on the compositor thread. Clipboard offers flush their X11 requests immediately, without waiting for another XWM event. Xwayland starts before the event-loop thread raises its CPU priority.
+
+The X11 smoke test verifies accelerated GLX rendering, keyboard delivery, menus and clipboard transfers on the reference GPU. These checks establish functionality and GPU acceleration; they do not measure X11 input-to-photon latency or a latency difference against native Wayland clients.
+
 ## Scheduling and diagnostics
 
 The native and nested compositor renderers request global GPU priority `HIGH`, preferring `VK_KHR_global_priority` and accepting `VK_EXT_global_priority`. This is system-wide priority, separate from the queue's device-local floating-point priority. Ordinary application renderers use normal priority. A denied or unavailable priority request retries device creation once at normal priority; unrelated device errors propagate. Startup logs report the result. The [Vulkan global priority specification](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_global_priority.html) describes driver resource allocation and permission checks. On the reference RADV driver, high priority requires `CAP_SYS_NICE`; setup is in [README.md](README.md).

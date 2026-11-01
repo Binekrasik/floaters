@@ -175,7 +175,13 @@ impl State {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
-        self.record_input_serial(serial, keyboard.current_focus());
+        self.record_input_serial(
+            serial,
+            keyboard.current_focus().and_then(|focus| {
+                smithay::wayland::seat::WaylandFocus::wl_surface(&focus)
+                    .map(std::borrow::Cow::into_owned)
+            }),
+        );
         let suppressed = state == KeyState::Released && self.shortcut_keys.remove(&keycode);
         let action = keyboard.input(self, keycode, state, serial, time, |_, modifiers, key| {
             if state == KeyState::Released {
@@ -204,6 +210,22 @@ impl State {
     fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         if let Some(focus) = self.layer_pointer_focus(true) {
             return Some(focus);
+        }
+        for popup in self
+            .xwayland
+            .popups
+            .iter()
+            .rev()
+            .filter(|popup| popup.visible(&self.policy, &self.windows))
+        {
+            if let Some((surface, location)) = under_from_surface_tree(
+                &popup.surface,
+                self.pointer_location,
+                popup.window.geometry().loc,
+                WindowSurfaceType::ALL,
+            ) {
+                return Some((surface, location.to_f64()));
+            }
         }
         for window in self
             .policy
@@ -346,6 +368,13 @@ impl State {
         if state == ButtonState::Pressed
             && !pointer.is_grabbed()
             && self.layer_pointer_focus(true).is_none()
+            && !self.xwayland.popups.iter().any(|popup| {
+                popup.visible(&self.policy, &self.windows)
+                    && popup
+                        .window
+                        .geometry()
+                        .contains(self.pointer_location.to_i32_round())
+            })
         {
             let id = self
                 .policy
@@ -513,15 +542,17 @@ impl State {
     }
 
     fn set_resizing(&self, id: WindowId, resizing: bool) {
-        if let Some(window) = self.windows.get(&id) {
-            window.surface.with_pending_state(|pending| {
+        if let Some(window) = self.windows.get(&id)
+            && let crate::window::WindowSurface::Wayland(surface) = &window.surface
+        {
+            surface.with_pending_state(|pending| {
                 if resizing {
                     pending.states.set(xdg_toplevel::State::Resizing);
                 } else {
                     pending.states.unset(xdg_toplevel::State::Resizing);
                 }
             });
-            window.surface.send_pending_configure();
+            surface.send_pending_configure();
         }
     }
 
@@ -636,6 +667,47 @@ fn interaction_geometry(rect: Rect, dx: i32, dy: i32, edge: Option<ResizeEdge>) 
         u32::try_from(bottom - top).ok()?,
     )
     .ok()
+}
+
+impl State {
+    pub(crate) fn x11_interaction(
+        &mut self,
+        window: &smithay::xwayland::X11Surface,
+        button: u32,
+        edge: Option<floaters_core::ResizeEdge>,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(grab) = pointer.grab_start_data() else {
+            return;
+        };
+        let Some(surface) = window.wl_surface() else {
+            return;
+        };
+        if button != 1
+            || grab.button != 0x110
+            || grab
+                .focus
+                .as_ref()
+                .is_none_or(|(focus, _)| focus != &surface)
+        {
+            return;
+        }
+        let Some(id) = self.x11_id(window) else {
+            return;
+        };
+        let Some(policy) = self.policy.window(id) else {
+            return;
+        };
+        self.interaction = Some(crate::input::Interaction {
+            id,
+            geometry: policy.geometry(),
+            pointer: self.pointer_location,
+            edge,
+            client: true,
+        });
+    }
 }
 
 #[cfg(test)]

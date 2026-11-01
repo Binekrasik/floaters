@@ -90,7 +90,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         &handle,
         &display.handle(),
     )?;
-    state.dmabuf_global(backend.renderer.dmabuf_formats().iter().copied());
+    state.dmabuf_global(&backend.renderer)?;
     if supports_syncobj_eventfd(backend.device.device_fd()) {
         state.syncobj = Some(DrmSyncobjState::new::<State>(
             &display.handle(),
@@ -118,7 +118,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .context("bind Wayland socket")?;
     let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
-    let _shell = crate::companion::Companion::start(options.shell, listener.socket_name())?;
+    let x11_display = state.start_xwayland(options.xwayland)?;
+    let _shell = crate::companion::Companion::start(
+        options.shell,
+        listener.socket_name(),
+        x11_display.as_deref(),
+    )?;
     tracing::info!(socket = ?listener.socket_name(), "Wayland server listening; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {

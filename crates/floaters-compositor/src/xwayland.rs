@@ -1,0 +1,666 @@
+//! Rootless Xwayland and its XWM share the compositor event loop and Vulkan buffer path.
+//! Only buffered windows enter desktop policy. Menus retain their X11 coordinates and stacking.
+use crate::{
+    protocol::{ClientState, ManagedWindow, State},
+    scene::Decoration,
+    window::WindowSurface,
+};
+use anyhow::{Context, Result};
+use floaters_core::{Placement, Rect, SizeConstraints, WindowId, WorkspaceId};
+use smithay::{
+    backend::renderer::utils::RendererSurfaceStateUserData,
+    reexports::{
+        calloop::RegistrationToken,
+        wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+    },
+    utils::{Logical, Rectangle},
+    wayland::{
+        compositor::with_states,
+        xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
+    },
+    xwayland::{
+        X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
+        xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
+    },
+};
+use std::process::Stdio;
+
+pub(crate) struct XwaylandState {
+    shell: XWaylandShellState,
+    pub(crate) wm: Option<X11Wm>,
+    pub(crate) pending: Vec<X11Surface>,
+    pub(crate) popups: Vec<X11Popup>,
+    source: Option<RegistrationToken>,
+}
+
+pub(crate) struct X11Popup {
+    pub(crate) window: X11Surface,
+    pub(crate) surface: WlSurface,
+    workspace: WorkspaceId,
+}
+
+impl X11Popup {
+    pub(crate) fn visible(
+        &self,
+        policy: &floaters_core::WindowManager,
+        windows: &std::collections::HashMap<WindowId, ManagedWindow>,
+    ) -> bool {
+        if let Some(parent) = self.window.is_transient_for()
+            && let Some(managed) = windows.values().find(|managed| matches!(&managed.surface, WindowSurface::X11 { window, .. } if window.window_id() == parent)) {
+                return policy.is_visible(managed.id);
+            }
+        policy.workspace() == self.workspace
+            && policy.windows().any(|window| {
+                policy.is_visible(window.id())
+                    && matches!(
+                        windows.get(&window.id()).map(|managed| &managed.surface),
+                        Some(WindowSurface::X11 { .. })
+                    )
+            })
+    }
+}
+
+impl XwaylandState {
+    pub(crate) fn new(display: &DisplayHandle) -> Self {
+        Self {
+            shell: XWaylandShellState::new::<State>(display),
+            wm: None,
+            pending: Vec::new(),
+            popups: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn start_xwayland(&mut self, enabled: bool) -> Result<Option<String>> {
+        if !enabled {
+            return Ok(None);
+        }
+        let (server, client) = match XWayland::spawn(
+            &self.display,
+            None,
+            std::iter::empty::<(&str, &str)>(),
+            true,
+            Stdio::null(),
+            Stdio::inherit(),
+            |data| {
+                data.insert_if_missing(ClientState::default);
+            },
+        ) {
+            Ok(instance) => instance,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(
+                    "Xwayland executable not found; install Xwayland to run X11 applications"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error).context("start Xwayland"),
+        };
+        let display = format!(":{}", server.display_number());
+        let source = self.handle.insert_source(server, move |event, (), state| {
+            match event {
+                XWaylandEvent::Ready { x11_socket, display_number } => {
+                    match X11Wm::start_wm(state.handle.clone(), x11_socket, client.clone()) {
+                        Ok(wm) => {
+                            state.xwayland.wm = Some(wm);
+                            tracing::info!(display = %format_args!(":{display_number}"), "Xwayland ready");
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "start X11 window manager");
+                            state.stop_xwayland();
+                        }
+                    }
+                }
+                XWaylandEvent::Error => {
+                    tracing::error!("Xwayland failed during startup");
+                    state.stop_xwayland();
+                }
+            }
+        }).map_err(|error| error.error).context("register Xwayland readiness")?;
+        self.xwayland.source = Some(source);
+        Ok(Some(display))
+    }
+
+    fn stop_xwayland(&mut self) {
+        let owns_clipboard =
+            smithay::wayland::selection::data_device::current_data_device_selection_userdata(
+                &self.seat,
+            )
+            .is_some_and(|owner| {
+                self.xwayland
+                    .wm
+                    .as_ref()
+                    .is_some_and(|wm| wm.id() == *owner)
+            });
+        if owns_clipboard {
+            smithay::wayland::selection::data_device::clear_data_device_selection(
+                &self.display,
+                &self.seat,
+            );
+        }
+        self.xwayland.pending.clear();
+        self.xwayland.popups.clear();
+        let windows: Vec<_> = self
+            .windows
+            .values()
+            .filter(|managed| matches!(managed.surface, WindowSurface::X11 { .. }))
+            .map(|managed| managed.id)
+            .collect();
+        for id in windows {
+            self.windows.remove(&id);
+            if let Err(error) = self.policy.remove_window(id) {
+                tracing::debug!(?error, "remove disconnected X11 window");
+            }
+        }
+        if let Some(source) = self.xwayland.source.take() {
+            self.handle.insert_idle(move |state| {
+                state.handle.remove(source);
+                state.xwayland.wm = None;
+            });
+        }
+        self.configure_windows();
+        self.request_redraw();
+    }
+
+    pub(crate) fn x11_id(&self, surface: &X11Surface) -> Option<WindowId> {
+        self.windows.values().find(|managed| matches!(&managed.surface, WindowSurface::X11 { window, .. } if window == surface)).map(|managed| managed.id)
+    }
+
+    pub(crate) fn map_pending_x11(&mut self) {
+        for window in self.xwayland.pending.clone() {
+            self.map_x11(window);
+        }
+    }
+
+    pub(crate) fn commit_x11(&mut self, surface: &WlSurface) {
+        let pending = self
+            .xwayland
+            .pending
+            .iter()
+            .find(|window| window.wl_surface().as_ref() == Some(surface))
+            .cloned();
+        if let Some(window) = pending {
+            self.map_x11(window);
+        }
+        if self
+            .xwayland
+            .popups
+            .iter()
+            .any(|popup| &popup.surface == surface)
+        {
+            self.request_redraw();
+        }
+    }
+
+    fn map_x11(&mut self, window: X11Surface) {
+        let Some(surface) = window.wl_surface() else {
+            return;
+        };
+        if !buffered(&surface) || !window.is_mapped() || self.x11_id(&window).is_some() {
+            return;
+        }
+        if window.is_override_redirect() {
+            self.xwayland.pending.retain(|pending| pending != &window);
+            if !self
+                .xwayland
+                .popups
+                .iter()
+                .any(|popup| popup.window == window)
+            {
+                self.xwayland.popups.push(X11Popup {
+                    window,
+                    surface,
+                    workspace: self.policy.workspace(),
+                });
+                self.request_redraw();
+            }
+            return;
+        }
+        let Some((output, area)) = self.output_areas().into_iter().next() else {
+            return;
+        };
+        let title = if window.is_decorated() {
+            0
+        } else {
+            crate::scene::TITLE_HEIGHT
+        };
+        let size = window.geometry().size;
+        let width = u32::try_from(size.w.max(1))
+            .unwrap_or(800)
+            .min(area.width());
+        let height = u32::try_from(size.h.max(1).saturating_add(title))
+            .unwrap_or(600)
+            .min(area.height());
+        let geometry = Rect::new(
+            area.x().saturating_add(48),
+            area.y().saturating_add(64),
+            width,
+            height,
+        )
+        .unwrap_or(area);
+        let id = match self
+            .policy
+            .create_window(output, self.policy.workspace(), geometry)
+        {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(?error, "cannot manage X11 window");
+                return;
+            }
+        };
+        let Some(next_id) = self.next_window_id.checked_add(1) else {
+            self.running = false;
+            return;
+        };
+        let external_id = self.next_window_id;
+        self.next_window_id = next_id;
+        self.xwayland.pending.retain(|pending| pending != &window);
+        self.windows.insert(
+            id,
+            ManagedWindow {
+                id,
+                external_id,
+                surface: WindowSurface::X11 {
+                    window: window.clone(),
+                    surface,
+                },
+                decoration: Decoration::new(self.title_font.clone()),
+            },
+        );
+        self.update_x11_constraints(id, &window);
+        if window.is_fullscreen() {
+            if let Err(error) = self.policy.set_fullscreen(id, true) {
+                tracing::debug!(?error);
+            }
+        } else if window.is_maximized()
+            && let Err(error) = self.policy.maximize(id)
+        {
+            tracing::debug!(?error);
+        }
+        self.focus(id);
+    }
+
+    pub(crate) fn update_x11_constraints(&mut self, id: WindowId, window: &X11Surface) {
+        let title = if window.is_decorated() {
+            0
+        } else {
+            u32::try_from(crate::scene::TITLE_HEIGHT).expect("positive caption height")
+        };
+        let min = window.min_size().unwrap_or_default();
+        let max = window.max_size();
+        let constraints = SizeConstraints::new(
+            u32::try_from(min.w).unwrap_or(0),
+            u32::try_from(min.h).unwrap_or(0).saturating_add(title),
+            max.and_then(|size| u32::try_from(size.w).ok())
+                .filter(|size| *size > 0),
+            max.and_then(|size| u32::try_from(size.h).ok())
+                .filter(|size| *size > 0)
+                .map(|size| size.saturating_add(title)),
+        );
+        if let Err(error) =
+            constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
+        {
+            tracing::debug!(?error, "X11 size constraints rejected");
+        }
+    }
+
+    pub(crate) fn configure_x11_window(&self, id: WindowId) {
+        let Some(managed) = self.windows.get(&id) else {
+            return;
+        };
+        let WindowSurface::X11 { window, .. } = &managed.surface else {
+            return;
+        };
+        let Some(policy) = self.policy.window(id) else {
+            return;
+        };
+        let rect = policy.geometry();
+        let title = crate::scene::title_height(&managed.surface, policy.placement());
+        let geometry = Rectangle::new(
+            (rect.x(), rect.y().saturating_add(title)).into(),
+            (
+                i32::try_from(rect.width()).expect("validated width"),
+                i32::try_from(rect.height())
+                    .expect("validated height")
+                    .saturating_sub(title)
+                    .max(1),
+            )
+                .into(),
+        );
+        let result = (|| -> Result<()> {
+            if window.geometry() != geometry {
+                window.configure(geometry)?;
+            }
+            let active = self.policy.focused() == Some(id);
+            if window.is_activated() != active {
+                window.set_activated(active)?;
+            }
+            let fullscreen = policy.placement() == Placement::Fullscreen;
+            if window.is_fullscreen() != fullscreen {
+                window.set_fullscreen(fullscreen)?;
+            }
+            let maximized = policy.placement() == Placement::Maximized;
+            if window.is_maximized() != maximized {
+                window.set_maximized(maximized)?;
+            }
+            let minimized = policy.minimized();
+            if window.is_minimized() != minimized {
+                window.set_suspended(minimized)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            tracing::debug!(?error, "configure X11 window");
+        }
+    }
+
+    pub(crate) fn sync_x11_stacking(&mut self) {
+        let windows: Vec<_> = self
+            .policy
+            .windows()
+            .filter_map(|policy| match &self.windows.get(&policy.id())?.surface {
+                WindowSurface::X11 { window, .. } => Some(window.clone()),
+                WindowSurface::Wayland(_) => None,
+            })
+            .collect();
+        if let Some(wm) = &mut self.xwayland.wm
+            && let Err(error) = wm.update_stacking_order_upwards(windows.iter())
+        {
+            tracing::debug!(?error, "update X11 stacking");
+        }
+    }
+
+    fn remove_x11(&mut self, window: &X11Surface) {
+        self.xwayland.pending.retain(|pending| pending != window);
+        self.xwayland.popups.retain(|popup| &popup.window != window);
+        if let Some(id) = self.x11_id(window) {
+            self.windows.remove(&id);
+            if let Err(error) = self.policy.remove_window(id) {
+                tracing::debug!(?error, "remove X11 window");
+            }
+        }
+        self.configure_windows();
+        self.request_redraw();
+    }
+}
+
+fn buffered(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .is_some_and(|state| state.lock().is_ok_and(|state| state.buffer().is_some()))
+    })
+}
+
+impl XWaylandShellHandler for State {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland.shell
+    }
+    fn surface_associated(&mut self, _xwm: XwmId, _surface: WlSurface, window: X11Surface) {
+        self.map_x11(window);
+    }
+}
+
+impl XwmHandler for State {
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        self.xwayland
+            .wm
+            .as_mut()
+            .filter(|wm| wm.id() == xwm)
+            .expect("callback belongs to the running XWM")
+    }
+    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.windows.len() + self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
+            if let Err(error) = window.close() {
+                tracing::debug!(?error, "reject X11 window above limit");
+            }
+            return;
+        }
+        if let Err(error) = window.set_mapped(true) {
+            tracing::warn!(?error, "map X11 window");
+            return;
+        }
+        if !self.xwayland.pending.contains(&window) {
+            self.xwayland.pending.push(window.clone());
+        }
+        self.map_x11(window);
+    }
+    fn map_window_notify(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.map_x11(window);
+    }
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
+            return;
+        }
+        if !self.xwayland.pending.contains(&window) {
+            self.xwayland.pending.push(window.clone());
+        }
+        self.map_x11(window);
+    }
+    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.remove_x11(&window);
+    }
+    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.remove_x11(&window);
+    }
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        _reorder: Option<Reorder>,
+    ) {
+        let mut geometry = window.geometry();
+        if let Some(id) = self.x11_id(&window) {
+            if let Some(policy) = self.policy.window(id)
+                && policy.placement() == Placement::Floating
+            {
+                let rect = policy.geometry();
+                let title = if window.is_decorated() {
+                    0
+                } else {
+                    u32::try_from(crate::scene::TITLE_HEIGHT).expect("positive caption")
+                };
+                if let Ok(rect) = Rect::new(
+                    x.unwrap_or(rect.x()),
+                    y.map_or(rect.y(), |y| {
+                        y.saturating_sub(i32::try_from(title).expect("caption fits i32"))
+                    }),
+                    w.unwrap_or(rect.width()).clamp(1, 32767),
+                    h.map_or(rect.height(), |h| h.saturating_add(title))
+                        .clamp(1, 32767),
+                ) && let Err(error) = self.policy.move_resize(id, policy.output(), rect)
+                {
+                    tracing::debug!(?error, "X11 configure request rejected");
+                }
+            }
+            self.configure_windows();
+            if let Err(error) = window.configure(None) {
+                tracing::debug!(?error, "acknowledge X11 configure request");
+            }
+            return;
+        }
+        geometry.loc.x = x.unwrap_or(geometry.loc.x);
+        geometry.loc.y = y.unwrap_or(geometry.loc.y);
+        geometry.size.w = w
+            .and_then(|w| i32::try_from(w).ok())
+            .unwrap_or(geometry.size.w)
+            .clamp(1, 32767);
+        geometry.size.h = h
+            .and_then(|h| i32::try_from(h).ok())
+            .unwrap_or(geometry.size.h)
+            .clamp(1, 32767);
+        if let Err(error) = window.configure(geometry) {
+            tracing::debug!(?error, "configure pending X11 window");
+        }
+    }
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _geometry: Rectangle<i32, Logical>,
+        above: Option<u32>,
+    ) {
+        if window.is_override_redirect() {
+            if let Some(index) = self
+                .xwayland
+                .popups
+                .iter()
+                .position(|popup| popup.window == window)
+            {
+                let popup = self.xwayland.popups.remove(index);
+                let index = above
+                    .and_then(|above| {
+                        self.xwayland
+                            .popups
+                            .iter()
+                            .position(|popup| popup.window.window_id() == above)
+                    })
+                    .unwrap_or(self.xwayland.popups.len());
+                self.xwayland.popups.insert(index, popup);
+            }
+            self.request_redraw();
+        }
+    }
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, _property: WmWindowProperty) {
+        if let Some(id) = self.x11_id(&window) {
+            self.update_x11_constraints(id, &window);
+            self.configure_windows();
+            self.request_redraw();
+        }
+    }
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_id(&window) {
+            if let Err(error) = self.policy.maximize(id) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_id(&window) {
+            if let Err(error) = self.policy.restore(id) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_id(&window) {
+            if let Err(error) = self.policy.set_fullscreen(id, true) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_id(&window) {
+            if let Err(error) = self.policy.set_fullscreen(id, false) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_id(&window) {
+            if let Err(error) = self.policy.minimize(id) {
+                tracing::debug!(?error);
+            }
+            self.configure_windows();
+        }
+    }
+    fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_id(&window) {
+            self.focus(id);
+        }
+    }
+    fn resize_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32, edge: ResizeEdge) {
+        use floaters_core::ResizeEdge as CoreEdge;
+        let edge = match edge {
+            ResizeEdge::Top => CoreEdge::Top,
+            ResizeEdge::Bottom => CoreEdge::Bottom,
+            ResizeEdge::Left => CoreEdge::Left,
+            ResizeEdge::Right => CoreEdge::Right,
+            ResizeEdge::TopLeft => CoreEdge::TopLeft,
+            ResizeEdge::TopRight => CoreEdge::TopRight,
+            ResizeEdge::BottomLeft => CoreEdge::BottomLeft,
+            ResizeEdge::BottomRight => CoreEdge::BottomRight,
+        };
+        self.x11_interaction(&window, button, Some(edge));
+    }
+    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32) {
+        self.x11_interaction(&window, button, None);
+    }
+    fn allow_selection_access(
+        &mut self,
+        _xwm: XwmId,
+        target: smithay::wayland::selection::SelectionTarget,
+    ) -> bool {
+        target == smithay::wayland::selection::SelectionTarget::Clipboard
+            && self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .is_some_and(|focus| matches!(focus, crate::window::KeyboardFocus::X11(..)))
+    }
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        _target: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+    ) {
+        if let Err(error) =
+            smithay::wayland::selection::data_device::request_data_device_client_selection(
+                &self.seat, mime_type, fd,
+            )
+        {
+            tracing::debug!(?error, "transfer Wayland clipboard to X11");
+        }
+    }
+    fn new_selection(
+        &mut self,
+        xwm: XwmId,
+        target: smithay::wayland::selection::SelectionTarget,
+        mime_types: Vec<String>,
+    ) {
+        if target == smithay::wayland::selection::SelectionTarget::Clipboard {
+            smithay::wayland::selection::data_device::set_data_device_selection(
+                &self.display,
+                &self.seat,
+                mime_types,
+                xwm,
+            );
+        }
+    }
+    fn cleared_selection(
+        &mut self,
+        xwm: XwmId,
+        target: smithay::wayland::selection::SelectionTarget,
+    ) {
+        let owned =
+            smithay::wayland::selection::data_device::current_data_device_selection_userdata(
+                &self.seat,
+            )
+            .is_some_and(|owner| *owner == xwm);
+        if target == smithay::wayland::selection::SelectionTarget::Clipboard && owned {
+            smithay::wayland::selection::data_device::clear_data_device_selection(
+                &self.display,
+                &self.seat,
+            );
+        }
+    }
+    fn disconnected(&mut self, _xwm: XwmId) {
+        tracing::warn!("Xwayland disconnected; restart the session to restore X11 support");
+        self.stop_xwayland();
+    }
+}
+
+smithay::delegate_xwayland_shell!(State);

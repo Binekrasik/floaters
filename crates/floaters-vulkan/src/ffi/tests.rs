@@ -148,6 +148,7 @@ fn device() -> Rc<Device> {
         timestamp_period: 1.0,
         timestamp_bits: 0,
         name: "mock".into(),
+        render_node_id: None,
     })
 }
 fn flight(device: &Rc<Device>) -> Flight {

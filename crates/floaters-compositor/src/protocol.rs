@@ -1,6 +1,11 @@
 //! Wayland transactions and desktop state share the calloop owner thread.
 //! Mapped windows enter policy only after a committed buffer; KMS retains submitted buffer guards.
-use crate::{backend::NativeBackend, input::Interaction, scene::Decoration};
+use crate::{
+    backend::NativeBackend,
+    input::Interaction,
+    scene::Decoration,
+    window::{KeyboardFocus, WindowSurface},
+};
 use floaters_core::{Rect, SizeConstraints, WindowId, WindowManager};
 use smithay::{
     backend::{
@@ -72,7 +77,7 @@ use std::{
 pub(crate) struct ManagedWindow {
     pub(crate) id: WindowId,
     pub(crate) external_id: u64,
-    pub(crate) surface: ToplevelSurface,
+    pub(crate) surface: WindowSurface,
     pub(crate) decoration: Decoration,
 }
 #[derive(PartialEq)]
@@ -108,6 +113,7 @@ pub(crate) struct State {
     pub(crate) handle: LoopHandle<'static, Self>,
     compositor: CompositorState,
     shell: XdgShellState,
+    pub(crate) xwayland: crate::xwayland::XwaylandState,
     pub(crate) layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
     pub(crate) layers: Vec<crate::layers::Layer>,
     shm: ShmState,
@@ -143,7 +149,7 @@ pub(crate) struct State {
     pub(crate) window_cycle: crate::actions::WindowCycle,
     pub(crate) test_input: bool,
     pub(crate) ipc_clients: usize,
-    next_window_id: u64,
+    pub(crate) next_window_id: u64,
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) interaction: Option<Interaction>,
     pub(crate) caption_grab: Option<(WindowId, crate::actions::Action)>,
@@ -171,6 +177,7 @@ impl State {
         let mut state = Self {
             compositor: CompositorState::new::<Self>(&display),
             shell: XdgShellState::new::<Self>(&display),
+            xwayland: crate::xwayland::XwaylandState::new(&display),
             layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(
                 &display,
             ),
@@ -338,12 +345,15 @@ impl State {
         self.configure_windows();
     }
     pub(crate) fn reconcile_focus(&mut self) {
-        let focused = self.exclusive_layer_focus().or_else(|| {
-            self.policy
-                .focused()
-                .and_then(|id| self.windows.get(&id))
-                .map(|window| window.surface.wl_surface().clone())
-        });
+        let focused = self
+            .exclusive_layer_focus()
+            .map(KeyboardFocus::from)
+            .or_else(|| {
+                self.policy
+                    .focused()
+                    .and_then(|id| self.windows.get(&id))
+                    .map(|window| window.surface.keyboard_focus())
+            });
         if let Some(keyboard) = self.seat.get_keyboard()
             && keyboard.current_focus() != focused
         {
@@ -366,8 +376,9 @@ impl State {
             }
         }
         self.output_scenes = scenes;
+        self.sync_x11_stacking();
     }
-    fn configure_window(&self, id: WindowId) {
+    pub(crate) fn configure_window(&self, id: WindowId) {
         let Some(managed) = self.windows.get(&id) else {
             return;
         };
@@ -376,7 +387,11 @@ impl State {
         };
         let geometry = window.geometry();
         let title_height = crate::scene::title_height(&managed.surface, window.placement());
-        managed.surface.with_pending_state(|pending| {
+        let WindowSurface::Wayland(surface) = &managed.surface else {
+            self.configure_x11_window(id);
+            return;
+        };
+        surface.with_pending_state(|pending| {
             if matches!(window.placement(), floaters_core::Placement::Fullscreen) {
                 pending.states.set(xdg_toplevel::State::Fullscreen);
             } else {
@@ -403,7 +418,7 @@ impl State {
                 pending.states.unset(xdg_toplevel::State::Maximized);
             }
         });
-        managed.surface.send_pending_configure();
+        surface.send_pending_configure();
     }
     pub(crate) fn configure_interaction(
         &mut self,
@@ -425,6 +440,7 @@ impl State {
         }
     }
     pub(crate) fn remap_pending_windows(&mut self) {
+        self.map_pending_x11();
         let pending = self.pending_windows.clone();
         for window in pending {
             self.map_or_unmap(window.wl_surface());
@@ -432,9 +448,20 @@ impl State {
     }
     pub(crate) fn dmabuf_global(
         &mut self,
-        formats: impl IntoIterator<Item = smithay::backend::allocator::Format>,
-    ) {
-        self.dmabuf.create_global::<Self>(&self.display, formats);
+        renderer: &floaters_vulkan::VulkanRenderer,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+        let device = renderer
+            .render_device()
+            .context("Vulkan device has no DRM render node")?;
+        let feedback =
+            DmabufFeedbackBuilder::new(device, renderer.dmabuf_formats().iter().copied())
+                .build()
+                .context("build DMA-BUF device feedback")?;
+        self.dmabuf
+            .create_global_with_default_feedback::<Self>(&self.display, &feedback);
+        Ok(())
     }
     pub(crate) fn map_or_unmap(&mut self, surface: &WlSurface) {
         let mapped = compositor::with_states(surface, |states| {
@@ -449,7 +476,10 @@ impl State {
                 if let Err(error) = self.policy.remove_window(window.id) {
                     tracing::error!(?error, "unmap policy failed");
                 }
-                self.pending_windows.push(window.surface);
+                match window.surface {
+                    WindowSurface::Wayland(surface) => self.pending_windows.push(surface),
+                    WindowSurface::X11 { window, .. } => self.xwayland.pending.push(window),
+                }
                 self.configure_windows();
             }
             return;
@@ -477,7 +507,7 @@ impl State {
             .unwrap_or(600)
             .saturating_add(
                 u32::try_from(crate::scene::title_height(
-                    &surface,
+                    &WindowSurface::Wayland(surface.clone()),
                     floaters_core::Placement::Floating,
                 ))
                 .expect("nonnegative title height"),
@@ -507,7 +537,7 @@ impl State {
                     ManagedWindow {
                         id,
                         external_id,
-                        surface,
+                        surface: WindowSurface::Wayland(surface),
                         decoration: Decoration::new(self.title_font.clone()),
                     },
                 );
@@ -520,10 +550,18 @@ impl State {
             }
         }
     }
-    fn update_constraints(&mut self, id: WindowId) {
+    pub(crate) fn update_constraints(&mut self, id: WindowId) {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
+        if let WindowSurface::X11 {
+            window: surface, ..
+        } = &window.surface
+        {
+            let surface = surface.clone();
+            self.update_x11_constraints(id, &surface);
+            return;
+        }
         let cached = compositor::with_states(window.surface.wl_surface(), |states| {
             *states.cached_state.get::<SurfaceCachedState>().current()
         });
@@ -581,18 +619,28 @@ impl CompositorHandler for State {
         &mut self.compositor
     }
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client
-            .get_data::<ClientState>()
-            .expect("listener inserts ClientState")
-            .compositor
+        if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            &data.compositor_state
+        } else {
+            &client
+                .get_data::<ClientState>()
+                .expect("listener inserts ClientState")
+                .compositor
+        }
     }
     fn new_surface(&mut self, surface: &WlSurface) {
         self.surface_count = self.surface_count.saturating_add(1);
         if let Some(client) = surface.client() {
             let count = client
                 .get_data::<ClientState>()
-                .expect("listener inserts client state")
-                .surfaces
+                .map(|data| &data.surfaces)
+                .or_else(|| {
+                    client
+                        .get_data::<smithay::xwayland::XWaylandClientData>()
+                        .and_then(|data| data.user_data().get::<ClientState>())
+                        .map(|data| &data.surfaces)
+                })
+                .expect("client has surface accounting")
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if count >= 1024 || self.surface_count > 8192 {
                 self.display
@@ -694,11 +742,14 @@ impl CompositorHandler for State {
         if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == surface) {
             self.cursor_image(&self.seat.clone(), CursorImageStatus::default_named());
         }
-        if let Some(client) = surface.client() {
-            client
-                .get_data::<ClientState>()
-                .expect("listener inserts client state")
-                .surfaces
+        if let Some(client) = surface.client()
+            && let Some(data) = client.get_data::<ClientState>().or_else(|| {
+                client
+                    .get_data::<smithay::xwayland::XWaylandClientData>()
+                    .and_then(|data| data.user_data().get::<ClientState>())
+            })
+        {
+            data.surfaces
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -741,6 +792,7 @@ impl CompositorHandler for State {
         }
         self.popups.commit(surface);
         self.map_or_unmap(surface);
+        self.commit_x11(surface);
         if let Some(id) = self.window_id(surface) {
             self.update_constraints(id);
         }
@@ -788,17 +840,20 @@ impl ShmHandler for State {
     }
 }
 impl SeatHandler for State {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = KeyboardFocus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
     }
-    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&KeyboardFocus>) {
+        use smithay::wayland::seat::WaylandFocus;
         set_data_device_focus(
             &self.display,
             &self.seat,
-            focused.and_then(Resource::client),
+            focused
+                .and_then(WaylandFocus::wl_surface)
+                .and_then(|surface| surface.client()),
         );
     }
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -816,7 +871,37 @@ impl SeatHandler for State {
     }
 }
 impl SelectionHandler for State {
-    type SelectionUserData = ();
+    type SelectionUserData = smithay::xwayland::xwm::XwmId;
+
+    fn new_selection(
+        &mut self,
+        target: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if target == smithay::wayland::selection::SelectionTarget::Clipboard
+            && let Some(wm) = &mut self.xwayland.wm
+            && let Err(error) = wm.new_selection(target, source.map(|source| source.mime_types()))
+        {
+            tracing::debug!(?error, "forward Wayland clipboard offer to X11");
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        target: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        owner: &Self::SelectionUserData,
+    ) {
+        if let Some(wm) = &mut self.xwayland.wm
+            && wm.id() == *owner
+            && let Err(error) = wm.send_selection(target, mime_type, fd, self.handle.clone())
+        {
+            tracing::debug!(?error, "transfer X11 clipboard to Wayland");
+        }
+    }
 }
 impl DataDeviceHandler for State {
     fn data_device_state(&self) -> &DataDeviceState {
@@ -920,7 +1005,10 @@ impl XdgShellHandler for State {
             return;
         }
         let seat = self.seat.clone();
-        match self.popups.grab_popup::<Self>(root, popup, &seat, serial) {
+        match self
+            .popups
+            .grab_popup::<Self>(root.into(), popup, &seat, serial)
+        {
             Ok(grab) => {
                 if let Some(keyboard) = seat.get_keyboard() {
                     keyboard.set_focus(self, grab.current_grab(), serial);
@@ -1063,6 +1151,10 @@ impl XdgActivationHandler for State {
                             .seat
                             .get_keyboard()
                             .and_then(|keyboard| keyboard.current_focus())
+                            .and_then(|focus| {
+                                smithay::wayland::seat::WaylandFocus::wl_surface(&focus)
+                                    .map(std::borrow::Cow::into_owned)
+                            })
                             .as_ref()
                             == Some(surface)
                 })

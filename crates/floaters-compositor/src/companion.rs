@@ -7,23 +7,30 @@ use std::{
 
 pub(crate) struct Companion(Child);
 impl Companion {
-    pub(crate) fn start(enabled: bool, socket: &OsStr) -> Result<Option<Self>> {
+    pub(crate) fn start(
+        enabled: bool,
+        socket: &OsStr,
+        x11_display: Option<&str>,
+    ) -> Result<Option<Self>> {
         if !enabled {
             return Ok(None);
         }
         let executable = std::env::current_exe()?.with_file_name("floaters-shell");
-        let child = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        command
             .env("WAYLAND_DISPLAY", socket)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
-            .env("XDG_CURRENT_DESKTOP", "Floaters")
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "start {}; build with cargo build --workspace --bins",
-                    executable.display()
-                )
-            })?;
+            .env("XDG_CURRENT_DESKTOP", "Floaters");
+        if let Some(display) = x11_display {
+            command.env("DISPLAY", display);
+        }
+        let child = command.spawn().with_context(|| {
+            format!(
+                "start {}; build with cargo build --workspace --bins",
+                executable.display()
+            )
+        })?;
         Ok(Some(Self(child)))
     }
 }

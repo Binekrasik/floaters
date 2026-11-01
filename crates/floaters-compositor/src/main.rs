@@ -16,6 +16,8 @@ mod runtime;
 mod scene;
 mod scheduling;
 mod text;
+mod window;
+mod xwayland;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()

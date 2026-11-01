@@ -23,6 +23,7 @@ pub(crate) struct Options {
     pub(crate) pointer: PointerSettings,
     pub(crate) latency_trace: bool,
     pub(crate) shell: bool,
+    pub(crate) xwayland: bool,
 }
 impl Options {
     pub(crate) fn parse() -> Result<Option<Self>> {
@@ -40,17 +41,19 @@ impl Options {
             pointer: PointerSettings::default(),
             latency_trace: false,
             shell: false,
+            xwayland: true,
         };
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--latency-trace    Report bounded timing samples every five seconds\n--shell            Start the Floaters taskbar and application launcher\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--latency-trace    Report bounded timing samples every five seconds\n--shell            Start the Floaters taskbar and application launcher\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted."
                     );
                     return Ok(None);
                 }
                 "--latency-trace" => result.latency_trace = true,
                 "--shell" => result.shell = true,
+                "--no-xwayland" => result.xwayland = false,
                 "--pointer-accel" => {
                     result.pointer.profile = Some(match arguments.next().as_deref() {
                         Some("flat") => smithay::reexports::input::AccelProfile::Flat,

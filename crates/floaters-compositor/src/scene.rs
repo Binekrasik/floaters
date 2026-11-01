@@ -188,11 +188,12 @@ impl Decoration {
         elements
     }
 }
-pub(crate) fn title_height(
-    surface: &smithay::wayland::shell::xdg::ToplevelSurface,
-    placement: Placement,
-) -> i32 {
-    if matches!(placement, Placement::Fullscreen) || surface.current_state().decoration_mode != Some(smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide) {
+pub(crate) fn title_height(surface: &crate::window::WindowSurface, placement: Placement) -> i32 {
+    let decorated = match surface {
+        crate::window::WindowSurface::Wayland(surface) => surface.current_state().decoration_mode == Some(smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        crate::window::WindowSurface::X11 { window, .. } => !window.is_decorated(),
+    };
+    if placement == Placement::Fullscreen || !decorated {
         0
     } else {
         TITLE_HEIGHT
@@ -351,6 +352,7 @@ pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
+    pub(crate) x11_popups: &'a [crate::xwayland::X11Popup],
     pub(crate) cursor: &'a smithay::input::pointer::CursorImageStatus,
     pub(crate) cursor_theme: &'a mut crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<&'a crate::cursor::DragIcon>,
@@ -400,6 +402,23 @@ impl Scene<'_> {
         elements.extend(layer_elements);
         surfaces.extend(layer_surfaces);
         guards.extend(layer_guards);
+        for popup in scene
+            .x11_popups
+            .iter()
+            .rev()
+            .filter(|popup| popup.visible(scene.policy, scene.windows))
+        {
+            let geometry = popup.window.geometry();
+            elements.extend(surface_elements(
+                renderer,
+                &popup.surface,
+                geometry.loc - Point::from(origin),
+                (1.0, 1.0),
+                Kind::Unspecified,
+            ));
+            retain_buffers(&popup.surface, &mut guards);
+            surfaces.push(popup.surface.clone());
+        }
         for window in scene.policy.windows().rev() {
             if window.output() != output_id || !scene.policy.is_visible(window.id()) {
                 continue;
@@ -428,21 +447,7 @@ impl Scene<'_> {
                 scale,
                 Kind::Unspecified,
             ));
-            let title = with_states(managed.surface.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                    .and_then(|data| data.lock().ok())
-                    .map(|data| {
-                        data.title
-                            .as_deref()
-                            .unwrap_or("")
-                            .chars()
-                            .take(128)
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default()
-            });
+            let (title, _) = managed.surface.metadata();
             elements.extend(managed.decoration.elements(
                 renderer,
                 &title,
@@ -608,6 +613,7 @@ impl State {
                     policy: &self.policy,
                     layers: &self.layers,
                     windows: &mut self.windows,
+                    x11_popups: &self.xwayland.popups,
                     cursor: &self.cursor,
                     cursor_theme: &mut self.cursor_theme,
                     drag_icon: self.drag_icon.as_ref(),

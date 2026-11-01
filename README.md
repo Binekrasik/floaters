@@ -2,7 +2,7 @@
 
 Floaters is a Rust Wayland compositor under development. [design-proposal.md](design-proposal.md) describes its intended desktop scope.
 
-The native backend connects libseat, libinput, DRM/KMS, GBM and Vulkan through calloop. The nested backend presents a Vulkan Wayland swapchain inside another compositor. Mutable desktop state and client input stay on the compositor's event-loop thread. Supported clients include shared-memory and compatible DMA-BUF clients. The native backend advertises explicit synchronization when DRM supports syncobj eventfds.
+The native backend connects libseat, libinput, DRM/KMS, GBM and Vulkan through calloop. The nested backend presents a Vulkan Wayland swapchain inside another compositor. Mutable desktop state and client input stay on the compositor's event-loop thread. Supported clients include native Wayland and X11 applications, using shared-memory or compatible DMA-BUF buffers. The native backend advertises explicit synchronization when DRM supports syncobj eventfds.
 
 Window controls include click focus, title-bar dragging, server-border resizing, functional caption buttons, maximize/restore/minimize requests, fullscreen, edge/corner snapping, keyboard window cycling, workspaces and show desktop. Negotiated server decorations have cached title text and caption glyphs. Pointer coordinates follow content scaling, and client cursors use their hotspots.
 
@@ -50,6 +50,16 @@ WAYLAND_DISPLAY=wayland-floaters ./target/debug/examples/window
 Nested Vulkan requires `VK_EXT_surface_maintenance1` and `VK_EXT_swapchain_maintenance1`. An owned worker queues presentation, and presentation fences permit nonblocking retirement of resized swapchains. Acquired image ages preserve unchanged pixels. The nested backend advertises no `wp_presentation` global because it has no parent display timestamps. Native presentation feedback follows KMS completions and surface visibility.
 
 The compositor limits clients to 1,024 surfaces each and 8,192 surfaces in total, with at most 64 subsurface ancestors. Visible surfaces receive frame callbacks; empty native frames pace callbacks at the output refresh interval.
+
+## X11 applications
+
+Install Xwayland with the `Xwayland` executable on `PATH`. Both backends start a private rootless X server by default. Applications opened through the Floaters launcher inherit its `DISPLAY`, including X11 terminals and their child applications. Native Wayland applications continue to use `WAYLAND_DISPLAY`.
+
+The startup log reports `Xwayland ready display=:N`. Use that display value when launching X11 applications from a terminal outside the Floaters session. The parent desktop's `DISPLAY` refers to its own X server. A manually started `floaters-shell` also needs Floaters' `DISPLAY` to launch X11 applications. `--no-xwayland` disables the X server. A missing executable logs a warning and leaves Wayland applications available.
+
+X11 windows support desktop focus, taskbar titles and application classes, caption controls, interactive move/resize, size limits, maximize, fullscreen, minimize, workspaces and close. Override-redirect menus retain X11 positioning and receive pointer input. Clipboard data transfers between X11 and Wayland applications in both directions. Primary-selection bridging and cross-protocol drag and drop are unfinished. An Xwayland failure removes its windows and leaves Wayland clients running; restoring X11 support requires restarting Floaters.
+
+DMA-BUF version 4 feedback identifies the Vulkan GPU and supported formats, allowing Xwayland to initialize accelerated Glamor and direct-rendering GLX. X11 buffers use the same synchronization, Vulkan imports, native scanout eligibility and presentation scheduling as Wayland buffers. Floaters adds no X11-specific frame timer or buffer queue. [Xwayland's architecture](https://wayland.freedesktop.org/docs/book/Xwayland.html) describes its use of Glamor for acceleration. Physical X11 input-to-photon latency has not been measured.
 
 ## Run on a local virtual terminal
 
@@ -154,8 +164,14 @@ The offscreen pixel test checks solid colors and texture sampling against the ac
 cargo test -p floaters-vulkan --test pixels --locked -- --ignored
 ```
 
+The Xwayland smoke test checks X11 desktop-entry launching, keyboard input, menu pixels and clicks, clipboard transfers in both directions, window controls, client fullscreen requests, unmap/remap, accelerated GLX and Xwayland failure cleanup. It requires Xwayland, `glxinfo`, `glxgears`, `gio`, Python Pillow and GTK 3 PyGObject, plus Cage and grim:
+
+```sh
+python3 scripts/xwayland-smoke.py --release
+```
+
 ## Remaining scope
 
-Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, animated transitions, cached blurred shadows, configuration and reload, fractional output scaling, pointer constraints, complete layer-shell popup and focus handling, text input, XWayland, shell events and previews.
+Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, animated transitions, cached blurred shadows, configuration and reload, fractional output scaling, pointer constraints, complete layer-shell popup and focus handling, text input, shell events and previews.
 
 Native VT switching, suspend/resume and output hotplug need hardware acceptance testing. Native and nested Vulkan resource ownership need further stress testing. Native input-dispatch and physical input-to-photon latency remain unmeasured. Nested software timing observations and verification limits are recorded in [input-latency.md](input-latency.md).

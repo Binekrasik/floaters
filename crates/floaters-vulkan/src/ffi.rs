@@ -82,6 +82,7 @@ struct Device {
     timestamp_period: f32,
     timestamp_bits: u32,
     name: String,
+    render_node_id: Option<libc::dev_t>,
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -631,6 +632,9 @@ impl Engine {
             .as_ref()
             .map(wsi::presenter::Presenter::wakeup_fd)
             .transpose()
+    }
+    pub(super) fn render_device(&self) -> Option<libc::dev_t> {
+        self.device.render_node_id
     }
     pub(super) fn device_name(&self) -> &str {
         &self.device.name
@@ -1693,22 +1697,28 @@ fn create_device(
         ) {
             continue;
         }
-        if let Some(dev) = requested {
-            if !names.iter().all(|name| has(name)) {
-                continue;
-            }
+        let render_device = if has(ash::ext::physical_device_drm::NAME) {
             let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
             let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-            // SAFETY: The extension is present and the output chain is initialized.
+            // SAFETY: The extension is present, the physical device is live and the output chain is initialized.
             unsafe {
                 instance
                     .raw
                     .get_physical_device_properties2(physical, &mut props);
-            };
-            if drm.has_render == 0
-                || drm.render_major != i64::from(libc::major(dev))
-                || drm.render_minor != i64::from(libc::minor(dev))
-            {
+            }
+            if drm.has_render != 0 {
+                u32::try_from(drm.render_major)
+                    .ok()
+                    .zip(u32::try_from(drm.render_minor).ok())
+                    .map(|(major, minor)| libc::makedev(major, minor))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(dev) = requested {
+            if render_device != Some(dev) {
                 continue;
             }
             let mut semaphore = vk::ExternalSemaphoreProperties::default();
@@ -1828,6 +1838,7 @@ fn create_device(
                 .get(usize::try_from(family).expect("selected family fits usize"))
                 .map_or(0, |family| family.timestamp_valid_bits),
             name,
+            render_node_id: render_device,
         };
         if device.surface.is_some() {
             device.presenter = Some(wsi::presenter::Presenter::new(

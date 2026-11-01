@@ -247,6 +247,10 @@ impl VulkanRenderer {
     pub fn take_timings(&mut self) -> impl Iterator<Item = SubmissionTiming> + '_ {
         self.engine.take_timings()
     }
+    /// Linux DRM render-device number for DMA-BUF feedback, absent when Vulkan exposes no render node.
+    pub fn render_device(&self) -> Option<u64> {
+        self.engine.render_device()
+    }
     /// The device name reported by Vulkan.
     pub fn device_name(&self) -> &str {
         self.engine.device_name()

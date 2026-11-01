@@ -16,7 +16,7 @@ serde_json = "1"
 floaters-core.workspace = true
 floaters-render.workspace = true
 floaters-vulkan.workspace = true
-smithay = { workspace = true, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "desktop", "wayland_frontend"] }
+smithay = { workspace = true, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "desktop", "wayland_frontend", "xwayland"] }
 anyhow = "1"
 tracing.workspace = true
 winit.workspace = true
