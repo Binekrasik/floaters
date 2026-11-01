@@ -1,0 +1,553 @@
+--- a/src/backend/drm/compositor/cursor_copy.rs
++++ b/src/backend/drm/compositor/cursor_copy.rs
+@@ -0,0 +1,80 @@
++//! Checked ARGB row copies clear the complete cursor-plane allocation, including padding.
++pub(crate) fn copy_cursor_pixels(
++    src: &[u8],
++    src_stride: i32,
++    src_height: i32,
++    dst: &mut [u8],
++    dst_stride: u32,
++    width: i32,
++) -> bool {
++    let (Ok(src_stride), Ok(height), Ok(dst_stride), Ok(width)) = (
++        usize::try_from(src_stride),
++        usize::try_from(src_height),
++        usize::try_from(dst_stride),
++        usize::try_from(width),
++    ) else {
++        return false;
++    };
++    let Some(row_bytes) = width.checked_mul(4) else {
++        return false;
++    };
++    if row_bytes == 0 || row_bytes > src_stride || row_bytes > dst_stride || height == 0 {
++        return false;
++    }
++    if height > dst.len() / dst_stride {
++        return false;
++    }
++    let Some(src_end) = (height - 1)
++        .checked_mul(src_stride)
++        .and_then(|offset| offset.checked_add(row_bytes))
++    else {
++        return false;
++    };
++    if src_end > src.len() {
++        return false;
++    }
++    dst.fill(0);
++    for row in 0..height {
++        let Some(src_start) = row.checked_mul(src_stride) else {
++            return false;
++        };
++        let Some(dst_start) = row.checked_mul(dst_stride) else {
++            return false;
++        };
++        let Some(src_end) = src_start.checked_add(row_bytes) else {
++            return false;
++        };
++        let Some(dst_end) = dst_start.checked_add(row_bytes) else {
++            return false;
++        };
++        let (Some(src), Some(dst)) = (src.get(src_start..src_end), dst.get_mut(dst_start..dst_end)) else {
++            return false;
++        };
++        dst.copy_from_slice(src);
++    }
++    true
++}
++
++#[cfg(test)]
++mod cursor_copy_tests {
++    use super::copy_cursor_pixels;
++    #[test]
++    fn padded_source_rows_and_destination_padding_are_bounded() {
++        let src = [1, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8, 99, 99, 99, 99];
++        let mut dst = [255; 24];
++        assert!(copy_cursor_pixels(&src, 8, 2, &mut dst, 8, 1));
++        assert_eq!(
++            dst,
++            [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
++        );
++        assert!(!copy_cursor_pixels(
++            &src,
++            i32::MAX,
++            i32::MAX,
++            &mut dst,
++            8,
++            i32::MAX
++        ));
++        assert!(!copy_cursor_pixels(&src, 2, 1, &mut dst, 8, 1));
++    }
++}
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -182,6 +182,9 @@
+ };
+ 
+ mod elements;
++mod cursor_copy;
++use cursor_copy::copy_cursor_pixels;
++
+ mod frame_result;
+ 
+ use elements::*;
+@@ -1014,6 +1017,19 @@
+             .field("kind", &self.kind)
+             .finish()
+     }
++}
++
++/// Outcome of a cursor-only atomic position update.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CursorUpdate {
++    /// The update owns a page flip; call `frame_submitted` on completion.
++    Queued,
++    /// The cursor already occupies the requested position.
++    Unchanged,
++    /// Another presentation owns the CRTC. Retain the latest position and retry after completion.
++    Deferred,
++    /// Plane assignment, visibility or image content requires `render_frame`.
++    NeedsRender,
+ }
+ 
+ bitflags::bitflags! {
+@@ -2413,6 +2429,75 @@
+         Ok(frame_reference)
+     }
+ 
++    /// Queues only the position of an unchanged cursor on its existing atomic plane.
++    ///
++    /// Desktop buffers, damage tracking and plane claims remain owned by this compositor.
++    /// The caller retains only its latest position while a flip is pending. This method
++    /// never waits for GPU work or vblank and never uses legacy cursor ioctls.
++    /// `Queued` requires the same completion handling as `queue_frame`.
++    pub fn queue_cursor_position<E: Element>(
++        &mut self,
++        element: &E,
++        user_data: U,
++    ) -> FrameResult<CursorUpdate, A, F> {
++        if self.pending_frame.is_some() || self.queued_frame.is_some() || self.next_frame.is_some() {
++            return Ok(CursorUpdate::Deferred);
++        }
++        if self.reset_pending || self.surface.commit_pending() || !self.surface.is_active() {
++            return Ok(CursorUpdate::NeedsRender);
++        }
++        let Ok((size, scale, transform)) = (&self.output_mode_source).try_into() else {
++            return Ok(CursorUpdate::NeedsRender);
++        };
++        let transform: Transform = transform;
++        let transform = transform.invert();
++        let geometry = Rectangle::from_size(transform.transform_size(size));
++        if !geometry.overlaps(element.geometry(scale)) {
++            return Ok(CursorUpdate::NeedsRender);
++        }
++        let Some(cursor_state) = self.cursor_state.as_ref() else {
++            return Ok(CursorUpdate::NeedsRender);
++        };
++        if cursor_state.previous_output_scale != Some(scale)
++            || cursor_state.previous_output_transform != Some(transform)
++        {
++            return Ok(CursorUpdate::NeedsRender);
++        }
++        let Some((plane, state)) = self.current_frame.planes.iter().find(|(plane, state)| {
++            self.planes.cursor.iter().any(|info| info.handle == *plane)
++                && state.element_state.as_ref().is_some_and(|previous| {
++                    previous.id == *element.id()
++                        && previous.commit == element.current_commit()
++                        && previous.cursor_size == Some(element.geometry(scale).size)
++                })
++        }) else {
++            return Ok(CursorUpdate::NeedsRender);
++        };
++        let Some(config) = state.config.as_ref() else {
++            return Ok(CursorUpdate::NeedsRender);
++        };
++        let location = transform.transform_point_in(element.location(scale), &geometry.size)
++            - transform.transform_point_in(Point::default(), &config.properties.dst.size);
++        if config.properties.dst.loc == location {
++            return Ok(CursorUpdate::Unchanged);
++        }
++        let plane = *plane;
++        let mut frame = FrameState {
++            planes: self.current_frame.planes.iter().map(|(plane, state)| {
++                let mut state = state.clone();
++                state.skip = true;
++                state.needs_test = false;
++                (*plane, state)
++            }).collect(),
++        };
++        let state = frame.plane_state_mut(plane).expect("cursor plane was copied");
++        state.skip = false;
++        state.config.as_mut().expect("assigned cursor has a configuration").properties.dst.loc = location;
++        frame.page_flip(&self.surface, self.supports_fencing, true, true)?;
++        self.pending_frame = Some(PendingFrame { frame, user_data });
++        Ok(CursorUpdate::Queued)
++    }
++
+     /// Queues the current frame for scan-out.
+     ///
+     /// If `render_frame` has not been called prior to this function or returned no damage
+@@ -4207,24 +4292,12 @@
+     let bo_format = bo.format().code;
+     let bo_stride = bo.stride();
+ 
+-    let mut copy_to_bo = |src, src_stride, src_height| {
+-        if src_stride == bo_stride as i32 {
+-            bo.write(src).is_ok()
+-        } else {
+-            let res = bo.map_mut(0, 0, cursor_size.w as u32, cursor_size.h as u32, |mbo| {
+-                let dst = mbo.buffer_mut();
+-                for row in 0..src_height {
+-                    let src_row_start = (row * src_stride) as usize;
+-                    let src_row_end = src_row_start + src_stride as usize;
+-                    let src_row = &src[src_row_start..src_row_end];
+-                    let dst_row_start = (row * bo_stride as i32) as usize;
+-                    let dst_row_end = dst_row_start + src_stride as usize;
+-                    let dst_row = &mut dst[dst_row_start..dst_row_end];
+-                    dst_row.copy_from_slice(src_row);
+-                }
+-            });
+-            res.is_ok()
+-        }
++    let mut copy_to_bo = |src: &[u8], src_stride: i32, src_height: i32| {
++        let Ok(width) = u32::try_from(cursor_size.w) else { return false; };
++        let Ok(height) = u32::try_from(cursor_size.h) else { return false; };
++        bo.map_mut(0, 0, width, height, |mbo| {
++            copy_cursor_pixels(src, src_stride, src_height, mbo.buffer_mut(), bo_stride, element_size.w)
++        }).unwrap_or(false)
+     };
+ 
+     match underlying_storage {
+--- a/src/backend/libinput/mod.rs
++++ b/src/backend/libinput/mod.rs
+@@ -48,6 +48,168 @@
+             token: None,
+             span,
+         }
++    }
++
++    /// Dispatches a bounded batch of ready events without waiting, preserving libinput order.
++    /// Call again before sleeping if 256 events were delivered.
++    pub fn dispatch_new_events<F>(&mut self, mut callback: F) -> io::Result<usize>
++    where F: FnMut(InputEvent<Self>, &mut ()) {
++        let mut count = 0;
++            let _guard = self.span.enter();
++            self.context.dispatch()?;
++
++            for event in (&mut self.context).take(256) {
++                count += 1;
++                match event {
++                    libinput::Event::Device(device_event) => match device_event {
++                        event::DeviceEvent::Added(device_added_event) => {
++                            let added = event::EventTrait::device(&device_added_event);
++
++                            info!("New device {:?}", added.sysname(),);
++
++                            callback(InputEvent::DeviceAdded { device: added }, &mut ());
++                        }
++                        event::DeviceEvent::Removed(device_removed_event) => {
++                            let removed = event::EventTrait::device(&device_removed_event);
++
++                            info!("Removed device {:?}", removed.sysname(),);
++
++                            callback(InputEvent::DeviceRemoved { device: removed }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput device event");
++                        }
++                    },
++                    libinput::Event::Touch(touch_event) => match touch_event {
++                        event::TouchEvent::Down(down_event) => {
++                            callback(InputEvent::TouchDown { event: down_event }, &mut ());
++                        }
++                        event::TouchEvent::Motion(motion_event) => {
++                            callback(InputEvent::TouchMotion { event: motion_event }, &mut ());
++                        }
++                        event::TouchEvent::Up(up_event) => {
++                            callback(InputEvent::TouchUp { event: up_event }, &mut ());
++                        }
++                        event::TouchEvent::Cancel(cancel_event) => {
++                            callback(InputEvent::TouchCancel { event: cancel_event }, &mut ());
++                        }
++                        event::TouchEvent::Frame(frame_event) => {
++                            callback(InputEvent::TouchFrame { event: frame_event }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput touch event");
++                        }
++                    },
++                    libinput::Event::Keyboard(keyboard_event) => match keyboard_event {
++                        event::KeyboardEvent::Key(key_event) => {
++                            callback(InputEvent::Keyboard { event: key_event }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput keyboard event");
++                        }
++                    },
++                    libinput::Event::Pointer(pointer_event) => match pointer_event {
++                        event::PointerEvent::Motion(motion_event) => {
++                            callback(InputEvent::PointerMotion { event: motion_event }, &mut ());
++                        }
++                        event::PointerEvent::MotionAbsolute(motion_abs_event) => {
++                            callback(
++                                InputEvent::PointerMotionAbsolute {
++                                    event: motion_abs_event,
++                                },
++                                &mut (),
++                            );
++                        }
++                        event::PointerEvent::ScrollWheel(scroll_event) => {
++                            callback(
++                                InputEvent::PointerAxis {
++                                    event: PointerScrollAxis::Wheel(scroll_event),
++                                },
++                                &mut (),
++                            );
++                        }
++                        event::PointerEvent::ScrollFinger(scroll_event) => {
++                            callback(
++                                InputEvent::PointerAxis {
++                                    event: PointerScrollAxis::Finger(scroll_event),
++                                },
++                                &mut (),
++                            );
++                        }
++                        event::PointerEvent::ScrollContinuous(scroll_event) => {
++                            callback(
++                                InputEvent::PointerAxis {
++                                    event: PointerScrollAxis::Continuous(scroll_event),
++                                },
++                                &mut (),
++                            );
++                        }
++                        event::PointerEvent::Button(button_event) => {
++                            callback(InputEvent::PointerButton { event: button_event }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput pointer event");
++                        }
++                    },
++                    libinput::Event::Gesture(gesture_event) => match gesture_event {
++                        event::GestureEvent::Swipe(event::gesture::GestureSwipeEvent::Begin(event)) => {
++                            callback(InputEvent::GestureSwipeBegin { event }, &mut ());
++                        }
++                        event::GestureEvent::Swipe(event::gesture::GestureSwipeEvent::Update(event)) => {
++                            callback(InputEvent::GestureSwipeUpdate { event }, &mut ());
++                        }
++                        event::GestureEvent::Swipe(event::gesture::GestureSwipeEvent::End(event)) => {
++                            callback(InputEvent::GestureSwipeEnd { event }, &mut ());
++                        }
++                        event::GestureEvent::Pinch(event::gesture::GesturePinchEvent::Begin(event)) => {
++                            callback(InputEvent::GesturePinchBegin { event }, &mut ());
++                        }
++                        event::GestureEvent::Pinch(event::gesture::GesturePinchEvent::Update(event)) => {
++                            callback(InputEvent::GesturePinchUpdate { event }, &mut ());
++                        }
++                        event::GestureEvent::Pinch(event::gesture::GesturePinchEvent::End(event)) => {
++                            callback(InputEvent::GesturePinchEnd { event }, &mut ());
++                        }
++                        event::GestureEvent::Hold(event::gesture::GestureHoldEvent::Begin(event)) => {
++                            callback(InputEvent::GestureHoldBegin { event }, &mut ());
++                        }
++                        event::GestureEvent::Hold(event::gesture::GestureHoldEvent::End(event)) => {
++                            callback(InputEvent::GestureHoldEnd { event }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput gesture event");
++                        }
++                    },
++                    libinput::Event::Tablet(tablet_event) => match tablet_event {
++                        event::TabletToolEvent::Axis(event) => {
++                            callback(InputEvent::TabletToolAxis { event }, &mut ());
++                        }
++                        event::TabletToolEvent::Proximity(event) => {
++                            callback(InputEvent::TabletToolProximity { event }, &mut ());
++                        }
++                        event::TabletToolEvent::Tip(event) => {
++                            callback(InputEvent::TabletToolTip { event }, &mut ());
++                        }
++                        event::TabletToolEvent::Button(event) => {
++                            callback(InputEvent::TabletToolButton { event }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput tablet event");
++                        }
++                    },
++                    libinput::Event::Switch(switch_event) => match switch_event {
++                        event::SwitchEvent::Toggle(event) => {
++                            callback(InputEvent::SwitchToggle { event }, &mut ());
++                        }
++                        _ => {
++                            trace!("Unknown libinput switch event");
++                        }
++                    },
++                    _ => {} //FIXME: What to do with the rest.
++                }
++            }
++
++        Ok(count)
+     }
+ 
+     /// Returns a reference to the underlying libinput context
+@@ -716,158 +878,7 @@
+         F: FnMut(Self::Event, &mut ()) -> Self::Ret,
+     {
+         if Some(token) == self.token {
+-            let _guard = self.span.enter();
+-            self.context.dispatch()?;
+-
+-            for event in &mut self.context {
+-                match event {
+-                    libinput::Event::Device(device_event) => match device_event {
+-                        event::DeviceEvent::Added(device_added_event) => {
+-                            let added = event::EventTrait::device(&device_added_event);
+-
+-                            info!("New device {:?}", added.sysname(),);
+-
+-                            callback(InputEvent::DeviceAdded { device: added }, &mut ());
+-                        }
+-                        event::DeviceEvent::Removed(device_removed_event) => {
+-                            let removed = event::EventTrait::device(&device_removed_event);
+-
+-                            info!("Removed device {:?}", removed.sysname(),);
+-
+-                            callback(InputEvent::DeviceRemoved { device: removed }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput device event");
+-                        }
+-                    },
+-                    libinput::Event::Touch(touch_event) => match touch_event {
+-                        event::TouchEvent::Down(down_event) => {
+-                            callback(InputEvent::TouchDown { event: down_event }, &mut ());
+-                        }
+-                        event::TouchEvent::Motion(motion_event) => {
+-                            callback(InputEvent::TouchMotion { event: motion_event }, &mut ());
+-                        }
+-                        event::TouchEvent::Up(up_event) => {
+-                            callback(InputEvent::TouchUp { event: up_event }, &mut ());
+-                        }
+-                        event::TouchEvent::Cancel(cancel_event) => {
+-                            callback(InputEvent::TouchCancel { event: cancel_event }, &mut ());
+-                        }
+-                        event::TouchEvent::Frame(frame_event) => {
+-                            callback(InputEvent::TouchFrame { event: frame_event }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput touch event");
+-                        }
+-                    },
+-                    libinput::Event::Keyboard(keyboard_event) => match keyboard_event {
+-                        event::KeyboardEvent::Key(key_event) => {
+-                            callback(InputEvent::Keyboard { event: key_event }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput keyboard event");
+-                        }
+-                    },
+-                    libinput::Event::Pointer(pointer_event) => match pointer_event {
+-                        event::PointerEvent::Motion(motion_event) => {
+-                            callback(InputEvent::PointerMotion { event: motion_event }, &mut ());
+-                        }
+-                        event::PointerEvent::MotionAbsolute(motion_abs_event) => {
+-                            callback(
+-                                InputEvent::PointerMotionAbsolute {
+-                                    event: motion_abs_event,
+-                                },
+-                                &mut (),
+-                            );
+-                        }
+-                        event::PointerEvent::ScrollWheel(scroll_event) => {
+-                            callback(
+-                                InputEvent::PointerAxis {
+-                                    event: PointerScrollAxis::Wheel(scroll_event),
+-                                },
+-                                &mut (),
+-                            );
+-                        }
+-                        event::PointerEvent::ScrollFinger(scroll_event) => {
+-                            callback(
+-                                InputEvent::PointerAxis {
+-                                    event: PointerScrollAxis::Finger(scroll_event),
+-                                },
+-                                &mut (),
+-                            );
+-                        }
+-                        event::PointerEvent::ScrollContinuous(scroll_event) => {
+-                            callback(
+-                                InputEvent::PointerAxis {
+-                                    event: PointerScrollAxis::Continuous(scroll_event),
+-                                },
+-                                &mut (),
+-                            );
+-                        }
+-                        event::PointerEvent::Button(button_event) => {
+-                            callback(InputEvent::PointerButton { event: button_event }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput pointer event");
+-                        }
+-                    },
+-                    libinput::Event::Gesture(gesture_event) => match gesture_event {
+-                        event::GestureEvent::Swipe(event::gesture::GestureSwipeEvent::Begin(event)) => {
+-                            callback(InputEvent::GestureSwipeBegin { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Swipe(event::gesture::GestureSwipeEvent::Update(event)) => {
+-                            callback(InputEvent::GestureSwipeUpdate { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Swipe(event::gesture::GestureSwipeEvent::End(event)) => {
+-                            callback(InputEvent::GestureSwipeEnd { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Pinch(event::gesture::GesturePinchEvent::Begin(event)) => {
+-                            callback(InputEvent::GesturePinchBegin { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Pinch(event::gesture::GesturePinchEvent::Update(event)) => {
+-                            callback(InputEvent::GesturePinchUpdate { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Pinch(event::gesture::GesturePinchEvent::End(event)) => {
+-                            callback(InputEvent::GesturePinchEnd { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Hold(event::gesture::GestureHoldEvent::Begin(event)) => {
+-                            callback(InputEvent::GestureHoldBegin { event }, &mut ());
+-                        }
+-                        event::GestureEvent::Hold(event::gesture::GestureHoldEvent::End(event)) => {
+-                            callback(InputEvent::GestureHoldEnd { event }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput gesture event");
+-                        }
+-                    },
+-                    libinput::Event::Tablet(tablet_event) => match tablet_event {
+-                        event::TabletToolEvent::Axis(event) => {
+-                            callback(InputEvent::TabletToolAxis { event }, &mut ());
+-                        }
+-                        event::TabletToolEvent::Proximity(event) => {
+-                            callback(InputEvent::TabletToolProximity { event }, &mut ());
+-                        }
+-                        event::TabletToolEvent::Tip(event) => {
+-                            callback(InputEvent::TabletToolTip { event }, &mut ());
+-                        }
+-                        event::TabletToolEvent::Button(event) => {
+-                            callback(InputEvent::TabletToolButton { event }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput tablet event");
+-                        }
+-                    },
+-                    libinput::Event::Switch(switch_event) => match switch_event {
+-                        event::SwitchEvent::Toggle(event) => {
+-                            callback(InputEvent::SwitchToggle { event }, &mut ());
+-                        }
+-                        _ => {
+-                            trace!("Unknown libinput switch event");
+-                        }
+-                    },
+-                    _ => {} //FIXME: What to do with the rest.
+-                }
+-            }
++            while self.dispatch_new_events(&mut callback)? == 256 {}
+         }
+ 
+         Ok(PostAction::Continue)
