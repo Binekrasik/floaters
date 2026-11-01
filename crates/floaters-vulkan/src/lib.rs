@@ -1,0 +1,604 @@
+//! Vulkan compositor rendering with bounded submissions and owned GPU resources.
+//!
+//! The renderer is confined to its creating thread. Submitted work retains every image
+//! until its fence completes. Frames collect commands before submission, so forgetting a
+//! frame cannot leave Vulkan command buffers recording. Native DMA-BUF access uses GPU
+//! semaphore waits and publishes sync-file fences into reservation objects.
+
+mod ffi;
+mod presentation;
+
+pub use presentation::PresentationWindow;
+
+use smithay::{
+    backend::{
+        allocator::{Fourcc, dmabuf::Dmabuf, format::FormatSet},
+        renderer::{
+            Bind, Color32F, ContextId, DebugFlags, Frame, ImportDma, ImportDmaWl, ImportMem,
+            ImportMemWl, Offscreen, Renderer, RendererSuper, Texture, TextureFilter,
+            sync::SyncPoint,
+        },
+    },
+    utils::{Buffer, Physical, Rectangle, Size, Transform},
+};
+use std::{path::Path, rc::Rc};
+
+const MAX_COMMANDS: usize = 65_536;
+const MAX_COMMANDS_U32: u32 = 65_536;
+
+/// An actionable failure in renderer initialization, resource import, or submission.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Vulkan loader could not be loaded.
+    #[error("Vulkan loader: {0}")]
+    Loader(#[from] ash::LoadingError),
+    /// A Vulkan operation failed.
+    #[error("Vulkan: {0}")]
+    Vulkan(#[from] ash::vk::Result),
+    /// A kernel or descriptor operation failed.
+    #[error("system I/O: {0}")]
+    Io(#[from] std::io::Error),
+    /// The selected device lacks required capabilities.
+    #[error("unsupported Vulkan capability: {0}")]
+    Unsupported(&'static str),
+    /// The input dimensions, format, region, or data are invalid.
+    #[error("invalid renderer input: {0}")]
+    Invalid(&'static str),
+    /// Submission slots or the presentation worker are busy.
+    #[error("renderer submission capacity unavailable")]
+    Busy,
+    /// Frame damage exceeds the bounded command budget; retry with full-output damage.
+    #[error("frame damage exceeds the renderer command budget")]
+    CommandCapacity,
+    /// A resource belongs to another renderer.
+    #[error("resource belongs to another Vulkan device")]
+    WrongDevice,
+    /// A Wayland shared-memory buffer could not be accessed.
+    #[error("Wayland shared-memory access: {0}")]
+    Shm(#[from] smithay::wayland::shm::BufferAccessError),
+}
+
+/// A texture retains its Vulkan allocation and imported DMA-BUF descriptors.
+#[derive(Clone, Debug)]
+pub struct VulkanTexture {
+    image: Rc<ffi::Image>,
+    flipped: bool,
+}
+
+impl Texture for VulkanTexture {
+    fn width(&self) -> u32 {
+        self.image.width()
+    }
+    fn height(&self) -> u32 {
+        self.image.height()
+    }
+    fn format(&self) -> Option<Fourcc> {
+        Some(self.image.format())
+    }
+}
+
+/// An owned offscreen image suitable for rendering and diagnostic readback.
+#[derive(Debug)]
+pub struct OffscreenBuffer {
+    image: Rc<ffi::Image>,
+}
+impl OffscreenBuffer {
+    /// Number of successful window presentations since this image was last rendered, or zero for unknown contents.
+    pub fn age(&self) -> usize {
+        self.image.age()
+    }
+}
+
+/// A framebuffer retains its allocation and borrows the target until it is released.
+#[derive(Debug)]
+pub struct VulkanFramebuffer<'a> {
+    image: Rc<ffi::Image>,
+    _target: std::marker::PhantomData<&'a mut ()>,
+}
+impl Texture for VulkanFramebuffer<'_> {
+    fn width(&self) -> u32 {
+        self.image.width()
+    }
+    fn height(&self) -> u32 {
+        self.image.height()
+    }
+    fn format(&self) -> Option<Fourcc> {
+        Some(self.image.format())
+    }
+}
+
+/// GPU timestamp duration and observed readiness for one submission.
+#[derive(Debug, Clone, Copy)]
+pub struct SubmissionTiming {
+    /// Monotonically increasing renderer-local submission identifier.
+    pub id: u64,
+    /// Execution time between GPU timestamps, absent on queues without timestamp support.
+    pub execution: Option<std::time::Duration>,
+    /// CPU-observed submission-to-fence duration, including time before the next poll.
+    pub readiness: std::time::Duration,
+}
+
+/// A thread-confined renderer with two nonblocking submission slots.
+#[derive(Debug)]
+pub struct VulkanRenderer {
+    engine: ffi::Engine,
+    context: ContextId<VulkanTexture>,
+    downscale: TextureFilter,
+    upscale: TextureFilter,
+    flags: DebugFlags,
+}
+impl VulkanRenderer {
+    /// Opens the exact DRM render node, requiring native DMA-BUF and sync-file support.
+    ///
+    /// # Errors
+    /// Returns an error when the node cannot be matched or required Vulkan features are absent.
+    pub fn new(render_node: &Path) -> Result<Self, Error> {
+        Self::create(Some(render_node))
+    }
+    /// Opens a Vulkan 1.3 device for offscreen rendering without native DMA-BUF requirements.
+    ///
+    /// # Errors
+    /// Returns an error if no device supports the rendering pipeline.
+    pub fn new_offscreen() -> Result<Self, Error> {
+        Self::create(None)
+    }
+    /// Creates a Vulkan Wayland swapchain, retaining the window until GPU and presentation work retire.
+    ///
+    /// # Errors
+    /// Returns an error if the window backend or device lacks the required presentation capabilities.
+    pub fn new_window(window: Rc<winit::window::Window>) -> Result<Self, Error> {
+        Self::new_surface(window)
+    }
+    /// Creates a Vulkan swapchain for an owned window or layer surface.
+    ///
+    /// # Errors
+    /// Returns an error if the target or device lacks the required presentation capabilities.
+    pub fn new_surface(window: Rc<dyn PresentationWindow>) -> Result<Self, Error> {
+        Ok(Self {
+            engine: ffi::Engine::new_window(window)?,
+            context: ContextId::new(),
+            downscale: TextureFilter::Linear,
+            upscale: TextureFilter::Linear,
+            flags: DebugFlags::empty(),
+        })
+    }
+    /// Acquires a window render target without blocking; returns `None` while presentation is busy.
+    /// Finishing a frame drawn to this target also presents it to the parent compositor.
+    ///
+    /// # Errors
+    /// Returns device, swapchain, or surface errors, including failures from the presentation worker.
+    /// The renderer must own a presentation target with swapchain maintenance support.
+    pub fn acquire_window(&mut self) -> Result<Option<OffscreenBuffer>, Error> {
+        Ok(self
+            .engine
+            .acquire_window()?
+            .map(|image| OffscreenBuffer { image }))
+    }
+    fn create(node: Option<&Path>) -> Result<Self, Error> {
+        Ok(Self {
+            engine: ffi::Engine::new(node)?,
+            context: ContextId::new(),
+            downscale: TextureFilter::Linear,
+            upscale: TextureFilter::Linear,
+            flags: DebugFlags::empty(),
+        })
+    }
+    /// Duplicates the nested presentation worker's eventfd, absent for renderers without a window.
+    /// Drain its eight-byte counter on readiness, then call [`Self::reap`] before acquiring another image.
+    ///
+    /// # Errors
+    /// Returns an I/O error if descriptor duplication fails.
+    pub fn presentation_fd(&self) -> Result<Option<std::os::fd::OwnedFd>, Error> {
+        self.engine.presentation_fd()
+    }
+    /// Reads an offscreen target as tightly packed pixels in its declared fourcc format.
+    ///
+    /// This diagnostic operation waits up to five seconds for its copy fence.
+    /// # Errors
+    /// Returns errors for device mismatch, exhausted submission slots, or a failed/timed-out copy.
+    pub fn readback(&mut self, buffer: &OffscreenBuffer) -> Result<Vec<u8>, Error> {
+        self.engine.readback(&buffer.image)
+    }
+    /// Polls completed submission slots without blocking.
+    /// # Errors
+    /// Returns the Vulkan fence status error if the device failed.
+    pub fn reap(&mut self) -> Result<(), Error> {
+        self.engine.reap()
+    }
+    /// Whether a submission slot is available after the most recent `reap`.
+    pub fn has_submission_capacity(&self) -> bool {
+        self.engine.has_capacity()
+    }
+    /// Returns the last submitted identifier, or zero before any submission.
+    pub fn submission_id(&self) -> u64 {
+        self.engine.submission_id()
+    }
+    /// Drains at most 64 completed timing records without waiting.
+    pub fn take_timings(&mut self) -> impl Iterator<Item = SubmissionTiming> + '_ {
+        self.engine.take_timings()
+    }
+    /// The device name reported by Vulkan.
+    pub fn device_name(&self) -> &str {
+        self.engine.device_name()
+    }
+}
+
+impl RendererSuper for VulkanRenderer {
+    type Error = Error;
+    type TextureId = VulkanTexture;
+    type Framebuffer<'a> = VulkanFramebuffer<'a>;
+    type Frame<'a, 'b>
+        = VulkanFrame<'a, 'b>
+    where
+        'b: 'a;
+}
+impl Renderer for VulkanRenderer {
+    fn context_id(&self) -> ContextId<VulkanTexture> {
+        self.context.clone()
+    }
+    fn downscale_filter(&mut self, filter: TextureFilter) -> Result<(), Error> {
+        self.downscale = filter;
+        Ok(())
+    }
+    fn upscale_filter(&mut self, filter: TextureFilter) -> Result<(), Error> {
+        self.upscale = filter;
+        Ok(())
+    }
+    fn set_debug_flags(&mut self, flags: DebugFlags) {
+        self.flags = flags;
+    }
+    fn debug_flags(&self) -> DebugFlags {
+        self.flags
+    }
+    fn render<'a, 'b>(
+        &'a mut self,
+        framebuffer: &'a mut VulkanFramebuffer<'b>,
+        output_size: Size<i32, Physical>,
+        transform: Transform,
+    ) -> Result<VulkanFrame<'a, 'b>, Error>
+    where
+        'b: 'a,
+    {
+        let size = transform.transform_size(output_size);
+        if size.w <= 0
+            || size.h <= 0
+            || u32::try_from(size.w).ok() != Some(framebuffer.width())
+            || u32::try_from(size.h).ok() != Some(framebuffer.height())
+        {
+            return Err(Error::Invalid("output size does not match framebuffer"));
+        }
+        self.engine.check_image(&framebuffer.image)?;
+        self.engine.reap()?;
+        Ok(VulkanFrame {
+            renderer: self,
+            framebuffer,
+            size: output_size,
+            transform,
+            commands: Vec::new(),
+            command_count: 0,
+            waits: Vec::new(),
+        })
+    }
+    fn wait(&mut self, sync: &SyncPoint) -> Result<(), Error> {
+        self.engine.wait(sync)
+    }
+    fn cleanup_texture_cache(&mut self) -> Result<(), Error> {
+        self.engine.reap()
+    }
+}
+impl Bind<OffscreenBuffer> for VulkanRenderer {
+    fn bind<'a>(
+        &mut self,
+        target: &'a mut OffscreenBuffer,
+    ) -> Result<VulkanFramebuffer<'a>, Error> {
+        self.engine.check_image(&target.image)?;
+        Ok(VulkanFramebuffer {
+            image: Rc::clone(&target.image),
+            _target: std::marker::PhantomData,
+        })
+    }
+}
+impl Offscreen<OffscreenBuffer> for VulkanRenderer {
+    fn create_buffer(
+        &mut self,
+        format: Fourcc,
+        size: Size<i32, Buffer>,
+    ) -> Result<OffscreenBuffer, Error> {
+        Ok(OffscreenBuffer {
+            image: self.engine.create_image(format, size)?,
+        })
+    }
+}
+impl Bind<Dmabuf> for VulkanRenderer {
+    fn bind<'a>(&mut self, target: &'a mut Dmabuf) -> Result<VulkanFramebuffer<'a>, Error> {
+        Ok(VulkanFramebuffer {
+            image: self.engine.import_dma(target, true)?,
+            _target: std::marker::PhantomData,
+        })
+    }
+    fn supported_formats(&self) -> Option<FormatSet> {
+        Some(self.engine.dmabuf_formats(true))
+    }
+}
+impl ImportDma for VulkanRenderer {
+    fn dmabuf_formats(&self) -> FormatSet {
+        self.engine.dmabuf_formats(false)
+    }
+    fn import_dmabuf(
+        &mut self,
+        dmabuf: &Dmabuf,
+        _damage: Option<&[Rectangle<i32, Buffer>]>,
+    ) -> Result<VulkanTexture, Error> {
+        Ok(VulkanTexture {
+            image: self.engine.import_dma(dmabuf, false)?,
+            flipped: dmabuf.y_inverted(),
+        })
+    }
+}
+impl ImportDmaWl for VulkanRenderer {}
+impl ImportMem for VulkanRenderer {
+    fn import_memory(
+        &mut self,
+        data: &[u8],
+        format: Fourcc,
+        size: Size<i32, Buffer>,
+        flipped: bool,
+    ) -> Result<VulkanTexture, Error> {
+        Ok(VulkanTexture {
+            image: self.engine.upload_new(data, format, size)?,
+            flipped,
+        })
+    }
+    fn update_memory(
+        &mut self,
+        texture: &VulkanTexture,
+        data: &[u8],
+        region: Rectangle<i32, Buffer>,
+    ) -> Result<(), Error> {
+        self.engine.update(&texture.image, data, region)
+    }
+    fn mem_formats(&self) -> Box<dyn Iterator<Item = Fourcc>> {
+        Box::new(
+            [
+                Fourcc::Argb8888,
+                Fourcc::Xrgb8888,
+                Fourcc::Abgr8888,
+                Fourcc::Xbgr8888,
+            ]
+            .into_iter(),
+        )
+    }
+}
+#[derive(Default)]
+struct ShmCache(std::cell::RefCell<Option<(ContextId<VulkanTexture>, VulkanTexture)>>);
+impl ImportMemWl for VulkanRenderer {
+    fn import_shm_buffer(
+        &mut self,
+        buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        surface: Option<&smithay::wayland::compositor::SurfaceData>,
+        damage: &[Rectangle<i32, Buffer>],
+    ) -> Result<VulkanTexture, Error> {
+        let Some(surface) = surface else {
+            return Ok(VulkanTexture {
+                image: self.engine.import_shm(buffer, None, damage)?,
+                flipped: false,
+            });
+        };
+        surface.data_map.insert_if_missing(ShmCache::default);
+        let mut cache = surface
+            .data_map
+            .get::<ShmCache>()
+            .expect("SHM cache inserted")
+            .0
+            .borrow_mut();
+        let existing = cache
+            .as_ref()
+            .filter(|(context, _)| context == &self.context)
+            .map(|(_, texture)| &texture.image);
+        let texture = VulkanTexture {
+            image: self.engine.import_shm(buffer, existing, damage)?,
+            flipped: false,
+        };
+        *cache = Some((self.context.clone(), texture.clone()));
+        Ok(texture)
+    }
+}
+
+/// A command collection that submits only when explicitly finished; dropping discards it.
+pub struct VulkanFrame<'a, 'b> {
+    renderer: &'a mut VulkanRenderer,
+    framebuffer: &'a mut VulkanFramebuffer<'b>,
+    size: Size<i32, Physical>,
+    transform: Transform,
+    commands: Vec<ffi::Draw>,
+    command_count: usize,
+    waits: Vec<SyncPoint>,
+}
+impl Frame for VulkanFrame<'_, '_> {
+    type Error = Error;
+    type TextureId = VulkanTexture;
+    fn context_id(&self) -> ContextId<VulkanTexture> {
+        self.renderer.context.clone()
+    }
+    fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), Error> {
+        let scissors: Vec<_> = at
+            .iter()
+            .filter_map(|rect| self.scissor(*rect))
+            .take(MAX_COMMANDS + 1)
+            .collect();
+        self.reserve(scissors.len())?;
+        self.commands
+            .extend(scissors.into_iter().map(|scissor| ffi::Draw::Clear {
+                color: color.components(),
+                scissor,
+            }));
+        Ok(())
+    }
+    fn draw_solid(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        color: Color32F,
+    ) -> Result<(), Error> {
+        self.quad(
+            None,
+            Rectangle::from_size((1.0, 1.0).into()),
+            dst,
+            damage,
+            Transform::Normal,
+            color.components(),
+        )
+    }
+    fn render_texture_from_to(
+        &mut self,
+        texture: &VulkanTexture,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque: &[Rectangle<i32, Physical>],
+        transform: Transform,
+        alpha: f32,
+    ) -> Result<(), Error> {
+        self.renderer.engine.check_image(&texture.image)?;
+        if texture.image.aliases(&self.framebuffer.image) {
+            return Err(Error::Invalid("sampling the render target"));
+        }
+        if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+            return Err(Error::Invalid("alpha outside 0..=1"));
+        }
+        self.quad(Some(texture), src, dst, damage, transform, [alpha; 4])
+    }
+    fn transformation(&self) -> Transform {
+        self.transform
+    }
+    fn wait(&mut self, sync: &SyncPoint) -> Result<(), Error> {
+        if self.waits.len() >= 4096 {
+            return Err(Error::Invalid("too many frame waits"));
+        }
+        self.waits.push(sync.clone());
+        Ok(())
+    }
+    fn finish(self) -> Result<SyncPoint, Error> {
+        self.renderer
+            .engine
+            .draw(&self.framebuffer.image, &self.commands, &self.waits)
+    }
+}
+impl VulkanFrame<'_, '_> {
+    fn reserve(&mut self, count: usize) -> Result<(), Error> {
+        if self.command_count.saturating_add(count) > MAX_COMMANDS {
+            Err(Error::CommandCapacity)
+        } else {
+            self.command_count += count;
+            Ok(())
+        }
+    }
+    fn scissor(&self, rect: Rectangle<i32, Physical>) -> Option<[u32; 4]> {
+        let clipped = rect.intersection(Rectangle::from_size(self.size))?;
+        let transformed = self.transform.transform_rect_in(clipped, &self.size);
+        Some([
+            u32::try_from(transformed.loc.x).ok()?,
+            u32::try_from(transformed.loc.y).ok()?,
+            u32::try_from(transformed.size.w).ok()?,
+            u32::try_from(transformed.size.h).ok()?,
+        ])
+    }
+    fn quad(
+        &mut self,
+        texture: Option<&VulkanTexture>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        src_transform: Transform,
+        color: [f32; 4],
+    ) -> Result<(), Error> {
+        if dst.size.w <= 0 || dst.size.h <= 0 {
+            return Ok(());
+        }
+        if ![src.loc.x, src.loc.y, src.size.w, src.size.h]
+            .into_iter()
+            .all(f64::is_finite)
+            || src.size.w <= 0.0
+            || src.size.h <= 0.0
+        {
+            return Err(Error::Invalid("invalid texture source rectangle"));
+        }
+        let target = self.transform.transform_size(self.size).to_f64();
+        let mut vertices = [[0.0; 4]; 4];
+        for (vertex, (x, y)) in
+            vertices
+                .iter_mut()
+                .zip([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)])
+        {
+            let pos = self.transform.transform_point_in(
+                (
+                    f64::from(dst.loc.x) + x * f64::from(dst.size.w),
+                    f64::from(dst.loc.y) + y * f64::from(dst.size.h),
+                )
+                    .into(),
+                &self.size.to_f64(),
+            );
+            let uv: smithay::utils::Point<f64, Buffer> = src_transform
+                .invert()
+                .transform_point_in((x, y).into(), &(1.0, 1.0).into());
+            let (w, h, flipped) = texture.map_or((1.0, 1.0, false), |t| {
+                (f64::from(t.width()), f64::from(t.height()), t.flipped)
+            });
+            let u = (src.loc.x + uv.x * src.size.w) / w;
+            let mut v = (src.loc.y + uv.y * src.size.h) / h;
+            if flipped {
+                v = 1.0 - v;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded pixel coordinates are converted for Vulkan's f32 shader interface"
+            )]
+            {
+                *vertex = [
+                    (pos.x / target.w * 2.0 - 1.0) as f32,
+                    (pos.y / target.h * 2.0 - 1.0) as f32,
+                    u as f32,
+                    v as f32,
+                ];
+            }
+        }
+        let filter = texture.map_or(self.renderer.upscale, |t| {
+            if f64::from(dst.size.w) < src.size.w || f64::from(dst.size.h) < src.size.h {
+                self.renderer.downscale
+            } else {
+                let _ = t;
+                self.renderer.upscale
+            }
+        });
+        let mut scissors = Vec::new();
+        for rect in damage {
+            let Some(local) = rect.intersection(Rectangle::from_size(dst.size)) else {
+                continue;
+            };
+            let Some(x) = dst.loc.x.checked_add(local.loc.x) else {
+                return Err(Error::Invalid("damage coordinate overflow"));
+            };
+            let Some(y) = dst.loc.y.checked_add(local.loc.y) else {
+                return Err(Error::Invalid("damage coordinate overflow"));
+            };
+            if let Some(scissor) = self.scissor(Rectangle::new((x, y).into(), local.size)) {
+                scissors.push(scissor);
+                if scissors.len() > MAX_COMMANDS {
+                    return Err(Error::CommandCapacity);
+                }
+            }
+        }
+        if !scissors.is_empty() {
+            self.reserve(scissors.len())?;
+            self.commands.push(ffi::Draw::Quad {
+                image: texture.map(|texture| Rc::clone(&texture.image)),
+                vertices,
+                color,
+                scissors,
+                filter,
+            });
+        }
+        Ok(())
+    }
+}
