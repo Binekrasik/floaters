@@ -306,8 +306,18 @@ impl State {
             .into();
         self.update_interaction();
         if let Some(pointer) = self.seat.get_pointer() {
-            let focus = if self.interaction.is_some() {
-                None
+            // Xwayland combines surface-local motion with the current window origin to track the root pointer.
+            let focus = if let Some(interaction) = &self.interaction {
+                self.windows.get(&interaction.id).and_then(|managed| {
+                    let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface else {
+                        return None;
+                    };
+                    let window = self.policy.window(interaction.id)?;
+                    Some((
+                        surface.clone(),
+                        content_origin(managed, window.geometry(), window.placement()).to_f64(),
+                    ))
+                })
             } else {
                 self.pointer_focus()
             };
@@ -334,6 +344,7 @@ impl State {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        let mut interaction_ended = false;
         if button == 0x110
             && state == ButtonState::Released
             && let Some((id, action)) = self.caption_grab.take()
@@ -361,6 +372,7 @@ impl State {
                 self.motion(self.pointer_location, time);
                 return;
             }
+            interaction_ended = true;
         }
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
             self.dismiss_launcher_outside();
@@ -419,43 +431,7 @@ impl State {
                         if edge.is_some()
                             || self.pointer_location.y < f64::from(geometry.y() + title)
                         {
-                            if placement != floaters_core::Placement::Floating && edge.is_none() {
-                                let anchor = ((self.pointer_location.x - f64::from(geometry.x()))
-                                    / f64::from(geometry.width()))
-                                .clamp(0.0, 1.0);
-                                if self.policy.restore(id).is_ok()
-                                    && let Some(window) = self.policy.window(id)
-                                {
-                                    let restored = window.geometry();
-                                    if let (Some(x), Some(y)) = (
-                                        rounded_i32(
-                                            self.pointer_location.x
-                                                - anchor * f64::from(restored.width()),
-                                        ),
-                                        rounded_i32(self.pointer_location.y - 16.0),
-                                    ) && let Ok(rect) =
-                                        Rect::new(x, y, restored.width(), restored.height())
-                                        && let Err(error) =
-                                            self.policy.move_resize(id, window.output(), rect)
-                                    {
-                                        tracing::debug!(?error, "restore under pointer");
-                                    }
-                                }
-                            }
-                            let geometry = self
-                                .policy
-                                .window(id)
-                                .expect("interaction window exists")
-                                .geometry();
-                            self.interaction = Some(Interaction {
-                                id,
-                                geometry,
-                                pointer: self.pointer_location,
-                                edge,
-                                client: false,
-                            });
-                            self.set_resizing(id, edge.is_some());
-                            self.configure_windows();
+                            self.start_interaction(id, edge, false, self.pointer_location);
                             return;
                         }
                     }
@@ -473,6 +449,9 @@ impl State {
             },
         );
         pointer.frame(self);
+        if interaction_ended {
+            self.motion(self.pointer_location, time);
+        }
     }
 
     fn snap_at_pointer(&mut self, id: WindowId) {
@@ -515,30 +494,71 @@ impl State {
         let Some(grab) = pointer.grab_start_data() else {
             return;
         };
+        let Some((mut focused, _)) = grab.focus else {
+            return;
+        };
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&focused) {
+            focused = parent;
+        }
         if !pointer.has_grab(serial)
             || grab.button != 0x110
             || !self.authorized_serial(serial, surface)
-            || !grab
-                .focus
-                .as_ref()
-                .is_some_and(|(focus, _)| focus == surface)
+            || focused != *surface
         {
             return;
         }
         let Some(id) = self.window_id(surface) else {
             return;
         };
+        self.start_interaction(id, edge, true, grab.location);
+    }
+
+    fn start_interaction(
+        &mut self,
+        id: WindowId,
+        edge: Option<ResizeEdge>,
+        client: bool,
+        pointer: Point<f64, Logical>,
+    ) {
         let Some(window) = self.policy.window(id) else {
             return;
         };
+        let placement = window.placement();
+        if self.interaction.is_some()
+            || placement == floaters_core::Placement::Fullscreen
+            || (edge.is_some() && placement != floaters_core::Placement::Floating)
+        {
+            return;
+        }
+        if placement != floaters_core::Placement::Floating {
+            let geometry = window.geometry();
+            if let Err(error) = self.policy.restore(id) {
+                tracing::debug!(?error, "restore dragged window");
+                return;
+            }
+            let window = self.policy.window(id).expect("restored window exists");
+            let Some(rect) = restored_drag_geometry(geometry, window.geometry(), pointer) else {
+                return;
+            };
+            if let Err(error) = self.policy.move_resize(id, window.output(), rect) {
+                tracing::debug!(?error, "restore under pointer");
+                return;
+            }
+        }
+        let geometry = self
+            .policy
+            .window(id)
+            .expect("interaction window exists")
+            .geometry();
         self.interaction = Some(Interaction {
             id,
-            geometry: window.geometry(),
-            pointer: self.pointer_location,
+            geometry,
+            pointer,
             edge,
-            client: true,
+            client,
         });
         self.set_resizing(id, edge.is_some());
+        self.motion(self.pointer_location, self.clock.now().as_millis());
     }
 
     fn set_resizing(&self, id: WindowId, resizing: bool) {
@@ -669,6 +689,24 @@ fn interaction_geometry(rect: Rect, dx: i32, dy: i32, edge: Option<ResizeEdge>) 
     .ok()
 }
 
+fn restored_drag_geometry(
+    geometry: Rect,
+    restored: Rect,
+    pointer: Point<f64, Logical>,
+) -> Option<Rect> {
+    let anchor =
+        ((pointer.x - f64::from(geometry.x())) / f64::from(geometry.width())).clamp(0.0, 1.0);
+    let offset_y =
+        (pointer.y - f64::from(geometry.y())).clamp(0.0, f64::from(restored.height() - 1));
+    Rect::new(
+        rounded_i32(pointer.x - anchor * f64::from(restored.width()))?,
+        rounded_i32(pointer.y - offset_y)?,
+        restored.width(),
+        restored.height(),
+    )
+    .ok()
+}
+
 impl State {
     pub(crate) fn x11_interaction(
         &mut self,
@@ -697,22 +735,28 @@ impl State {
         let Some(id) = self.x11_id(window) else {
             return;
         };
-        let Some(policy) = self.policy.window(id) else {
-            return;
-        };
-        self.interaction = Some(crate::input::Interaction {
-            id,
-            geometry: policy.geometry(),
-            pointer: self.pointer_location,
-            edge,
-            client: true,
-        });
+        self.start_interaction(id, edge, true, grab.location);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restoring_a_drag_preserves_the_horizontal_anchor_and_title_offset() {
+        let maximized = Rect::new(100, 200, 1200, 800).unwrap();
+        let floating = Rect::new(300, 400, 600, 300).unwrap();
+        assert_eq!(
+            restored_drag_geometry(maximized, floating, (1000.0, 224.0).into()),
+            Some(Rect::new(550, 200, 600, 300).unwrap())
+        );
+        let snapped = Rect::new(-1200, -800, 600, 800).unwrap();
+        assert_eq!(
+            restored_drag_geometry(snapped, floating, (-1050.0, -780.0).into()),
+            Some(Rect::new(-1200, -800, 600, 300).unwrap())
+        );
+    }
+
     #[test]
     fn resize_keeps_opposite_edges_and_stops_at_one_pixel() {
         let rect = Rect::new(10, 20, 100, 80).unwrap();

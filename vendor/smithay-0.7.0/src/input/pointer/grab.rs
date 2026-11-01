@@ -358,10 +358,19 @@ impl<D: SeatHandler + 'static> PointerGrab<D> for ClickGrab<D> {
         &mut self,
         data: &mut D,
         handle: &mut PointerInnerHandle<'_, D>,
-        _focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        handle.motion(data, self.start_data.focus.clone(), event);
+        // Keep the grabbed target, but track its origin when the compositor moves it.
+        let focus = focus
+            .filter(|(target, _)| {
+                self.start_data
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(grabbed, _)| target == grabbed)
+            })
+            .or_else(|| handle.current_focus());
+        handle.motion(data, focus, event);
     }
 
     fn relative_motion(

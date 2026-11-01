@@ -11,6 +11,8 @@ Smithay adds `DrmCompositor::queue_cursor_position`, its `CursorUpdate` result, 
 
 Xwayland readiness reports an error when its display pipe closes before startup completes. XWM clipboard offers flush immediately so clients receive them without waiting for another X11 event.
 
+Implicit pointer grabs retain their target while accepting updated target origins from motion events. Moving a grabbed window keeps surface coordinates relative to its current position.
+
 wayland-backend adds `Backend::dispatch_all_clients_bounded` for the Linux Rust backend. It limits requests and elapsed time between callbacks, rotates clients after 64 requests, and retains buffered clients between turns. Its result tells the caller when another dispatch must run without waiting for socket readiness. Floaters uses this API in both backends.
 
 [Smithay patch](patches/smithay.patch) and [wayland-backend patch](patches/wayland-backend.patch) contain the complete source differences against the registry packages. The workspace regression tests exercise buffered draining and ordering. These patches are specific to the pinned versions; update the sources, patches and tests together when changing either dependency.

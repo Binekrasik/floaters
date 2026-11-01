@@ -4,7 +4,7 @@ Floaters is a Rust Wayland compositor under development. [design-proposal.md](de
 
 The native backend connects libseat, libinput, DRM/KMS, GBM and Vulkan through calloop. The nested backend presents a Vulkan Wayland swapchain inside another compositor. Mutable desktop state and client input stay on the compositor's event-loop thread. Supported clients include native Wayland and X11 applications, using shared-memory or compatible DMA-BUF buffers. The native backend advertises explicit synchronization when DRM supports syncobj eventfds.
 
-Window controls include click focus, title-bar dragging, server-border resizing, functional caption buttons, maximize/restore/minimize requests, fullscreen, edge/corner snapping, keyboard window cycling, workspaces and show desktop. Negotiated server decorations have cached title text and caption glyphs. Pointer coordinates follow content scaling, and client cursors use their hotspots.
+Window controls include click focus, title-bar dragging, server-border resizing, functional caption buttons, maximize/restore/minimize requests, fullscreen, edge/corner snapping, keyboard window cycling, workspaces and show desktop. Both client and server title bars restore maximized and snapped windows under the pointer when dragged. Negotiated server decorations have cached title text and caption glyphs. Pointer coordinates follow content scaling and moving X11 windows, and client cursors use their hotspots.
 
 Cursor themes use `XCURSOR_THEME` and `XCURSOR_SIZE` when set, then the user's GTK 4 or GTK 3 cursor preferences, then the `default` Xcursor theme at size 24. Theme lookup follows Xcursor search paths and inheritance. Named cursors support `cursor-shape-v1`, hotspots and animation. Theme images load at startup; Vulkan textures are cached as frames are used. Client-provided drag previews follow the pointer above windows and panels, with surface offsets, subsurfaces and frame callbacks. Previews clear when the drag ends or its surface is destroyed.
 
@@ -168,6 +168,12 @@ The Xwayland smoke test checks X11 desktop-entry launching, keyboard input, menu
 
 ```sh
 python3 scripts/xwayland-smoke.py --release
+```
+
+The window-drag smoke test checks Wayland and X11 custom title bars, X11 server title bars, dragging from maximized and snapped placement, client resize requests and pointer input after release. It queries X11 cursor positions during window movement. It requires Cage, Xwayland, Python Pillow and GTK 3 PyGObject:
+
+```sh
+python3 scripts/window-drag-smoke.py --release
 ```
 
 ## Remaining scope
