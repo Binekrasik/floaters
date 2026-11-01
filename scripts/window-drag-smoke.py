@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check client decorations and X11 pointer coordinates while moving windows in Cage."""
+"""Check window dragging, hover isolation and X11 client pointer coordinates in Cage."""
 import argparse
 import importlib.util
 import json
@@ -48,6 +48,119 @@ def report():
 GLib.timeout_add(50, report)
 Gtk.main()
 '''
+
+HOVER_CLIENT = '''
+import gi
+import sys
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+window = Gtk.Window(title=sys.argv[1])
+window.set_default_size(440, 260)
+window.connect("destroy", Gtk.main_quit)
+area = Gtk.EventBox()
+area.add(Gtk.Label(label="Hover must reach this window only when it is visible"))
+window.add(area)
+area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK |
+                Gdk.EventMask.LEAVE_NOTIFY_MASK | Gdk.EventMask.BUTTON_PRESS_MASK)
+for signal, name in [("motion-notify-event", "motion"), ("enter-notify-event", "enter"),
+                     ("leave-notify-event", "leave"), ("button-press-event", "press")]:
+    area.connect(signal, lambda widget, event, name=name: print("hover " + name, flush=True))
+window.show_all()
+Gtk.main()
+'''
+
+
+def check_hover(session, client_path, artifacts):
+    hover_path = artifacts / "hover-client.py"
+    hover_path.write_text(HOVER_CLIENT)
+    for background in ["x11", "wayland"]:
+        title = "Floaters hover background " + background
+        environment = dict(GDK_BACKEND=background)
+        if background == "wayland":
+            environment["WAYLAND_DEBUG"] = "client"
+        session.launch("hover-" + background, ["/usr/bin/python3", str(hover_path), title],
+                       environment)
+        window = session.wait_for(lambda: next((window for window in session.snapshot()["windows"]
+                                                if window["title"] == title), None), title)
+        background_id = window["id"]
+        session.window_id = background_id
+        session.action("maximize")
+        hover_log = artifacts / f"hover-{background}.log"
+
+        def hover_events(offset):
+            events = hover_log.read_text()[offset:]
+            if background == "wayland":
+                # GTK can omit GDK motion after a focus change; Wayland tracing records every delivered event.
+                names = re.findall(r"wl_pointer#\d+\.(enter|motion)\(", events)
+                if re.search(r"wl_pointer#\d+\.button\(\d+,\s*\d+,\s*272,\s*1\)", events):
+                    names.append("press")
+                return names
+            return re.findall(r"^hover (\w+)$", events, re.MULTILINE)
+
+        def wait_for_hover(event, offset):
+            session.wait_for(lambda: event in hover_events(offset),
+                             background + " background " + event)
+
+        def expose_background():
+            offset = len(hover_log.read_text())
+            session.motion(20, 100)
+            session.wait_for(lambda: set(hover_events(offset)) & {"enter", "motion"},
+                             background + " background pointer focus")
+            offset = len(hover_log.read_text())
+            session.motion(21, 100)
+            wait_for_hover("motion", offset)
+
+        def check_occlusion(name, start, end, resize=False):
+            expose_background()
+            offset = len(hover_log.read_text())
+            session.motion(*start)
+            before = session.window()["geometry"]
+            session.button(True)
+            for step in range(1, 7):
+                session.motion(*(a + (b - a) * step / 6 for a, b in zip(start, end)))
+                time.sleep(0.05)
+            during = session.window()["geometry"]
+            session.button(False)
+            time.sleep(0.15)
+            events = hover_events(offset)
+            assert "enter" not in events and "motion" not in events, f"{name}: {events}"
+            assert during != before, f"{name}: geometry did not change"
+            if resize:
+                assert during[2:] == [before[2] + 20, before[3] + 20], f"{name}: {during}"
+            else:
+                assert during[:2] != before[:2] and during[2:] == before[2:], f"{name}: {during}"
+            assert session.window()["geometry"] == during, f"{name}: release changed geometry"
+            expose_background()
+            offset = len(hover_log.read_text())
+            session.click(5, 100)
+            wait_for_hover("press", offset)
+            print(f"hover isolated: {name}", flush=True)
+
+        for backend, decoration in [("x11", "server"), ("x11", "custom"), ("wayland", "custom")]:
+            name = f"{backend}-{decoration}-over-{background}"
+            title = "Floaters hover foreground " + name
+            session.launch(name, ["/usr/bin/python3", str(client_path), title, decoration],
+                           dict(GDK_BACKEND=backend))
+            window = session.wait_for(lambda: next((window for window in session.snapshot()["windows"]
+                                                    if window["title"] == title), None), title)
+            session.window_id = window["id"]
+            session.action("activate")
+            time.sleep(0.15)
+            x, y, width, _ = session.window()["geometry"]
+            start = (x + width // 2, y + 20)
+            check_occlusion(name + " move", start, (start[0] + 60, start[1] + 60))
+            session.action("activate")
+            if decoration == "server":
+                x, y, _, _ = session.window()["geometry"]
+                check_occlusion(name + " border resize", (x + 1, y + 1), (x - 19, y - 19), resize=True)
+            session.action("close")
+            session.wait_for(lambda: all(window["id"] != session.window_id for window in session.snapshot()["windows"]),
+                             "hover foreground close")
+        session.window_id = background_id
+        session.action("close")
+        session.wait_for(lambda: all(window["id"] != background_id for window in session.snapshot()["windows"]),
+                         "hover background close")
 
 
 def main():
@@ -108,8 +221,9 @@ def main():
                 pointer = json.loads(samples[-1]) if samples else None
                 session.button(False)
                 after = session.window()
+                expected_pointer = [x + 60, y + 60] if backend == "x11" and decoration == "custom" else None
                 result = dict(backend=name, placement=placement, before=before, during=during["geometry"],
-                              after=after["geometry"], pointer=pointer, expected_pointer=[x + 60, y + 60])
+                              after=after["geometry"], pointer=pointer, expected_pointer=expected_pointer)
                 print(json.dumps(result), flush=True)
                 if during["geometry"][:2] == before[:2]:
                     failures.append(f"{name} {placement} header did not move")
@@ -117,8 +231,8 @@ def main():
                     failures.append(f"{name} {placement} drag did not retain floating size")
                 if after["geometry"] != during["geometry"] or after["placement"] != "floating":
                     failures.append(f"{name} {placement} drag did not end in floating placement")
-                if backend == "x11" and pointer[:2] != [x + 60, y + 60]:
-                    failures.append(f"X11 pointer is {pointer[:2]}, expected {[x + 60, y + 60]}")
+                if expected_pointer is not None and pointer[:2] != expected_pointer:
+                    failures.append(f"X11 pointer is {pointer[:2]}, expected {expected_pointer}")
             before = session.window()["geometry"]
             x, y = before[0] + 50, before[1] + 100
             session.motion(x, y)
@@ -135,6 +249,7 @@ def main():
             session.action("close")
             session.wait_for(lambda: all(window["id"] != session.window_id for window in session.snapshot()["windows"]),
                              "client close")
+        check_hover(session, client_path, artifacts)
         log = compositor_log.read_text()
         assert not re.search(r"Validation Error|VUID-|panicked at", log), "compositor validation error or panic"
         assert not failures, "; ".join(failures)

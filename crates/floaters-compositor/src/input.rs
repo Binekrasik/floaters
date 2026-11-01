@@ -306,20 +306,24 @@ impl State {
             .into();
         self.update_interaction();
         if let Some(pointer) = self.seat.get_pointer() {
-            // Xwayland combines surface-local motion with the current window origin to track the root pointer.
-            let focus = if let Some(interaction) = &self.interaction {
-                self.windows.get(&interaction.id).and_then(|managed| {
-                    let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface else {
-                        return None;
-                    };
-                    let window = self.policy.window(interaction.id)?;
-                    Some((
-                        surface.clone(),
-                        content_origin(managed, window.geometry(), window.placement()).to_f64(),
-                    ))
-                })
-            } else {
-                self.pointer_focus()
+            let focus = match &self.interaction {
+                // Client grabs need the current X11 origin to keep Xwayland's root pointer coordinates accurate.
+                Some(interaction) if interaction.client => {
+                    self.windows.get(&interaction.id).and_then(|managed| {
+                        let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface
+                        else {
+                            return None;
+                        };
+                        let window = self.policy.window(interaction.id)?;
+                        Some((
+                            surface.clone(),
+                            content_origin(managed, window.geometry(), window.placement()).to_f64(),
+                        ))
+                    })
+                }
+                // Xwayland can route motion outside client content to windows beneath compositor decorations.
+                Some(_) => None,
+                None => self.pointer_focus(),
             };
             pointer.motion(
                 self,
