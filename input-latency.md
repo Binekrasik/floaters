@@ -1,0 +1,97 @@
+# Input and cursor latency
+
+Native cursor movement has its own scheduling request and atomic position path. It keeps only the latest pointer position and updates an existing hardware cursor without constructing a desktop scene. Cursor and desktop updates share the output render deadline. Smithay owns all plane claims, buffers, commits and flip completions.
+
+A CRTC admits one outstanding flip, including cursor-only commits. Movement during a pending flip survives its completion and is coalesced until the next render deadline. Desktop damage ready at that deadline includes the latest cursor position in its frame. This keeps high polling rate motion from taking a flip slot ahead of an application frame. Driver presentation timing determines when a nonblocking atomic update becomes visible. Floaters has no physical input-to-photon measurement or measured comparison with GNOME or Windows.
+
+```mermaid
+flowchart TD
+    A[Kernel evdev and libinput] --> B[Bounded input batch]
+    B --> C[Pointer focus and window actions]
+    C --> D[Ordered client events and batch flush]
+    C --> E[Cursor requests on intersecting outputs]
+    E --> F[Retain latest position during pending flip]
+    F --> L[Shared render deadline using frame readiness]
+    L --> G[Existing unchanged hardware cursor with no desktop damage]
+    G --> H[Cursor-only atomic position commit]
+    L --> I[Desktop damage, image change, output crossing or software fallback]
+    I --> J[Scene and Vulkan composition]
+    K[Window and client damage] --> L
+    H --> M[KMS presentation and completion]
+    J --> M
+```
+
+## Cursor presentation
+
+The default cursor is a persistent 8 by 18 ARGB memory image with a cached Vulkan texture. Its identity and content commit remain stable across movement and unrelated redraws. Memory storage permits Smithay's GBM cursor upload without making Vulkan resources transferable between threads. Cursor-plane padding is transparent.
+
+`queue_cursor_position` in the local Smithay patch accepts an unchanged element already assigned to a cursor plane. It checks the output scale, transform, image identity, content commit, size and visibility. It copies the owned plane state, changes only the cursor destination, and submits a nonblocking atomic flip with the normal completion event. The current desktop buffers remain retained through cursor-only completions. No legacy cursor ioctl changes Smithay's plane state.
+
+A changed cursor, a hidden cursor, output entry or departure, multiple cursor elements, or unavailable planes uses scene rendering. A rejected cursor position commit disables cursor-plane assignment for that output and uses Vulkan composition. Cursor fallback uses the shared render deadline. Due desktop damage takes precedence over another cursor-only update. Both cursor-only and desktop completions update the output's refresh phase, keeping subsequent submissions paced to the display.
+
+Hardware assignment depends on size, format, scaling, transform and driver support. Nonblocking submission does not guarantee an immediate display update. The [kernel KMS documentation](https://docs.kernel.org/gpu/drm-kms.html#standard-plane-properties) describes atomic plane ownership and cursor ioctl restrictions.
+
+## Output damage and input work
+
+Ordinary motion requests updates only on outputs intersecting the old or new cursor bounds. Bounds include client hotspots and surface-tree extents. The last requested bounds also cover an image that shrinks or becomes hidden. Cross-output overlap requests both outputs.
+
+Dragging configures the affected window and damages its old and new outputs. Mapped client commits, subsurfaces and popups request their owning output. Mapping, focus and desktop-wide actions retain their own redraw requests.
+
+The Rust Wayland backend provides a bounded dispatcher. Floaters admits at most 256 requests or one millisecond per turn and rotates clients after 64 requests. It retains clients with unread buffered messages and continues without sleeping, even when the kernel socket is no longer readable. Request order within a client stays intact. A single request callback can exceed the time budget; callbacks are not preempted.
+
+Ready input is sampled before client work and again before each output scene. Libinput batches contain at most 256 events and preserve motion, button, axis and keyboard ordering. Client sockets flush at the end of each batch. This bounds the number of input events per batch; it does not impose a wall-clock limit on every handler.
+
+SHM imports reuse one texture per surface and renderer when dimensions and format match. They copy the bounding rectangle of clipped buffer damage into retained CPU pixels and upload only that rectangle. New textures receive the full buffer. Texture and staging owners retain resources through GPU completion. GPU submission capacity stays at two; exhausted slots defer desktop work until completion readiness while preserving damage and cursor requests.
+
+## Scheduling and diagnostics
+
+Each output measures scene CPU time, submission CPU time, observed fence readiness and presentation separately. The render budget increases immediately for slower total readiness, decays gradually for cheaper samples, and grows after a missed target refresh. It remains bounded by the output interval and includes a 750 microsecond margin. Sync-file readiness, DRM events and the nested presentation worker wake the event loop. Fence checks never block; their timing includes event-loop delay.
+
+Vulkan timestamp queries measure command-buffer execution where the graphics queue supports timestamps. These intervals can include GPU synchronization stalls. Query pools belong to the two submission slots and are read only after the corresponding fence signals. Completed timing storage holds at most 64 submissions.
+
+`--latency-trace` reports median, p95, p99 and worst values from a rolling window of at most 256 samples per metric every five seconds of event-loop activity. Native output reports also include cursor-path and missed-refresh counters. Input dispatch and client dispatch use the event-loop report. Native logs include pointer timestamp age at submission. Nested reports include client dispatch, GPU execution and fence observation; parent presentation determines their timing.
+
+For detailed cursor-plane rejection messages, enable Smithay tracing:
+
+```sh
+RUST_LOG=info,smithay::backend::drm::compositor=trace \
+  ./target/release/floaters --max-refresh-rate --latency-trace
+```
+
+These logs are software timings, not physical latency. An idle event loop has no diagnostics-only wakeup. First presentation, unavailable timestamps and direct scanout can leave individual metrics absent.
+
+## Comparison settings
+
+Use an optimized build for latency comparisons:
+
+```sh
+cargo build --release --locked --workspace --bins --examples
+./target/release/floaters --backend drm --max-refresh-rate --latency-trace \
+  --pointer-accel flat --pointer-speed 0
+```
+
+`--pointer-accel flat|adaptive` and `--pointer-speed -1..1` apply to native pointer devices, including hotplug. Without them, libinput uses its device defaults. Startup logs report each device's actual profile and speed. Match mouse DPI, speed, profile, output mode and workload when comparing desktops. A flat acceleration profile changes movement mapping; it does not establish lower presentation latency. See the [libinput acceleration documentation](https://wayland.freedesktop.org/libinput/doc/latest/pointer-acceleration.html).
+
+Capture idle desktop, dragging, CPU load, GPU load and simultaneous mixed-refresh output runs separately. Physical comparisons need the same mouse and display settings and an external input-to-photon measurement.
+
+## Verification
+
+Regression tests cover shared cursor and desktop deadlines, pending movement, preserved desktop damage, cursor-only refresh pacing, idle transitions, readiness budgeting, reset, output intersections, bounded request draining, request order, zero dispatch budgets and fixed-size statistics. A deterministic scheduler test requires all 165 desktop refresh slots during one simulated second with 2,000 Hz and 8,000 Hz motion, including client damage arriving one millisecond after vblank. This tests admission without measuring native FPS or per-event input processing costs. GPU tests cover cursor identity/storage, solid and textured rendering, partial uploads preserving surrounding pixels, and completed timestamp queries. The isolated visual smoke test exercises real Vulkan and GTK SHM clients with Vulkan validation enabled.
+
+Native cursor-plane commits, pending-flip movement on physical displays, mixed-refresh load, device acceleration behavior and suspend/resume require native hardware acceptance. The nested backend and offscreen tests cannot establish those results. Dependency patches and their upstream versions are described in [vendor/README.md](vendor/README.md).
+
+Verification uses formatting, strict workspace Clippy, workspace tests including GPU tests with Vulkan validation enabled, strict rustdoc, an optimized build, the standalone cursor-copy test and release visual smoke. The local patches reproduce the vendored Rust sources exactly when applied to their registry versions.
+
+The recorded 2026-10-30 release load run uses an isolated headless Cage display on the Radeon RX 5500 XT. Each phase lasts six seconds. The CPU phase uses two bounded workers, the protocol phase completes 87,296 `wl_display.sync` requests, and the Vulkan phase runs three 1280 by 720 cube clients. The compositor stays operational and exits cleanly, with no Vulkan validation errors in the captured logs. These are bounded load checks, not exhaustive resource-lifetime stress tests.
+
+| Nested workload | Synthetic IPC median, ms | p95, ms | Worst, ms |
+| --- | ---: | ---: | ---: |
+| idle | 0.106 | 0.130 | 32.478 |
+| dragging | 24.425 | 24.480 | 24.543 |
+| cpu | 24.383 | 24.423 | 32.448 |
+| protocol flood | 24.412 | 24.476 | 24.523 |
+| vulkan clients | 24.431 | 24.497 | 32.484 |
+
+These round trips include test IPC connection handling and rendering in the nested compositor. They are not native input-dispatch or input-to-photon measurements. Rolling GPU execution medians in the captured reports are 89 to 101 microseconds; observed fence-readiness medians during active rendering are about 15.7 to 16.0 milliseconds. The timing paths measure different stages and must not be substituted for one another. No before/after performance improvement is established by this run.
+
+Screenshots and logs are in `/tmp/floaters-latency-release-visual`; load results and logs are in `/tmp/floaters-latency-release-soak` on the test machine. The load driver is `/tmp/floaters-latency-soak.py`.
