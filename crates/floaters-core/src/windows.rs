@@ -1,0 +1,946 @@
+//! Single-owner window placement, stacking, focus, workspaces and output migration.
+
+use crate::{MAX_OUTPUTS, MAX_WINDOWS, PolicyError, Rect, ResizeEdge, SizeConstraints};
+use std::collections::BTreeMap;
+
+/// Output identity supplied by the platform backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OutputId(pub u32);
+/// Workspace identity. All 256 values are valid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct WorkspaceId(pub u8);
+/// Generational identity, opaque to protocol clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId {
+    slot: usize,
+    generation: u64,
+}
+/// A half or quarter work-area placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snap {
+    /// Left half.
+    Left,
+    /// Right half.
+    Right,
+    /// Upper left quarter.
+    TopLeft,
+    /// Upper right quarter.
+    TopRight,
+    /// Lower left quarter.
+    BottomLeft,
+    /// Lower right quarter.
+    BottomRight,
+}
+/// Placement remains independent from minimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// User-positioned rectangle.
+    Floating,
+    /// Full output work area.
+    Maximized,
+    /// Half or quarter work area.
+    Snapped(Snap),
+    /// Entire output, including any reserved work-area margins.
+    Fullscreen,
+}
+/// Managed window policy state.
+#[derive(Debug, Clone)]
+pub struct Window {
+    id: WindowId,
+    output: OutputId,
+    workspace: WorkspaceId,
+    geometry: Rect,
+    restore_geometry: Rect,
+    placement: Placement,
+    fullscreen_restore: Placement,
+    minimized: bool,
+    size_constraints: SizeConstraints,
+}
+impl Window {
+    /// Stable handle until removal.
+    pub fn id(&self) -> WindowId {
+        self.id
+    }
+    /// Assigned output, which may be disconnected during headless operation.
+    pub fn output(&self) -> OutputId {
+        self.output
+    }
+    /// Assigned workspace.
+    pub fn workspace(&self) -> WorkspaceId {
+        self.workspace
+    }
+    /// Current target geometry, independent of effects.
+    pub fn geometry(&self) -> Rect {
+        self.geometry
+    }
+    /// Current placement.
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+    /// Client limits used for interactive floating geometry.
+    pub fn size_constraints(&self) -> SizeConstraints {
+        self.size_constraints
+    }
+    /// Whether the window is minimized.
+    pub fn minimized(&self) -> bool {
+        self.minimized
+    }
+}
+#[derive(Debug, Clone, Copy)]
+struct Output {
+    bounds: Rect,
+    work_area: Rect,
+}
+
+#[derive(Debug)]
+struct Slot {
+    generation: u64,
+    window: Option<Window>,
+}
+
+/// Owns policy state. Stacking order is bottom to top; focus never waits for animation.
+#[derive(Debug)]
+pub struct WindowManager {
+    slots: Vec<Slot>,
+    stack: Vec<WindowId>,
+    outputs: BTreeMap<OutputId, Output>,
+    workspace: WorkspaceId,
+    focused: Option<WindowId>,
+    limit: usize,
+}
+impl WindowManager {
+    /// Bounds capacity to [`MAX_WINDOWS`]; zero disables window admission.
+    pub fn new(window_limit: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            stack: Vec::new(),
+            outputs: BTreeMap::new(),
+            workspace: WorkspaceId::default(),
+            focused: None,
+            limit: window_limit.min(MAX_WINDOWS),
+        }
+    }
+    /// Registers an output whose entire bounds are available for normal windows.
+    /// Detached windows migrate to this output and retain their placement.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::Capacity`] when adding more than [`MAX_OUTPUTS`].
+    pub fn add_output(&mut self, id: OutputId, bounds: Rect) -> Result<(), PolicyError> {
+        self.add_output_with_work_area(id, bounds, bounds)
+    }
+    /// Registers output bounds and its reserved work area, then reapplies placement.
+    /// Detached windows migrate to this output when no assigned output is active.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidGeometry`] when the work area exceeds the bounds,
+    /// or [`PolicyError::Capacity`] when adding more than [`MAX_OUTPUTS`].
+    pub fn add_output_with_work_area(
+        &mut self,
+        id: OutputId,
+        bounds: Rect,
+        work_area: Rect,
+    ) -> Result<(), PolicyError> {
+        if work_area.constrained_to(bounds) != work_area {
+            return Err(PolicyError::InvalidGeometry);
+        }
+        if !self.outputs.contains_key(&id) && self.outputs.len() == MAX_OUTPUTS {
+            return Err(PolicyError::Capacity);
+        }
+        let output = Output { bounds, work_area };
+        self.outputs.insert(id, output);
+        for slot in &mut self.slots {
+            if let Some(window) = &mut slot.window
+                && (window.output == id || !self.outputs.contains_key(&window.output))
+            {
+                window.output = id;
+                Self::fit(window, output);
+            }
+        }
+        self.repair_focus();
+        Ok(())
+    }
+    /// Current work area of an output, excluding reserved margins.
+    pub fn work_area(&self, output: OutputId) -> Option<Rect> {
+        self.outputs.get(&output).map(|output| output.work_area)
+    }
+    /// Entire current output bounds, including reserved margins.
+    pub fn output_bounds(&self, output: OutputId) -> Option<Rect> {
+        self.outputs.get(&output).map(|output| output.bounds)
+    }
+    /// Current workspace.
+    pub fn workspace(&self) -> WorkspaceId {
+        self.workspace
+    }
+    /// Current keyboard focus.
+    pub fn focused(&self) -> Option<WindowId> {
+        self.focused
+    }
+    /// Iterates windows bottom to top, including minimized and inactive windows.
+    pub fn windows(&self) -> impl DoubleEndedIterator<Item = &Window> {
+        self.stack.iter().filter_map(|id| self.window(*id))
+    }
+    /// Resolves a handle only when its generation matches.
+    pub fn window(&self, id: WindowId) -> Option<&Window> {
+        self.slots
+            .get(id.slot)
+            .filter(|slot| slot.generation == id.generation)?
+            .window
+            .as_ref()
+    }
+    fn window_mut(&mut self, id: WindowId) -> Result<&mut Window, PolicyError> {
+        self.slots
+            .get_mut(id.slot)
+            .filter(|slot| slot.generation == id.generation)
+            .and_then(|slot| slot.window.as_mut())
+            .ok_or(PolicyError::UnknownWindow)
+    }
+    /// Whether the window participates in the current scene and hit testing.
+    pub fn is_visible(&self, id: WindowId) -> bool {
+        self.window(id).is_some_and(|w| {
+            !w.minimized && w.workspace == self.workspace && self.outputs.contains_key(&w.output)
+        })
+    }
+    /// Admits a window, constrains it to its output and focuses it when visible.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownOutput`] or [`PolicyError::Capacity`].
+    #[expect(clippy::missing_panics_doc, reason = "slot is inserted before lookup")]
+    pub fn create_window(
+        &mut self,
+        output: OutputId,
+        workspace: WorkspaceId,
+        geometry: Rect,
+    ) -> Result<WindowId, PolicyError> {
+        let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
+        if self.stack.len() >= self.limit {
+            return Err(PolicyError::Capacity);
+        }
+        let slot = self
+            .slots
+            .iter()
+            .position(|s| s.window.is_none() && s.generation < u64::MAX)
+            .unwrap_or(self.slots.len());
+        if slot == self.slots.len() {
+            if self.slots.len() >= self.limit {
+                return Err(PolicyError::Capacity);
+            }
+            self.slots.push(Slot {
+                generation: 0,
+                window: None,
+            });
+        }
+        let entry = self.slots.get_mut(slot).expect("slot allocated above");
+        let id = WindowId {
+            slot,
+            generation: entry.generation,
+        };
+        let geometry = geometry.constrained_to(area);
+        entry.window = Some(Window {
+            id,
+            output,
+            workspace,
+            geometry,
+            restore_geometry: geometry,
+            placement: Placement::Floating,
+            fullscreen_restore: Placement::Floating,
+            minimized: false,
+            size_constraints: SizeConstraints::default(),
+        });
+        self.stack.push(id);
+        if workspace == self.workspace {
+            self.focused = Some(id);
+        }
+        Ok(id)
+    }
+    /// Removes a window and invalidates its handle.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles.
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "window lookup validates the slot immediately above"
+    )]
+    pub fn remove_window(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        self.window_mut(id)?;
+        let slot = self.slots.get_mut(id.slot).expect("validated slot");
+        slot.window = None;
+        slot.generation = slot.generation.saturating_add(1);
+        self.stack.retain(|candidate| *candidate != id);
+        self.repair_focus();
+        Ok(())
+    }
+    /// Raises and focuses a window, restoring it from minimized state and selecting its workspace.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles or [`PolicyError::UnknownOutput`]
+    /// while the assigned output is disconnected.
+    pub fn focus(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        if !self.outputs.contains_key(&output) {
+            return Err(PolicyError::UnknownOutput);
+        }
+        let window = self.window_mut(id)?;
+        window.minimized = false;
+        self.workspace = window.workspace;
+        self.stack.retain(|candidate| *candidate != id);
+        self.stack.push(id);
+        self.focused = Some(id);
+        Ok(())
+    }
+    /// Minimizes without changing placement or saved floating geometry.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles.
+    pub fn minimize(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        self.window_mut(id)?.minimized = true;
+        self.repair_focus();
+        Ok(())
+    }
+    /// Unminimizes while retaining placement, exits fullscreen to its saved placement,
+    /// or restores a visible normal window to floating geometry.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles or [`PolicyError::UnknownOutput`]
+    /// while the assigned output is disconnected.
+    pub fn restore(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        let minimized = self.window(id).ok_or(PolicyError::UnknownWindow)?.minimized;
+        self.focus(id)?;
+        let window = self.window_mut(id)?;
+        if minimized {
+            return Ok(());
+        }
+        if window.placement == Placement::Fullscreen {
+            return self.set_fullscreen(id, false);
+        }
+        window.placement = Placement::Floating;
+        window.geometry = window.restore_geometry;
+        Ok(())
+    }
+    /// Places a window over its output work area.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles or [`PolicyError::UnknownOutput`]
+    /// while the assigned output is disconnected.
+    pub fn maximize(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        self.place(id, Placement::Maximized)
+    }
+    /// Places a window in a work-area half or quarter.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles or [`PolicyError::UnknownOutput`]
+    /// while the assigned output is disconnected.
+    pub fn snap(&mut self, id: WindowId, snap: Snap) -> Result<(), PolicyError> {
+        self.place(id, Placement::Snapped(snap))
+    }
+    fn place(&mut self, id: WindowId, placement: Placement) -> Result<(), PolicyError> {
+        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        let output = self
+            .outputs
+            .get(&output)
+            .copied()
+            .ok_or(PolicyError::UnknownOutput)?;
+        let window = self.window_mut(id)?;
+        if window.placement == Placement::Floating {
+            window.restore_geometry = window.geometry;
+        }
+        window.placement = placement;
+        Self::fit(window, output);
+        self.focus(id)
+    }
+    /// Enters fullscreen without changing focus or minimization, or restores the saved placement.
+    /// Repeated requests for the current state preserve the saved normal placement.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
+    pub fn set_fullscreen(&mut self, id: WindowId, fullscreen: bool) -> Result<(), PolicyError> {
+        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        let output = self
+            .outputs
+            .get(&output)
+            .copied()
+            .ok_or(PolicyError::UnknownOutput)?;
+        let window = self.window_mut(id)?;
+        if fullscreen && window.placement != Placement::Fullscreen {
+            window.fullscreen_restore = window.placement;
+            window.placement = Placement::Fullscreen;
+        } else if !fullscreen && window.placement == Placement::Fullscreen {
+            window.placement = window.fullscreen_restore;
+            if window.placement == Placement::Floating {
+                window.geometry = window.restore_geometry;
+            }
+        }
+        Self::fit(window, output);
+        Ok(())
+    }
+    /// Applies interactive geometry immediately and changes placement to floating.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
+    pub fn move_resize(
+        &mut self,
+        id: WindowId,
+        output: OutputId,
+        geometry: Rect,
+    ) -> Result<(), PolicyError> {
+        let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
+        let window = self.window_mut(id)?;
+        window.output = output;
+        window.geometry =
+            window
+                .size_constraints
+                .constrain(geometry, area, ResizeEdge::BottomRight);
+        window.restore_geometry = window.geometry;
+        window.placement = Placement::Floating;
+        Ok(())
+    }
+    /// Applies client constraints and refits floating and saved restore geometry.
+    /// Detached windows apply the limits when an output returns.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`].
+    pub fn set_size_constraints(
+        &mut self,
+        id: WindowId,
+        constraints: SizeConstraints,
+    ) -> Result<(), PolicyError> {
+        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        let output = self.outputs.get(&output).copied();
+        let window = self.window_mut(id)?;
+        window.size_constraints = constraints;
+        if let Some(output) = output {
+            Self::fit(window, output);
+        }
+        Ok(())
+    }
+    /// Applies an interactive floating resize, preserving the opposite grabbed edge.
+    /// Focus remains unchanged and geometry changes immediately.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
+    pub fn resize(
+        &mut self,
+        id: WindowId,
+        geometry: Rect,
+        edge: ResizeEdge,
+    ) -> Result<(), PolicyError> {
+        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
+        let window = self.window_mut(id)?;
+        window.geometry = window.size_constraints.constrain(geometry, area, edge);
+        window.restore_geometry = window.geometry;
+        window.placement = Placement::Floating;
+        Ok(())
+    }
+    /// Switches workspace and selects its topmost visible window.
+    pub fn switch_workspace(&mut self, workspace: WorkspaceId) {
+        self.workspace = workspace;
+        self.focused = None;
+        self.repair_focus();
+    }
+    /// Selects the next eligible Alt-Tab window without changing stacking order.
+    /// Commit with [`Self::focus`] after the modifier is released.
+    pub fn cycle_candidate(&self, current: Option<WindowId>, backwards: bool) -> Option<WindowId> {
+        let eligible: Vec<_> = self
+            .windows()
+            .rev()
+            .filter(|w| w.workspace == self.workspace && self.outputs.contains_key(&w.output))
+            .map(Window::id)
+            .collect();
+        let index = current.and_then(|id| eligible.iter().position(|candidate| *candidate == id));
+        let next = match (index, backwards) {
+            (Some(0) | None, true) => eligible.len().checked_sub(1)?,
+            (Some(index), true) => index.checked_sub(1)?,
+            (Some(index), false) => index.checked_add(1)? % eligible.len(),
+            (None, false) => 0,
+        };
+        eligible.get(next).copied()
+    }
+    /// Migrates windows to the lowest numbered surviving output.
+    /// Without a surviving output, windows retain placement and assignment but become invisible.
+    /// The next registered output receives detached windows.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownOutput`] when the output is not registered.
+    pub fn remove_output(&mut self, output: OutputId) -> Result<(), PolicyError> {
+        if !self.outputs.contains_key(&output) {
+            return Err(PolicyError::UnknownOutput);
+        }
+        let fallback = self
+            .outputs
+            .iter()
+            .find(|(id, _)| **id != output)
+            .map(|(id, area)| (*id, *area));
+        self.outputs.remove(&output);
+        if let Some((id, area)) = fallback {
+            for slot in &mut self.slots {
+                if let Some(window) = &mut slot.window
+                    && window.output == output
+                {
+                    window.output = id;
+                    Self::fit(window, area);
+                }
+            }
+        }
+        self.repair_focus();
+        Ok(())
+    }
+    fn repair_focus(&mut self) {
+        if self.focused.is_some_and(|id| self.is_visible(id)) {
+            return;
+        }
+        let focused = self
+            .windows()
+            .rev()
+            .find(|window| self.is_visible(window.id))
+            .map(Window::id);
+        self.focused = focused;
+    }
+    fn fit(window: &mut Window, output: Output) {
+        let area = output.work_area;
+        window.restore_geometry = window.size_constraints.constrain(
+            window.restore_geometry,
+            area,
+            ResizeEdge::BottomRight,
+        );
+        window.geometry = match window.placement {
+            Placement::Floating => {
+                window
+                    .size_constraints
+                    .constrain(window.geometry, area, ResizeEdge::BottomRight)
+            }
+            Placement::Maximized => area,
+            Placement::Snapped(snap) => snap_rect(area, snap),
+            Placement::Fullscreen => output.bounds,
+        };
+    }
+}
+fn snap_rect(area: Rect, snap: Snap) -> Rect {
+    let left_width = (area.width() / 2).max(1);
+    let top_height = (area.height() / 2).max(1);
+    let right = matches!(snap, Snap::Right | Snap::TopRight | Snap::BottomRight);
+    let bottom = matches!(snap, Snap::BottomLeft | Snap::BottomRight);
+    let quarter = !matches!(snap, Snap::Left | Snap::Right);
+    let dx = if right {
+        left_width.min(area.width().saturating_sub(1))
+    } else {
+        0
+    };
+    let dy = if bottom {
+        top_height.min(area.height().saturating_sub(1))
+    } else {
+        0
+    };
+    Rect::new(
+        i32::try_from(i64::from(area.x()) + i64::from(dx)).expect("inside valid area"),
+        i32::try_from(i64::from(area.y()) + i64::from(dy)).expect("inside valid area"),
+        if right { area.width() - dx } else { left_width },
+        if quarter {
+            if bottom {
+                area.height() - dy
+            } else {
+                top_height
+            }
+        } else {
+            area.height()
+        },
+    )
+    .expect("subrectangle of valid area")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn desktop() -> WindowManager {
+        let mut m = WindowManager::new(4);
+        m.add_output(OutputId(1), Rect::new(0, 0, 1920, 1040).unwrap())
+            .unwrap();
+        m
+    }
+    fn create(m: &mut WindowManager) -> WindowId {
+        m.create_window(
+            OutputId(1),
+            WorkspaceId(0),
+            Rect::new(10, 20, 800, 600).unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn resize_constraints_keep_opposite_edges_and_fit_small_outputs() {
+        let mut m = desktop();
+        let id = create(&mut m);
+        let constraints = SizeConstraints::new(200, 100, Some(500), Some(400)).unwrap();
+        m.set_size_constraints(id, constraints).unwrap();
+        m.resize(
+            id,
+            Rect::new(100, 200, 50, 50).unwrap(),
+            ResizeEdge::TopLeft,
+        )
+        .unwrap();
+        assert_eq!(
+            m.window(id).unwrap().geometry(),
+            Rect::new(0, 150, 200, 100).unwrap()
+        );
+        m.resize(
+            id,
+            Rect::new(400, 200, 50, 50).unwrap(),
+            ResizeEdge::TopLeft,
+        )
+        .unwrap();
+        assert_eq!(
+            m.window(id).unwrap().geometry(),
+            Rect::new(250, 150, 200, 100).unwrap()
+        );
+        m.resize(
+            id,
+            Rect::new(400, 200, 1000, 600).unwrap(),
+            ResizeEdge::BottomRight,
+        )
+        .unwrap();
+        assert_eq!(
+            m.window(id).unwrap().geometry(),
+            Rect::new(400, 200, 500, 400).unwrap()
+        );
+        m.add_output(OutputId(1), Rect::new(-100, -100, 50, 40).unwrap())
+            .unwrap();
+        assert_eq!(
+            m.window(id).unwrap().geometry(),
+            Rect::new(-100, -100, 50, 40).unwrap()
+        );
+        assert!(SizeConstraints::new(200, 1, Some(100), None).is_err());
+        assert!(SizeConstraints::new(0, 0, Some(0), None).is_err());
+        assert!(SizeConstraints::new(u32::MAX, 1, None, None).is_err());
+    }
+    #[test]
+    fn fullscreen_retains_placement_focus_and_minimization() {
+        let mut m = desktop();
+        let full = Rect::new(0, 0, 1920, 1080).unwrap();
+        m.add_output_with_work_area(OutputId(1), full, Rect::new(0, 0, 1920, 1040).unwrap())
+            .unwrap();
+        let id = create(&mut m);
+        let other = create(&mut m);
+        let original = m.window(id).unwrap().geometry();
+        for placement in [
+            Placement::Floating,
+            Placement::Maximized,
+            Placement::Snapped(Snap::TopRight),
+        ] {
+            match placement {
+                Placement::Floating => m.move_resize(id, OutputId(1), original).unwrap(),
+                Placement::Maximized => m.maximize(id).unwrap(),
+                Placement::Snapped(snap) => m.snap(id, snap).unwrap(),
+                Placement::Fullscreen => unreachable!(),
+            }
+            let prior = m.window(id).unwrap().geometry();
+            m.focus(other).unwrap();
+            m.minimize(id).unwrap();
+            m.set_fullscreen(id, true).unwrap();
+            m.set_fullscreen(id, true).unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), full);
+            assert_eq!(m.window(id).unwrap().placement(), Placement::Fullscreen);
+            assert_eq!(m.focused(), Some(other));
+            assert!(m.window(id).unwrap().minimized());
+            m.restore(id).unwrap();
+            assert_eq!(m.window(id).unwrap().placement(), Placement::Fullscreen);
+            m.restore(id).unwrap();
+            assert_eq!(m.window(id).unwrap().placement(), placement);
+            assert_eq!(m.window(id).unwrap().geometry(), prior);
+        }
+    }
+    #[test]
+    fn headless_windows_retain_quota_workspace_and_constraints() {
+        let mut m = desktop();
+        let id = create(&mut m);
+        m.remove_output(OutputId(1)).unwrap();
+        m.switch_workspace(WorkspaceId(1));
+        let before = m.window(id).unwrap().geometry();
+        assert_eq!(m.restore(id), Err(PolicyError::UnknownOutput));
+        assert_eq!(m.window(id).unwrap().geometry(), before);
+        assert_eq!(m.workspace(), WorkspaceId(1));
+        assert_eq!(m.cycle_candidate(Some(id), false), None);
+        m.set_size_constraints(
+            id,
+            SizeConstraints::new(50, 50, Some(100), Some(100)).unwrap(),
+        )
+        .unwrap();
+        m.add_output(OutputId(2), Rect::new(0, 0, 1024, 768).unwrap())
+            .unwrap();
+        assert_eq!(m.focused(), None);
+        m.switch_workspace(WorkspaceId(0));
+        assert_eq!(m.focused(), Some(id));
+        assert_eq!(m.window(id).unwrap().geometry().width(), 100);
+        for _ in 0..3 {
+            m.create_window(OutputId(2), WorkspaceId(0), before)
+                .unwrap();
+        }
+        m.remove_output(OutputId(2)).unwrap();
+        m.add_output(OutputId(1), Rect::new(0, 0, 1920, 1040).unwrap())
+            .unwrap();
+        assert_eq!(
+            m.create_window(OutputId(1), WorkspaceId(0), before),
+            Err(PolicyError::Capacity)
+        );
+    }
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The trace checks invariants across dependent desktop operations"
+    )]
+    fn desktop_trace_preserves_focus_geometry_capacity_and_rejected_operations() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct WindowState {
+            id: WindowId,
+            output: OutputId,
+            workspace: WorkspaceId,
+            geometry: Rect,
+            placement: Placement,
+            minimized: bool,
+            constraints: SizeConstraints,
+        }
+        #[derive(Debug, PartialEq, Eq)]
+        struct Snapshot {
+            windows: Vec<WindowState>,
+            focused: Option<WindowId>,
+            workspace: WorkspaceId,
+            outputs: Vec<(OutputId, Option<Rect>, Option<Rect>)>,
+        }
+        fn snapshot(desktop: &WindowManager) -> Snapshot {
+            Snapshot {
+                windows: desktop
+                    .windows()
+                    .map(|window| WindowState {
+                        id: window.id(),
+                        output: window.output(),
+                        workspace: window.workspace(),
+                        geometry: window.geometry(),
+                        placement: window.placement(),
+                        minimized: window.minimized(),
+                        constraints: window.size_constraints(),
+                    })
+                    .collect(),
+                focused: desktop.focused(),
+                workspace: desktop.workspace(),
+                outputs: (0..4)
+                    .map(|value| {
+                        let id = OutputId(value);
+                        (id, desktop.work_area(id), desktop.output_bounds(id))
+                    })
+                    .collect(),
+            }
+        }
+        let mut desktop = WindowManager::new(16);
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut stale = None;
+        let mut successful_actions = [0; 13];
+        for _ in 0..8000 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let output = OutputId(u32::try_from(random % 4).unwrap());
+            let workspace = WorkspaceId(u8::try_from((random >> 8) % 4).unwrap());
+            let windows: Vec<_> = desktop.windows().map(Window::id).collect();
+            let current = usize::try_from((random >> 16) % 16).unwrap();
+            let id = windows.get(current).copied().or(stale);
+            let action = usize::try_from((random >> 32) % 13).unwrap();
+            let x = i32::try_from((random >> 40) % 2000).unwrap() - 1000;
+            let geometry = Rect::new(x, -100, 600, 400).unwrap();
+            let before = snapshot(&desktop);
+            let outcome = match action {
+                0 => desktop.add_output_with_work_area(
+                    output,
+                    Rect::new(x, -100, 1000, 800).unwrap(),
+                    Rect::new(x, -100, 1000, 760).unwrap(),
+                ),
+                1 => desktop.remove_output(output),
+                2 => desktop
+                    .create_window(output, workspace, geometry)
+                    .map(|_| ()),
+                3 => id.map_or(Ok(()), |id| {
+                    desktop.remove_window(id)?;
+                    stale = Some(id);
+                    Ok(())
+                }),
+                4 => id.map_or(Ok(()), |id| desktop.focus(id)),
+                5 => id.map_or(Ok(()), |id| desktop.minimize(id)),
+                6 => id.map_or(Ok(()), |id| desktop.restore(id)),
+                7 => id.map_or(Ok(()), |id| desktop.maximize(id)),
+                8 => id.map_or(Ok(()), |id| desktop.snap(id, Snap::BottomRight)),
+                9 => id.map_or(Ok(()), |id| desktop.set_fullscreen(id, random & 1 == 0)),
+                10 => {
+                    desktop.switch_workspace(workspace);
+                    Ok(())
+                }
+                11 => id.map_or(Ok(()), |id| desktop.move_resize(id, output, geometry)),
+                12 => id.map_or(Ok(()), |id| {
+                    desktop.resize(id, geometry, ResizeEdge::TopLeft)
+                }),
+                _ => unreachable!(),
+            };
+            if outcome.is_err() {
+                assert_eq!(
+                    snapshot(&desktop),
+                    before,
+                    "rejected action {action} changed state"
+                );
+            } else {
+                successful_actions[action] += 1;
+            }
+            assert!(desktop.windows().count() <= 16);
+            assert!(desktop.focused().is_none_or(|id| desktop.is_visible(id)));
+            let mut identities = std::collections::HashSet::new();
+            for window in desktop.windows() {
+                assert!(identities.insert(window.id()));
+                let geometry = window.geometry();
+                assert!(
+                    Rect::new(
+                        geometry.x(),
+                        geometry.y(),
+                        geometry.width(),
+                        geometry.height()
+                    )
+                    .is_ok()
+                );
+                if let Some(area) = desktop.work_area(window.output()) {
+                    let bounds = if window.placement() == Placement::Fullscreen {
+                        desktop.output_bounds(window.output()).unwrap()
+                    } else {
+                        area
+                    };
+                    assert_eq!(geometry.constrained_to(bounds), geometry);
+                } else {
+                    assert!(!desktop.is_visible(window.id()));
+                }
+            }
+            if let Some(stale) = stale {
+                assert!(desktop.window(stale).is_none());
+            }
+            for backwards in [false, true] {
+                if let Some(candidate) = desktop.cycle_candidate(desktop.focused(), backwards) {
+                    let window = desktop.window(candidate).unwrap();
+                    assert_eq!(window.workspace(), desktop.workspace());
+                    assert!(desktop.work_area(window.output()).is_some());
+                }
+            }
+        }
+        assert!(successful_actions.into_iter().all(|count| count > 0));
+    }
+    #[test]
+    fn odd_sized_snaps_cover_work_area_without_a_gap() {
+        for width in 1..100 {
+            for height in 1..100 {
+                let area = Rect::new(-50, -50, width, height).unwrap();
+                let left = snap_rect(area, Snap::Left);
+                let right = snap_rect(area, Snap::Right);
+                assert!(i64::from(left.x()) + i64::from(left.width()) >= i64::from(right.x()));
+                assert_eq!(
+                    i64::from(right.x()) + i64::from(right.width()),
+                    i64::from(area.x()) + i64::from(width)
+                );
+                for snap in [
+                    Snap::TopLeft,
+                    Snap::TopRight,
+                    Snap::BottomLeft,
+                    Snap::BottomRight,
+                ] {
+                    let rect = snap_rect(area, snap);
+                    assert_eq!(rect.constrained_to(area), rect);
+                }
+            }
+        }
+    }
+    #[test]
+    fn stale_handles_never_reach_reused_slot() {
+        let mut m = desktop();
+        let old = create(&mut m);
+        m.remove_window(old).unwrap();
+        let new = create(&mut m);
+        assert_ne!(old, new);
+        assert!(m.window(old).is_none());
+        assert_eq!(m.focus(old), Err(PolicyError::UnknownWindow));
+    }
+    #[test]
+    fn minimize_keeps_maximized_placement_and_restore_geometry() {
+        let mut m = desktop();
+        let id = create(&mut m);
+        let original = m.window(id).unwrap().geometry();
+        m.maximize(id).unwrap();
+        m.minimize(id).unwrap();
+        assert_eq!(m.focused(), None);
+        m.restore(id).unwrap();
+        assert_eq!(m.window(id).unwrap().placement(), Placement::Maximized);
+        m.restore(id).unwrap();
+        assert_eq!(m.window(id).unwrap().geometry(), original);
+    }
+    #[test]
+    fn focus_workspace_and_cycle_are_immediate() {
+        let mut m = desktop();
+        let a = create(&mut m);
+        let b = create(&mut m);
+        assert_eq!(m.cycle_candidate(Some(b), false), Some(a));
+        assert_eq!(m.focused(), Some(b));
+        m.minimize(b).unwrap();
+        assert_eq!(m.focused(), Some(a));
+        m.switch_workspace(WorkspaceId(1));
+        assert_eq!(m.focused(), None);
+        m.focus(b).unwrap();
+        assert_eq!(m.workspace(), WorkspaceId(0));
+        assert!(m.is_visible(b));
+    }
+    #[test]
+    fn geometry_boundaries_are_rejected_or_constrained() {
+        assert!(Rect::new(i32::MAX, 0, 1, 1).is_err());
+        assert!(Rect::new(0, 0, u32::MAX, 1).is_err());
+        assert!(Rect::new(0, 0, 0, 1).is_err());
+        for x in [i32::MIN, -100, 0, 100, i32::MAX - 1] {
+            let rect = Rect::new(x, 0, 1, 1).unwrap();
+            let area = Rect::new(-40, -30, 80, 60).unwrap();
+            let fit = rect.constrained_to(area);
+            assert!(area.contains(f64::from(fit.x()), f64::from(fit.y())));
+        }
+    }
+    #[test]
+    fn output_removal_migrates_and_reapplies_snap() {
+        let mut m = desktop();
+        let id = create(&mut m);
+        m.add_output(OutputId(2), Rect::new(-1000, 0, 1000, 800).unwrap())
+            .unwrap();
+        m.snap(id, Snap::BottomRight).unwrap();
+        m.remove_output(OutputId(1)).unwrap();
+        let w = m.window(id).unwrap();
+        assert_eq!(w.output(), OutputId(2));
+        assert_eq!(w.geometry(), Rect::new(-500, 400, 500, 400).unwrap());
+        m.remove_output(OutputId(2)).unwrap();
+        assert!(!m.is_visible(id));
+        assert_eq!(m.focused(), None);
+        assert_eq!(m.focus(id), Err(PolicyError::UnknownOutput));
+        let area = Rect::new(0, 0, 800, 600).unwrap();
+        m.add_output(OutputId(3), area).unwrap();
+        assert_eq!(m.window(id).unwrap().output(), OutputId(3));
+        assert_eq!(
+            m.window(id).unwrap().geometry(),
+            snap_rect(area, Snap::BottomRight)
+        );
+        assert_eq!(m.focused(), Some(id));
+    }
+    #[test]
+    fn bounded_policy_survives_action_sequences() {
+        let mut m = desktop();
+        let ids: Vec<_> = (0..4).map(|_| create(&mut m)).collect();
+        assert_eq!(
+            m.create_window(OutputId(1), WorkspaceId(0), Rect::new(0, 0, 1, 1).unwrap()),
+            Err(PolicyError::Capacity)
+        );
+        for step in 0..2000 {
+            let id = ids[step % ids.len()];
+            match step % 6 {
+                0 => m.minimize(id).unwrap(),
+                1 => m.maximize(id).unwrap(),
+                2 => m.snap(id, Snap::TopLeft).unwrap(),
+                3 => m.restore(id).unwrap(),
+                4 => m.switch_workspace(WorkspaceId(1)),
+                _ => m.focus(id).unwrap(),
+            }
+            assert!(m.focused().is_none_or(|focus| m.is_visible(focus)));
+            assert!(m.windows().count() <= 4);
+        }
+    }
+}

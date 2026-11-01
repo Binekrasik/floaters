@@ -1,0 +1,49 @@
+[workspace]
+members = ["crates/floaters-core", "crates/floaters-render"]
+resolver = "3"
+exclude = ["vendor/smithay-0.7.0", "vendor/wayland-backend-0.3.17"]
+
+[patch.crates-io]
+smithay = { path = "vendor/smithay-0.7.0" }
+wayland-backend = { path = "vendor/wayland-backend-0.3.17" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+
+[workspace.dependencies]
+floaters-core = { path = "crates/floaters-core" }
+floaters-render = { path = "crates/floaters-render" }
+floaters-vulkan = { path = "crates/floaters-vulkan" }
+smithay = { version = "=0.7.0", default-features = false }
+ash = "=0.38.0"
+winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
+thiserror = "2"
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)"] }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+allow_attributes_without_reason = "warn"
+
+[profile.release]
+overflow-checks = true
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1
