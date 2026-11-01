@@ -176,6 +176,12 @@ The window-drag smoke test checks Wayland and X11 custom title bars, X11 server 
 python3 scripts/window-drag-smoke.py --release
 ```
 
+The Electron drag test runs a blank local app with CSS drag and no-drag regions in fresh profiles. It checks X11 and Wayland title-bar movement, maximized and snapped restoration, border resizing, release and title-bar button input. It requires an Electron runtime plus the window-drag test dependencies:
+
+```sh
+python3 scripts/electron-drag-smoke.py --release --electron /path/to/electron
+```
+
 ## Remaining scope
 
 Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, animated transitions, cached blurred shadows, configuration and reload, fractional output scaling, pointer constraints, complete layer-shell popup and focus handling, text input, shell events and previews.

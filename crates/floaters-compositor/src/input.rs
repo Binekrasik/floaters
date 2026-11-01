@@ -723,7 +723,8 @@ impl State {
         let Some(surface) = window.wl_surface() else {
             return;
         };
-        if button != 1
+        // Chromium leaves the request's button unspecified; the active grab still identifies the initiating press.
+        if !matches!(button, 0 | 1)
             || grab.button != 0x110
             || grab
                 .focus
