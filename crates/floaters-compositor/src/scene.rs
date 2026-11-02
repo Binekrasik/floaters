@@ -432,6 +432,8 @@ pub(crate) fn cursor_elements(
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) animations: &'a crate::animations::Animations,
+    pub(crate) recovery_prompt: Option<&'a mut crate::responsiveness::Prompt>,
+    pub(crate) title_font: Option<&'a ab_glyph::FontArc>,
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
@@ -479,6 +481,15 @@ impl Scene<'_> {
             ));
             retain_buffers(&icon.surface, &mut guards);
             surfaces.push(icon.surface.clone());
+        }
+        if let Some(prompt) = scene.recovery_prompt.as_mut()
+            && scene
+                .policy
+                .window(prompt.id)
+                .is_some_and(|window| window.output() == output_id)
+            && let Some(element) = prompt.element(renderer, scene.title_font, origin)
+        {
+            elements.push(element);
         }
         let (layer_elements, layer_surfaces, layer_guards) =
             scene.layer_elements(renderer, output_id, origin, true);
@@ -745,6 +756,8 @@ impl State {
                 Scene {
                     policy: &self.policy,
                     animations: &self.animations,
+                    recovery_prompt: self.recovery_prompt.as_mut(),
+                    title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
                     windows: &mut self.windows,

@@ -16,6 +16,7 @@ type Globals = HashMap<Vec<u8>, u32>;
 
 mod pointer_constraints;
 mod resizing;
+mod responsiveness;
 mod viewporter;
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -404,6 +405,7 @@ fn a_titlebar_subsurface_can_move_its_toplevel_only_with_the_active_press_serial
             last_client_size: None,
             decoration: Decoration::new(None),
             snapshot: crate::animations::Snapshot::default(),
+            probe: crate::responsiveness::Probe::default(),
         },
     );
     let pointer = state.seat.get_pointer().expect("test pointer");

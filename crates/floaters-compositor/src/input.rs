@@ -117,6 +117,9 @@ impl State {
                 self.button(event.button_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerAxis { event } => {
+                if self.recovery_prompt.is_some() {
+                    return;
+                }
                 if let Some(pointer) = self.seat.get_pointer() {
                     let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
                     for axis in [Axis::Horizontal, Axis::Vertical] {
@@ -184,7 +187,31 @@ impl State {
             }),
         );
         let suppressed = state == KeyState::Released && self.shortcut_keys.remove(&keycode);
+        let modal = self.recovery_prompt.is_some();
+        let mut wait = false;
         let action = keyboard.input(self, keycode, state, serial, time, |_, modifiers, key| {
+            if modal {
+                if state == KeyState::Released {
+                    return if suppressed {
+                        FilterResult::Intercept(None)
+                    } else {
+                        FilterResult::Forward
+                    };
+                }
+                if state == KeyState::Pressed {
+                    if crate::actions::shortcut(modifiers, key.modified_sym().raw())
+                        == Some(Action::Exit)
+                    {
+                        return FilterResult::Intercept(Some(Action::Exit));
+                    }
+                    wait = matches!(
+                        key.modified_sym().raw(),
+                        smithay::input::keyboard::keysyms::KEY_Escape
+                            | smithay::input::keyboard::keysyms::KEY_Return
+                    );
+                }
+                return FilterResult::Intercept(None);
+            }
             if state == KeyState::Released {
                 if suppressed {
                     FilterResult::Intercept(None)
@@ -198,6 +225,12 @@ impl State {
                     })
             }
         });
+        if modal && state == KeyState::Pressed {
+            self.shortcut_keys.insert(keycode);
+        }
+        if wait {
+            self.recovery_wait();
+        }
         if state == KeyState::Pressed
             && let Some(Some(action)) = action
         {
@@ -224,6 +257,9 @@ impl State {
     }
 
     fn pointer_target(&self) -> Option<PointerTarget> {
+        if self.recovery_prompt.is_some() {
+            return None;
+        }
         if let Some(focus) = self.layer_pointer_focus(true) {
             return Some(PointerTarget::Surface {
                 focus,
@@ -539,6 +575,9 @@ impl State {
     }
 
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if self.recovery_button(button, state) {
+            return;
+        }
         if state == ButtonState::Pressed {
             self.animations.finish();
             self.request_redraw();

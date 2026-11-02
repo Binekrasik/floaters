@@ -406,10 +406,10 @@ impl ImportMem for VulkanRenderer {
 #[derive(Default)]
 struct ShmCache(std::cell::RefCell<Option<(ContextId<VulkanTexture>, VulkanTexture)>>);
 impl VulkanRenderer {
-    /// Detach the cached SHM upload target before retaining a surface's last frame for an exit animation.
+    /// Detach the surface's cached SHM upload target while existing textures remain alive.
     ///
-    /// Existing textures stay alive. The next import allocates a new target, so a remapped
-    /// surface cannot overwrite pixels still used by the departing window.
+    /// The next import allocates a new target, so a remapped or reparented surface
+    /// cannot overwrite pixels still used by a retained frame.
     pub fn detach_shm_texture(surface: &smithay::wayland::compositor::SurfaceData) {
         if let Some(cache) = surface.data_map.get::<ShmCache>() {
             cache.0.borrow_mut().take();

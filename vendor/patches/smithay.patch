@@ -85,13 +85,13 @@
 +++ b/src/backend/drm/compositor/mod.rs
 @@ -182,6 +182,9 @@
  };
- 
+
  mod elements;
 +mod cursor_copy;
 +use cursor_copy::copy_cursor_pixels;
 +
  mod frame_result;
- 
+
  use elements::*;
 @@ -1014,6 +1017,19 @@
              .field("kind", &self.kind)
@@ -111,12 +111,12 @@
 +    /// Plane assignment, visibility or image content requires `render_frame`.
 +    NeedsRender,
  }
- 
+
  bitflags::bitflags! {
 @@ -2413,6 +2429,75 @@
          Ok(frame_reference)
      }
- 
+
 +    /// Queues only the position of an unchanged cursor on its existing atomic plane.
 +    ///
 +    /// Desktop buffers, damage tracking and plane claims remain owned by this compositor.
@@ -192,7 +192,7 @@
 @@ -4207,24 +4292,12 @@
      let bo_format = bo.format().code;
      let bo_stride = bo.stride();
- 
+
 -    let mut copy_to_bo = |src, src_stride, src_height| {
 -        if src_stride == bo_stride as i32 {
 -            bo.write(src).is_ok()
@@ -218,7 +218,7 @@
 +            copy_cursor_pixels(src, src_stride, src_height, mbo.buffer_mut(), bo_stride, element_size.w)
 +        }).unwrap_or(false)
      };
- 
+
      match underlying_storage {
 --- a/src/backend/libinput/mod.rs
 +++ b/src/backend/libinput/mod.rs
@@ -389,7 +389,7 @@
 +
 +        Ok(count)
      }
- 
+
      /// Returns a reference to the underlying libinput context
 @@ -716,158 +878,7 @@
          F: FnMut(Self::Event, &mut ()) -> Self::Ret,
@@ -549,28 +549,13 @@
 -            }
 +            while self.dispatch_new_events(&mut callback)? == 256 {}
          }
- 
+
          Ok(PostAction::Continue)
---- a/src/xwayland/xserver.rs
-+++ b/src/xwayland/xserver.rs
-@@ -350,5 +350,5 @@
-
-             match res {
--                Ok(0) => return Ok(None),
-+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Xwayland exited before readiness")),
-                 Ok(len) if (buf[..len]).contains(&b'\n') => return Ok(self.x11_socket.take()),
-                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
---- a/src/xwayland/xwm/mod.rs
-+++ b/src/xwayland/xwm/mod.rs
-@@ -1160,4 +1160,5 @@
-         }
-
-+        self.conn.flush()?;
-         Ok(())
-     }
 --- a/src/input/pointer/grab.rs
 +++ b/src/input/pointer/grab.rs
-@@ -360,6 +360,15 @@
+@@ -358,10 +358,19 @@
+         &mut self,
+         data: &mut D,
          handle: &mut PointerInnerHandle<'_, D>,
 -        _focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
 +        focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
@@ -588,11 +573,19 @@
 +            .or_else(|| handle.current_focus());
 +        handle.motion(data, focus, event);
      }
+
+     fn relative_motion(
 --- a/src/wayland/seat/pointer.rs
 +++ b/src/wayland/seat/pointer.rs
-@@ -252 +252 @@
+@@ -249,7 +249,7 @@
+             pointer.wl_pointer.leave(self, serial, time);
+
+             with_pointer_constraint(self, &pointer, |constraint| {
 -                if let Some(constraint) = constraint {
 +                if let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) {
+                     constraint.deactivate();
+                 }
+             });
 --- a/src/wayland/viewporter/mod.rs
 +++ b/src/wayland/viewporter/mod.rs
 @@ -354,15 +354,11 @@
@@ -616,3 +609,101 @@
 
      if let Some(viewport) = &*viewport {
          let mut guard = states.cached_state.get::<ViewportCachedState>();
+--- a/src/xwayland/xserver.rs
++++ b/src/xwayland/xserver.rs
+@@ -349,7 +349,7 @@
+             trace!(?res, "read from XWayland displayfd");
+
+             match res {
+-                Ok(0) => return Ok(None),
++                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Xwayland exited before readiness")),
+                 Ok(len) if (buf[..len]).contains(&b'\n') => return Ok(self.x11_socket.take()),
+                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                 Err(err) => return Err(err.into()),
+--- a/src/xwayland/xwm/mod.rs
++++ b/src/xwayland/xwm/mod.rs
+@@ -268,6 +268,11 @@
+     /// [`X11Wm`] getter for a given ID.
+     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
+
++    /// An EWMH ping was returned through the root window.
++    fn pong(&mut self, xwm: XwmId, window: X11Surface, timestamp: u32) {
++        let _ = (xwm, window, timestamp);
++    }
++
+     /// A new X11 window was created.
+     ///
+     /// New windows are not mapped yet, but various information is already accessible.
+@@ -815,6 +820,7 @@
+                 atoms._NET_WM_STATE_FOCUSED,
+                 atoms._NET_ACTIVE_WINDOW,
+                 atoms._NET_WM_MOVERESIZE,
++                atoms._NET_WM_PING,
+                 atoms._NET_CLIENT_LIST,
+                 atoms._NET_CLIENT_LIST_STACKING,
+             ],
+@@ -1159,6 +1165,7 @@
+                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+         }
+
++        self.conn.flush()?;
+         Ok(())
+     }
+
+@@ -2261,6 +2268,13 @@
+                 );
+             }
+             match msg.type_ {
++                x if x == xwm.atoms.WM_PROTOCOLS && msg.format == 32 && msg.window == xwm.screen.root && msg.data.as_data32()[0] == xwm.atoms._NET_WM_PING => {
++                    let data = msg.data.as_data32();
++                    if let Some(surface) = xwm.windows.iter().find(|window| window.window_id() == data[2]).cloned() {
++                        drop(_guard);
++                        state.pong(xwm_id, surface, data[1]);
++                    }
++                }
+                 x if x == xwm.atoms.WL_SURFACE_ID => {
+                     let wid = msg.data.as_data32()[0];
+                     info!(
+--- a/src/xwayland/xwm/surface.rs
++++ b/src/xwayland/xwm/surface.rs
+@@ -86,6 +86,7 @@
+ pub(super) enum WMProtocol {
+     TakeFocus,
+     DeleteWindow,
++    Ping,
+ }
+
+ /// https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html#input_focus
+@@ -795,6 +796,7 @@
+             .filter_map(|atom| match atom {
+                 x if x == self.atoms.WM_TAKE_FOCUS => Some(WMProtocol::TakeFocus),
+                 x if x == self.atoms.WM_DELETE_WINDOW => Some(WMProtocol::DeleteWindow),
++                x if x == self.atoms._NET_WM_PING => Some(WMProtocol::Ping),
+                 _ => None,
+             })
+             .collect::<Vec<_>>();
+@@ -931,6 +933,24 @@
+         conn.flush()
+     }
+
++    /// Send an EWMH responsiveness probe, returning false when the client does not support it.
++    pub fn send_ping(&self, timestamp: u32) -> Result<bool, ConnectionError> {
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        if !self.state.lock().unwrap().protocols.contains(&WMProtocol::Ping) { return Ok(false); }
++        let event = ClientMessageEvent::new(32, self.window, self.atoms.WM_PROTOCOLS,
++            [self.atoms._NET_WM_PING, timestamp, self.window, 0, 0]);
++        conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
++        conn.flush()?;
++        Ok(true)
++    }
++
++    /// Disconnect the X11 client that owns this window, closing all of its X11 resources.
++    pub fn kill(&self) -> Result<(), ConnectionError> {
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        conn.kill_client(self.window)?;
++        conn.flush()
++    }
++
+     /// Get the client PID associated with the X11 window.
+     pub fn get_client_pid(&self) -> Result<u32, Box<dyn std::error::Error>> {
+         if let Some(connection) = self.conn.upgrade() {

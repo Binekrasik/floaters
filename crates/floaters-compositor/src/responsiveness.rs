@@ -1,0 +1,330 @@
+//! Bounded desktop-client probes and a compositor-owned recovery prompt, on the event-loop thread.
+//! Wayland probes belong to shell clients; X11 probes require advertised EWMH ping support.
+use crate::{protocol::State, window::WindowSurface};
+use floaters_core::{Rect, WindowId};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        input::ButtonState,
+        renderer::element::{
+            Kind,
+            texture::{TextureBuffer, TextureRenderElement},
+        },
+    },
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::{Resource, backend::DisconnectReason},
+    },
+    utils::{SERIAL_COUNTER, Transform},
+};
+use std::time::{Duration, Instant};
+const INTERVAL: Duration = Duration::from_secs(4);
+const TIMEOUT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(15);
+
+pub(crate) struct Probe {
+    pending: Option<(u32, Instant)>,
+    checked: Instant,
+    snooze: Option<Instant>,
+    pub(crate) unresponsive: bool,
+}
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            checked: Instant::now(),
+            snooze: None,
+            unresponsive: false,
+        }
+    }
+}
+impl Probe {
+    fn due(&self, now: Instant) -> bool {
+        self.pending.is_none() && now.saturating_duration_since(self.checked) >= INTERVAL
+    }
+    fn sent(&mut self, serial: u32, now: Instant) {
+        self.pending = Some((serial, now));
+        self.checked = now;
+    }
+    pub(crate) fn pong(&mut self, serial: Option<u32>, now: Instant) {
+        if self
+            .pending
+            .is_some_and(|(pending, _)| serial.is_none_or(|serial| pending == serial))
+        {
+            self.pending = None;
+            self.checked = now;
+            self.unresponsive = false;
+            self.snooze = None;
+        }
+    }
+    fn timed_out(&mut self, now: Instant) {
+        self.unresponsive = self
+            .pending
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= TIMEOUT);
+    }
+    fn prompts(&self, now: Instant) -> bool {
+        self.unresponsive && self.snooze.is_none_or(|until| now >= until)
+    }
+    fn wait(&mut self, now: Instant) {
+        self.snooze = now.checked_add(WAIT);
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Wait,
+    ForceQuit,
+}
+pub(crate) struct Prompt {
+    pub(crate) id: WindowId,
+    pub(crate) rect: Rect,
+    title: String,
+    texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
+    pressed: Option<Choice>,
+}
+impl Prompt {
+    fn choice(&self, x: f64, y: f64) -> Option<Choice> {
+        if !self.rect.contains(x, y) {
+            return None;
+        }
+        let x = (x - f64::from(self.rect.x())) * 440.0 / f64::from(self.rect.width());
+        let y = (y - f64::from(self.rect.y())) * 156.0 / f64::from(self.rect.height());
+        if (100.0..140.0).contains(&y) {
+            if (160.0..280.0).contains(&x) {
+                return Some(Choice::Wait);
+            }
+            if (296.0..424.0).contains(&x) {
+                return Some(Choice::ForceQuit);
+            }
+        }
+        None
+    }
+    pub(crate) fn element(
+        &mut self,
+        renderer: &mut floaters_vulkan::VulkanRenderer,
+        font: Option<&ab_glyph::FontArc>,
+        origin: (i32, i32),
+    ) -> Option<crate::scene::SceneElement> {
+        if self.texture.is_none() {
+            let pixels = crate::text::recovery_pixels(font, &self.title);
+            match TextureBuffer::from_memory(
+                renderer,
+                &pixels,
+                Fourcc::Argb8888,
+                (440, 156),
+                false,
+                1,
+                Transform::Normal,
+                None,
+            ) {
+                Ok(texture) => self.texture = Some(texture),
+                Err(error) => tracing::warn!(?error, "upload recovery prompt"),
+            }
+        }
+        self.texture.as_ref().map(|texture| {
+            TextureRenderElement::from_texture_buffer(
+                (
+                    f64::from(self.rect.x()) - f64::from(origin.0),
+                    f64::from(self.rect.y()) - f64::from(origin.1),
+                ),
+                texture,
+                None,
+                None,
+                Some(
+                    (
+                        i32::try_from(self.rect.width()).expect("prompt width"),
+                        i32::try_from(self.rect.height()).expect("prompt height"),
+                    )
+                        .into(),
+                ),
+                Kind::Unspecified,
+            )
+            .into()
+        })
+    }
+}
+impl State {
+    pub(crate) fn start_responsiveness_checks(&self) -> anyhow::Result<()> {
+        self.handle
+            .insert_source(
+                Timer::from_duration(Duration::from_secs(1)),
+                |_, (), state| {
+                    state.check_responsiveness(Instant::now());
+                    TimeoutAction::ToDuration(Duration::from_secs(1))
+                },
+            )
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+    pub(crate) fn check_responsiveness(&mut self, now: Instant) {
+        let mut wayland_pending = Vec::new();
+        for managed in self.windows.values_mut() {
+            let probe = &mut managed.probe;
+            probe.timed_out(now);
+            if !probe.due(now) {
+                continue;
+            }
+            let serial = SERIAL_COUNTER.next_serial();
+            let sent = match &managed.surface {
+                WindowSurface::Wayland(surface) => surface.client().send_ping(serial).is_ok(),
+                WindowSurface::X11 { window, .. } => match window.send_ping(serial.into()) {
+                    Ok(supported) => supported,
+                    Err(error) => {
+                        tracing::debug!(?error, "probe X11 client");
+                        false
+                    }
+                },
+            };
+            if sent {
+                probe.sent(serial.into(), now);
+            } else {
+                probe.checked = now;
+            }
+        }
+        for managed in self.windows.values() {
+            if let WindowSurface::Wayland(surface) = &managed.surface
+                && let Some(pending) = managed.probe.pending
+            {
+                wayland_pending.push((surface.client(), pending));
+            }
+        }
+        for managed in self.windows.values_mut() {
+            if let WindowSurface::Wayland(surface) = &managed.surface {
+                let client = surface.client();
+                if let Some((_, pending)) =
+                    wayland_pending.iter().find(|(other, _)| *other == client)
+                {
+                    managed.probe.pending = Some(*pending);
+                    managed.probe.timed_out(now);
+                }
+            }
+        }
+        self.refresh_recovery_prompt(now);
+    }
+    pub(crate) fn refresh_recovery_prompt(&mut self, now: Instant) {
+        let candidate = self.policy.focused().filter(|id| {
+            self.policy.is_visible(*id)
+                && self
+                    .windows
+                    .get(id)
+                    .is_some_and(|window| window.probe.prompts(now))
+        });
+        let next = candidate.and_then(|id| {
+            let window = self.policy.window(id)?;
+            let area = self.policy.output_bounds(window.output())?;
+            let rect = Rect::new(
+                area.x()
+                    .saturating_add(i32::try_from(area.width().saturating_sub(440) / 2).ok()?),
+                area.y()
+                    .saturating_add(i32::try_from(area.height().saturating_sub(156) / 2).ok()?),
+                area.width().min(440),
+                area.height().min(156),
+            )
+            .ok()?;
+            Some((id, rect))
+        });
+        if let (Some((id, rect)), Some(prompt)) = (next, self.recovery_prompt.as_mut())
+            && prompt.id == id
+        {
+            if prompt.rect != rect {
+                prompt.rect = rect;
+                prompt.pressed = None;
+                self.request_redraw();
+            }
+            return;
+        }
+        if next.is_none() && self.recovery_prompt.is_none() {
+            return;
+        }
+        self.recovery_prompt = next.map(|(id, rect)| Prompt {
+            id,
+            rect,
+            title: self
+                .windows
+                .get(&id)
+                .map(|window| window.surface.metadata().0)
+                .unwrap_or_default(),
+            texture: None,
+            pressed: None,
+        });
+        if self.recovery_prompt.is_some() {
+            self.cancel_pointer_input();
+        }
+        self.reconcile_focus();
+        if self.recovery_prompt.is_none() {
+            self.motion(self.pointer_location, self.clock.now().as_millis());
+        }
+        self.request_redraw();
+    }
+    pub(crate) fn recovery_wait(&mut self) {
+        if let Some(prompt) = self.recovery_prompt.take() {
+            if let Some(window) = self.windows.get_mut(&prompt.id) {
+                window.probe.wait(Instant::now());
+            }
+            self.reconcile_focus();
+            self.motion(self.pointer_location, self.clock.now().as_millis());
+            self.request_redraw();
+        }
+    }
+    pub(crate) fn recovery_button(&mut self, button: u32, state: ButtonState) -> bool {
+        let Some(prompt) = &mut self.recovery_prompt else {
+            return false;
+        };
+        if button != 0x110 {
+            return true;
+        }
+        let choice = prompt.choice(self.pointer_location.x, self.pointer_location.y);
+        if state == ButtonState::Pressed {
+            prompt.pressed = choice;
+            return true;
+        }
+        let pressed = prompt.pressed.take();
+        if choice.is_none() || choice != pressed {
+            return true;
+        }
+        let id = prompt.id;
+        if choice == Some(Choice::Wait) {
+            self.recovery_wait();
+            return true;
+        }
+        if let Some(window) = self.windows.get(&id) {
+            match &window.surface {
+                WindowSurface::Wayland(surface) => {
+                    if let Some(client) = surface.wl_surface().client() {
+                        self.display
+                            .backend_handle()
+                            .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                    }
+                }
+                WindowSurface::X11 { window, .. } => {
+                    if let Err(error) = window.kill() {
+                        tracing::warn!(?error, "force quit X11 client");
+                    }
+                }
+            }
+        }
+        self.recovery_wait();
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn timeout_wait_and_matching_pong_control_recovery() {
+        let now = Instant::now();
+        let mut probe = Probe::default();
+        probe.sent(42, now);
+        probe.timed_out(now + Duration::from_millis(4999));
+        assert!(!probe.prompts(now + TIMEOUT));
+        probe.timed_out(now + TIMEOUT);
+        assert!(probe.prompts(now + TIMEOUT));
+        probe.wait(now + TIMEOUT);
+        assert!(!probe.prompts(now + TIMEOUT));
+        assert!(probe.prompts(now + TIMEOUT + WAIT));
+        probe.pong(Some(41), now + TIMEOUT);
+        assert!(probe.unresponsive);
+        probe.pong(Some(42), now + TIMEOUT);
+        assert!(!probe.prompts(now + TIMEOUT + WAIT));
+        assert!(probe.pending.is_none());
+    }
+}

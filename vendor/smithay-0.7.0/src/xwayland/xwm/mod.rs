@@ -268,6 +268,11 @@ pub trait XwmHandler {
     /// [`X11Wm`] getter for a given ID.
     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
 
+    /// An EWMH ping was returned through the root window.
+    fn pong(&mut self, xwm: XwmId, window: X11Surface, timestamp: u32) {
+        let _ = (xwm, window, timestamp);
+    }
+
     /// A new X11 window was created.
     ///
     /// New windows are not mapped yet, but various information is already accessible.
@@ -815,6 +820,7 @@ impl X11Wm {
                 atoms._NET_WM_STATE_FOCUSED,
                 atoms._NET_ACTIVE_WINDOW,
                 atoms._NET_WM_MOVERESIZE,
+                atoms._NET_WM_PING,
                 atoms._NET_CLIENT_LIST,
                 atoms._NET_CLIENT_LIST_STACKING,
             ],
@@ -2262,6 +2268,13 @@ where
                 );
             }
             match msg.type_ {
+                x if x == xwm.atoms.WM_PROTOCOLS && msg.format == 32 && msg.window == xwm.screen.root && msg.data.as_data32()[0] == xwm.atoms._NET_WM_PING => {
+                    let data = msg.data.as_data32();
+                    if let Some(surface) = xwm.windows.iter().find(|window| window.window_id() == data[2]).cloned() {
+                        drop(_guard);
+                        state.pong(xwm_id, surface, data[1]);
+                    }
+                }
                 x if x == xwm.atoms.WL_SURFACE_ID => {
                     let wid = msg.data.as_data32()[0];
                     info!(

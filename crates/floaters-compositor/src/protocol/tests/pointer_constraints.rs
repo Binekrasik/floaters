@@ -80,6 +80,7 @@ fn pointer_client(
             last_client_size: None,
             decoration: Decoration::new(None),
             snapshot: crate::animations::Snapshot::default(),
+            probe: crate::responsiveness::Probe::default(),
         },
     );
     state.focus(id);

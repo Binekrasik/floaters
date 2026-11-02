@@ -9,7 +9,7 @@ Cargo uses the complete crates.io sources of Smithay 0.7.0 and wayland-backend 0
 
 Smithay adds `DrmCompositor::queue_cursor_position`, its `CursorUpdate` result, and `LibinputInputBackend::dispatch_new_events`. The cursor method retains plane ownership and uses the normal atomic flip completion path. The input method delivers at most 256 events without waiting. The existing calloop interface drains all batches. Cursor uploads clear unused mapped padding.
 
-Xwayland readiness reports an error when its display pipe closes before startup completes. XWM clipboard offers flush immediately so clients receive them without waiting for another X11 event.
+Xwayland readiness reports an error when its display pipe closes before startup completes. XWM clipboard offers flush immediately so clients receive them without waiting for another X11 event. X11 surfaces expose EWMH ping support and client disconnection. The XWM delivers root-window ping replies with their originating window and timestamp so Floaters can detect hung X11 applications without signalling Xwayland itself.
 
 Implicit pointer grabs retain their target while accepting updated target origins from motion events. Moving a grabbed window keeps surface coordinates relative to its current position.
 

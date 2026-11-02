@@ -270,6 +270,7 @@ impl State {
                 last_client_size: None,
                 decoration: Decoration::new(self.title_font.clone()),
                 snapshot: crate::animations::Snapshot::default(),
+                probe: crate::responsiveness::Probe::default(),
             },
         );
         self.update_x11_constraints(id, &window);
@@ -410,6 +411,16 @@ impl XWaylandShellHandler for State {
 }
 
 impl XwmHandler for State {
+    fn pong(&mut self, _: XwmId, window: X11Surface, timestamp: u32) {
+        if let Some(id) = self.x11_id(&window)
+            && let Some(managed) = self.windows.get_mut(&id)
+        {
+            managed
+                .probe
+                .pong(Some(timestamp), std::time::Instant::now());
+        }
+        self.refresh_recovery_prompt(std::time::Instant::now());
+    }
     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
         self.xwayland
             .wm

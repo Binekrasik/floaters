@@ -86,6 +86,7 @@ pub(super) type Protocols = Vec<WMProtocol>;
 pub(super) enum WMProtocol {
     TakeFocus,
     DeleteWindow,
+    Ping,
 }
 
 /// https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html#input_focus
@@ -795,6 +796,7 @@ impl X11Surface {
             .filter_map(|atom| match atom {
                 x if x == self.atoms.WM_TAKE_FOCUS => Some(WMProtocol::TakeFocus),
                 x if x == self.atoms.WM_DELETE_WINDOW => Some(WMProtocol::DeleteWindow),
+                x if x == self.atoms._NET_WM_PING => Some(WMProtocol::Ping),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -928,6 +930,24 @@ impl X11Surface {
         } else {
             conn.destroy_window(self.window)?;
         }
+        conn.flush()
+    }
+
+    /// Send an EWMH responsiveness probe, returning false when the client does not support it.
+    pub fn send_ping(&self, timestamp: u32) -> Result<bool, ConnectionError> {
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        if !self.state.lock().unwrap().protocols.contains(&WMProtocol::Ping) { return Ok(false); }
+        let event = ClientMessageEvent::new(32, self.window, self.atoms.WM_PROTOCOLS,
+            [self.atoms._NET_WM_PING, timestamp, self.window, 0, 0]);
+        conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
+        conn.flush()?;
+        Ok(true)
+    }
+
+    /// Disconnect the X11 client that owns this window, closing all of its X11 resources.
+    pub fn kill(&self) -> Result<(), ConnectionError> {
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        conn.kill_client(self.window)?;
         conn.flush()
     }
 

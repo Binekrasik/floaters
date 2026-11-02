@@ -82,6 +82,7 @@ pub(crate) struct ManagedWindow {
     pub(crate) last_client_size: Option<Size<i32, Logical>>,
     pub(crate) decoration: Decoration,
     pub(crate) snapshot: crate::animations::Snapshot,
+    pub(crate) probe: crate::responsiveness::Probe,
 }
 #[derive(PartialEq)]
 struct PolicyScene {
@@ -147,6 +148,7 @@ pub(crate) struct State {
     output_scenes: Vec<PolicyScene>,
     pub(crate) animations: crate::animations::Animations,
     pub(crate) animation_timer: Option<RegistrationToken>,
+    pub(crate) recovery_prompt: Option<crate::responsiveness::Prompt>,
     surface_count: usize,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
@@ -223,6 +225,7 @@ impl State {
             output_scenes: Vec::new(),
             animations: crate::animations::Animations::default(),
             animation_timer: None,
+            recovery_prompt: None,
             surface_count: 0,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
@@ -245,6 +248,7 @@ impl State {
             input_serials: VecDeque::with_capacity(64),
         };
         state.arm_cursor_animation();
+        state.start_responsiveness_checks()?;
         Ok(state)
     }
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
@@ -381,15 +385,18 @@ impl State {
         self.configure_windows();
     }
     pub(crate) fn reconcile_focus(&mut self) {
-        let focused = self
-            .exclusive_layer_focus()
-            .map(KeyboardFocus::from)
-            .or_else(|| {
-                self.policy
-                    .focused()
-                    .and_then(|id| self.windows.get(&id))
-                    .map(|window| window.surface.keyboard_focus())
-            });
+        let focused = if self.recovery_prompt.is_some() {
+            None
+        } else {
+            self.exclusive_layer_focus()
+                .map(KeyboardFocus::from)
+                .or_else(|| {
+                    self.policy
+                        .focused()
+                        .and_then(|id| self.windows.get(&id))
+                        .map(|window| window.surface.keyboard_focus())
+                })
+        };
         if let Some(keyboard) = self.seat.get_keyboard()
             && keyboard.current_focus() != focused
         {
@@ -398,6 +405,7 @@ impl State {
     }
     pub(crate) fn configure_windows(&mut self) {
         self.sync_animations();
+        self.refresh_recovery_prompt(Instant::now());
         self.reconcile_focus();
         for id in self.windows.keys() {
             self.configure_window(*id);
@@ -583,6 +591,7 @@ impl State {
                         last_client_size: None,
                         decoration: Decoration::new(self.title_font.clone()),
                         snapshot: crate::animations::Snapshot::default(),
+                        probe: crate::responsiveness::Probe::default(),
                     },
                 );
                 self.update_constraints(id);
@@ -1078,6 +1087,15 @@ impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.shell
     }
+    fn client_pong(&mut self, client: smithay::wayland::shell::xdg::ShellClient) {
+        for managed in self.windows.values_mut() {
+            if matches!(&managed.surface, WindowSurface::Wayland(surface) if surface.client() == client)
+            {
+                managed.probe.pong(None, Instant::now());
+            }
+        }
+        self.refresh_recovery_prompt(Instant::now());
+    }
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         if self
             .windows
@@ -1111,6 +1129,12 @@ impl XdgShellHandler for State {
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        if self.recovery_prompt.is_some() {
+            if let Err(error) = PopupManager::dismiss_popup(&root, &popup) {
+                tracing::debug!(?error, "dismiss popup during app recovery");
+            }
+            return;
+        }
         if !self.authorized_serial(serial, &root) {
             return;
         }
