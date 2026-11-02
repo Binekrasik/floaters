@@ -208,6 +208,14 @@ impl State {
             self.window_cycle.clear();
         }
     }
+    pub(crate) fn caption_hover(&self) -> Option<(WindowId, Action)> {
+        match self.pointer_target() {
+            Some(PointerTarget::Decoration(id, crate::decorations::Hit::Caption(action))) => {
+                Some((id, action))
+            }
+            _ => None,
+        }
+    }
     fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self.pointer_target()? {
             PointerTarget::Surface { focus, .. } => Some(focus),
@@ -442,6 +450,7 @@ impl State {
         let Some(position) = self.clamp_pointer_position(position) else {
             return;
         };
+        let old_caption = self.caption_hover();
         let old_cursor =
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = position;
@@ -462,6 +471,9 @@ impl State {
         self.sync_pointer_constraint();
         self.update_pointer_cursor();
         self.request_cursor_update(old_cursor);
+        if old_caption != self.caption_hover() {
+            self.request_redraw();
+        }
     }
 
     pub(crate) fn relative_motion(&mut self, event: &RelativeMotionEvent) {
@@ -527,6 +539,10 @@ impl State {
     }
 
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if state == ButtonState::Pressed {
+            self.animations.finish();
+            self.request_redraw();
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };

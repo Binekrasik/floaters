@@ -43,17 +43,19 @@ use smithay::{
 };
 use std::time::Duration;
 render_elements! {
+    #[derive(Debug)]
     pub(crate) SceneElement<=VulkanRenderer>;
     Surface=RescaleRenderElement<WaylandSurfaceRenderElement<VulkanRenderer>>,
     Solid=SolidColorRenderElement,
     Texture=TextureRenderElement<floaters_vulkan::VulkanTexture>,
     Cursor=crate::cursor::MemoryCursorElement,
+    Motion=crate::animations::MotionElement,
 }
 pub(crate) const TITLE_HEIGHT: i32 = 32;
 pub(crate) struct Decoration {
     title: SolidColorBuffer,
     border: SolidColorBuffer,
-    shadow: SolidColorBuffer,
+    shadow: [SolidColorBuffer; 40],
     buttons: [SolidColorBuffer; 3],
     font: Option<ab_glyph::FontArc>,
     title_texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
@@ -71,7 +73,7 @@ impl Decoration {
             cached_focus: false,
             title: SolidColorBuffer::new((1, 1), [0.13, 0.15, 0.19, 1.0]),
             border: SolidColorBuffer::new((1, 1), [0.3, 0.38, 0.5, 1.0]),
-            shadow: SolidColorBuffer::new((1, 1), [0.0, 0.0, 0.0, 0.22]),
+            shadow: std::array::from_fn(|_| SolidColorBuffer::new((1, 1), [0.0; 4])),
             buttons: std::array::from_fn(|index| {
                 SolidColorBuffer::new(
                     (1, 1),
@@ -89,19 +91,104 @@ impl Decoration {
         renderer: &mut VulkanRenderer,
         title: &str,
         rect: Rect,
-        origin: (i32, i32),
         focused: bool,
-        decorated: bool,
+        placement: Placement,
+        hover: Option<crate::actions::Action>,
     ) -> Vec<SceneElement> {
-        let x = rect.x() - origin.0;
-        let y = rect.y() - origin.1;
+        let x = rect.x();
+        let y = rect.y();
         let width = i32::try_from(rect.width()).expect("validated width");
         let height = i32::try_from(rect.height()).expect("validated height");
-        if !decorated {
-            return Vec::new();
-        }
         let mut elements = Vec::with_capacity(7);
-        let texture_width = usize::try_from(width.clamp(1, 4096)).expect("bounded title width");
+        self.upload_title(
+            renderer,
+            title,
+            usize::try_from(width.clamp(1, 4096)).expect("bounded title width"),
+            focused,
+        );
+        if let Some(texture) = &self.title_texture {
+            elements.push(
+                TextureRenderElement::from_texture_buffer(
+                    (f64::from(x), f64::from(y)),
+                    texture,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                )
+                .into(),
+            );
+        }
+        for (index, buffer) in self.buttons.iter_mut().enumerate() {
+            let offset = i32::try_from(index).expect("three buttons");
+            let action = [
+                crate::actions::Action::Minimize,
+                crate::actions::Action::Maximize,
+                crate::actions::Action::Close,
+            ][index];
+            let color = if hover == Some(action) {
+                if action == crate::actions::Action::Close {
+                    [0.72, 0.15, 0.19, 1.0]
+                } else {
+                    [0.29, 0.35, 0.45, 1.0]
+                }
+            } else {
+                title_color(focused)
+            };
+            buffer.update((40, 32), color);
+            elements.push(
+                SolidColorRenderElement::from_buffer(
+                    buffer,
+                    (
+                        x.saturating_add(width)
+                            .saturating_sub(120)
+                            .saturating_add(offset * 40),
+                        y,
+                    ),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into(),
+            );
+        }
+        self.title
+            .update((width, TITLE_HEIGHT.min(height)), title_color(focused));
+        elements.push(
+            SolidColorRenderElement::from_buffer(&self.title, (x, y), 1.0, 1.0, Kind::Unspecified)
+                .into(),
+        );
+        self.border.update(
+            (width.saturating_add(2), height.saturating_add(2)),
+            if focused {
+                [0.32, 0.46, 0.68, 1.0]
+            } else {
+                [0.22, 0.25, 0.31, 1.0]
+            },
+        );
+        elements.push(
+            SolidColorRenderElement::from_buffer(
+                &self.border,
+                (x.saturating_sub(1), y.saturating_sub(1)),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            )
+            .into(),
+        );
+        if placement == Placement::Floating {
+            elements.extend(self.shadow_elements(rect, focused));
+        }
+        elements
+    }
+    fn upload_title(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        title: &str,
+        width: usize,
+        focused: bool,
+    ) {
+        let texture_width = width;
         if self.cached_title != title
             || self.cached_width != texture_width
             || self.cached_focus != focused
@@ -130,62 +217,55 @@ impl Decoration {
                 Err(error) => tracing::warn!(?error, "upload title glyphs"),
             }
         }
-        if let Some(texture) = &self.title_texture {
-            elements.push(
-                TextureRenderElement::from_texture_buffer(
-                    (f64::from(x), f64::from(y)),
-                    texture,
-                    None,
-                    None,
-                    None,
-                    Kind::Unspecified,
-                )
-                .into(),
-            );
+    }
+    fn shadow_elements(&mut self, rect: Rect, focused: bool) -> Vec<SceneElement> {
+        let (x, y) = (rect.x(), rect.y());
+        let width = i32::try_from(rect.width()).expect("validated width");
+        let height = i32::try_from(rect.height()).expect("validated height");
+        let mut elements = Vec::with_capacity(40);
+        for (index, buffers) in self.shadow.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let band = i32::try_from(index).expect("ten shadow bands");
+            let spread = 2 + band * 2;
+            let strength = if focused { 0.095 } else { 0.045 };
+            let alpha = strength
+                * (1.0 - f32::from(u16::try_from(index).expect("ten bands")) / 10.0).powi(2);
+            let outer_width = width.saturating_add(spread * 2);
+            let outer_height = height.saturating_add(spread * 2);
+            let left = x.saturating_sub(spread);
+            let top = y.saturating_sub(spread).saturating_add(5);
+            for (buffer, (location, size)) in buffers.iter_mut().zip([
+                ((left, top), (outer_width, 2)),
+                (
+                    (left, top.saturating_add(outer_height - 2)),
+                    (outer_width, 2),
+                ),
+                ((left, top.saturating_add(2)), (2, outer_height - 4)),
+                (
+                    (left.saturating_add(outer_width - 2), top.saturating_add(2)),
+                    (2, outer_height - 4),
+                ),
+            ]) {
+                buffer.update(size, [0.0, 0.0, 0.0, alpha]);
+                elements.push(
+                    SolidColorRenderElement::from_buffer(
+                        buffer,
+                        location,
+                        1.0,
+                        1.0,
+                        Kind::Unspecified,
+                    )
+                    .into(),
+                );
+            }
         }
-        for (index, buffer) in self.buttons.iter_mut().enumerate() {
-            let offset = i32::try_from(index).expect("three buttons");
-            buffer.update((40, 32), [0.96, 0.96, 0.96, 1.0]);
-            elements.push(
-                SolidColorRenderElement::from_buffer(
-                    buffer,
-                    (x + width - 120 + offset * 40, y),
-                    1.0,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into(),
-            );
-        }
-        self.title
-            .update((width, TITLE_HEIGHT.min(height)), [0.96, 0.96, 0.96, 1.0]);
-        elements.push(
-            SolidColorRenderElement::from_buffer(&self.title, (x, y), 1.0, 1.0, Kind::Unspecified)
-                .into(),
-        );
-        self.border.resize((width + 2, height + 2));
-        elements.push(
-            SolidColorRenderElement::from_buffer(
-                &self.border,
-                (x - 1, y - 1),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            )
-            .into(),
-        );
-        self.shadow.resize((width + 20, height + 20));
-        elements.push(
-            SolidColorRenderElement::from_buffer(
-                &self.shadow,
-                (x - 10, y - 6),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            )
-            .into(),
-        );
         elements
+    }
+}
+fn title_color(focused: bool) -> [f32; 4] {
+    if focused {
+        [0.16, 0.21, 0.30, 1.0]
+    } else {
+        [0.14, 0.16, 0.20, 1.0]
     }
 }
 pub(crate) fn title_height(surface: &crate::window::WindowSurface, placement: Placement) -> i32 {
@@ -254,6 +334,7 @@ fn surface_elements(
 ) -> Vec<SceneElement> {
     render_elements_from_surface_tree::<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>(renderer, surface, position.to_physical(1), 1.0, 1.0, kind).into_iter().map(|element| RescaleRenderElement::from_element(element, position.to_physical(1), scale).into()).collect()
 }
+#[derive(Clone)]
 pub(crate) struct SurfaceBuffer {
     pub(crate) surface: WlSurface,
     pub(crate) buffer: Buffer,
@@ -350,6 +431,8 @@ pub(crate) fn cursor_elements(
 }
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
+    pub(crate) animations: &'a crate::animations::Animations,
+    pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
     pub(crate) x11_popups: &'a [crate::xwayland::X11Popup],
@@ -365,7 +448,7 @@ impl Scene<'_> {
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
-        let scene = self;
+        let mut scene = self;
         let mut elements = Vec::<SceneElement>::new();
         let mut surfaces = Vec::new();
         let mut guards = Vec::new();
@@ -419,11 +502,39 @@ impl Scene<'_> {
             retain_buffers(&popup.surface, &mut guards);
             surfaces.push(popup.surface.clone());
         }
-        for window in scene.policy.windows().rev() {
-            if window.output() != output_id || !scene.policy.is_visible(window.id()) {
+        let (window_elements, window_surfaces, window_guards) =
+            scene.window_elements(renderer, output_id, origin);
+        elements.extend(window_elements);
+        surfaces.extend(window_surfaces);
+        guards.extend(window_guards);
+        let (layer_elements, layer_surfaces, layer_guards) =
+            scene.layer_elements(renderer, output_id, origin, false);
+        elements.extend(layer_elements);
+        surfaces.extend(layer_surfaces);
+        guards.extend(layer_guards);
+        Ok((elements, surfaces, guards))
+    }
+
+    fn window_elements(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+    ) -> (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>) {
+        let mut elements = Vec::new();
+        let mut surfaces = Vec::new();
+        let mut guards = Vec::new();
+        let now = std::time::Instant::now();
+        for id in self.animations.stack().rev() {
+            self.animations
+                .departing(id, output_id, origin, now, &mut elements, &mut guards);
+            let Some(window) = self.policy.window(id) else {
+                continue;
+            };
+            if window.output() != output_id || !self.policy.is_visible(window.id()) {
                 continue;
             }
-            let Some(managed) = scene.windows.get_mut(&window.id()) else {
+            let Some(managed) = self.windows.get_mut(&window.id()) else {
                 continue;
             };
             let rect = window.geometry();
@@ -440,31 +551,52 @@ impl Scene<'_> {
                 retain_buffers(popup.wl_surface(), &mut guards);
                 surfaces.push(popup.wl_surface().clone());
             }
-            elements.extend(surface_elements(
+            let mut window_elements = Vec::new();
+            window_elements.extend(surface_elements(
                 renderer,
                 managed.surface.wl_surface(),
-                position,
+                content_origin(managed, rect, window.placement()),
                 scale,
                 Kind::Unspecified,
             ));
             let (title, _) = managed.surface.metadata();
-            elements.extend(managed.decoration.elements(
-                renderer,
-                &title,
-                rect,
-                origin,
-                scene.policy.focused() == Some(managed.id),
-                title_height(&managed.surface, window.placement()) > 0,
-            ));
-            retain_buffers(managed.surface.wl_surface(), &mut guards);
+            if title_height(&managed.surface, window.placement()) > 0 {
+                window_elements.extend(
+                    managed.decoration.elements(
+                        renderer,
+                        &title,
+                        rect,
+                        self.policy.focused() == Some(managed.id),
+                        window.placement(),
+                        self.caption_hover
+                            .filter(|(id, _)| *id == window.id())
+                            .map(|(_, action)| action),
+                    ),
+                );
+            }
+
+            let mut buffers = Vec::new();
+            retain_buffers(managed.surface.wl_surface(), &mut buffers);
+            let snapshot = crate::animations::Snapshot {
+                elements: window_elements.into_iter().map(std::rc::Rc::new).collect(),
+                buffers,
+                rect: Some(rect),
+            };
+            let visual = self.animations.rect(window.id(), rect, now);
+            elements.extend(snapshot.elements.iter().map(|element| {
+                crate::animations::MotionElement::new(
+                    std::rc::Rc::clone(element),
+                    rect,
+                    visual,
+                    origin,
+                )
+                .into()
+            }));
+            guards.extend(snapshot.buffers.iter().cloned());
+            managed.snapshot = snapshot;
             surfaces.push(managed.surface.wl_surface().clone());
         }
-        let (layer_elements, layer_surfaces, layer_guards) =
-            scene.layer_elements(renderer, output_id, origin, false);
-        elements.extend(layer_elements);
-        surfaces.extend(layer_surfaces);
-        guards.extend(layer_guards);
-        Ok((elements, surfaces, guards))
+        (elements, surfaces, guards)
     }
 
     fn layer_elements(
@@ -535,6 +667,7 @@ pub(crate) fn update_surface_outputs(
 }
 impl State {
     pub(crate) fn render(&mut self) -> Result<()> {
+        let caption_hover = self.caption_hover();
         let Some(backend) = &mut self.backend else {
             return Ok(());
         };
@@ -611,6 +744,8 @@ impl State {
                 &mut backend.renderer,
                 Scene {
                     policy: &self.policy,
+                    animations: &self.animations,
+                    caption_hover,
                     layers: &self.layers,
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,

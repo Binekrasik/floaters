@@ -432,6 +432,7 @@ impl State {
         Ok(())
     }
     fn render_nested(&mut self) -> Result<()> {
+        let caption_hover = self.caption_hover();
         let Some(nested) = &mut self.nested else {
             return Ok(());
         };
@@ -454,6 +455,8 @@ impl State {
         };
         let scene = Scene {
             policy: &self.policy,
+            animations: &self.animations,
+            caption_hover,
             layers: &self.layers,
             windows: &mut self.windows,
             x11_popups: &self.xwayland.popups,

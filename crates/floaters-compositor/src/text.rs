@@ -1,4 +1,4 @@
-//! Title glyphs are rasterized only when their text or available width changes.
+//! Cached decoration glyphs and compositor recovery-dialog text.
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 
 pub(crate) fn load_font() -> Option<FontArc> {
@@ -58,7 +58,7 @@ pub(crate) fn title_pixels(
                     {
                         let offset = (py * width + px) * 4;
                         let alpha = (coverage * 255.0).round() as u8;
-                        let shade: u8 = if focused { 24 } else { 110 };
+                        let shade: u8 = if focused { 242 } else { 158 };
                         pixels[offset..offset + 4].copy_from_slice(
                             &[u8::try_from(u16::from(shade) * u16::from(alpha) / 255)
                                 .expect("premultiplied channel fits u8");
@@ -72,9 +72,9 @@ pub(crate) fn title_pixels(
         }
     }
     let ink = if focused {
-        [24, 24, 24, 255]
+        [242, 242, 242, 255]
     } else {
-        [110, 110, 110, 255]
+        [158, 158, 158, 255]
     };
     let mut plot = |x: usize, y: usize| {
         if x < width && y < 32 {
@@ -98,3 +98,4 @@ pub(crate) fn title_pixels(
     }
     pixels
 }
+

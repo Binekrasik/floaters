@@ -79,6 +79,7 @@ fn pointer_client(
             surface: WindowSurface::Wayland(toplevel),
             last_client_size: None,
             decoration: Decoration::new(None),
+            snapshot: crate::animations::Snapshot::default(),
         },
     );
     state.focus(id);

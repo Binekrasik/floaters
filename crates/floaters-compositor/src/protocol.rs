@@ -81,6 +81,7 @@ pub(crate) struct ManagedWindow {
     pub(crate) surface: WindowSurface,
     pub(crate) last_client_size: Option<Size<i32, Logical>>,
     pub(crate) decoration: Decoration,
+    pub(crate) snapshot: crate::animations::Snapshot,
 }
 #[derive(PartialEq)]
 struct PolicyScene {
@@ -144,6 +145,8 @@ pub(crate) struct State {
     pub(crate) policy: WindowManager,
     pub(crate) windows: std::collections::HashMap<WindowId, ManagedWindow>,
     output_scenes: Vec<PolicyScene>,
+    pub(crate) animations: crate::animations::Animations,
+    pub(crate) animation_timer: Option<RegistrationToken>,
     surface_count: usize,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
@@ -218,6 +221,8 @@ impl State {
             policy: WindowManager::new(512),
             windows: std::collections::HashMap::new(),
             output_scenes: Vec::new(),
+            animations: crate::animations::Animations::default(),
+            animation_timer: None,
             surface_count: 0,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
@@ -392,6 +397,7 @@ impl State {
         }
     }
     pub(crate) fn configure_windows(&mut self) {
+        self.sync_animations();
         self.reconcile_focus();
         for id in self.windows.keys() {
             self.configure_window(*id);
@@ -458,6 +464,7 @@ impl State {
         id: WindowId,
         old_output: floaters_core::OutputId,
     ) {
+        self.sync_animations();
         self.configure_window(id);
         let new_output = self.policy.window(id).map(floaters_core::Window::output);
         if let Some(backend) = &mut self.backend {
@@ -506,6 +513,7 @@ impl State {
         if !mapped {
             if let Some(id) = self.window_id(surface) {
                 self.cancel_window_pointer_input(id);
+                self.retire_window(id);
                 let window = self.windows.remove(&id).expect("mapped window");
                 if let Err(error) = self.policy.remove_window(window.id) {
                     tracing::error!(?error, "unmap policy failed");
@@ -574,6 +582,7 @@ impl State {
                         surface: WindowSurface::Wayland(surface),
                         last_client_size: None,
                         decoration: Decoration::new(self.title_font.clone()),
+                        snapshot: crate::animations::Snapshot::default(),
                     },
                 );
                 self.update_constraints(id);
@@ -869,6 +878,10 @@ impl CompositorHandler for State {
                 valid = false;
                 break;
             }
+            compositor::with_states(
+                &surface,
+                floaters_vulkan::VulkanRenderer::detach_shm_texture,
+            );
             descendants.extend(
                 compositor::get_children(&surface)
                     .into_iter()
@@ -1194,6 +1207,7 @@ impl XdgShellHandler for State {
         self.pending_windows.retain(|pending| pending != &surface);
         if let Some(id) = self.window_id(surface.wl_surface()) {
             self.cancel_window_pointer_input(id);
+            self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
                 tracing::error!(?error);

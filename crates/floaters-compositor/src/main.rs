@@ -1,5 +1,6 @@
 //! Native Wayland compositor executable.
 mod actions;
+mod animations;
 mod backend;
 mod cli;
 mod companion;

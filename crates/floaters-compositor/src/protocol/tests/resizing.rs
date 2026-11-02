@@ -7,7 +7,7 @@ use smithay::{
 };
 use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
 
-fn window_client(
+pub(super) fn window_client(
     display: &mut Display<State>,
     state: &mut State,
     decorated: bool,
@@ -82,6 +82,7 @@ fn window_client(
             surface: WindowSurface::Wayland(toplevel),
             last_client_size: None,
             decoration: Decoration::new(None),
+            snapshot: crate::animations::Snapshot::default(),
         },
     );
     state.focus(id);

@@ -149,6 +149,7 @@ impl State {
             .collect();
         for id in windows {
             self.cancel_window_pointer_input(id);
+            self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
                 tracing::debug!(?error, "remove disconnected X11 window");
@@ -268,6 +269,7 @@ impl State {
                 },
                 last_client_size: None,
                 decoration: Decoration::new(self.title_font.clone()),
+                snapshot: crate::animations::Snapshot::default(),
             },
         );
         self.update_x11_constraints(id, &window);
@@ -378,6 +380,7 @@ impl State {
         self.xwayland.popups.retain(|popup| &popup.window != window);
         if let Some(id) = self.x11_id(window) {
             self.cancel_window_pointer_input(id);
+            self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
                 tracing::debug!(?error, "remove X11 window");

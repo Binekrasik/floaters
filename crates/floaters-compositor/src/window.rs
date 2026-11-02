@@ -25,6 +25,12 @@ pub(crate) enum WindowSurface {
 }
 
 impl WindowSurface {
+    pub(crate) fn animates(&self) -> bool {
+        match self {
+            Self::Wayland(_) => true,
+            Self::X11 { window, .. } => animates_x11_type(window.window_type()),
+        }
+    }
     pub(crate) fn wl_surface(&self) -> &WlSurface {
         match self {
             Self::Wayland(window) => window.wl_surface(),
@@ -173,6 +179,41 @@ impl KeyboardTarget<State> for KeyboardFocus {
             Self::X11(window, _) => {
                 KeyboardTarget::modifiers(window, seat, state, modifiers, serial);
             }
+        }
+    }
+}
+
+fn animates_x11_type(kind: Option<smithay::xwayland::xwm::WmWindowType>) -> bool {
+    use smithay::xwayland::xwm::WmWindowType;
+    matches!(
+        kind,
+        None | Some(WmWindowType::Normal | WmWindowType::Dialog | WmWindowType::Utility)
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::xwayland::xwm::WmWindowType;
+    #[test]
+    fn menus_tooltips_notifications_and_other_auxiliary_types_never_animate() {
+        for kind in [
+            WmWindowType::DropdownMenu,
+            WmWindowType::Menu,
+            WmWindowType::Notification,
+            WmWindowType::PopupMenu,
+            WmWindowType::Splash,
+            WmWindowType::Toolbar,
+            WmWindowType::Tooltip,
+        ] {
+            assert!(!animates_x11_type(Some(kind)));
+        }
+        for kind in [
+            None,
+            Some(WmWindowType::Normal),
+            Some(WmWindowType::Dialog),
+            Some(WmWindowType::Utility),
+        ] {
+            assert!(animates_x11_type(kind));
         }
     }
 }
