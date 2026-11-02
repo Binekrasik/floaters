@@ -117,3 +117,56 @@ fn partial_upload_preserves_pixels_and_collects_completed_gpu_timestamps()
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn window_opacity_blends_solids_and_textures_without_affecting_later_draws()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut renderer = VulkanRenderer::new_offscreen()?;
+    let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, (4, 1).into())?;
+    let texture = renderer.import_memory(
+        &[255, 255, 255, 255],
+        Fourcc::Argb8888,
+        (1, 1).into(),
+        false,
+    )?;
+    let mut framebuffer = renderer.bind(&mut target)?;
+    let mut frame = renderer.render(&mut framebuffer, (4, 1).into(), Transform::Normal)?;
+    frame.clear(
+        [0.0, 0.0, 0.0, 1.0].into(),
+        &[Rectangle::from_size((4, 1).into())],
+    )?;
+    let damage = [Rectangle::from_size((1, 1).into())];
+    frame.draw_with_opacity(0.5, |frame| {
+        frame.draw_solid(
+            Rectangle::new((0, 0).into(), (1, 1).into()),
+            &damage,
+            [1.0, 1.0, 1.0, 1.0].into(),
+        )?;
+        frame.render_texture_from_to(
+            &texture,
+            Rectangle::from_size((1.0, 1.0).into()),
+            Rectangle::new((1, 0).into(), (1, 1).into()),
+            &damage,
+            &[],
+            Transform::Normal,
+            1.0,
+        )
+    })?;
+    frame.draw_solid(
+        Rectangle::new((2, 0).into(), (1, 1).into()),
+        &damage,
+        [1.0, 1.0, 1.0, 1.0].into(),
+    )?;
+    assert!(frame.draw_with_opacity(f32::NAN, |_| Ok(())).is_err());
+    let _sync = frame.finish()?;
+    let pixels = renderer.readback(&target)?;
+    for offset in [0, 4] {
+        for channel in pixels.get(offset..offset + 3).ok_or("missing pixel")? {
+            assert!((127..=128).contains(channel));
+        }
+        assert_eq!(pixels.get(offset + 3), Some(&255));
+    }
+    assert_eq!(pixels.get(8..12), Some([255, 255, 255, 255].as_slice()));
+    Ok(())
+}

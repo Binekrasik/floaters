@@ -405,6 +405,17 @@ impl ImportMem for VulkanRenderer {
 }
 #[derive(Default)]
 struct ShmCache(std::cell::RefCell<Option<(ContextId<VulkanTexture>, VulkanTexture)>>);
+impl VulkanRenderer {
+    /// Detach the cached SHM upload target before retaining a surface's last frame for an exit animation.
+    ///
+    /// Existing textures stay alive. The next import allocates a new target, so a remapped
+    /// surface cannot overwrite pixels still used by the departing window.
+    pub fn detach_shm_texture(surface: &smithay::wayland::compositor::SurfaceData) {
+        if let Some(cache) = surface.data_map.get::<ShmCache>() {
+            cache.0.borrow_mut().take();
+        }
+    }
+}
 impl ImportMemWl for VulkanRenderer {
     fn import_shm_buffer(
         &mut self,
@@ -519,6 +530,30 @@ impl Frame for VulkanFrame<'_, '_> {
     }
 }
 impl VulkanFrame<'_, '_> {
+    /// Multiply the premultiplied colors of quads recorded by `draw` by `opacity`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for nonfinite opacity or values outside `0..=1`,
+    /// or propagates the drawing error. No opacity state persists between calls.
+    pub fn draw_with_opacity(
+        &mut self,
+        opacity: f32,
+        draw: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(Error::Invalid("opacity outside 0..=1"));
+        }
+        let start = self.commands.len();
+        draw(self)?;
+        for command in self.commands.iter_mut().skip(start) {
+            if let ffi::Draw::Quad { color, .. } = command {
+                for channel in color {
+                    *channel *= opacity;
+                }
+            }
+        }
+        Ok(())
+    }
     fn reserve(&mut self, count: usize) -> Result<(), Error> {
         if self.command_count.saturating_add(count) > MAX_COMMANDS {
             Err(Error::CommandCapacity)
