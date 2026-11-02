@@ -76,7 +76,7 @@ impl Rect {
 
 /// Client size limits for floating geometry in logical pixels.
 ///
-/// Output bounds take precedence when an output is smaller than the minimum size.
+/// Floating windows may extend beyond output bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeConstraints {
     min_width: u32,
@@ -122,15 +122,9 @@ impl SizeConstraints {
         }
         Ok(constraints)
     }
-    pub(crate) fn constrain(self, geometry: Rect, area: Rect, edge: ResizeEdge) -> Rect {
-        let width = geometry.width.clamp(
-            self.min_width.min(area.width),
-            self.max_width.min(area.width),
-        );
-        let height = geometry.height.clamp(
-            self.min_height.min(area.height),
-            self.max_height.min(area.height),
-        );
+    pub(crate) fn constrain(self, geometry: Rect, edge: ResizeEdge) -> Rect {
+        let width = geometry.width.clamp(self.min_width, self.max_width);
+        let height = geometry.height.clamp(self.min_height, self.max_height);
         let x = if edge.moves_left() {
             i64::from(geometry.x) + i64::from(geometry.width) - i64::from(width)
         } else {
@@ -141,46 +135,32 @@ impl SizeConstraints {
         } else {
             i64::from(geometry.y)
         };
-        let max_x = i64::from(area.x) + i64::from(area.width) - i64::from(width);
-        let max_y = i64::from(area.y) + i64::from(area.height) - i64::from(height);
+        let max_x = i64::from(i32::MAX) - i64::from(width);
+        let max_y = i64::from(i32::MAX) - i64::from(height);
         Rect {
-            x: i32::try_from(x.clamp(i64::from(area.x), max_x)).expect("bounded by valid output"),
-            y: i32::try_from(y.clamp(i64::from(area.y), max_y)).expect("bounded by valid output"),
+            x: i32::try_from(x.clamp(i64::from(i32::MIN), max_x))
+                .expect("bounded by coordinate range"),
+            y: i32::try_from(y.clamp(i64::from(i32::MIN), max_y))
+                .expect("bounded by coordinate range"),
             width,
             height,
         }
     }
 
-    pub(crate) fn constrain_resize(self, geometry: Rect, area: Rect, edge: ResizeEdge) -> Rect {
-        let mut left = i64::from(geometry.x);
-        let mut top = i64::from(geometry.y);
-        let mut right = left + i64::from(geometry.width);
-        let mut bottom = top + i64::from(geometry.height);
-        if edge.moves_left() {
-            left = left.max(i64::from(area.x)).min(right - 1);
-        } else {
-            right = right
-                .min(i64::from(area.x) + i64::from(area.width))
-                .max(left + 1);
-        }
-        if edge.moves_top() {
-            top = top.max(i64::from(area.y)).min(bottom - 1);
-        } else {
-            bottom = bottom
-                .min(i64::from(area.y) + i64::from(area.height))
-                .max(top + 1);
-        }
-        let bounded = Rect {
-            x: i32::try_from(left).expect("resize stays inside requested geometry"),
-            y: i32::try_from(top).expect("resize stays inside requested geometry"),
-            width: u32::try_from(right - left).expect("positive width inside requested geometry"),
-            height: u32::try_from(bottom - top).expect("positive height inside requested geometry"),
+    pub(crate) fn fit_to(self, geometry: Rect, area: Rect) -> Rect {
+        let limits = Self {
+            min_width: self.min_width.min(area.width),
+            min_height: self.min_height.min(area.height),
+            max_width: self.max_width.min(area.width),
+            max_height: self.max_height.min(area.height),
         };
-        self.constrain(bounded, area, edge)
+        limits
+            .constrain(geometry, ResizeEdge::BottomRight)
+            .constrained_to(area)
     }
 }
 
-/// Grabbed resize edge. Constraints preserve the opposite edge where output bounds allow it.
+/// Grabbed resize edge. Size limits preserve the opposite edge where coordinates remain representable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeEdge {
     /// Upper edge.
@@ -206,5 +186,28 @@ impl ResizeEdge {
     }
     fn moves_top(self) -> bool {
         matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_limits_keep_geometry_representable_at_coordinate_extremes() {
+        let constraints = SizeConstraints::new(100, 100, Some(200), Some(200)).unwrap();
+        for coordinate in [i32::MIN, i32::MAX - 1] {
+            for edge in [ResizeEdge::TopLeft, ResizeEdge::BottomRight] {
+                let requested = Rect::new(coordinate, coordinate, 1, 1).unwrap();
+                let constrained = constraints.constrain(requested, edge);
+                assert_eq!(constrained.width(), 100);
+                assert_eq!(constrained.height(), 100);
+                assert_eq!(
+                    Rect::new(constrained.x(), constrained.y(), 100, 100).unwrap(),
+                    constrained
+                );
+                assert_eq!(constraints.constrain(constrained, edge), constrained);
+            }
+        }
     }
 }

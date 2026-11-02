@@ -344,7 +344,7 @@ impl WindowManager {
             window.restore_geometry = window.geometry;
         }
         window.placement = placement;
-        Self::fit(window, output);
+        Self::apply_placement(window, output);
         self.focus(id)
     }
     /// Enters fullscreen without changing focus or minimization, or restores the saved placement.
@@ -365,14 +365,12 @@ impl WindowManager {
             window.placement = Placement::Fullscreen;
         } else if !fullscreen && window.placement == Placement::Fullscreen {
             window.placement = window.fullscreen_restore;
-            if window.placement == Placement::Floating {
-                window.geometry = window.restore_geometry;
-            }
         }
-        Self::fit(window, output);
+        Self::apply_placement(window, output);
         Ok(())
     }
     /// Applies interactive geometry immediately and changes placement to floating.
+    /// Client size limits apply; position and size are independent of output bounds.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
@@ -382,19 +380,17 @@ impl WindowManager {
         output: OutputId,
         geometry: Rect,
     ) -> Result<(), PolicyError> {
-        let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
+        self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
         let window = self.window_mut(id)?;
         window.output = output;
-        window.geometry =
-            window
-                .size_constraints
-                .constrain(geometry, area, ResizeEdge::BottomRight);
+        window.geometry = window
+            .size_constraints
+            .constrain(geometry, ResizeEdge::BottomRight);
         window.restore_geometry = window.geometry;
         window.placement = Placement::Floating;
         Ok(())
     }
-    /// Applies client constraints and refits floating and saved restore geometry.
-    /// Detached windows apply the limits when an output returns.
+    /// Applies client size limits to floating and saved restore geometry without fitting to an output.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`].
@@ -403,17 +399,17 @@ impl WindowManager {
         id: WindowId,
         constraints: SizeConstraints,
     ) -> Result<(), PolicyError> {
-        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
-        let output = self.outputs.get(&output).copied();
         let window = self.window_mut(id)?;
         window.size_constraints = constraints;
-        if let Some(output) = output {
-            Self::fit(window, output);
+        window.restore_geometry =
+            constraints.constrain(window.restore_geometry, ResizeEdge::BottomRight);
+        if window.placement == Placement::Floating {
+            window.geometry = constraints.constrain(window.geometry, ResizeEdge::BottomRight);
         }
         Ok(())
     }
     /// Applies an interactive floating resize, preserving the opposite grabbed edge.
-    /// Dragged edges stop at work-area bounds. Focus remains unchanged and geometry changes immediately.
+    /// Client size limits apply beyond output bounds. Focus remains unchanged and geometry changes immediately.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
@@ -424,11 +420,9 @@ impl WindowManager {
         edge: ResizeEdge,
     ) -> Result<(), PolicyError> {
         let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
-        let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
+        self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
         let window = self.window_mut(id)?;
-        window.geometry = window
-            .size_constraints
-            .constrain_resize(geometry, area, edge);
+        window.geometry = window.size_constraints.constrain(geometry, edge);
         window.restore_geometry = window.geometry;
         window.placement = Placement::Floating;
         Ok(())
@@ -498,18 +492,15 @@ impl WindowManager {
         self.focused = focused;
     }
     fn fit(window: &mut Window, output: Output) {
+        window.restore_geometry = window
+            .size_constraints
+            .fit_to(window.restore_geometry, output.work_area);
+        Self::apply_placement(window, output);
+    }
+    fn apply_placement(window: &mut Window, output: Output) {
         let area = output.work_area;
-        window.restore_geometry = window.size_constraints.constrain(
-            window.restore_geometry,
-            area,
-            ResizeEdge::BottomRight,
-        );
         window.geometry = match window.placement {
-            Placement::Floating => {
-                window
-                    .size_constraints
-                    .constrain(window.geometry, area, ResizeEdge::BottomRight)
-            }
+            Placement::Floating => window.restore_geometry,
             Placement::Maximized => area,
             Placement::Snapped(snap) => snap_rect(area, snap),
             Placement::Fullscreen => output.bounds,
@@ -580,7 +571,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             m.window(id).unwrap().geometry(),
-            Rect::new(0, 150, 200, 100).unwrap()
+            Rect::new(-50, 150, 200, 100).unwrap()
         );
         m.resize(
             id,
@@ -614,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn resizing_past_the_taskbar_stops_without_moving_the_top_edge() {
+    fn resizing_past_the_taskbar_keeps_the_top_edge() {
         let mut m = desktop();
         m.add_output_with_work_area(
             OutputId(1),
@@ -638,14 +629,14 @@ mod tests {
             .unwrap();
             assert_eq!(
                 m.window(id).unwrap().geometry(),
-                Rect::new(100, 100, 500, height.min(656)).unwrap(),
+                Rect::new(100, 100, 500, height).unwrap(),
                 "requested height {height}",
             );
         }
     }
 
     #[test]
-    fn resize_edges_and_corners_stop_at_work_area_bounds() {
+    fn resize_edges_and_corners_can_extend_beyond_output_bounds() {
         use ResizeEdge::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
         let mut m = desktop();
         m.add_output_with_work_area(
@@ -661,41 +652,61 @@ mod tests {
                 Rect::new(-400, -100, 300, 200).unwrap(),
             )
             .unwrap();
-        for (edge, requested, expected) in [
-            (Left, [-900, -100, 800, 200], [-600, -100, 500, 200]),
-            (Right, [-400, -100, 1200, 200], [-400, -100, 800, 200]),
-            (Top, [-400, -600, 300, 700], [-400, -300, 300, 400]),
-            (Bottom, [-400, -100, 300, 900], [-400, -100, 300, 500]),
-            (TopLeft, [-900, -600, 800, 700], [-600, -300, 500, 400]),
-            (TopRight, [-400, -600, 1200, 700], [-400, -300, 800, 400]),
-            (BottomLeft, [-900, -100, 800, 900], [-600, -100, 500, 500]),
-            (BottomRight, [-400, -100, 1200, 900], [-400, -100, 800, 500]),
+        for (edge, requested) in [
+            (Left, [-900, -100, 800, 200]),
+            (Right, [-400, -100, 1200, 200]),
+            (Top, [-400, -600, 300, 700]),
+            (Bottom, [-400, -100, 300, 900]),
+            (TopLeft, [-900, -600, 800, 700]),
+            (TopRight, [-400, -600, 1200, 700]),
+            (BottomLeft, [-900, -100, 800, 900]),
+            (BottomRight, [-400, -100, 1200, 900]),
         ] {
             let [x, y, width, height] = requested;
-            m.resize(
-                id,
-                Rect::new(
-                    x,
-                    y,
-                    u32::try_from(width).unwrap(),
-                    u32::try_from(height).unwrap(),
-                )
-                .unwrap(),
-                edge,
+            let requested = Rect::new(
+                x,
+                y,
+                u32::try_from(width).unwrap(),
+                u32::try_from(height).unwrap(),
             )
             .unwrap();
-            let [x, y, width, height] = expected;
-            assert_eq!(
-                m.window(id).unwrap().geometry(),
-                Rect::new(
-                    x,
-                    y,
-                    u32::try_from(width).unwrap(),
-                    u32::try_from(height).unwrap()
-                )
-                .unwrap(),
-                "{edge:?}",
-            );
+            m.resize(id, requested, edge).unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), requested, "{edge:?}");
+        }
+    }
+
+    #[test]
+    fn floating_geometry_survives_constraints_and_placement_restoration_offscreen() {
+        let mut m = desktop();
+        let id = create(&mut m);
+        let other = create(&mut m);
+        let other_geometry = m.window(other).unwrap().geometry();
+        for geometry in [
+            Rect::new(-300, -20, 800, 600).unwrap(),
+            Rect::new(1800, 1000, 800, 600).unwrap(),
+            Rect::new(-300, -200, 2400, 1600).unwrap(),
+        ] {
+            m.move_resize(id, OutputId(1), geometry).unwrap();
+            m.set_size_constraints(id, SizeConstraints::default())
+                .unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), geometry);
+            assert_eq!(m.focused(), Some(other));
+            m.maximize(id).unwrap();
+            m.restore(id).unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), geometry);
+            m.snap(id, Snap::Left).unwrap();
+            m.restore(id).unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), geometry);
+            m.set_fullscreen(id, true).unwrap();
+            m.set_size_constraints(id, SizeConstraints::default())
+                .unwrap();
+            m.set_fullscreen(id, false).unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), geometry);
+            m.minimize(id).unwrap();
+            m.restore(id).unwrap();
+            assert_eq!(m.window(id).unwrap().geometry(), geometry);
+            assert_eq!(m.window(other).unwrap().geometry(), other_geometry);
+            m.focus(other).unwrap();
         }
     }
     #[test]
@@ -888,12 +899,13 @@ mod tests {
                     .is_ok()
                 );
                 if let Some(area) = desktop.work_area(window.output()) {
-                    let bounds = if window.placement() == Placement::Fullscreen {
-                        desktop.output_bounds(window.output()).unwrap()
-                    } else {
-                        area
+                    let expected = match window.placement() {
+                        Placement::Floating => continue,
+                        Placement::Fullscreen => desktop.output_bounds(window.output()).unwrap(),
+                        Placement::Maximized => area,
+                        Placement::Snapped(snap) => snap_rect(area, snap),
                     };
-                    assert_eq!(geometry.constrained_to(bounds), geometry);
+                    assert_eq!(geometry, expected);
                 } else {
                     assert!(!desktop.is_visible(window.id()));
                 }

@@ -163,6 +163,55 @@ def check_hover(session, client_path, artifacts):
                          "hover background close")
 
 
+def check_offscreen(session, name, client_log):
+    original = session.window()["geometry"]
+    _, _, output_width, output_height = session.snapshot()["outputs"][0]["geometry"]
+    width, height = original[2:]
+
+    def move_to(target_x, target_y):
+        x, y, _, _ = session.window()["geometry"]
+        start = (x + width // 2, y + 24)
+        session.motion(*start)
+        time.sleep(0.1)
+        session.button(True)
+        for step in range(1, 7):
+            session.motion(start[0] + (target_x - x) * step / 6,
+                           start[1] + (target_y - y) * step / 6)
+            time.sleep(0.03)
+        expected = [target_x, target_y, width, height]
+        session.wait_for(lambda: session.window()["geometry"] == expected, name + " offscreen move")
+        session.button(False)
+        time.sleep(0.2)
+        assert session.window()["geometry"] == expected, (name, expected, session.window())
+        assert session.window()["placement"] == "floating", (name, session.window())
+
+    for x, y in [(20 - width // 2, 100), (output_width - 20 - width // 2, 100),
+                 (original[0], -4), (original[0], output_height - 44)]:
+        move_to(x, y)
+        move_to(*original[:2])
+
+    move_to(20 - width // 2, 100)
+    x, y, _, _ = session.window()["geometry"]
+    start = (20, y + 100)
+    log_offset = len(client_log.read_text())
+    session.motion(*start)
+    session.button(True)
+    session.wait_for(lambda: "resize begin" in client_log.read_text()[log_offset:], name + " offscreen resize request")
+    for target in [(output_width - 1, output_height - 1), (output_width + 200, output_height + 200),
+                   (output_width - 41, output_height - 41)]:
+        session.motion(*target)
+        cursor_x = min(target[0], output_width - 1)
+        cursor_y = min(target[1], output_height - 1)
+        expected = [x, y, width + cursor_x - start[0], height + cursor_y - start[1]]
+        session.wait_for(lambda: session.window()["geometry"] == expected,
+                         f"{name} offscreen resize with cursor at {target}: {expected}")
+    session.button(False)
+    time.sleep(0.2)
+    assert session.window()["geometry"] == expected, (name, expected, session.window())
+    assert expected[2] > output_width and expected[1] + expected[3] > output_height
+    print(f"{name}: offscreen movement, resizing and viewport cursor limit passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
@@ -246,6 +295,7 @@ def main():
             geometry = session.window()["geometry"]
             session.click(geometry[0] + geometry[2] // 2, geometry[1] + geometry[3] - 18)
             session.wait_for(lambda: "clicked" in client_log.read_text(), "pointer input after dragging")
+            check_offscreen(session, name, client_log)
             session.action("close")
             session.wait_for(lambda: all(window["id"] != session.window_id for window in session.snapshot()["windows"]),
                              "client close")

@@ -170,12 +170,12 @@ def check_taskbar(session, name, margins, inset):
     session.button(True)
     for overshoot in [0, 8, 24, 40, 24, 8, 0, -12]:
         session.motion(point[0], point[1] + distance + overshoot)
-        expected = [x, y, width, limit - y + min(overshoot, 0)]
+        expected = [x, y, width, limit - y + overshoot]
         session.wait_for(lambda: session.window()["geometry"] == expected,
                          f"{name} taskbar resize at overshoot {overshoot}: {expected}")
     session.button(False)
     assert session.window()["geometry"] == expected, (name, session.window())
-    print(f"{name}: taskbar limit and return passed", flush=True)
+    print(f"{name}: resize beneath the taskbar and return passed", flush=True)
 
 
 def leave_room_for_client_borders(session):
@@ -198,7 +198,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--release", action="store_true")
-    parser.add_argument("--shell", action="store_true", help="Check resize limits at the taskbar")
+    parser.add_argument("--shell", action="store_true", help="Check resizing beneath the taskbar")
     args = parser.parse_args()
     for tool in ["cage", "grim", "Xwayland", "xprop", "/usr/bin/python3"]:
         if not shutil.which(tool):

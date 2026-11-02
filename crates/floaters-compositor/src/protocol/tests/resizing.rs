@@ -158,7 +158,18 @@ fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> any
         let mut display = Display::<State>::new()?;
         let mut state = State::new(display.handle(), "test", event_loop.handle())?;
         let (mut wire, _, id) = window_client(&mut display, &mut state, decorated)?;
-        for geometry in [[30, 40, 160, 150], [10, 5, 220, 200]] {
+        for (x, y, geometry) in [
+            (100, 100, [30, 40, 160, 150]),
+            (100, 100, [10, 5, 220, 200]),
+            (-80, -70, [30, 40, 160, 150]),
+            (1200, 740, [10, 5, 220, 200]),
+        ] {
+            let window = state.policy.window(id).expect("test window");
+            state.policy.move_resize(
+                id,
+                window.output(),
+                Rect::new(x, y, window.geometry().width(), window.geometry().height())?,
+            )?;
             let serial = pending_serial(&state, id);
             commit_geometry(&mut display, &mut state, &mut wire, serial, geometry)?;
             let window = state.policy.window(id).expect("test policy window");
@@ -169,7 +180,7 @@ fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> any
             ))?;
             assert_eq!(
                 window.geometry(),
-                Rect::new(100, 100, geometry[2], geometry[3] + title)?
+                Rect::new(x, y, geometry[2], geometry[3] + title)?
             );
             assert_eq!(
                 crate::scene::content_scale(managed, window.geometry(), window.placement()),
