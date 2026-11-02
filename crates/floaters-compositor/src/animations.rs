@@ -11,7 +11,7 @@ use smithay::{
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     reexports::calloop::timer::{TimeoutAction, Timer},
-    utils::{Buffer, Physical, Rectangle, Scale, Transform},
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
 };
 use std::{
     collections::HashMap,
@@ -41,6 +41,13 @@ impl From<Rect> for VisualRect {
     }
 }
 impl VisualRect {
+    pub(crate) fn untransform(self, rect: Rect, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        (
+            f64::from(rect.x()) + (point.x - self.x) * f64::from(rect.width()) / self.w,
+            f64::from(rect.y()) + (point.y - self.y) * f64::from(rect.height()) / self.h,
+        )
+            .into()
+    }
     fn inset(self, factor: f64) -> Self {
         Self {
             x: self.x + self.w * (1.0 - factor) / 2.0,
@@ -121,13 +128,29 @@ struct Tracked {
     transition: Option<Transition>,
 }
 impl Tracked {
-    fn unchanged(&self, window: &floaters_core::Window, visible: bool) -> bool {
-        self.visible == visible
-            && self.rect == window.geometry()
-            && self.placement == window.placement()
-            && self.output == window.output()
-            && self.workspace == window.workspace()
-            && self.minimized == window.minimized()
+    fn new(window: &floaters_core::Window, visible: bool) -> Self {
+        Self {
+            rect: window.geometry(),
+            placement: window.placement(),
+            visible,
+            minimized: window.minimized(),
+            workspace: window.workspace(),
+            output: window.output(),
+            transition: None,
+        }
+    }
+    fn unchanged(&self, next: &Self) -> bool {
+        self.visible == next.visible
+            && self.rect == next.rect
+            && self.placement == next.placement
+            && self.output == next.output
+            && self.workspace == next.workspace
+            && self.minimized == next.minimized
+    }
+    fn sample(&self, now: Instant) -> VisualRect {
+        self.transition
+            .as_ref()
+            .map_or_else(|| self.rect.into(), |motion| motion.sample(now))
     }
 }
 struct Departing {
@@ -148,6 +171,8 @@ impl Animations {
         &mut self,
         policy: &WindowManager,
         windows: &mut HashMap<WindowId, crate::protocol::ManagedWindow>,
+        minimize_targets: &HashMap<WindowId, Rect>,
+        interaction: Option<WindowId>,
         now: Instant,
     ) {
         self.tracked.retain(|id, _| windows.contains_key(id));
@@ -160,88 +185,27 @@ impl Animations {
             let Some(managed) = windows.get_mut(&id) else {
                 continue;
             };
-            let rect = window.geometry();
-            let visible = policy.is_visible(id);
-            let eligible = managed.surface.animates();
-            let next = VisualRect::from(rect);
-            let old = self.tracked.get(&id);
-            let from = old.map(|old| {
-                old.transition
-                    .as_ref()
-                    .map_or_else(|| old.rect.into(), |motion| motion.sample(now))
-            });
-            let mut transition = None;
-            if eligible {
-                if let Some(old) = old {
-                    if old.visible && !visible && window.minimized() {
-                        if let Some(area) = policy.output_bounds(old.output) {
-                            let snapshot = std::mem::take(&mut managed.snapshot);
-                            if snapshot.rect.is_some() {
-                                snapshot.freeze();
-                                self.departing.push(Departing {
-                                    workspace: old.workspace,
-                                    id,
-                                    snapshot,
-                                    output: old.output,
-                                    transition: Transition {
-                                        from: from.expect("tracked window"),
-                                        to: next.minimized(area),
-                                        started: now,
-                                    },
-                                });
-                            }
-                        }
-                    } else if visible && !old.visible && old.minimized {
-                        let outgoing = self
-                            .departing
-                            .iter()
-                            .position(|departing| departing.id == id)
-                            .map(|index| self.departing.remove(index));
-                        let start = outgoing.map_or_else(
-                            || {
-                                policy
-                                    .output_bounds(window.output())
-                                    .map_or(next.inset(0.92).faded(), |area| next.minimized(area))
-                            },
-                            |outgoing| outgoing.transition.sample(now),
-                        );
-                        transition = Some(Transition {
-                            from: start,
-                            to: next,
-                            started: now,
-                        });
-                    } else if visible
-                        && old.visible
-                        && old.placement != window.placement()
-                        && old.output == window.output()
-                    {
-                        transition = Some(Transition {
-                            from: from.expect("tracked window"),
-                            to: next,
-                            started: now,
-                        });
-                    } else if old.unchanged(window, visible) {
-                        continue;
-                    }
-                } else if visible {
-                    transition = Some(Transition {
-                        from: next.inset(0.92).faded(),
-                        to: next,
-                        started: now,
-                    });
-                }
+            let next = Tracked::new(window, policy.is_visible(id));
+            if !managed.surface.animates() {
+                self.tracked.insert(id, next);
+                continue;
             }
-            self.tracked.insert(
-                id,
-                Tracked {
-                    rect,
-                    placement: window.placement(),
-                    visible,
-                    minimized: window.minimized(),
-                    workspace: window.workspace(),
-                    output: window.output(),
-                    transition,
+            let minimized = minimize_targets.get(&id).map_or_else(
+                || {
+                    let rect = VisualRect::from(next.rect);
+                    policy
+                        .output_bounds(next.output)
+                        .map_or(rect.inset(0.92).faded(), |area| rect.minimized(area))
                 },
+                |rect| VisualRect::from(*rect).faded(),
+            );
+            self.sync_window(
+                id,
+                next,
+                &mut managed.snapshot,
+                minimized,
+                now,
+                interaction == Some(id),
             );
         }
         self.sync_stack(policy);
@@ -249,6 +213,96 @@ impl Animations {
         if self.departing.len() > 512 {
             self.departing.drain(..self.departing.len() - 512);
         }
+    }
+    fn sync_window(
+        &mut self,
+        id: WindowId,
+        mut next: Tracked,
+        snapshot: &mut Snapshot,
+        minimized: VisualRect,
+        now: Instant,
+        interactive: bool,
+    ) {
+        let rect = VisualRect::from(next.rect);
+        let from = if let Some(old) = self.tracked.get(&id) {
+            if old.unchanged(&next) && !(interactive && old.transition.is_some()) {
+                if next.minimized
+                    && let Some(outgoing) =
+                        self.departing.iter_mut().find(|outgoing| outgoing.id == id)
+                    && outgoing.transition.to != minimized
+                {
+                    outgoing.transition = Transition {
+                        from: outgoing.transition.sample(now),
+                        to: minimized,
+                        started: now,
+                    };
+                }
+                return;
+            }
+            if old.visible && !next.visible && next.minimized {
+                if snapshot.rect.is_some() {
+                    snapshot.freeze();
+                    self.departing.push(Departing {
+                        workspace: old.workspace,
+                        id,
+                        snapshot: std::mem::take(snapshot),
+                        output: old.output,
+                        transition: Transition {
+                            from: old.sample(now),
+                            to: minimized,
+                            started: now,
+                        },
+                    });
+                }
+                None
+            } else if next.visible && !old.visible && old.minimized {
+                let outgoing = self.take_departing(id);
+                Some(outgoing.map_or(minimized, |outgoing| {
+                    let from = outgoing.transition.sample(now);
+                    // A second action can arrive before rendering has refreshed the live snapshot.
+                    *snapshot = outgoing.snapshot;
+                    from
+                }))
+            } else if next.visible
+                && old.visible
+                && old.output == next.output
+                && old.workspace == next.workspace
+            {
+                if interactive {
+                    next.transition = old.transition.as_ref().map(|motion| Transition {
+                        from: VisualRect {
+                            opacity: motion.from.opacity,
+                            ..rect
+                        },
+                        to: rect,
+                        started: motion.started,
+                    });
+                    None
+                } else if old.placement != next.placement || old.transition.is_some() {
+                    Some(old.sample(now))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            next.visible.then(|| rect.inset(0.92).faded())
+        };
+        if let Some(from) = from {
+            next.transition = Some(Transition {
+                from,
+                to: rect,
+                started: now,
+            });
+        }
+        self.tracked.insert(id, next);
+    }
+    fn take_departing(&mut self, id: WindowId) -> Option<Departing> {
+        self.departing
+            .iter()
+            .position(|departing| departing.id == id)
+            .map(|index| self.departing.remove(index))
     }
     fn sync_stack(&mut self, policy: &WindowManager) {
         let live: Vec<_> = policy.windows().map(floaters_core::Window::id).collect();
@@ -272,15 +326,20 @@ impl Animations {
     pub(crate) fn stack(&self) -> impl DoubleEndedIterator<Item = WindowId> + '_ {
         self.stack.iter().copied()
     }
-    pub(crate) fn remove(&mut self, id: WindowId, snapshot: Snapshot, now: Instant) {
-        if let Some(old) = self.tracked.remove(&id)
-            && old.visible
+    pub(crate) fn remove(&mut self, id: WindowId, mut snapshot: Snapshot, now: Instant) {
+        let old = self.tracked.remove(&id);
+        let outgoing = self.take_departing(id);
+        let Some(old) = old else { return };
+        let from = if let Some(outgoing) = outgoing {
+            let from = outgoing.transition.sample(now);
+            snapshot = outgoing.snapshot;
+            Some(from)
+        } else {
+            old.visible.then(|| old.sample(now))
+        };
+        if let Some(from) = from
             && snapshot.rect.is_some()
         {
-            let from = old
-                .transition
-                .as_ref()
-                .map_or_else(|| old.rect.into(), |motion| motion.sample(now));
             snapshot.freeze();
             self.departing.push(Departing {
                 workspace: old.workspace,
@@ -318,11 +377,6 @@ impl Animations {
         });
         active || !self.departing.is_empty()
     }
-    pub(crate) fn finish_window(&mut self, id: WindowId) {
-        if let Some(old) = self.tracked.get_mut(&id) {
-            old.transition = None;
-        }
-    }
     pub(crate) fn finish(&mut self) {
         for old in self.tracked.values_mut() {
             old.transition = None;
@@ -355,11 +409,14 @@ impl Animations {
 }
 impl State {
     pub(crate) fn sync_animations(&mut self) {
-        self.animations
-            .sync(&self.policy, &mut self.windows, Instant::now());
-        if let Some(interaction) = &self.interaction {
-            self.animations.finish_window(interaction.id);
-        }
+        let targets = self.taskbar_targets();
+        self.animations.sync(
+            &self.policy,
+            &mut self.windows,
+            &targets,
+            self.interaction.as_ref().map(|interaction| interaction.id),
+            Instant::now(),
+        );
         if self.animation_timer.is_some() || !self.animations.tick(Instant::now()) {
             return;
         }
@@ -508,6 +565,264 @@ impl RenderElement<floaters_vulkan::VulkanRenderer> for MotionElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Desktop {
+        policy: WindowManager,
+        animations: Animations,
+        id: WindowId,
+        snapshot: Snapshot,
+        pill: VisualRect,
+    }
+    impl Desktop {
+        fn new(now: Instant) -> Self {
+            let mut policy = WindowManager::new(4);
+            policy
+                .add_output(OutputId(1), Rect::new(0, 0, 1280, 800).unwrap())
+                .unwrap();
+            let rect = Rect::new(100, 100, 400, 300).unwrap();
+            let id = policy
+                .create_window(OutputId(1), WorkspaceId(0), rect)
+                .unwrap();
+            let mut desktop = Self {
+                policy,
+                animations: Animations::default(),
+                id,
+                snapshot: Snapshot {
+                    rect: Some(rect),
+                    ..Snapshot::default()
+                },
+                pill: VisualRect::from(Rect::new(260, 756, 180, 44).unwrap()).faded(),
+            };
+            desktop.sync(now, false);
+            desktop
+        }
+        fn sync(&mut self, now: Instant, interactive: bool) {
+            self.animations.sync_window(
+                self.id,
+                Tracked::new(
+                    self.policy.window(self.id).unwrap(),
+                    self.policy.is_visible(self.id),
+                ),
+                &mut self.snapshot,
+                self.pill,
+                now,
+                interactive,
+            );
+        }
+        fn visual(&self, now: Instant) -> VisualRect {
+            self.animations
+                .departing
+                .iter()
+                .find(|outgoing| outgoing.id == self.id)
+                .map_or_else(
+                    || {
+                        self.animations.rect(
+                            self.id,
+                            self.policy.window(self.id).unwrap().geometry(),
+                            now,
+                        )
+                    },
+                    |outgoing| outgoing.transition.sample(now),
+                )
+        }
+    }
+
+    #[test]
+    fn opening_placement_and_close_transitions_share_current_geometry_and_opacity() {
+        use floaters_core::Snap;
+        let mut now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        for placement in [
+            Placement::Maximized,
+            Placement::Snapped(Snap::Left),
+            Placement::Snapped(Snap::BottomRight),
+            Placement::Fullscreen,
+            Placement::Floating,
+            Placement::Fullscreen,
+            Placement::Maximized,
+        ] {
+            now += DURATION / 6;
+            let before = desktop.visual(now);
+            match placement {
+                Placement::Floating => desktop.policy.restore(desktop.id).unwrap(),
+                Placement::Maximized => desktop.policy.maximize(desktop.id).unwrap(),
+                Placement::Snapped(snap) => desktop.policy.snap(desktop.id, snap).unwrap(),
+                Placement::Fullscreen => desktop.policy.set_fullscreen(desktop.id, true).unwrap(),
+            }
+            desktop.sync(now, false);
+            assert_eq!(desktop.visual(now), before, "retargeting to {placement:?}");
+        }
+        now += DURATION / 6;
+        let before = desktop.visual(now);
+        desktop.animations.remove(desktop.id, desktop.snapshot, now);
+        let closing = desktop.animations.departing.first().unwrap();
+        assert_eq!(closing.transition.sample(now), before);
+        assert_eq!(closing.transition.sample(now + DURATION).opacity, 0.0);
+        assert!(!desktop.animations.tick(now + DURATION));
+    }
+
+    #[test]
+    fn rapid_minimize_restore_keeps_the_snapshot_without_a_render_between_actions() {
+        let mut now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        for _ in 0..20 {
+            now += DURATION / 12;
+            let before = desktop.visual(now);
+            desktop.policy.minimize(desktop.id).unwrap();
+            desktop.sync(now, false);
+            assert_eq!(desktop.visual(now), before);
+            assert_eq!(desktop.animations.departing.len(), 1);
+            assert_eq!(desktop.animations.departing[0].transition.to, desktop.pill);
+
+            now += DURATION / 12;
+            let before = desktop.visual(now);
+            desktop.policy.focus(desktop.id).unwrap();
+            desktop.sync(now, false);
+            assert_eq!(desktop.visual(now), before);
+            assert!(desktop.animations.departing.is_empty());
+            assert!(desktop.snapshot.rect.is_some());
+        }
+    }
+
+    #[test]
+    fn completed_minimize_restores_from_the_current_pill_and_close_interrupts_minimize() {
+        let now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        desktop.policy.minimize(desktop.id).unwrap();
+        desktop.sync(now + DURATION, false);
+        assert_eq!(desktop.visual(now + DURATION * 2), desktop.pill);
+        desktop.animations.tick(now + DURATION * 2);
+        desktop.pill.x += 100.0;
+        desktop.policy.focus(desktop.id).unwrap();
+        desktop.sync(now + DURATION * 3, false);
+        assert_eq!(desktop.visual(now + DURATION * 3), desktop.pill);
+
+        // The next scene supplies the restored window's rendered content after the previous exit retired.
+        desktop.snapshot.rect = Some(desktop.policy.window(desktop.id).unwrap().geometry());
+        desktop.policy.minimize(desktop.id).unwrap();
+        desktop.sync(now + DURATION * 3 + DURATION / 4, false);
+        let close_time = now + DURATION * 3 + DURATION / 2;
+        let before = desktop.visual(close_time);
+        desktop
+            .animations
+            .remove(desktop.id, desktop.snapshot, close_time);
+        assert_eq!(desktop.animations.departing.len(), 1);
+        assert_eq!(
+            desktop.animations.departing[0]
+                .transition
+                .sample(close_time),
+            before
+        );
+        assert_eq!(
+            desktop.animations.departing[0].transition.to,
+            before.inset(0.88).faded()
+        );
+    }
+
+    #[test]
+    fn moving_a_pill_retargets_an_active_minimize_without_jumping() {
+        let now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        desktop.policy.minimize(desktop.id).unwrap();
+        desktop.sync(now, false);
+        let now = now + DURATION / 2;
+        let before = desktop.visual(now);
+        desktop.pill.x += 180.0;
+        desktop.sync(now, false);
+        assert_eq!(desktop.visual(now), before);
+        assert_eq!(desktop.visual(now + DURATION), desktop.pill);
+    }
+
+    #[test]
+    fn geometry_updates_preserve_motion_and_interactive_takeover_preserves_opacity() {
+        let now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        let now = now + DURATION / 4;
+        let before = desktop.visual(now);
+        let rect = Rect::new(200, 150, 500, 350).unwrap();
+        desktop
+            .policy
+            .move_resize(desktop.id, OutputId(1), rect)
+            .unwrap();
+        desktop.sync(now, false);
+        assert_eq!(desktop.visual(now), before);
+
+        for step in 1..=3 {
+            let now = now + DURATION / 8 * step;
+            let opacity = desktop.visual(now).opacity;
+            let rect = Rect::new(300 + i32::try_from(step).unwrap(), 200, 300, 250).unwrap();
+            desktop
+                .policy
+                .move_resize(desktop.id, OutputId(1), rect)
+                .unwrap();
+            desktop.sync(now, true);
+            assert_eq!(
+                desktop.visual(now),
+                VisualRect {
+                    opacity,
+                    ..rect.into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_coordinates_follow_the_animated_window() {
+        let rect = Rect::new(100, 200, 400, 300).unwrap();
+        let visual = VisualRect {
+            x: 300.0,
+            y: 100.0,
+            w: 200.0,
+            h: 75.0,
+            opacity: 0.5,
+        };
+        assert_eq!(
+            visual.untransform(rect, (350.0, 105.0).into()),
+            (200.0, 220.0).into()
+        );
+        assert_eq!(
+            visual.untransform(rect, (500.0, 175.0).into()),
+            (500.0, 500.0).into()
+        );
+    }
+
+    #[test]
+    fn pointer_presses_preserve_all_live_transitions() -> anyhow::Result<()> {
+        use smithay::{
+            backend::input::ButtonState,
+            reexports::{calloop::EventLoop, wayland_server::Display},
+        };
+        let event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let now = Instant::now();
+        state
+            .policy
+            .add_output(OutputId(1), Rect::new(0, 0, 1280, 800)?)?;
+        let mut windows = Vec::new();
+        for x in [100, 600] {
+            let rect = Rect::new(x, 100, 400, 300)?;
+            let id = state
+                .policy
+                .create_window(OutputId(1), WorkspaceId(0), rect)?;
+            let from = VisualRect::from(rect).inset(0.92).faded();
+            let mut tracked = Tracked::new(state.policy.window(id).unwrap(), true);
+            tracked.transition = Some(Transition {
+                from,
+                to: rect.into(),
+                started: now,
+            });
+            state.animations.tracked.insert(id, tracked);
+            windows.push((id, rect, from));
+        }
+        state.button(0x110, ButtonState::Pressed, 1);
+        state.button(0x110, ButtonState::Released, 2);
+        for (id, rect, from) in windows {
+            assert_eq!(state.animations.rect(id, rect, now), from);
+        }
+        Ok(())
+    }
+
     #[test]
     fn interrupted_transition_starts_at_current_visual_geometry() {
         let now = Instant::now();

@@ -1,6 +1,6 @@
 //! Shell requests have bounded replies and half-second I/O timeouts, confined to the shell process.
 use anyhow::{Context, Result, bail};
-use floaters_ipc::{Command, MAX_RESPONSE, Request, Response, Snapshot, VERSION};
+use floaters_ipc::{Command, MAX_REQUEST, MAX_RESPONSE, Request, Response, Snapshot, VERSION};
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -32,6 +32,9 @@ pub(crate) fn request(path: &Path, command: Command) -> Result<Response> {
         command,
     })?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_REQUEST {
+        bail!("Floaters IPC request exceeds its size limit");
+    }
     stream.write_all(&bytes)?;
     let mut bytes = Vec::new();
     stream

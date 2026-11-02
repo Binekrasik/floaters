@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 /// Current wire contract version.
 pub const VERSION: u32 = 1;
 /// Maximum encoded request bytes, including the trailing newline.
-pub const MAX_REQUEST: usize = 8192;
+pub const MAX_REQUEST: usize = 65_536;
 /// Maximum encoded response bytes.
 pub const MAX_RESPONSE: usize = 1_048_576;
 
@@ -35,6 +35,13 @@ pub enum Command {
         /// Workspace index, from 0 to 255.
         index: u8,
     },
+    /// Publish the painted taskbar layout for one output.
+    Taskbar {
+        /// Output identity from the desktop snapshot.
+        output: u32,
+        /// Pill rectangles used as minimize and restore endpoints.
+        layout: TaskbarLayout,
+    },
     /// Stop the compositor cleanly.
     Exit,
     /// Inject test events, available only with explicit nested `--test-input` mode.
@@ -42,6 +49,24 @@ pub enum Command {
         /// Input to route through the shared seat handlers.
         event: TestInput,
     },
+}
+/// Taskbar pills in layer-local logical pixels, bounded by the panel surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskbarLayout {
+    /// Workspace whose windows appear on this taskbar.
+    pub workspace: u8,
+    /// At most 512 visible taskbar buttons.
+    pub buttons: Vec<TaskbarButton>,
+}
+/// One painted taskbar button and its window identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskbarButton {
+    /// Opaque window ID from the desktop snapshot.
+    pub window: u64,
+    /// Layer-local x/y/width/height in logical pixels.
+    pub geometry: [u32; 4],
 }
 /// Window actions accepted from the shell and command-line tools.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -170,4 +195,35 @@ pub struct Layer {
     pub output: u32,
     /// Global logical x/y/width/height.
     pub geometry: [i64; 4],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_taskbar_layout_fits_a_single_bounded_request() {
+        let request = Request {
+            version: VERSION,
+            command: Command::Taskbar {
+                output: u32::MAX,
+                layout: TaskbarLayout {
+                    workspace: u8::MAX,
+                    buttons: (0..512)
+                        .map(|index| TaskbarButton {
+                            window: u64::MAX - index,
+                            geometry: [16_000, 0, 16, 44],
+                        })
+                        .collect(),
+                },
+            },
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!(bytes.len() < MAX_REQUEST);
+        let parsed: Request = serde_json::from_slice(&bytes).unwrap();
+        let Command::Taskbar { layout, .. } = parsed.command else {
+            panic!("taskbar request")
+        };
+        assert_eq!(layout.buttons.len(), 512);
+    }
 }

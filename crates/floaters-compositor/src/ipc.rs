@@ -81,7 +81,7 @@ fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socke
                         move |ready, stream, state| {
                             let mut io = &**stream;
                             if outgoing.is_empty() && ready.readable {
-                                let mut buffer = [0; floaters_ipc::MAX_REQUEST];
+                                let mut buffer = [0; 4096];
                                 loop {
                                     match io.read(&mut buffer) {
                                         Ok(0) => {
@@ -195,6 +195,11 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
         Command::Workspace { index } => {
             state.policy.switch_workspace(WorkspaceId(index));
             state.configure_windows();
+        }
+        Command::Taskbar { output, layout } => {
+            if let Err(error) = state.set_taskbar_layout(floaters_core::OutputId(output), layout) {
+                return error_response(error);
+            }
         }
         Command::Action { action, window } => {
             let target = window.and_then(|id| {

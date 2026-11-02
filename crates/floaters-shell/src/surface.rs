@@ -62,6 +62,7 @@ pub(crate) struct Surface {
     pub(crate) window: Rc<LayerWindow>,
     pub(crate) output: WlOutput,
     pub(crate) dirty: bool,
+    pub(crate) taskbar_layout: Option<floaters_ipc::TaskbarLayout>,
 }
 
 impl Surface {
@@ -76,6 +77,7 @@ impl Surface {
             }),
             output,
             dirty: true,
+            taskbar_layout: None,
         }
     }
 

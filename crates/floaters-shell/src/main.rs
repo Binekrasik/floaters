@@ -7,7 +7,7 @@ mod ui;
 mod wayland;
 
 use anyhow::{Context, Result};
-use floaters_ipc::{Command, Snapshot, WindowAction};
+use floaters_ipc::{Command, Snapshot, TaskbarLayout, WindowAction};
 use smithay_client_toolkit::{
     compositor::CompositorState,
     output::OutputState,
@@ -237,22 +237,57 @@ impl Shell {
         let mut retry = false;
         for panel in &mut self.panels {
             let size = panel.window.size.get();
-            if !panel.dirty || size.0 == 0 || size.1 == 0 {
+            if size.0 == 0 || size.1 == 0 {
                 continue;
             }
-            let hover = self
-                .hover
-                .as_ref()
-                .filter(|(surface, _)| surface == panel.window.layer.wl_surface())
-                .map(|(_, position)| *position);
-            let canvas = ui::taskbar(
-                size,
-                &self.font,
-                &self.snapshot,
-                self.launcher.is_some(),
-                hover,
-            );
-            retry |= !panel.draw(&canvas.pixels)?;
+            if panel.dirty {
+                let hover = self
+                    .hover
+                    .as_ref()
+                    .filter(|(surface, _)| surface == panel.window.layer.wl_surface())
+                    .map(|(_, position)| *position);
+                let canvas = ui::taskbar(
+                    size,
+                    &self.font,
+                    &self.snapshot,
+                    self.launcher.is_some(),
+                    hover,
+                );
+                retry |= !panel.draw(&canvas.pixels)?;
+            }
+            if panel.dirty {
+                continue;
+            }
+            let Some(info) = self.output_state.info(&panel.output) else {
+                continue;
+            };
+            let (x, y) = info.logical_position.unwrap_or(info.location);
+            let Some(output) = self.snapshot.outputs.iter().find(|output| {
+                output.geometry[0] == i64::from(x) && output.geometry[1] == i64::from(y)
+            }) else {
+                continue;
+            };
+            let layout = TaskbarLayout {
+                workspace: self.snapshot.workspace,
+                buttons: ui::task_buttons(&self.snapshot, size.0)
+                    .into_iter()
+                    .map(|task| floaters_ipc::TaskbarButton {
+                        window: task.id,
+                        geometry: [task.rect.x, task.rect.y, task.rect.width, task.rect.height],
+                    })
+                    .collect(),
+            };
+            if panel.taskbar_layout.as_ref() != Some(&layout) {
+                self.connection.flush().context("flush taskbar frame")?;
+                ipc::request(
+                    &self.ipc,
+                    Command::Taskbar {
+                        output: output.id,
+                        layout: layout.clone(),
+                    },
+                )?;
+                panel.taskbar_layout = Some(layout);
+            }
         }
         let matches = self.matching_apps();
         if let Some(launcher) = &mut self.launcher {

@@ -308,13 +308,17 @@ impl State {
                     });
                 }
             }
+            let window_point = self
+                .animations
+                .rect(window.id(), window.geometry(), std::time::Instant::now())
+                .untransform(window.geometry(), self.pointer_location);
             if self.pointer_constraint.is_none()
                 && let Some(hit) = crate::decorations::hit(
                     window.geometry(),
                     window.placement(),
                     title_height(&managed.surface, window.placement()),
-                    self.pointer_location.x,
-                    self.pointer_location.y,
+                    window_point.x,
+                    window_point.y,
                 )
             {
                 return Some(PointerTarget::Decoration(window.id(), hit));
@@ -322,8 +326,8 @@ impl State {
             let (sx, sy) = content_scale(managed, window.geometry(), window.placement());
             let unscaled = origin.to_f64()
                 + Point::from((
-                    (self.pointer_location.x - f64::from(origin.x)) / sx,
-                    (self.pointer_location.y - f64::from(origin.y)) / sy,
+                    (window_point.x - f64::from(origin.x)) / sx,
+                    (window_point.y - f64::from(origin.y)) / sy,
                 ));
             if let Some((surface, location)) = under_from_surface_tree(
                 managed.surface.wl_surface(),
@@ -339,10 +343,7 @@ impl State {
                     window: Some(window.id()),
                 });
             }
-            if window
-                .geometry()
-                .contains(self.pointer_location.x, self.pointer_location.y)
-            {
+            if window.geometry().contains(window_point.x, window_point.y) {
                 return None;
             }
         }
@@ -578,9 +579,8 @@ impl State {
         if self.recovery_button(button, state) {
             return;
         }
-        if state == ButtonState::Pressed {
-            self.animations.finish();
-            self.request_redraw();
+        if self.interaction.is_none() {
+            self.motion(self.pointer_location, time);
         }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -746,8 +746,11 @@ impl State {
         {
             return;
         }
+        let visual = self
+            .animations
+            .rect(id, window.geometry(), std::time::Instant::now());
+        let geometry = visual_geometry(visual).unwrap_or(window.geometry());
         if placement != floaters_core::Placement::Floating {
-            let geometry = window.geometry();
             if let Err(error) = self.policy.restore(id) {
                 tracing::debug!(?error, "restore dragged window");
                 return;
@@ -760,6 +763,11 @@ impl State {
                 tracing::debug!(?error, "restore under pointer");
                 return;
             }
+        } else if geometry != window.geometry()
+            && let Err(error) = self.policy.move_resize(id, window.output(), geometry)
+        {
+            tracing::debug!(?error, "take over animated window geometry");
+            return;
         }
         let geometry = self
             .policy
@@ -831,6 +839,16 @@ impl State {
             }
         }
     }
+}
+
+fn visual_geometry(visual: crate::animations::VisualRect) -> Option<Rect> {
+    Rect::new(
+        rounded_i32(visual.x)?,
+        rounded_i32(visual.y)?,
+        u32::try_from(rounded_i32(visual.w.max(1.0))?).ok()?,
+        u32::try_from(rounded_i32(visual.h.max(1.0))?).ok()?,
+    )
+    .ok()
 }
 
 #[expect(

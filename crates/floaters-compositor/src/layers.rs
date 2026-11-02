@@ -1,7 +1,8 @@
 //! Layer surfaces stay outside window policy. Mapped exclusive zones reserve normal work areas.
 //! The event-loop thread owns layout and focus; rendering retains each surface's buffer guards.
 use crate::protocol::State;
-use floaters_core::{OutputId, Placement, Rect};
+use floaters_core::{OutputId, Placement, Rect, WindowId};
+use floaters_ipc::TaskbarLayout;
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
     desktop::{LayerSurface, WindowSurfaceType, layer_map_for_output},
@@ -16,6 +17,7 @@ use smithay::{
         },
     },
 };
+use std::collections::HashMap;
 
 pub(crate) struct Layer {
     pub(crate) surface: LayerSurface,
@@ -24,9 +26,66 @@ pub(crate) struct Layer {
     pub(crate) mapped: bool,
     configured: bool,
     closing: bool,
+    taskbar: Option<TaskbarLayout>,
 }
 
 impl State {
+    pub(crate) fn set_taskbar_layout(
+        &mut self,
+        output: OutputId,
+        layout: TaskbarLayout,
+    ) -> Result<(), &'static str> {
+        let bounds = self
+            .policy
+            .output_bounds(output)
+            .ok_or("unknown taskbar output")?;
+        let layer = self
+            .layers
+            .iter_mut()
+            .find(|layer| {
+                layer.output == output
+                    && !layer.closing
+                    && layer.surface.namespace() == "floaters-taskbar"
+            })
+            .ok_or("taskbar output is unavailable")?;
+        // IPC can arrive before the Wayland commit that applies a new panel size.
+        let size = (
+            i32::try_from(bounds.width()).expect("validated output width"),
+            i32::try_from(bounds.height()).expect("validated output height"),
+        )
+            .into();
+        if !valid_taskbar_layout(&layout, size) {
+            return Err("invalid taskbar layout");
+        }
+        layer.taskbar = Some(layout);
+        self.sync_animations();
+        self.request_redraw();
+        Ok(())
+    }
+
+    pub(crate) fn taskbar_targets(&self) -> HashMap<WindowId, Rect> {
+        self.policy
+            .windows()
+            .filter_map(|window| {
+                let managed = self.windows.get(&window.id())?;
+                let rect = self.layers.iter().find_map(|layer| {
+                    let layout = layer.taskbar.as_ref()?;
+                    if !layer.mapped || layer.closing || layer.output != window.output() {
+                        return None;
+                    }
+                    taskbar_target(
+                        layout,
+                        managed.external_id,
+                        self.policy.workspace().0,
+                        layer.location,
+                        layer.surface.bbox().size,
+                    )
+                })?;
+                Some((window.id(), rect))
+            })
+            .collect()
+    }
+
     fn layer_outputs(&self) -> Vec<(OutputId, Rect, Output)> {
         self.output_areas()
             .into_iter()
@@ -129,6 +188,7 @@ impl State {
         }
         if entry.mapped && !buffered {
             entry.configured = false;
+            entry.taskbar = None;
         }
         {
             let mut map = layer_map_for_output(&output);
@@ -152,6 +212,7 @@ impl State {
         if let Err(error) = self.arrange_layers() {
             tracing::warn!(?error, "arrange layer work areas");
         }
+        self.sync_animations();
         self.request_output_redraw(id);
         true
     }
@@ -322,6 +383,7 @@ impl WlrLayerShellHandler for State {
             mapped: false,
             configured: false,
             closing: false,
+            taskbar: None,
         });
     }
 
@@ -348,11 +410,114 @@ impl WlrLayerShellHandler for State {
     }
 }
 
+fn valid_taskbar_layout(layout: &TaskbarLayout, size: smithay::utils::Size<i32, Logical>) -> bool {
+    layout.buttons.len() <= 512
+        && layout.buttons.iter().all(|button| {
+            let [x, y, w, h] = button.geometry;
+            w > 0
+                && h > 0
+                && x.checked_add(w)
+                    .is_some_and(|right| right <= 16_384 && i64::from(right) <= i64::from(size.w))
+                && y.checked_add(h)
+                    .is_some_and(|bottom| bottom <= 4096 && i64::from(bottom) <= i64::from(size.h))
+        })
+}
+
+fn taskbar_target(
+    layout: &TaskbarLayout,
+    window: u64,
+    workspace: u8,
+    origin: Point<i32, Logical>,
+    size: smithay::utils::Size<i32, Logical>,
+) -> Option<Rect> {
+    if layout.workspace != workspace || !valid_taskbar_layout(layout, size) {
+        return None;
+    }
+    let [x, y, w, h] = layout
+        .buttons
+        .iter()
+        .find(|button| button.window == window)?
+        .geometry;
+    Rect::new(
+        origin.x.checked_add(i32::try_from(x).ok()?)?,
+        origin.y.checked_add(i32::try_from(y).ok()?)?,
+        w,
+        h,
+    )
+    .ok()
+}
+
 smithay::delegate_layer_shell!(State);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use floaters_ipc::TaskbarButton;
+
+    #[test]
+    fn taskbar_targets_use_painted_pills_and_global_output_offsets() {
+        let mut layout = TaskbarLayout {
+            workspace: 2,
+            buttons: vec![
+                TaskbarButton {
+                    window: 7,
+                    geometry: [80, 0, 180, 44],
+                },
+                TaskbarButton {
+                    window: 9,
+                    geometry: [260, 0, 180, 44],
+                },
+            ],
+        };
+        for origin in [(0, 756), (1280, 756), (-1280, -44)] {
+            assert_eq!(
+                taskbar_target(&layout, 9, 2, origin.into(), (1280, 44).into()),
+                Some(Rect::new(origin.0 + 260, origin.1, 180, 44).unwrap()),
+            );
+        }
+        assert!(taskbar_target(&layout, 9, 1, (0, 756).into(), (1280, 44).into()).is_none());
+        assert!(taskbar_target(&layout, 8, 2, (0, 756).into(), (1280, 44).into()).is_none());
+        layout.buttons[1].geometry = [140, 0, 60, 44];
+        assert_eq!(
+            taskbar_target(&layout, 9, 2, (0, 756).into(), (640, 44).into()),
+            Some(Rect::new(140, 756, 60, 44).unwrap())
+        );
+    }
+
+    #[test]
+    fn taskbar_layout_rejects_oversized_and_overflowing_rectangles() {
+        let mut layout = TaskbarLayout {
+            workspace: 0,
+            buttons: vec![TaskbarButton {
+                window: 1,
+                geometry: [80, 0, 180, 44],
+            }],
+        };
+        assert!(valid_taskbar_layout(&layout, (1280, 44).into()));
+        for geometry in [
+            [0, 0, 0, 44],
+            [0, 0, 180, 0],
+            [u32::MAX, 0, 2, 44],
+            [0, u32::MAX, 180, 2],
+            [1200, 0, 180, 44],
+            [0, 30, 180, 44],
+        ] {
+            layout.buttons[0].geometry = geometry;
+            assert!(
+                !valid_taskbar_layout(&layout, (1280, 44).into()),
+                "{geometry:?}"
+            );
+        }
+        layout.buttons = vec![
+            TaskbarButton {
+                window: 1,
+                geometry: [80, 0, 180, 44]
+            };
+            513
+        ];
+        assert!(!valid_taskbar_layout(&layout, (1280, 44).into()));
+    }
+
     #[test]
     fn switching_from_fullscreen_to_a_normal_window_reveals_the_taskbar() {
         let mut policy = floaters_core::WindowManager::new(4);
