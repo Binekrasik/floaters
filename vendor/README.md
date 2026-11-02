@@ -13,6 +13,10 @@ Xwayland readiness reports an error when its display pipe closes before startup 
 
 Implicit pointer grabs retain their target while accepting updated target origins from motion events. Moving a grabbed window keeps surface coordinates relative to its current position.
 
+Pointer focus departure deactivates only active constraints. Explicit compositor deactivation followed by a pointer leave sends one unlock event; inactive one-shot constraints remain available for activation.
+
+Viewport validation leaves surfaces without a viewport unmarked. Attaching a viewport to an already-buffered surface installs the commit hook that rejects fractional crop sizes without a destination.
+
 wayland-backend adds `Backend::dispatch_all_clients_bounded` for the Linux Rust backend. It limits requests and elapsed time between callbacks, rotates clients after 64 requests, and retains buffered clients between turns. Its result tells the caller when another dispatch must run without waiting for socket readiness. Floaters uses this API in both backends.
 
 [Smithay patch](patches/smithay.patch) and [wayland-backend patch](patches/wayland-backend.patch) contain the complete source differences against the registry packages. The workspace regression tests exercise buffered draining and ordering. These patches are specific to the pinned versions; update the sources, patches and tests together when changing either dependency.

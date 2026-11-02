@@ -2,11 +2,15 @@
 
 Floaters is a Rust Wayland compositor under development. [design-proposal.md](design-proposal.md) describes its intended desktop scope.
 
-The native backend connects libseat, libinput, DRM/KMS, GBM and Vulkan through calloop. The nested backend presents a Vulkan Wayland swapchain inside another compositor. Mutable desktop state and client input stay on the compositor's event-loop thread. Supported clients include native Wayland and X11 applications, using shared-memory or compatible DMA-BUF buffers. The native backend advertises explicit synchronization when DRM supports syncobj eventfds.
+The native backend connects libseat, libinput, DRM/KMS, GBM and Vulkan through calloop. The nested backend presents a Vulkan Wayland swapchain inside another compositor. Mutable desktop state and client input stay on the compositor's event-loop thread. Supported clients include native Wayland and X11 applications, using shared-memory or compatible DMA-BUF buffers. Both backends support surface cropping and scaling through `wp_viewporter` version 1, which Wine's native Wayland driver requires. Viewport state applies on surface commits and determines rendering and input bounds. The native backend advertises explicit synchronization when DRM supports syncobj eventfds.
 
-Window controls include click focus, title-bar dragging, server-border resizing, functional caption buttons, maximize/restore/minimize requests, fullscreen, edge/corner snapping, keyboard window cycling, workspaces and show desktop. Both client and server title bars restore maximized and snapped windows under the pointer when dragged. Negotiated server decorations have cached title text and caption glyphs. Client pointer coordinates account for content scaling and client-requested X11 window movement. Compositor-owned moves and resizes keep pointer focus off client surfaces. Client cursors use their hotspots.
+Window controls include click focus, title-bar dragging, server-border resizing, functional caption buttons, maximize/restore/minimize requests, fullscreen, edge/corner snapping, keyboard window cycling, workspaces and show desktop. Both client and server title bars restore maximized and snapped windows under the pointer when dragged. Negotiated server decorations have cached title text and caption glyphs. Their floating borders show directional resize cursors on all four edges and corners, retaining the selected direction during a resize. GTK/libadwaita client decorations control their own resize regions and hover cursors, including input margins outside the visible window geometry. Interactive resizing respects client size limits and anchors the opposite edge. Client pointer coordinates account for content scaling and client-requested X11 window movement. Compositor-owned moves and resizes keep pointer focus off client surfaces. Client cursors use their hotspots.
+
+Pointer input cancels when the native session pauses, the nested compositor loses focus, or the grabbed window hides or unmaps. Cancellation releases pressed buttons, dismisses grabbed popups, clears the client's resizing state and cancels drag-and-drop transfers. Placement changes stop active window drags.
 
 Cursor themes use `XCURSOR_THEME` and `XCURSOR_SIZE` when set, then the user's GTK 4 or GTK 3 cursor preferences, then the `default` Xcursor theme at size 24. Theme lookup follows Xcursor search paths and inheritance. Named cursors support `cursor-shape-v1`, hotspots and animation. Theme images load at startup; Vulkan textures are cached as frames are used. Client-provided drag previews follow the pointer above windows and panels, with surface offsets, subsurfaces and frame callbacks. Previews clear when the drag ends or its surface is destroyed.
+
+Games can lock the pointer or confine it to a surface region through `pointer-constraints-unstable-v1`. Constraints activate inside their region on the focused application, release on focus loss, and follow the client's one-shot or persistent lifetime. Locked pointers receive relative motion, buttons and scrolling while their absolute position stays fixed. Native relative-pointer events include libinput's accelerated and unaccelerated deltas. Xwayland translates these protocols for X11 clients. Nested mode captures the parent pointer and forwards its unaccelerated motion; its timing depends on the parent compositor.
 
 Each native output admits one outstanding presentation. Rendering uses presentation timestamps, observed frame readiness and a safety margin. Stable hardware cursors have a separate atomic position path and share the desktop render deadline so cursor flips preserve application refresh slots. Input events flush in bounded batches before composition. Idle outputs have no recurring repaint timer. These mechanisms do not constitute a measured latency result. [input-latency.md](input-latency.md) describes input delivery, cursor presentation, timing diagnostics and comparison settings.
 
@@ -176,14 +180,45 @@ The window-drag smoke test checks Wayland and X11 custom title bars, X11 server 
 python3 scripts/window-drag-smoke.py --release
 ```
 
+The window-resize test checks cursor pixels and all eight resize directions on Wayland and X11 server decorations and GTK 3, GTK 4 and libadwaita client decorations. It also checks minimum sizes, fixed-size windows and application clicks after resizing. Add `--shell` to check that resizing stops at the taskbar and resumes when the pointer returns inside the work area. It requires the window-drag test dependencies, grim, xprop, GTK 4 and libadwaita PyGObject bindings:
+
+```sh
+python3 scripts/window-resize-smoke.py --release
+```
+
+The Calculator resize test checks that floating windows adopt committed client sizes after pending compositor configures settle. It switches GNOME Calculator between Basic and Programming modes, compares client and compositor geometry, and drags its edges and corner after each switch. It also interrupts a resize by focusing another parent-display window and checks that border control recovers. It requires GNOME Calculator, Cage, grim and GTK 3 PyGObject bindings, and uses temporary application data and settings:
+
+```sh
+python3 scripts/calculator-resize-smoke.py --release --shell
+```
+
 The Electron drag test runs a blank local app with CSS drag and no-drag regions in fresh profiles. It checks X11 and Wayland title-bar movement, maximized and snapped restoration, border resizing, release and title-bar button input. It requires an Electron runtime plus the window-drag test dependencies:
 
 ```sh
 python3 scripts/electron-drag-smoke.py --release --electron /path/to/electron
 ```
 
+The pointer-lock test runs SDL clients through two nested Floaters seats. It checks Wayland and X11 pointer capture, unaccelerated relative motion through the parent backend, movement beyond output edges and release. It requires the SDL2 runtime, Cage and Xwayland:
+
+```sh
+python3 scripts/pointer-lock-smoke.py --release
+```
+
 ## Remaining scope
 
-Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, animated transitions, cached blurred shadows, configuration and reload, fractional output scaling, pointer constraints, complete layer-shell popup and focus handling, text input, shell events and previews.
+Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, animated transitions, cached blurred shadows, configuration and reload, fractional output scaling, complete layer-shell popup and focus handling, text input, shell events and previews.
+
+The following protocol extensions are planned:
+
+| Protocol | Planned functionality |
+| --- | --- |
+| `wp_fractional_scale_manager_v1` | Per-surface fractional scale preferences for sharp UI on scaled and mixed-DPI displays. |
+| `zxdg_output_manager_v1` | Logical monitor positions and sizes for multi-monitor and mixed-DPI layouts. |
+| `zwp_text_input_manager_v3` | Desktop input methods, text composition and candidate-window placement. |
+| `ext_data_control_manager_v1`, `zwlr_data_control_manager_v1` | Clipboard management and background clipboard synchronization. |
+| `xdg_toplevel_icon_manager_v1` | Application-provided per-window icons for shell UI. |
+| `wp_color_manager_v1` | Surface and output color descriptions, including HDR and wide-gamut negotiation. |
+| `xdg_toplevel_tag_manager_v1` | Stable window tags for persistent window rules. |
+| `wp_content_type_manager_v1` | Game, video and photo hints for compositor and display policy. |
 
 Native VT switching, suspend/resume and output hotplug need hardware acceptance testing. Native and nested Vulkan resource ownership need further stress testing. Native input-dispatch and physical input-to-photon latency remain unmeasured. Nested software timing observations and verification limits are recorded in [input-latency.md](input-latency.md).

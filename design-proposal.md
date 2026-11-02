@@ -65,7 +65,7 @@ Backdrop blur is optional and deferred until basic effects meet their budget. Un
 
 ## Protocols, configuration, and extension
 
-The compositor supports xdg-shell, shared-memory and DMA-BUF buffers, seats, outputs, decorations, frame callbacks, native presentation feedback, clipboard, client-initiated drag-and-drop previews, named cursor shapes, relative pointer events, activation and layer shell. Complete pointer constraints, fractional scaling and viewports, text input and XWayland remain planned protocol work.
+The compositor supports xdg-shell, shared-memory and DMA-BUF buffers, seats, outputs, decorations, frame callbacks, native presentation feedback, clipboard, client-initiated drag-and-drop previews, named cursor shapes, relative pointer events, pointer constraints, surface viewports, activation, layer shell and X11 applications through Xwayland. The [planned protocol extensions](README.md#remaining-scope) cover fractional scaling, logical output information, text input, clipboard control, window icons and tags, content hints and color management.
 
 Configuration is typed and validated before application; reload atomically replaces a valid configuration. Themes contain colors, dimensions, and animation parameters rather than executable scripts. The initial design has no runtime plugin ABI. Crate boundaries provide extension points without plugin lifetime and compatibility costs.
 

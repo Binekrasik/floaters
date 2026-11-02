@@ -14,6 +14,10 @@ use std::{
 
 type Globals = HashMap<Vec<u8>, u32>;
 
+mod pointer_constraints;
+mod resizing;
+mod viewporter;
+
 fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_ne_bytes()).collect()
 }
@@ -352,10 +356,7 @@ fn implicit_pointer_grab_tracks_a_moving_origin_without_changing_target() -> any
 #[test]
 fn a_titlebar_subsurface_can_move_its_toplevel_only_with_the_active_press_serial()
 -> anyhow::Result<()> {
-    use smithay::{
-        backend::input::ButtonState,
-        input::pointer::{ButtonEvent, MotionEvent},
-    };
+    use smithay::{backend::input::ButtonState, input::pointer::MotionEvent};
 
     let event_loop = EventLoop::<State>::try_new()?;
     let mut display = Display::<State>::new()?;
@@ -400,6 +401,7 @@ fn a_titlebar_subsurface_can_move_its_toplevel_only_with_the_active_press_serial
             id,
             external_id: 1,
             surface: WindowSurface::Wayland(toplevel),
+            last_client_size: None,
             decoration: Decoration::new(None),
         },
     );
@@ -414,17 +416,10 @@ fn a_titlebar_subsurface_can_move_its_toplevel_only_with_the_active_press_serial
             time: 1,
         },
     );
-    let serial = SERIAL_COUNTER.next_serial();
-    state.record_input_serial(serial, Some(child));
-    pointer.button(
-        &mut state,
-        &ButtonEvent {
-            serial,
-            time: 1,
-            button: 0x110,
-            state: ButtonState::Pressed,
-        },
-    );
+    state.button(0x110, ButtonState::Pressed, 1);
+    let serial = pointer
+        .with_grab(|serial, _| serial)
+        .expect("client press grab");
     state.start_client_interaction(&root, SERIAL_COUNTER.next_serial(), None);
     assert!(
         state.interaction.is_none(),

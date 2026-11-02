@@ -79,6 +79,17 @@ pub enum TestInput {
         /// Vertical position.
         y: f64,
     },
+    /// Relative motion with separate accelerated and unaccelerated deltas.
+    RelativeMotion {
+        /// Accelerated horizontal delta.
+        dx: f64,
+        /// Accelerated vertical delta.
+        dy: f64,
+        /// Unaccelerated horizontal delta.
+        dx_unaccel: f64,
+        /// Unaccelerated vertical delta.
+        dy_unaccel: f64,
+    },
     /// Linux button code and state.
     Button {
         /// Linux BTN_* code.

@@ -17,7 +17,7 @@ use smithay::{
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
     input::{
         keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -27,11 +27,19 @@ use smithay::{
 };
 
 pub(crate) struct Interaction {
-    id: WindowId,
+    pub(crate) id: WindowId,
     geometry: Rect,
     pointer: Point<f64, Logical>,
     edge: Option<ResizeEdge>,
     client: bool,
+}
+
+enum PointerTarget {
+    Surface {
+        focus: (WlSurface, Point<f64, Logical>),
+        window: Option<WindowId>,
+    },
+    Decoration(WindowId, crate::decorations::Hit),
 }
 
 pub(crate) fn resize_edge(edge: xdg_toplevel::ResizeEdge) -> Option<ResizeEdge> {
@@ -74,18 +82,11 @@ impl State {
                 );
                 let delta = event.delta();
                 tracing::trace!(dx = delta.x, dy = delta.y, "native pointer motion");
-                if let Some(pointer) = self.seat.get_pointer() {
-                    let focus = self.pointer_focus();
-                    pointer.relative_motion(
-                        self,
-                        focus,
-                        &RelativeMotionEvent {
-                            delta,
-                            delta_unaccel: event.delta_unaccel(),
-                            utime: event.time(),
-                        },
-                    );
-                }
+                self.relative_motion(&RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: event.delta_unaccel(),
+                    utime: event.time(),
+                });
                 self.motion(self.pointer_location + delta, event.time_msec());
             }
             InputEvent::PointerMotionAbsolute { event } => {
@@ -208,8 +209,18 @@ impl State {
         }
     }
     fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        match self.pointer_target()? {
+            PointerTarget::Surface { focus, .. } => Some(focus),
+            PointerTarget::Decoration(..) => None,
+        }
+    }
+
+    fn pointer_target(&self) -> Option<PointerTarget> {
         if let Some(focus) = self.layer_pointer_focus(true) {
-            return Some(focus);
+            return Some(PointerTarget::Surface {
+                focus,
+                window: None,
+            });
         }
         for popup in self
             .xwayland
@@ -224,7 +235,10 @@ impl State {
                 popup.window.geometry().loc,
                 WindowSurfaceType::ALL,
             ) {
-                return Some((surface, location.to_f64()));
+                return Some(PointerTarget::Surface {
+                    focus: (surface, location.to_f64()),
+                    window: None,
+                });
             }
         }
         for window in self
@@ -244,8 +258,22 @@ impl State {
                     origin + offset - popup.geometry().loc,
                     WindowSurfaceType::ALL,
                 ) {
-                    return Some((surface, location.to_f64()));
+                    return Some(PointerTarget::Surface {
+                        focus: (surface, location.to_f64()),
+                        window: Some(window.id()),
+                    });
                 }
+            }
+            if self.pointer_constraint.is_none()
+                && let Some(hit) = crate::decorations::hit(
+                    window.geometry(),
+                    window.placement(),
+                    title_height(&managed.surface, window.placement()),
+                    self.pointer_location.x,
+                    self.pointer_location.y,
+                )
+            {
+                return Some(PointerTarget::Decoration(window.id(), hit));
             }
             let (sx, sy) = content_scale(managed, window.geometry(), window.placement());
             let unscaled = origin.to_f64()
@@ -259,10 +287,13 @@ impl State {
                 origin,
                 WindowSurfaceType::ALL,
             ) {
-                return Some((
-                    surface,
-                    self.pointer_location - (unscaled - location.to_f64()),
-                ));
+                return Some(PointerTarget::Surface {
+                    focus: (
+                        surface,
+                        self.pointer_location - (unscaled - location.to_f64()),
+                    ),
+                    window: Some(window.id()),
+                });
             }
             if window
                 .geometry()
@@ -272,6 +303,123 @@ impl State {
             }
         }
         self.layer_pointer_focus(false)
+            .map(|focus| PointerTarget::Surface {
+                focus,
+                window: None,
+            })
+    }
+
+    pub(crate) fn update_pointer_cursor(&mut self) {
+        if self
+            .popup_grab
+            .as_ref()
+            .is_some_and(smithay::desktop::PopupGrab::has_ended)
+        {
+            self.popup_grab = None;
+        }
+        let invalid_interaction = self.interaction.as_ref().is_some_and(|interaction| {
+            !self.policy.is_visible(interaction.id)
+                || self
+                    .policy
+                    .window(interaction.id)
+                    .is_none_or(|window| window.placement() != floaters_core::Placement::Floating)
+        });
+        let hidden_grab = self
+            .pointer_grab_window()
+            .is_some_and(|id| !self.policy.is_visible(id));
+        if invalid_interaction || hidden_grab {
+            self.cancel_pointer_input();
+        }
+        if self
+            .caption_grab
+            .is_some_and(|(id, _)| !self.policy.is_visible(id))
+        {
+            self.caption_grab = None;
+        }
+        self.cursor_override = self.compositor_cursor();
+        self.update_cursor();
+    }
+
+    pub(crate) fn cancel_pointer_input(&mut self) {
+        if let Some(interaction) = self.interaction.take() {
+            self.set_resizing(interaction.id, false);
+        }
+        self.caption_grab = None;
+        self.release_pointer_constraint();
+        if let Some(mut grab) = self.popup_grab.take() {
+            grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = self.clock.now().as_millis();
+            // Clear drag-and-drop targets before releasing buttons so interruption cannot perform a drop.
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial,
+                    time,
+                },
+            );
+            for button in std::mem::take(&mut self.pointer_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            pointer.frame(self);
+        }
+        self.cursor_override = Some(CursorIcon::Default);
+        self.update_cursor();
+    }
+
+    fn pointer_grab_window(&self) -> Option<WindowId> {
+        let pointer = self.seat.get_pointer()?;
+        let (mut surface, _) = pointer.grab_start_data()?.focus?;
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&surface) {
+            surface = parent;
+        }
+        self.window_id(&surface)
+    }
+
+    pub(crate) fn cancel_window_pointer_input(&mut self, id: WindowId) {
+        if self.interaction.as_ref().is_some_and(|grab| grab.id == id)
+            || self.pointer_grab_window() == Some(id)
+        {
+            self.cancel_pointer_input();
+        }
+    }
+
+    fn compositor_cursor(&self) -> Option<CursorIcon> {
+        if let Some(interaction) = &self.interaction {
+            return Some(
+                interaction
+                    .edge
+                    .map_or(CursorIcon::Default, crate::decorations::resize_cursor),
+            );
+        }
+        if self.caption_grab.is_some() {
+            return Some(CursorIcon::Default);
+        }
+        if self
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.is_grabbed())
+        {
+            return None;
+        }
+        match self.pointer_target() {
+            Some(PointerTarget::Decoration(_, hit)) => Some(hit.cursor()),
+            Some(PointerTarget::Surface { .. }) => None,
+            None => Some(CursorIcon::Default),
+        }
     }
 
     pub(crate) fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
@@ -284,47 +432,22 @@ impl State {
         if !position.x.is_finite() || !position.y.is_finite() {
             return;
         }
-        let areas = self.output_areas();
-        let Some((_, area)) = areas
-            .into_iter()
-            .min_by(|(_, a), (_, b)| distance(position, *a).total_cmp(&distance(position, *b)))
-        else {
+        self.sync_pointer_constraint();
+        let Some(position) = self.constrained_pointer_position(position) else {
+            if let Some(pointer) = self.seat.get_pointer() {
+                pointer.frame(self);
+            }
+            return;
+        };
+        let Some(position) = self.clamp_pointer_position(position) else {
             return;
         };
         let old_cursor =
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
-        self.pointer_location = (
-            position.x.clamp(
-                f64::from(area.x()),
-                f64::from(area.x()) + f64::from(area.width()) - 1.0,
-            ),
-            position.y.clamp(
-                f64::from(area.y()),
-                f64::from(area.y()) + f64::from(area.height()) - 1.0,
-            ),
-        )
-            .into();
+        self.pointer_location = position;
         self.update_interaction();
         if let Some(pointer) = self.seat.get_pointer() {
-            let focus = match &self.interaction {
-                // Client grabs need the current X11 origin to keep Xwayland's root pointer coordinates accurate.
-                Some(interaction) if interaction.client => {
-                    self.windows.get(&interaction.id).and_then(|managed| {
-                        let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface
-                        else {
-                            return None;
-                        };
-                        let window = self.policy.window(interaction.id)?;
-                        Some((
-                            surface.clone(),
-                            content_origin(managed, window.geometry(), window.placement()).to_f64(),
-                        ))
-                    })
-                }
-                // Xwayland can route motion outside client content to windows beneath compositor decorations.
-                Some(_) => None,
-                None => self.pointer_focus(),
-            };
+            let focus = self.pointer_motion_focus();
             pointer.motion(
                 self,
                 focus,
@@ -336,13 +459,73 @@ impl State {
             );
             pointer.frame(self);
         }
+        self.sync_pointer_constraint();
+        self.update_pointer_cursor();
         self.request_cursor_update(old_cursor);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Press and release paths share the implicit-grab and decoration ownership decisions"
-    )]
+    pub(crate) fn relative_motion(&mut self, event: &RelativeMotionEvent) {
+        if !event.delta.x.is_finite()
+            || !event.delta.y.is_finite()
+            || !event.delta_unaccel.x.is_finite()
+            || !event.delta_unaccel.y.is_finite()
+        {
+            return;
+        }
+        self.sync_pointer_constraint();
+        if let Some(pointer) = self.seat.get_pointer() {
+            let focus = self.pointer_motion_focus();
+            pointer.relative_motion(self, focus, event);
+        }
+    }
+
+    pub(crate) fn clamp_pointer_position(
+        &self,
+        position: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return None;
+        }
+        let areas = self.output_areas();
+        let (_, area) = areas
+            .into_iter()
+            .min_by(|(_, a), (_, b)| distance(position, *a).total_cmp(&distance(position, *b)))?;
+        Some(
+            (
+                position.x.clamp(
+                    f64::from(area.x()),
+                    f64::from(area.x()) + f64::from(area.width()) - 1.0,
+                ),
+                position.y.clamp(
+                    f64::from(area.y()),
+                    f64::from(area.y()) + f64::from(area.height()) - 1.0,
+                ),
+            )
+                .into(),
+        )
+    }
+
+    pub(crate) fn pointer_motion_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        match &self.interaction {
+            // Client grabs need the current X11 origin to keep Xwayland's root pointer coordinates accurate.
+            Some(interaction) if interaction.client => {
+                self.windows.get(&interaction.id).and_then(|managed| {
+                    let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface else {
+                        return None;
+                    };
+                    let window = self.policy.window(interaction.id)?;
+                    Some((
+                        surface.clone(),
+                        content_origin(managed, window.geometry(), window.placement()).to_f64(),
+                    ))
+                })
+            }
+            // Xwayland can route motion outside client content to windows beneath compositor decorations.
+            Some(_) => None,
+            None => self.pointer_focus(),
+        }
+    }
+
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -353,15 +536,11 @@ impl State {
             && state == ButtonState::Released
             && let Some((id, action)) = self.caption_grab.take()
         {
-            if self.policy.window(id).is_some_and(|window| {
-                crate::decorations::caption_action(
-                    window.geometry(),
-                    self.pointer_location.x,
-                    self.pointer_location.y,
-                ) == Some(action)
-            }) {
+            if matches!(self.pointer_target(), Some(PointerTarget::Decoration(target, crate::decorations::Hit::Caption(hit))) if target == id && hit == action)
+            {
                 self.apply_action(action, Some(id));
             }
+            self.motion(self.pointer_location, time);
             return;
         }
         if button == 0x110
@@ -381,66 +560,43 @@ impl State {
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
             self.dismiss_launcher_outside();
         }
-        if state == ButtonState::Pressed
-            && !pointer.is_grabbed()
-            && self.layer_pointer_focus(true).is_none()
-            && !self.xwayland.popups.iter().any(|popup| {
-                popup.visible(&self.policy, &self.windows)
-                    && popup
-                        .window
-                        .geometry()
-                        .contains(self.pointer_location.to_i32_round())
-            })
-        {
-            let id = self
-                .policy
-                .windows()
-                .rev()
-                .find(|window| {
-                    self.policy.is_visible(window.id())
-                        && window
-                            .geometry()
-                            .contains(self.pointer_location.x, self.pointer_location.y)
-                })
-                .map(floaters_core::Window::id);
-            if let Some(id) = id {
-                self.focus(id);
-                if button == 0x110
-                    && let Some(window) = self.policy.window(id)
-                {
-                    let geometry = window.geometry();
-                    let placement = window.placement();
-                    let title = self
-                        .windows
-                        .get(&id)
-                        .map_or(0, |managed| title_height(&managed.surface, placement));
-                    if title > 0 {
-                        if let Some(action) = crate::decorations::caption_action(
-                            geometry,
-                            self.pointer_location.x,
-                            self.pointer_location.y,
-                        ) {
-                            self.caption_grab = Some((id, action));
-                            return;
+        if state == ButtonState::Pressed && !pointer.is_grabbed() {
+            match self.pointer_target() {
+                Some(PointerTarget::Decoration(id, hit)) => {
+                    self.focus(id);
+                    if button == 0x110 {
+                        match hit {
+                            crate::decorations::Hit::Caption(action) => {
+                                self.caption_grab = Some((id, action));
+                            }
+                            crate::decorations::Hit::Resize(edge) => {
+                                self.start_interaction(
+                                    id,
+                                    Some(edge),
+                                    false,
+                                    self.pointer_location,
+                                );
+                            }
+                            crate::decorations::Hit::TitleBar => {
+                                self.start_interaction(id, None, false, self.pointer_location);
+                            }
                         }
-                        let edge = if placement == floaters_core::Placement::Floating {
-                            crate::decorations::border_edge(
-                                geometry,
-                                self.pointer_location.x,
-                                self.pointer_location.y,
-                            )
-                        } else {
-                            None
-                        };
-                        if edge.is_some()
-                            || self.pointer_location.y < f64::from(geometry.y() + title)
-                        {
-                            self.start_interaction(id, edge, false, self.pointer_location);
-                            return;
-                        }
+                        self.update_pointer_cursor();
+                        return;
                     }
                 }
+                Some(PointerTarget::Surface {
+                    window: Some(id), ..
+                }) => self.focus(id),
+                Some(PointerTarget::Surface { window: None, .. }) | None => {}
             }
+        }
+        let changed = match state {
+            ButtonState::Pressed => self.pointer_buttons.insert(button),
+            ButtonState::Released => self.pointer_buttons.remove(&button),
+        };
+        if !changed {
+            return;
         }
         self.record_input_serial(serial, pointer.current_focus());
         pointer.button(
@@ -456,6 +612,7 @@ impl State {
         if interaction_ended {
             self.motion(self.pointer_location, time);
         }
+        self.update_pointer_cursor();
     }
 
     fn snap_at_pointer(&mut self, id: WindowId) {

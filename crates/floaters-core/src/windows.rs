@@ -413,7 +413,7 @@ impl WindowManager {
         Ok(())
     }
     /// Applies an interactive floating resize, preserving the opposite grabbed edge.
-    /// Focus remains unchanged and geometry changes immediately.
+    /// Dragged edges stop at work-area bounds. Focus remains unchanged and geometry changes immediately.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
@@ -426,7 +426,9 @@ impl WindowManager {
         let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
         let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
         let window = self.window_mut(id)?;
-        window.geometry = window.size_constraints.constrain(geometry, area, edge);
+        window.geometry = window
+            .size_constraints
+            .constrain_resize(geometry, area, edge);
         window.restore_geometry = window.geometry;
         window.placement = Placement::Floating;
         Ok(())
@@ -609,6 +611,92 @@ mod tests {
         assert!(SizeConstraints::new(200, 1, Some(100), None).is_err());
         assert!(SizeConstraints::new(0, 0, Some(0), None).is_err());
         assert!(SizeConstraints::new(u32::MAX, 1, None, None).is_err());
+    }
+
+    #[test]
+    fn resizing_past_the_taskbar_stops_without_moving_the_top_edge() {
+        let mut m = desktop();
+        m.add_output_with_work_area(
+            OutputId(1),
+            Rect::new(0, 0, 1280, 800).unwrap(),
+            Rect::new(0, 0, 1280, 756).unwrap(),
+        )
+        .unwrap();
+        let id = m
+            .create_window(
+                OutputId(1),
+                WorkspaceId(0),
+                Rect::new(100, 100, 500, 400).unwrap(),
+            )
+            .unwrap();
+        for height in [656, 675, 700, 850, 700, 675, 656, 640] {
+            m.resize(
+                id,
+                Rect::new(100, 100, 500, height).unwrap(),
+                ResizeEdge::Bottom,
+            )
+            .unwrap();
+            assert_eq!(
+                m.window(id).unwrap().geometry(),
+                Rect::new(100, 100, 500, height.min(656)).unwrap(),
+                "requested height {height}",
+            );
+        }
+    }
+
+    #[test]
+    fn resize_edges_and_corners_stop_at_work_area_bounds() {
+        use ResizeEdge::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+        let mut m = desktop();
+        m.add_output_with_work_area(
+            OutputId(1),
+            Rect::new(-640, -340, 1080, 780).unwrap(),
+            Rect::new(-600, -300, 1000, 700).unwrap(),
+        )
+        .unwrap();
+        let id = m
+            .create_window(
+                OutputId(1),
+                WorkspaceId(0),
+                Rect::new(-400, -100, 300, 200).unwrap(),
+            )
+            .unwrap();
+        for (edge, requested, expected) in [
+            (Left, [-900, -100, 800, 200], [-600, -100, 500, 200]),
+            (Right, [-400, -100, 1200, 200], [-400, -100, 800, 200]),
+            (Top, [-400, -600, 300, 700], [-400, -300, 300, 400]),
+            (Bottom, [-400, -100, 300, 900], [-400, -100, 300, 500]),
+            (TopLeft, [-900, -600, 800, 700], [-600, -300, 500, 400]),
+            (TopRight, [-400, -600, 1200, 700], [-400, -300, 800, 400]),
+            (BottomLeft, [-900, -100, 800, 900], [-600, -100, 500, 500]),
+            (BottomRight, [-400, -100, 1200, 900], [-400, -100, 800, 500]),
+        ] {
+            let [x, y, width, height] = requested;
+            m.resize(
+                id,
+                Rect::new(
+                    x,
+                    y,
+                    u32::try_from(width).unwrap(),
+                    u32::try_from(height).unwrap(),
+                )
+                .unwrap(),
+                edge,
+            )
+            .unwrap();
+            let [x, y, width, height] = expected;
+            assert_eq!(
+                m.window(id).unwrap().geometry(),
+                Rect::new(
+                    x,
+                    y,
+                    u32::try_from(width).unwrap(),
+                    u32::try_from(height).unwrap()
+                )
+                .unwrap(),
+                "{edge:?}",
+            );
+        }
     }
     #[test]
     fn fullscreen_retains_placement_focus_and_minimization() {

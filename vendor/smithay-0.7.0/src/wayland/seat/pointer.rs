@@ -249,7 +249,7 @@ where
             pointer.wl_pointer.leave(self, serial, time);
 
             with_pointer_constraint(self, &pointer, |constraint| {
-                if let Some(constraint) = constraint {
+                if let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) {
                     constraint.deactivate();
                 }
             });

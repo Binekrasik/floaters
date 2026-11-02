@@ -20,7 +20,7 @@ use smithay::{
     },
     input::{
         Seat, SeatHandler, SeatState,
-        pointer::{CursorImageStatus, Focus, PointerHandle},
+        pointer::{CursorIcon, CursorImageStatus, Focus},
     },
     reexports::{
         calloop::{
@@ -36,7 +36,7 @@ use smithay::{
             protocol::{wl_buffer, wl_data_source::WlDataSource, wl_seat, wl_surface::WlSurface},
         },
     },
-    utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial},
+    utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Size},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -47,7 +47,7 @@ use smithay::{
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
         output::OutputHandler,
-        pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint},
+        pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
         selection::{
             SelectionHandler,
@@ -58,10 +58,11 @@ use smithay::{
         },
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
-            XdgShellState,
+            XdgShellState, XdgToplevelSurfaceData,
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
         shm::{ShmHandler, ShmState},
+        viewporter::ViewporterState,
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
@@ -78,6 +79,7 @@ pub(crate) struct ManagedWindow {
     pub(crate) id: WindowId,
     pub(crate) external_id: u64,
     pub(crate) surface: WindowSurface,
+    pub(crate) last_client_size: Option<Size<i32, Logical>>,
     pub(crate) decoration: Decoration,
 }
 #[derive(PartialEq)]
@@ -124,6 +126,9 @@ pub(crate) struct State {
     pub(crate) syncobj: Option<DrmSyncobjState>,
     pub(crate) seat: Seat<Self>,
     pub(crate) cursor: CursorImageStatus,
+    client_cursor: CursorImageStatus,
+    // Smithay holds the pointer lock during cursor callbacks; compute ownership outside those callbacks.
+    pub(crate) cursor_override: Option<CursorIcon>,
     pub(crate) cursor_theme: crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
     drag_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
@@ -134,12 +139,15 @@ pub(crate) struct State {
     pub(crate) pointer_settings: crate::cli::PointerSettings,
     pub(crate) title_font: Option<ab_glyph::FontArc>,
     pub(crate) pointer_location: Point<f64, Logical>,
+    pub(crate) pointer_buttons: std::collections::BTreeSet<u32>,
+    pub(crate) pointer_constraint: Option<crate::pointer_constraints::ActiveConstraint>,
     pub(crate) policy: WindowManager,
     pub(crate) windows: std::collections::HashMap<WindowId, ManagedWindow>,
     output_scenes: Vec<PolicyScene>,
     surface_count: usize,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
+    pub(crate) popup_grab: Option<smithay::desktop::PopupGrab<Self>>,
     pub(crate) backend: Option<NativeBackend>,
     pub(crate) native_input: Option<smithay::backend::libinput::LibinputInputBackend>,
     pub(crate) input_pending: bool,
@@ -167,7 +175,9 @@ impl State {
         seat.add_keyboard(smithay::input::keyboard::XkbConfig::default(), 600, 25)?;
         seat.add_pointer();
         XdgDecorationState::new::<Self>(&display);
+        ViewporterState::new::<Self>(&display);
         RelativePointerManagerState::new::<Self>(&display);
+        PointerConstraintsState::new::<Self>(&display);
         CursorShapeManagerState::new::<Self>(&display);
 
         let clock = Clock::<Monotonic>::new();
@@ -191,6 +201,8 @@ impl State {
             seats: seat_state,
             seat,
             cursor,
+            client_cursor: CursorImageStatus::default_named(),
+            cursor_override: None,
             cursor_theme,
             drag_icon: None,
             drag_bounds: None,
@@ -201,12 +213,15 @@ impl State {
             pointer_settings: crate::cli::PointerSettings::default(),
             title_font: crate::text::load_font(),
             pointer_location: (0.0, 0.0).into(),
+            pointer_buttons: std::collections::BTreeSet::new(),
+            pointer_constraint: None,
             policy: WindowManager::new(512),
             windows: std::collections::HashMap::new(),
             output_scenes: Vec::new(),
             surface_count: 0,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
+            popup_grab: None,
             backend: None,
             native_input: None,
             input_pending: false,
@@ -307,6 +322,22 @@ impl State {
             Err(error) => tracing::warn!(error = ?error.error, "register cursor animation"),
         }
     }
+
+    pub(crate) fn update_cursor(&mut self) {
+        let image = self
+            .cursor_override
+            .map_or_else(|| self.client_cursor.clone(), CursorImageStatus::Named);
+        if self.cursor == image {
+            return;
+        }
+        let old = self.cursor_bounds;
+        if let CursorImageStatus::Named(icon) = &image {
+            self.cursor_theme.select(*icon);
+        }
+        self.cursor = image;
+        self.arm_cursor_animation();
+        self.request_cursor_update(old);
+    }
     pub(crate) fn request_output_redraw(&mut self, id: floaters_core::OutputId) {
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
@@ -377,6 +408,8 @@ impl State {
         }
         self.output_scenes = scenes;
         self.sync_x11_stacking();
+        self.sync_pointer_constraint();
+        self.update_pointer_cursor();
     }
     pub(crate) fn configure_window(&self, id: WindowId) {
         let Some(managed) = self.windows.get(&id) else {
@@ -472,6 +505,7 @@ impl State {
         });
         if !mapped {
             if let Some(id) = self.window_id(surface) {
+                self.cancel_window_pointer_input(id);
                 let window = self.windows.remove(&id).expect("mapped window");
                 if let Err(error) = self.policy.remove_window(window.id) {
                     tracing::error!(?error, "unmap policy failed");
@@ -538,6 +572,7 @@ impl State {
                         id,
                         external_id,
                         surface: WindowSurface::Wayland(surface),
+                        last_client_size: None,
                         decoration: Decoration::new(self.title_font.clone()),
                     },
                 );
@@ -590,6 +625,70 @@ impl State {
         {
             Ok(()) => {}
             Err(error) => tracing::debug!(?error, "client size constraints rejected"),
+        }
+    }
+    fn sync_committed_geometry(&mut self, id: WindowId) {
+        let Some(managed) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let WindowSurface::Wayland(surface) = &managed.surface else {
+            return;
+        };
+        let size = crate::scene::surface_geometry(surface.wl_surface()).size;
+        // An acknowledgement can precede the rendering thread's commit with the configured size.
+        if managed.last_client_size.replace(size) == Some(size) {
+            return;
+        }
+        let Some(window) = self.policy.window(id) else {
+            return;
+        };
+        if window.placement() != floaters_core::Placement::Floating
+            || self.interaction.as_ref().is_some_and(|grab| grab.id == id)
+        {
+            return;
+        }
+        // An old buffer must not undo geometry requested by an outstanding compositor configure.
+        let settled = compositor::with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .is_some_and(|data| {
+                    data.lock().is_ok_and(|attributes| {
+                        attributes.pending_configures().is_empty()
+                            && !attributes.has_pending_changes()
+                            && !attributes
+                                .current
+                                .states
+                                .contains(xdg_toplevel::State::Resizing)
+                    })
+                })
+        });
+        if !settled {
+            return;
+        }
+        let (Ok(width), Ok(height)) = (u32::try_from(size.w), u32::try_from(size.h)) else {
+            return;
+        };
+        let title = u32::try_from(crate::scene::title_height(
+            &managed.surface,
+            window.placement(),
+        ))
+        .expect("nonnegative title height");
+        let geometry = window.geometry();
+        let Ok(committed) = Rect::new(
+            geometry.x(),
+            geometry.y(),
+            width,
+            height.saturating_add(title),
+        ) else {
+            return;
+        };
+        if committed == geometry {
+            return;
+        }
+        match self.policy.move_resize(id, window.output(), committed) {
+            Ok(()) => self.configure_windows(),
+            Err(error) => tracing::debug!(?error, "client geometry rejected"),
         }
     }
     pub(crate) fn record_input_serial(&mut self, serial: Serial, surface: Option<WlSurface>) {
@@ -739,7 +838,7 @@ impl CompositorHandler for State {
             self.drag_icon = None;
             self.request_cursor_update(self.cursor_bounds);
         }
-        if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == surface) {
+        if matches!(&self.client_cursor, CursorImageStatus::Surface(cursor) if cursor == surface) {
             self.cursor_image(&self.seat.clone(), CursorImageStatus::default_named());
         }
         if let Some(client) = surface.client()
@@ -795,6 +894,7 @@ impl CompositorHandler for State {
         self.commit_x11(surface);
         if let Some(id) = self.window_id(surface) {
             self.update_constraints(id);
+            self.sync_committed_geometry(id);
         }
         let mut root = surface.clone();
         while let Some(parent) = compositor::get_parent(&root) {
@@ -857,17 +957,14 @@ impl SeatHandler for State {
         );
     }
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        if matches!((&self.cursor, &image), (CursorImageStatus::Named(old), CursorImageStatus::Named(new)) if old == new)
+        self.client_cursor = image;
+        // Reusing a cursor surface can change its hotspot without a buffer commit.
+        if self.cursor_override.is_none()
+            && matches!((&self.cursor, &self.client_cursor), (CursorImageStatus::Surface(old), CursorImageStatus::Surface(new)) if old == new)
         {
-            return;
+            self.request_cursor_update(self.cursor_bounds);
         }
-        let old = self.cursor_bounds;
-        if let CursorImageStatus::Named(icon) = &image {
-            self.cursor_theme.select(*icon);
-        }
-        self.cursor = image;
-        self.arm_cursor_animation();
-        self.request_cursor_update(old);
+        self.update_cursor();
     }
 }
 impl SelectionHandler for State {
@@ -1010,6 +1107,7 @@ impl XdgShellHandler for State {
             .grab_popup::<Self>(root.into(), popup, &seat, serial)
         {
             Ok(grab) => {
+                self.popup_grab = Some(grab.clone());
                 if let Some(keyboard) = seat.get_keyboard() {
                     keyboard.set_focus(self, grab.current_grab(), serial);
                     keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
@@ -1095,6 +1193,7 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.pending_windows.retain(|pending| pending != &surface);
         if let Some(id) = self.window_id(surface.wl_surface()) {
+            self.cancel_window_pointer_input(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
                 tracing::error!(?error);
@@ -1113,29 +1212,6 @@ impl XdgDecorationHandler for State {
     }
     fn unset_mode(&mut self, surface: ToplevelSurface) {
         self.request_mode(surface, Mode::ServerSide);
-    }
-}
-impl PointerConstraintsHandler for State {
-    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if pointer.current_focus().as_ref() == Some(surface) {
-            with_pointer_constraint(surface, pointer, |constraint| {
-                if let Some(constraint) = constraint {
-                    constraint.activate();
-                }
-            });
-        }
-    }
-    fn cursor_position_hint(
-        &mut self,
-        surface: &WlSurface,
-        pointer: &PointerHandle<Self>,
-        location: Point<f64, Logical>,
-    ) {
-        if pointer.current_focus().as_ref() == Some(surface)
-            && let Some(origin) = self.surface_origin(surface)
-        {
-            self.pointer_location = origin + location;
-        }
     }
 }
 impl XdgActivationHandler for State {
@@ -1187,6 +1263,7 @@ pub(crate) fn client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())
 }
 smithay::delegate_compositor!(State);
+smithay::delegate_viewporter!(State);
 smithay::delegate_shm!(State);
 smithay::delegate_seat!(State);
 smithay::delegate_cursor_shape!(State);

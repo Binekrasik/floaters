@@ -91,7 +91,7 @@ def main():
         session.wait_for(lambda: session.snapshot(), "compositor IPC")
         session.motion(100, 100)
         session.capture("theme-pointer")
-        client = session.launch("drag-client", ["/usr/bin/python3", "-c", CLIENT])
+        client = session.launch("drag-client", ["/usr/bin/python3", "-c", CLIENT], dict(WAYLAND_DEBUG="client"))
         session.wait_for(lambda: session.snapshot()["windows"], "GTK drag client")
         window = next(window for window in session.snapshot()["windows"] if window["title"] == "Floaters drag test")
         x, y, _, _ = window["geometry"]
@@ -114,10 +114,24 @@ def main():
         session.wait_for(lambda: "received" in (artifacts / "drag-client.log").read_text(), "drop data transfer")
         session.capture("after-drop")
         assert magenta_bounds(artifacts / "after-drop.png") is None
+        session.window_id = window["id"]
         session.motion(x + 60, y + 110)
         session.button(True)
         session.motion(x + 100, y + 110)
-        session.wait_for(lambda: (artifacts / "drag-client.log").read_text().count("begin") == 2, "second drag")
+        session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("begin") == 2, "drag to cancel")
+        session.motion(x + 400, y + 110)
+        session.capture("accepted-drag-before-minimize")
+        session.action("minimize")
+        session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("end") == 2, "drag cancellation")
+        assert (artifacts / "drag-client.log").read_text().splitlines().count("received") == 1, "cancellation performed a drop"
+        session.button(False)
+        session.action("activate")
+        session.capture("after-cancellation-restore")
+        assert magenta_bounds(artifacts / "after-cancellation-restore.png") is None
+        session.motion(x + 60, y + 110)
+        session.button(True)
+        session.motion(x + 100, y + 110)
+        session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("begin") == 3, "drag after cancellation")
         session.motion(40, 40)
         session.capture("drag-outside-window")
         assert magenta_bounds(artifacts / "drag-outside-window.png") == (28, 22, 75, 61)

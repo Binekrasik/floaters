@@ -10,7 +10,7 @@ use floaters_vulkan::VulkanRenderer;
 use smithay::{
     backend::renderer::{Bind, damage::OutputDamageTracker, sync::SyncPoint, utils::Buffer},
     desktop::utils::{send_frames_surface_tree, surface_primary_scanout_output},
-    input::pointer::AxisFrame,
+    input::pointer::{AxisFrame, RelativeMotionEvent},
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop as CompositorLoop, Interest, Mode, PostAction, generic::Generic},
@@ -26,14 +26,14 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
     platform::{
         pump_events::{EventLoopExtPumpEvents, PumpStatus},
         scancode::PhysicalKeyExtScancode,
         wayland::EventLoopBuilderExtWayland,
     },
-    window::{Window, WindowId},
+    window::{CursorGrabMode, Window, WindowId},
 };
 
 pub(crate) struct NestedBackend {
@@ -42,6 +42,7 @@ pub(crate) struct NestedBackend {
     pub(crate) output: Output,
     pub(crate) id: OutputId,
     pub(crate) dirty: bool,
+    pointer_grabbed: bool,
     damage: OutputDamageTracker,
     pending: Vec<(SyncPoint, Vec<Buffer>)>,
     callback_deadline: Duration,
@@ -108,9 +109,15 @@ impl ApplicationHandler for Application {
                     state.running = false;
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { position, .. }
+                if !state
+                    .nested
+                    .as_ref()
+                    .is_some_and(|nested| nested.pointer_grabbed) =>
+            {
                 state.motion((position.x, position.y).into(), time);
             }
+            WindowEvent::Focused(focused) => state.nested_focus_changed(focused, time),
             WindowEvent::MouseInput {
                 state: pressed,
                 button,
@@ -173,6 +180,35 @@ impl ApplicationHandler for Application {
                 }
             }
             _ => {}
+        }
+        if let Err(error) = state.display.flush_clients() {
+            self.failure = Some(error.into());
+            state.running = false;
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else {
+            return;
+        };
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        let now = state.clock.now();
+        let delta = (dx, dy).into();
+        state.relative_motion(&RelativeMotionEvent {
+            delta,
+            delta_unaccel: delta,
+            utime: now.as_micros(),
+        });
+        if state
+            .nested
+            .as_ref()
+            .is_some_and(|nested| nested.pointer_grabbed)
+        {
+            state.motion(state.pointer_location + delta, now.as_millis());
+        } else if let Some(pointer) = state.seat.get_pointer() {
+            pointer.frame(state);
         }
         if let Err(error) = state.display.flush_clients() {
             self.failure = Some(error.into());
@@ -245,6 +281,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         output,
         id: OutputId(1),
         dirty: true,
+        pointer_grabbed: false,
         damage,
         pending: Vec::with_capacity(2),
         callback_deadline: Duration::ZERO,
@@ -341,6 +378,39 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 
 impl State {
+    fn nested_focus_changed(&mut self, focused: bool, time: u32) {
+        if focused {
+            self.motion(self.pointer_location, time);
+        } else {
+            self.cancel_pointer_input();
+        }
+        self.sync_pointer_constraint();
+    }
+
+    pub(crate) fn grab_nested_pointer(&mut self, grab: bool) -> bool {
+        let Some(nested) = &mut self.nested else {
+            return true;
+        };
+        if nested.pointer_grabbed == grab {
+            return true;
+        }
+        let mode = if grab {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        };
+        match nested.window.set_cursor_grab(mode) {
+            Ok(()) => {
+                nested.pointer_grabbed = grab;
+                true
+            }
+            Err(error) => {
+                tracing::warn!(?error, "change parent compositor pointer lock");
+                false
+            }
+        }
+    }
+
     fn resize_nested(&mut self, width: u32, height: u32) -> Result<()> {
         let area = Rect::new(0, 0, width, height)?;
         if let Some(nested) = &mut self.nested {

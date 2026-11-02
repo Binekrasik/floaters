@@ -41,6 +41,12 @@ The Rust Wayland backend provides a bounded dispatcher. Floaters admits at most 
 
 Ready input is sampled before client work and again before each output scene. Libinput batches contain at most 256 events and preserve motion, button, axis and keyboard ordering. Client sockets flush at the end of each batch. This bounds the number of input events per batch; it does not impose a wall-clock limit on every handler.
 
+Clients bind `zwp_relative_pointer_manager_v1` for relative mouse input. Native events preserve libinput's accelerated delta, unaccelerated delta and microsecond timestamp. The compositor forwards these events during input dispatch, including while the pointer is locked or confined, without waiting for a rendered frame. Unaccelerated motion is available independently of the cursor's acceleration profile. It is not a measurement of input latency or a direct HID packet stream.
+
+`zwp_pointer_constraints_v1` provides locking and confinement for the application with keyboard and pointer focus. A lock stops absolute motion and retains relative motion, buttons and scrolling. Confinement intersects the client's region with its surface bounds and input region; movement clips at boundaries, slides along edges and cannot cross holes. Constraints release on application focus loss, native seat suspension, parent focus loss, surface destruction or client disconnect. Persistent constraints can reactivate when focus and region requirements are satisfied. Committed cursor-position hints apply when a lock ends.
+
+The nested backend requests a parent pointer lock while a child constraint is active. Winit supplies the parent's unaccelerated relative deltas without its accelerated values or original timestamps. Floaters uses those deltas for both relative-pointer delta fields and timestamps receipt with its monotonic clock. A parent without pointer-lock support cannot provide nested capture. Native input remains the reference for device timestamps and distinct accelerated and unaccelerated values.
+
 SHM imports reuse one texture per surface and renderer when dimensions and format match. They copy the bounding rectangle of clipped buffer damage into retained CPU pixels and upload only that rectangle. New textures receive the full buffer. Texture and staging owners retain resources through GPU completion. GPU submission capacity stays at two; exhausted slots defer desktop work until completion readiness while preserving damage and cursor requests.
 
 ## X11 rendering

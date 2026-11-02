@@ -235,32 +235,8 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
             state.apply_action(action, target);
         }
         Command::TestInput { event } => {
-            if !state.test_input || state.nested.is_none() {
-                return error_response("test input requires nested --test-input mode");
-            }
-            let time = state.clock.now().as_millis();
-            match event {
-                TestInput::Motion { x, y } => state.motion((x, y).into(), time),
-                TestInput::Button { code, pressed } if (0x110..=0x117).contains(&code) => state
-                    .button(
-                        code,
-                        if pressed {
-                            smithay::backend::input::ButtonState::Pressed
-                        } else {
-                            smithay::backend::input::ButtonState::Released
-                        },
-                        time,
-                    ),
-                TestInput::Key { code, pressed } if code <= 767 => state.keyboard_input(
-                    (code + 8).into(),
-                    if pressed {
-                        smithay::backend::input::KeyState::Pressed
-                    } else {
-                        smithay::backend::input::KeyState::Released
-                    },
-                    time,
-                ),
-                _ => return error_response("invalid test input code"),
+            if let Err(error) = inject_test_input(state, &event) {
+                return error_response(error);
             }
         }
     }
@@ -269,6 +245,53 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
         _ => error_response("snapshot exceeds maximum size"),
     }
 }
+fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'static str> {
+    if !state.test_input || state.nested.is_none() {
+        return Err("test input requires nested --test-input mode");
+    }
+    let time = state.clock.now().as_millis();
+    match *event {
+        TestInput::Motion { x, y } => state.motion((x, y).into(), time),
+        TestInput::RelativeMotion {
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } if [dx, dy, dx_unaccel, dy_unaccel]
+            .into_iter()
+            .all(f64::is_finite) =>
+        {
+            let delta = (dx, dy).into();
+            state.relative_motion(&smithay::input::pointer::RelativeMotionEvent {
+                delta,
+                delta_unaccel: (dx_unaccel, dy_unaccel).into(),
+                utime: state.clock.now().as_micros(),
+            });
+            state.motion(state.pointer_location + delta, time);
+        }
+        TestInput::Button { code, pressed } if (0x110..=0x117).contains(&code) => state.button(
+            code,
+            if pressed {
+                smithay::backend::input::ButtonState::Pressed
+            } else {
+                smithay::backend::input::ButtonState::Released
+            },
+            time,
+        ),
+        TestInput::Key { code, pressed } if code <= 767 => state.keyboard_input(
+            (code + 8).into(),
+            if pressed {
+                smithay::backend::input::KeyState::Pressed
+            } else {
+                smithay::backend::input::KeyState::Released
+            },
+            time,
+        ),
+        _ => return Err("invalid test input code"),
+    }
+    Ok(())
+}
+
 fn snapshot(state: &State) -> Snapshot {
     let focused = state
         .policy

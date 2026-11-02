@@ -11,6 +11,7 @@ mod latency;
 mod layers;
 mod nested;
 mod output_modes;
+mod pointer_constraints;
 mod protocol;
 mod runtime;
 mod scene;

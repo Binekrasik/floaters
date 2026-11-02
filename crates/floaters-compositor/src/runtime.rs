@@ -199,6 +199,7 @@ pub(crate) fn dispatch_clients(display: &mut Display<State>, state: &mut State) 
         .backend()
         .dispatch_all_clients_bounded(state, 256, Duration::from_millis(1))
         .context("dispatch bounded Wayland requests")?;
+    state.sync_pointer_constraint();
     state
         .latency
         .record(crate::latency::Metric::ClientDispatch, started.elapsed());
@@ -262,8 +263,7 @@ fn register_native_sources(
                     session_input.suspend();
                     backend.active = false;
                     backend.device.pause();
-                    state.interaction = None;
-                    state.caption_grab = None;
+                    state.cancel_pointer_input();
                 }
                 Event::ActivateSession => {
                     if let Err(error) = session_input.resume() {
@@ -286,6 +286,7 @@ fn register_native_sources(
                     }
                 }
             }
+            state.sync_pointer_constraint();
         })
         .map_err(|error| error.error)
         .context("register seat events")?;

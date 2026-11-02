@@ -35,10 +35,10 @@ class Session:
         self.processes.append(process)
         return process
 
-    def request(self, command, version=1):
+    def request(self, command, version=1, socket_name="wayland-floaters-test"):
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(3)
-            connection.connect(str(self.runtime / "wayland-floaters-test.floaters-ipc"))
+            connection.connect(str(self.runtime / f"{socket_name}.floaters-ipc"))
             connection.sendall((json.dumps(dict(version=version, command=command)) + "\n").encode())
             data = bytearray()
             while chunk := connection.recv(65536):

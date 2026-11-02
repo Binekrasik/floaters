@@ -1,9 +1,54 @@
 //! Decoration geometry is shared by painting and input, in logical pixels.
 use crate::actions::Action;
-use floaters_core::{Rect, ResizeEdge};
+use floaters_core::{Placement, Rect, ResizeEdge};
+use smithay::input::pointer::CursorIcon;
 
 pub(crate) const BUTTON_WIDTH: i32 = 40;
 pub(crate) const BUTTONS_WIDTH: i32 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Hit {
+    Resize(ResizeEdge),
+    Caption(Action),
+    TitleBar,
+}
+
+impl Hit {
+    pub(crate) fn cursor(self) -> CursorIcon {
+        match self {
+            Self::Resize(edge) => resize_cursor(edge),
+            Self::Caption(_) | Self::TitleBar => CursorIcon::Default,
+        }
+    }
+}
+
+pub(crate) fn resize_cursor(edge: ResizeEdge) -> CursorIcon {
+    match edge {
+        ResizeEdge::Top => CursorIcon::NResize,
+        ResizeEdge::Bottom => CursorIcon::SResize,
+        ResizeEdge::Left => CursorIcon::WResize,
+        ResizeEdge::Right => CursorIcon::EResize,
+        ResizeEdge::TopLeft => CursorIcon::NwResize,
+        ResizeEdge::TopRight => CursorIcon::NeResize,
+        ResizeEdge::BottomLeft => CursorIcon::SwResize,
+        ResizeEdge::BottomRight => CursorIcon::SeResize,
+    }
+}
+
+pub(crate) fn hit(rect: Rect, placement: Placement, title: i32, x: f64, y: f64) -> Option<Hit> {
+    if title == 0 || !rect.contains(x, y) {
+        return None;
+    }
+    if placement == Placement::Floating
+        && let Some(edge) = border_edge(rect, x, y)
+    {
+        return Some(Hit::Resize(edge));
+    }
+    if let Some(action) = caption_action(rect, x, y) {
+        return Some(Hit::Caption(action));
+    }
+    (y < f64::from(rect.y() + title)).then_some(Hit::TitleBar)
+}
 
 pub(crate) fn caption_action(rect: Rect, x: f64, y: f64) -> Option<Action> {
     if !rect.contains(x, y) || y >= f64::from(rect.y() + crate::scene::TITLE_HEIGHT) {

@@ -1,0 +1,724 @@
+//! Border ownership and real client resize requests share the compositor's seat handlers.
+use super::*;
+use smithay::{
+    backend::input::ButtonState,
+    input::pointer::{CursorIcon, MotionEvent},
+    reexports::rustix::{self, fs, net},
+};
+use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+
+fn window_client(
+    display: &mut Display<State>,
+    state: &mut State,
+    decorated: bool,
+) -> anyhow::Result<(UnixStream, WlSurface, WindowId)> {
+    let (mut wire, surface, globals) = client_surface(display, state)?;
+    bind_global(&mut wire, &globals, "wl_seat", 5, 6)?;
+    wire.write_all(&words(&[6, 12 << 16, 7]))?;
+    bind_global(&mut wire, &globals, "xdg_wm_base", 1, 8)?;
+    wire.write_all(&words(&[8, (16 << 16) | 2, 9, 4, 9, (12 << 16) | 1, 10]))?;
+    bind_global(&mut wire, &globals, "wl_shm", 1, 11)?;
+    display.dispatch_clients(state)?;
+    let toplevel = state.pending_windows.pop().expect("test toplevel");
+    toplevel.with_pending_state(|pending| {
+        pending.decoration_mode = decorated.then_some(Mode::ServerSide);
+    });
+    let serial = toplevel.send_configure();
+    wire.write_all(&words(&[9, (12 << 16) | 4, serial.into()]))?;
+    let fd = fs::memfd_create(c"resize-test", fs::MemfdFlags::CLOEXEC)?;
+    fs::ftruncate(&fd, 240 * 240 * 4)?;
+    let fds = [fd.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = net::SendAncillaryBuffer::new(&mut space);
+    assert!(ancillary.push(net::SendAncillaryMessage::ScmRights(&fds)));
+    let pool = words(&[11, 16 << 16, 12, 240 * 240 * 4]);
+    assert_eq!(
+        net::sendmsg(
+            &wire,
+            &[IoSlice::new(&pool)],
+            &mut ancillary,
+            net::SendFlags::empty()
+        )?,
+        pool.len()
+    );
+    wire.write_all(&words(&[
+        12,
+        32 << 16,
+        13,
+        0,
+        240,
+        240,
+        960,
+        0,
+        9,
+        (24 << 16) | 3,
+        20,
+        20,
+        200,
+        200,
+        4,
+        (20 << 16) | 1,
+        13,
+        0,
+        0,
+        4,
+        (8 << 16) | 6,
+    ]))?;
+    display.dispatch_clients(state)?;
+    let output = floaters_core::OutputId(1);
+    state
+        .policy
+        .add_output(output, Rect::new(0, 0, 1280, 800)?)?;
+    let id = state.policy.create_window(
+        output,
+        state.policy.workspace(),
+        Rect::new(100, 100, 200, 200)?,
+    )?;
+    state.windows.insert(
+        id,
+        ManagedWindow {
+            id,
+            external_id: 1,
+            surface: WindowSurface::Wayland(toplevel),
+            last_client_size: None,
+            decoration: Decoration::new(None),
+        },
+    );
+    state.focus(id);
+    display.flush_clients()?;
+    drain(&mut wire)?;
+    Ok((wire, surface, id))
+}
+
+fn hover(state: &mut State, x: f64, y: f64) -> Serial {
+    state.pointer_location = (x, y).into();
+    let focus = state.pointer_motion_focus();
+    let serial = SERIAL_COUNTER.next_serial();
+    state.seat.get_pointer().expect("test pointer").motion(
+        state,
+        focus,
+        &MotionEvent {
+            location: (x, y).into(),
+            serial,
+            time: 1,
+        },
+    );
+    state.update_pointer_cursor();
+    serial
+}
+
+fn pending_serial(state: &State, id: WindowId) -> Option<Serial> {
+    let surface = state
+        .windows
+        .get(&id)
+        .expect("test window")
+        .surface
+        .wl_surface();
+    compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .expect("test toplevel data")
+            .lock()
+            .expect("test toplevel lock")
+            .pending_configures()
+            .last()
+            .map(|configure| configure.serial)
+    })
+}
+
+fn commit_geometry(
+    display: &mut Display<State>,
+    state: &mut State,
+    wire: &mut UnixStream,
+    serial: Option<Serial>,
+    geometry: [u32; 4],
+) -> anyhow::Result<()> {
+    if let Some(serial) = serial {
+        wire.write_all(&words(&[9, (12 << 16) | 4, serial.into()]))?;
+    }
+    wire.write_all(&words(&[
+        9,
+        (24 << 16) | 3,
+        geometry[0],
+        geometry[1],
+        geometry[2],
+        geometry[3],
+        4,
+        (8 << 16) | 6,
+    ]))?;
+    display.dispatch_clients(state)?;
+    Ok(())
+}
+
+#[test]
+fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> anyhow::Result<()> {
+    for decorated in [false, true] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (mut wire, _, id) = window_client(&mut display, &mut state, decorated)?;
+        for geometry in [[30, 40, 160, 150], [10, 5, 220, 200]] {
+            let serial = pending_serial(&state, id);
+            commit_geometry(&mut display, &mut state, &mut wire, serial, geometry)?;
+            let window = state.policy.window(id).expect("test policy window");
+            let managed = state.windows.get(&id).expect("test managed window");
+            let title = u32::try_from(crate::scene::title_height(
+                &managed.surface,
+                window.placement(),
+            ))?;
+            assert_eq!(
+                window.geometry(),
+                Rect::new(100, 100, geometry[2], geometry[3] + title)?
+            );
+            assert_eq!(
+                crate::scene::content_scale(managed, window.geometry(), window.placement()),
+                (1.0, 1.0)
+            );
+            let WindowSurface::Wayland(surface) = &managed.surface else {
+                unreachable!("test Wayland client")
+            };
+            assert_eq!(
+                surface.with_pending_state(|pending| pending.size),
+                Some((i32::try_from(geometry[2])?, i32::try_from(geometry[3])?).into())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_client_commits_cannot_undo_a_resize_after_button_release() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, id) = window_client(&mut display, &mut state, false)?;
+    let initial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        initial,
+        [20, 20, 200, 200],
+    )?;
+    hover(&mut state, 101.0, 101.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    let serial = state
+        .seat
+        .get_pointer()
+        .expect("test pointer")
+        .with_grab(|serial, _| serial)
+        .expect("client press grab");
+    wire.write_all(&words(&[10, (20 << 16) | 6, 6, serial.into(), 5]))?;
+    display.dispatch_clients(&mut state)?;
+    assert!(state.interaction.is_some());
+    let resizing = pending_serial(&state, id);
+    let requested = Rect::new(80, 90, 220, 210)?;
+    state
+        .policy
+        .resize(id, requested, floaters_core::ResizeEdge::TopLeft)?;
+    state.configure_window(id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        resizing,
+        [20, 20, 200, 200],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        requested
+    );
+    state.button(0x110, ButtonState::Released, 3);
+    assert!(state.interaction.is_none());
+    let final_configure = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        None,
+        [20, 20, 200, 200],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        requested
+    );
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        final_configure,
+        [20, 20, 200, 200],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        requested,
+        "acking the final configure does not make an unchanged old buffer a client resize"
+    );
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        None,
+        [20, 20, 220, 210],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        requested
+    );
+    let next = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        next,
+        [20, 20, 160, 150],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(80, 90, 160, 150)?
+    );
+    Ok(())
+}
+
+#[test]
+fn client_size_changes_preserve_maximized_snapped_and_fullscreen_placement() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, id) = window_client(&mut display, &mut state, false)?;
+    for placement in [
+        floaters_core::Placement::Maximized,
+        floaters_core::Placement::Snapped(floaters_core::Snap::Left),
+        floaters_core::Placement::Fullscreen,
+    ] {
+        match placement {
+            floaters_core::Placement::Maximized => state.policy.maximize(id)?,
+            floaters_core::Placement::Snapped(snap) => state.policy.snap(id, snap)?,
+            floaters_core::Placement::Fullscreen => state.policy.set_fullscreen(id, true)?,
+            floaters_core::Placement::Floating => unreachable!("test constrained placements"),
+        }
+        state.configure_window(id);
+        let expected = state.policy.window(id).expect("test window").geometry();
+        let serial = pending_serial(&state, id);
+        commit_geometry(
+            &mut display,
+            &mut state,
+            &mut wire,
+            serial,
+            [20, 20, 160, 150],
+        )?;
+        let window = state.policy.window(id).expect("test window");
+        assert_eq!(window.geometry(), expected);
+        assert_eq!(window.placement(), placement);
+    }
+    Ok(())
+}
+
+#[test]
+fn server_borders_own_all_eight_resize_cursors_and_keep_them_through_release() -> anyhow::Result<()>
+{
+    use CursorIcon::{EResize, NResize, NeResize, NwResize, SResize, SeResize, SwResize, WResize};
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, _, id) = window_client(&mut display, &mut state, true)?;
+    let pointer = state.seat.get_pointer().expect("test pointer");
+    for (x, y, icon) in [
+        (101.0, 101.0, NwResize),
+        (200.0, 101.0, NResize),
+        (299.0, 101.0, NeResize),
+        (101.0, 200.0, WResize),
+        (299.0, 200.0, EResize),
+        (101.0, 299.0, SwResize),
+        (200.0, 299.0, SResize),
+        (299.0, 299.0, SeResize),
+    ] {
+        hover(&mut state, x, y);
+        assert_eq!(state.cursor, CursorImageStatus::Named(icon));
+        assert!(
+            pointer.current_focus().is_none(),
+            "server borders must not hover clients"
+        );
+        state.cursor_image(&state.seat.clone(), CursorImageStatus::Hidden);
+        assert_eq!(
+            state.cursor,
+            CursorImageStatus::Named(icon),
+            "client cursor updates cannot override borders"
+        );
+        state.button(0x110, ButtonState::Pressed, 2);
+        assert!(
+            state.interaction.is_some(),
+            "every indicated border starts resizing"
+        );
+        hover(&mut state, 600.0, 500.0);
+        assert_eq!(state.cursor, CursorImageStatus::Named(icon));
+        state.button(0x110, ButtonState::Released, 3);
+        state.update_pointer_cursor();
+        assert!(state.interaction.is_none());
+        assert_eq!(state.cursor, CursorImageStatus::default_named());
+    }
+    hover(&mut state, 299.0, 200.0);
+    state.policy.maximize(id)?;
+    state.configure_windows();
+    assert!(
+        state.cursor_override.is_none(),
+        "maximized content keeps its client cursor"
+    );
+    state.policy.restore(id)?;
+    state.configure_windows();
+    hover(&mut state, 299.0, 200.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    assert!(state.interaction.is_some());
+    state.policy.minimize(id)?;
+    state.configure_windows();
+    assert!(
+        state.interaction.is_none(),
+        "hiding a resizing window releases its cursor"
+    );
+    assert_eq!(
+        state.cursor,
+        CursorImageStatus::default_named(),
+        "hiding a window refreshes stationary hover"
+    );
+    Ok(())
+}
+
+#[test]
+fn client_decorations_keep_input_and_cursor_control_outside_window_geometry() -> anyhow::Result<()>
+{
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, surface, _) = window_client(&mut display, &mut state, false)?;
+    let pointer = state.seat.get_pointer().expect("test pointer");
+    for (x, y) in [
+        (98.0, 180.0),
+        (301.0, 180.0),
+        (180.0, 98.0),
+        (180.0, 301.0),
+        (101.0, 101.0),
+    ] {
+        hover(&mut state, x, y);
+        assert_eq!(pointer.current_focus(), Some(surface.clone()));
+        state.cursor_image(
+            &state.seat.clone(),
+            CursorImageStatus::Named(CursorIcon::Text),
+        );
+        assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::Text));
+        state.button(0x110, ButtonState::Pressed, 2);
+        assert!(
+            state.interaction.is_none(),
+            "client decides whether a border starts a resize"
+        );
+        let serial = pointer
+            .with_grab(|serial, _| serial)
+            .expect("client press grab");
+        wire.write_all(&words(&[10, (20 << 16) | 6, 6, serial.into(), 10]))?;
+        display.dispatch_clients(&mut state)?;
+        state.update_pointer_cursor();
+        assert!(
+            state.interaction.is_some(),
+            "authorized client resize must work in shadow margins"
+        );
+        assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::SeResize));
+        state.button(0x110, ButtonState::Released, 3);
+        assert!(state.interaction.is_none());
+        assert!(!pointer.is_grabbed());
+        state.update_pointer_cursor();
+        assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::Text));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_button_grab_keeps_its_cursor_when_crossing_a_server_border() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, surface, _) = window_client(&mut display, &mut state, true)?;
+    hover(&mut state, 180.0, 180.0);
+    state.cursor_image(
+        &state.seat.clone(),
+        CursorImageStatus::Named(CursorIcon::Crosshair),
+    );
+    state.button(0x110, ButtonState::Pressed, 2);
+    hover(&mut state, 299.0, 200.0);
+    assert_eq!(
+        state
+            .seat
+            .get_pointer()
+            .expect("test pointer")
+            .current_focus(),
+        Some(surface)
+    );
+    assert_eq!(
+        state.cursor,
+        CursorImageStatus::Named(CursorIcon::Crosshair)
+    );
+    state.button(0x110, ButtonState::Released, 3);
+    state.update_pointer_cursor();
+    assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::EResize));
+    Ok(())
+}
+
+#[test]
+fn interrupted_pointer_input_releases_client_grabs_and_resizing_state() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, id) = window_client(&mut display, &mut state, false)?;
+    let pointer = state.seat.get_pointer().expect("test pointer");
+    hover(&mut state, 301.0, 180.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    state.button(0x111, ButtonState::Pressed, 3);
+    let serial = pointer.with_grab(|serial, _| serial).expect("client grab");
+    wire.write_all(&words(&[10, (20 << 16) | 6, 6, serial.into(), 8]))?;
+    display.dispatch_clients(&mut state)?;
+    assert!(state.interaction.is_some());
+
+    state.cancel_pointer_input();
+    assert!(state.interaction.is_none());
+    assert!(
+        !pointer.is_grabbed(),
+        "focus loss must cancel the client grab"
+    );
+    let surface = state
+        .windows
+        .get(&id)
+        .expect("test window")
+        .surface
+        .wl_surface();
+    let resizing = compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .expect("test toplevel")
+            .lock()
+            .expect("test toplevel lock")
+            .pending_configures()
+            .last()
+            .expect("cancel configure")
+            .state
+            .states
+            .contains(xdg_toplevel::State::Resizing)
+    });
+    assert!(
+        !resizing,
+        "focus loss must clear the client's resizing state"
+    );
+    hover(&mut state, 180.0, 180.0);
+    state.button(0x110, ButtonState::Pressed, 4);
+    state.button(0x110, ButtonState::Released, 5);
+    assert!(
+        !pointer.is_grabbed(),
+        "a missed secondary release must not pin the next click grab"
+    );
+    Ok(())
+}
+
+#[test]
+fn hiding_a_clicked_window_releases_pointer_focus_and_border_control() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, surface, id) = window_client(&mut display, &mut state, true)?;
+    let pointer = state.seat.get_pointer().expect("test pointer");
+    hover(&mut state, 180.0, 180.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    state.policy.minimize(id)?;
+    state.configure_windows();
+    assert!(
+        !pointer.is_grabbed(),
+        "hidden windows cannot keep a click grab"
+    );
+    assert_ne!(pointer.current_focus(), Some(surface));
+    state.policy.focus(id)?;
+    state.configure_windows();
+    hover(&mut state, 299.0, 200.0);
+    assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::EResize));
+    state.button(0x110, ButtonState::Pressed, 3);
+    assert!(state.interaction.is_some());
+    state.button(0x110, ButtonState::Released, 4);
+    Ok(())
+}
+
+#[test]
+fn maximizing_during_a_resize_stops_the_drag() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, _, id) = window_client(&mut display, &mut state, true)?;
+    hover(&mut state, 299.0, 200.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    assert!(state.interaction.is_some());
+    state.apply_action(crate::actions::Action::Maximize, Some(id));
+    assert!(
+        state.interaction.is_none(),
+        "placement changes must end the resize"
+    );
+    let geometry = state.policy.window(id).expect("test window").geometry();
+    state.motion((250.0, 200.0).into(), 3);
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        geometry
+    );
+    assert_eq!(
+        state.policy.window(id).expect("test window").placement(),
+        floaters_core::Placement::Maximized
+    );
+    state.button(0x110, ButtonState::Released, 4);
+    Ok(())
+}
+
+#[test]
+fn unmapping_or_closing_a_window_cannot_leave_a_grab_on_its_live_surface() -> anyhow::Result<()> {
+    for close in [false, true] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (mut wire, surface, id) = window_client(&mut display, &mut state, false)?;
+        let pointer = state.seat.get_pointer().expect("test pointer");
+        hover(&mut state, 180.0, 180.0);
+        state.button(0x110, ButtonState::Pressed, 2);
+        if close {
+            wire.write_all(&words(&[10, 8 << 16]))?;
+        } else {
+            wire.write_all(&words(&[4, (20 << 16) | 1, 0, 0, 0, 4, (8 << 16) | 6]))?;
+        }
+        display.dispatch_clients(&mut state)?;
+        assert!(
+            surface.is_alive(),
+            "the wl_surface itself has not been destroyed"
+        );
+        assert!(state.policy.window(id).is_none());
+        assert!(
+            !pointer.is_grabbed(),
+            "a live unmapped surface must not retain a grab"
+        );
+        assert_ne!(pointer.current_focus(), Some(surface));
+        let (_next_wire, _, _) = window_client(&mut display, &mut state, true)?;
+        hover(&mut state, 299.0, 200.0);
+        assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::EResize));
+        state.button(0x110, ButtonState::Pressed, 3);
+        assert!(state.interaction.is_some());
+        state.button(0x110, ButtonState::Released, 4);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_popup_grabs_dismiss_the_popup_and_release_both_input_devices() -> anyhow::Result<()>
+{
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, _) = window_client(&mut display, &mut state, false)?;
+    let pointer = state.seat.get_pointer().expect("test pointer");
+    hover(&mut state, 180.0, 180.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    let serial = pointer.with_grab(|serial, _| serial).expect("client grab");
+    wire.write_all(&words(&[
+        8,
+        (12 << 16) | 1,
+        14,
+        14,
+        (16 << 16) | 1,
+        30,
+        30,
+        14,
+        (24 << 16) | 2,
+        0,
+        0,
+        30,
+        30,
+        3,
+        12 << 16,
+        15,
+        8,
+        (16 << 16) | 2,
+        16,
+        15,
+        16,
+        (20 << 16) | 2,
+        17,
+        9,
+        14,
+        17,
+        (16 << 16) | 1,
+        6,
+        serial.into(),
+    ]))?;
+    display.dispatch_clients(&mut state)?;
+    assert!(state.popup_grab.is_some());
+    assert!(
+        state
+            .seat
+            .get_keyboard()
+            .expect("test keyboard")
+            .is_grabbed()
+    );
+    display.flush_clients()?;
+    drain(&mut wire)?;
+    state.cancel_pointer_input();
+    assert!(!pointer.is_grabbed());
+    assert!(
+        !state
+            .seat
+            .get_keyboard()
+            .expect("test keyboard")
+            .is_grabbed()
+    );
+    assert!(state.popup_grab.is_none());
+    display.flush_clients()?;
+    assert!(
+        drain(&mut wire)?
+            .windows(8)
+            .any(|event| event == words(&[17, (8 << 16) | 1])),
+        "the client must receive popup_done"
+    );
+    Ok(())
+}
+
+#[test]
+fn reusing_a_client_cursor_surface_updates_its_hotspot_without_a_commit() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, _) = window_client(&mut display, &mut state, false)?;
+    let serial = hover(&mut state, 180.0, 180.0);
+    wire.write_all(&words(&[
+        3,
+        12 << 16,
+        14,
+        14,
+        (20 << 16) | 1,
+        13,
+        0,
+        0,
+        7,
+        24 << 16,
+        serial.into(),
+        14,
+        3,
+        5,
+        14,
+        (8 << 16) | 6,
+    ]))?;
+    display.dispatch_clients(&mut state)?;
+    assert!(matches!(state.cursor, CursorImageStatus::Surface(_)));
+    assert_eq!(
+        state.cursor_bounds.expect("cursor bounds").loc,
+        (177, 175).into()
+    );
+    wire.write_all(&words(&[7, 24 << 16, serial.into(), 14, 9, 11]))?;
+    display.dispatch_clients(&mut state)?;
+    assert_eq!(
+        state.cursor_bounds.expect("updated cursor bounds").loc,
+        (171, 169).into()
+    );
+    wire.write_all(&words(&[14, 8 << 16]))?;
+    display.dispatch_clients(&mut state)?;
+    assert_eq!(state.cursor, CursorImageStatus::default_named());
+    Ok(())
+}

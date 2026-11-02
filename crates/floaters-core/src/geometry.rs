@@ -150,6 +150,34 @@ impl SizeConstraints {
             height,
         }
     }
+
+    pub(crate) fn constrain_resize(self, geometry: Rect, area: Rect, edge: ResizeEdge) -> Rect {
+        let mut left = i64::from(geometry.x);
+        let mut top = i64::from(geometry.y);
+        let mut right = left + i64::from(geometry.width);
+        let mut bottom = top + i64::from(geometry.height);
+        if edge.moves_left() {
+            left = left.max(i64::from(area.x)).min(right - 1);
+        } else {
+            right = right
+                .min(i64::from(area.x) + i64::from(area.width))
+                .max(left + 1);
+        }
+        if edge.moves_top() {
+            top = top.max(i64::from(area.y)).min(bottom - 1);
+        } else {
+            bottom = bottom
+                .min(i64::from(area.y) + i64::from(area.height))
+                .max(top + 1);
+        }
+        let bounded = Rect {
+            x: i32::try_from(left).expect("resize stays inside requested geometry"),
+            y: i32::try_from(top).expect("resize stays inside requested geometry"),
+            width: u32::try_from(right - left).expect("positive width inside requested geometry"),
+            height: u32::try_from(bottom - top).expect("positive height inside requested geometry"),
+        };
+        self.constrain(bounded, area, edge)
+    }
 }
 
 /// Grabbed resize edge. Constraints preserve the opposite edge where output bounds allow it.

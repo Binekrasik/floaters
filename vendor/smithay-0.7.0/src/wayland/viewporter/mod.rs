@@ -354,15 +354,11 @@ fn viewport_pre_commit_hook<D: 'static>(
 /// If the viewport violates any protocol checks a protocol error will be raised and `false`
 /// is returned.
 pub fn ensure_viewport_valid(states: &SurfaceData, buffer_size: Size<i32, Logical>) -> bool {
-    states
-        .data_map
-        .insert_if_missing_threadsafe::<ViewporterSurfaceState, _>(|| Mutex::new(None));
-    let viewport = states
-        .data_map
-        .get::<ViewporterSurfaceState>()
-        .unwrap()
-        .lock()
-        .unwrap();
+    // An absent marker must remain absent so get_viewport installs its pre-commit hook.
+    let Some(viewport) = states.data_map.get::<ViewporterSurfaceState>() else {
+        return true;
+    };
+    let viewport = viewport.lock().unwrap();
 
     if let Some(viewport) = &*viewport {
         let mut guard = states.cached_state.get::<ViewportCachedState>();
