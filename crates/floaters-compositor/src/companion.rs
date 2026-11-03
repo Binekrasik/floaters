@@ -21,6 +21,7 @@ impl Companion {
             .env("WAYLAND_DISPLAY", socket)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
+            .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "Floaters");
         if let Some(display) = x11_display {
             command.env("DISPLAY", display);

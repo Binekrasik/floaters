@@ -118,7 +118,7 @@ Click **Start**, type an application name or keyword, and press Enter or click a
 
 Taskbar buttons show windows on the current workspace, ordered by their session IDs. Click to activate or restore a window; click its active button to minimize it. Right-click a button to request close. **Desktop** toggles show desktop. Maximized and snapped windows leave space for the 44-pixel taskbar; fullscreen windows cover it. Panels stay outside Alt-Tab and normal window actions.
 
-Application discovery reads XDG desktop entries at shell startup, respects hidden entries and desktop visibility, and launches desktop files through `gio launch`. Install GIO and DejaVu Sans or Noto Sans for desktop application launching and shell text. New processes inherit the Floaters Wayland display. Applications with an existing instance on the session bus can reuse that instance; **Floaters demo** always opens a new test window.
+Application discovery reads XDG desktop entries at shell startup, respects hidden entries and desktop visibility, and launches desktop files through `gio launch`. Install GIO and DejaVu Sans or Noto Sans for desktop application launching and shell text. The compositor starts the shell with the Floaters Wayland display, `XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP=Floaters`; applications inherit these settings even when Floaters starts from a virtual terminal. Applications with an existing instance on the session bus can reuse that instance; **Floaters demo** always opens a new test window.
 
 The shell reads bounded IPC snapshots every 250 milliseconds and redraws when its content or pointer hover changes. It can restart independently; closing it releases panel reservations and leaves application windows functional. To start it manually against a running compositor:
 
@@ -170,6 +170,12 @@ python3 scripts/visual-smoke.py
 
 ```sh
 python3 scripts/visual-smoke.py --release --shell
+```
+
+The Chromium decoration test starts the compositor with `XDG_SESSION_TYPE=tty` and opens Chromium through the shell launcher with an isolated profile and desktop settings. It checks that the application inherits a Wayland session, requests and receives client decorations, and maximizes and restores through its own title-bar buttons. It requires `chromium-browser`, GIO and `gsettings` with the GNOME desktop schemas in addition to Cage and grim:
+
+```sh
+python3 scripts/chromium-decoration-smoke.py --release
 ```
 
 To check shell startup on DRM, run the native smoke test from an active local virtual terminal:
