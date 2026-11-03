@@ -212,6 +212,26 @@ def check_offscreen(session, name, client_log):
     print(f"{name}: offscreen movement, resizing and viewport cursor limit passed", flush=True)
 
 
+def check_constrained_title_click(session, name, placement):
+    before = session.window()["geometry"]
+    x, y = before[0] + before[2] // 2, before[1] + 8
+    session.motion(x, y)
+    session.button(True)
+    for point in [(x, y), (x + 3, y + 2)]:
+        session.motion(*point)
+        time.sleep(0.15)
+        window = session.window()
+        assert window["geometry"] == before and window["placement"] == placement, (
+            name, placement, "title click or jitter changed placement", window)
+    session.button(False)
+    time.sleep(0.15)
+    window = session.window()
+    assert window["geometry"] == before and window["placement"] == placement, (
+        name, placement, "title click release changed placement", window)
+    print(f"{name}: {placement} title click and jitter preserve placement", flush=True)
+    time.sleep(0.4)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
@@ -252,11 +272,14 @@ def main():
                                                     if window["title"] == title), None), title)
             session.window_id = window["id"]
             session.action("activate")
+            session.wait_for_animations()
+            window = session.window()
             client_log = artifacts / f"{name}.log"
             for placement, action in [("floating", None), ("maximized", "maximize"), ("snapped", "snap_left")]:
                 if action:
                     session.action(action)
-                    time.sleep(0.2)
+                    session.wait_for_animations()
+                    check_constrained_title_click(session, name, placement)
                 before = session.window()["geometry"]
                 x, y = before[0] + before[2] // 2, before[1] + 20
                 session.motion(x, y)
@@ -278,6 +301,10 @@ def main():
                     failures.append(f"{name} {placement} header did not move")
                 if during["geometry"][2:] != window["geometry"][2:]:
                     failures.append(f"{name} {placement} drag did not retain floating size")
+                expected_origin = [round(x - (x - before[0]) * window["geometry"][2] / before[2]) + 60,
+                                   before[1] + 60]
+                if during["geometry"][:2] != expected_origin:
+                    failures.append(f"{name} {placement} drag lost its title-bar anchor: {during['geometry']}")
                 if after["geometry"] != during["geometry"] or after["placement"] != "floating":
                     failures.append(f"{name} {placement} drag did not end in floating placement")
                 if expected_pointer is not None and pointer[:2] != expected_pointer:

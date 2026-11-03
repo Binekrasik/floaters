@@ -1,4 +1,4 @@
-//! Border ownership and real client resize requests share the compositor's seat handlers.
+//! Title-bar moves, border ownership and client resize requests share the compositor's seat handlers.
 use super::*;
 use smithay::{
     backend::input::ButtonState,
@@ -754,6 +754,102 @@ fn maximizing_during_a_resize_stops_the_drag() -> anyhow::Result<()> {
         floaters_core::Placement::Maximized
     );
     state.button(0x110, ButtonState::Released, 4);
+    Ok(())
+}
+
+fn request_client_move(
+    display: &mut Display<State>,
+    state: &mut State,
+    wire: &mut UnixStream,
+) -> anyhow::Result<()> {
+    let serial = state
+        .seat
+        .get_pointer()
+        .expect("test pointer")
+        .with_grab(|serial, _| serial)
+        .expect("client press grab");
+    wire.write_all(&words(&[10, (16 << 16) | 5, 6, serial.into()]))?;
+    display.dispatch_clients(state)?;
+    Ok(())
+}
+
+#[test]
+fn constrained_title_bar_clicks_preserve_placement() -> anyhow::Result<()> {
+    for decorated in [false, true] {
+        for placement in [
+            floaters_core::Placement::Maximized,
+            floaters_core::Placement::Snapped(floaters_core::Snap::Left),
+        ] {
+            let event_loop = EventLoop::<State>::try_new()?;
+            let mut display = Display::<State>::new()?;
+            let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+            let (mut wire, _, id) = window_client(&mut display, &mut state, decorated)?;
+            if placement == floaters_core::Placement::Maximized {
+                state.policy.maximize(id)?;
+            } else {
+                state.policy.snap(id, floaters_core::Snap::Left)?;
+            }
+            state.configure_windows();
+            state.animations.finish();
+            let geometry = state.policy.window(id).expect("test window").geometry();
+            hover(&mut state, 160.0, 8.0);
+            state.button(0x110, ButtonState::Pressed, 2);
+            if !decorated {
+                request_client_move(&mut display, &mut state, &mut wire)?;
+            }
+            state.configure_windows();
+            assert!(state.interaction.is_some(), "a pending move remains valid");
+            let window = state.policy.window(id).expect("test window");
+            assert_eq!(window.placement(), placement);
+            assert_eq!(window.geometry(), geometry);
+            state.button(0x110, ButtonState::Released, 5);
+            assert!(state.interaction.is_none());
+            let window = state.policy.window(id).expect("test window");
+            assert_eq!(
+                window.placement(),
+                placement,
+                "a click cannot trigger snapping"
+            );
+            assert_eq!(window.geometry(), geometry);
+            assert!(!state.seat.get_pointer().expect("test pointer").is_grabbed());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_title_bar_drags_cancel_on_hide_or_placement_change() -> anyhow::Result<()> {
+    for decorated in [false, true] {
+        for action in [
+            crate::actions::Action::Minimize,
+            crate::actions::Action::Fullscreen,
+        ] {
+            let event_loop = EventLoop::<State>::try_new()?;
+            let mut display = Display::<State>::new()?;
+            let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+            let (mut wire, _, id) = window_client(&mut display, &mut state, decorated)?;
+            state.policy.maximize(id)?;
+            state.configure_windows();
+            state.animations.finish();
+            hover(&mut state, 160.0, 16.0);
+            state.button(0x110, ButtonState::Pressed, 2);
+            if !decorated {
+                request_client_move(&mut display, &mut state, &mut wire)?;
+            }
+            assert!(state.interaction.is_some());
+            state.apply_action(action, Some(id));
+            assert!(state.interaction.is_none());
+            assert!(!state.seat.get_pointer().expect("test pointer").is_grabbed());
+            let window = state.policy.window(id).expect("test window");
+            let placement = window.placement();
+            let geometry = window.geometry();
+            hover(&mut state, 220.0, 76.0);
+            state.button(0x110, ButtonState::Released, 4);
+            let window = state.policy.window(id).expect("test window");
+            assert_eq!(window.placement(), placement);
+            assert_eq!(window.geometry(), geometry);
+        }
+    }
     Ok(())
 }
 

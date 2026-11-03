@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use floaters_core::Snap;
-use floaters_core::{Rect, ResizeEdge, WindowId};
+use floaters_core::{Placement, Rect, ResizeEdge, WindowId};
 use smithay::{
     backend::{
         input::{
@@ -29,10 +29,13 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
 };
 
+const RESTORE_DRAG_THRESHOLD: f64 = 8.0;
+
 pub(crate) struct Interaction {
     pub(crate) id: WindowId,
     geometry: Rect,
     pointer: Point<f64, Logical>,
+    placement: Placement,
     edge: Option<ResizeEdge>,
     client: bool,
 }
@@ -434,7 +437,7 @@ impl State {
                 || self
                     .policy
                     .window(interaction.id)
-                    .is_none_or(|window| window.placement() != floaters_core::Placement::Floating)
+                    .is_none_or(|window| window.placement() != interaction.placement)
         });
         let hidden_grab = self
             .pointer_grab_window()
@@ -670,7 +673,7 @@ impl State {
             && let Some(interaction) = self.interaction.take()
         {
             self.set_resizing(interaction.id, false);
-            if interaction.edge.is_none() {
+            if interaction.edge.is_none() && interaction.placement == Placement::Floating {
                 self.snap_at_pointer(interaction.id);
             }
             if !interaction.client {
@@ -817,34 +820,26 @@ impl State {
             .animations
             .rect(id, window.geometry(), std::time::Instant::now());
         let geometry = visual.rounded_rect().unwrap_or(window.geometry());
-        if placement != floaters_core::Placement::Floating {
-            if let Err(error) = self.policy.restore(id) {
-                tracing::debug!(?error, "restore dragged window");
-                return;
-            }
-            let window = self.policy.window(id).expect("restored window exists");
-            let Some(rect) = restored_drag_geometry(geometry, window.geometry(), pointer) else {
-                return;
-            };
-            if let Err(error) = self.policy.move_resize(id, window.output(), rect) {
-                tracing::debug!(?error, "restore under pointer");
-                return;
-            }
-        } else if geometry != window.geometry()
+        if placement == Placement::Floating
+            && geometry != window.geometry()
             && let Err(error) = self.policy.move_resize(id, window.output(), geometry)
         {
             tracing::debug!(?error, "take over animated window geometry");
             return;
         }
-        let geometry = self
-            .policy
-            .window(id)
-            .expect("interaction window exists")
-            .geometry();
+        let geometry = if placement == Placement::Floating {
+            self.policy
+                .window(id)
+                .expect("interaction window exists")
+                .geometry()
+        } else {
+            geometry
+        };
         self.interaction = Some(Interaction {
             id,
             geometry,
             pointer,
+            placement,
             edge,
             client,
         });
@@ -868,16 +863,36 @@ impl State {
     }
 
     fn update_interaction(&mut self) {
-        let Some(interaction) = &self.interaction else {
+        let Some(interaction) = &mut self.interaction else {
             return;
         };
         let id = interaction.id;
-        let Some(dx) = rounded_i32(self.pointer_location.x - interaction.pointer.x) else {
+        let delta = self.pointer_location - interaction.pointer;
+        let Some(dx) = rounded_i32(delta.x) else {
             return;
         };
-        let Some(dy) = rounded_i32(self.pointer_location.y - interaction.pointer.y) else {
+        let Some(dy) = rounded_i32(delta.y) else {
             return;
         };
+        if interaction.placement != Placement::Floating {
+            if delta.x.hypot(delta.y) < RESTORE_DRAG_THRESHOLD {
+                return;
+            }
+            if let Err(error) = self.policy.restore(id) {
+                tracing::debug!(?error, "restore dragged window");
+                return;
+            }
+            let window = self.policy.window(id).expect("restored window exists");
+            let Some(geometry) = restored_drag_geometry(
+                interaction.geometry,
+                window.geometry(),
+                interaction.pointer,
+            ) else {
+                return;
+            };
+            interaction.geometry = geometry;
+            interaction.placement = Placement::Floating;
+        }
         let Some(rect) = interaction_geometry(interaction.geometry, dx, dy, interaction.edge)
         else {
             return;
