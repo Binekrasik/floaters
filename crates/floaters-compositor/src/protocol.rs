@@ -167,6 +167,7 @@ pub(crate) struct State {
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) interaction: Option<Interaction>,
     pub(crate) caption_grab: Option<(WindowId, crate::actions::Action)>,
+    pub(crate) title_bar_click: Option<crate::input::TitleBarClick>,
     pub(crate) shortcut_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
 }
@@ -246,6 +247,7 @@ impl State {
             syncobj: None,
             interaction: None,
             caption_grab: None,
+            title_bar_click: None,
             shortcut_keys: std::collections::HashSet::new(),
             input_serials: VecDeque::with_capacity(64),
         };

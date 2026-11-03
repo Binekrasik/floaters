@@ -30,6 +30,20 @@ use smithay::{
 };
 
 const RESTORE_DRAG_THRESHOLD: f64 = 8.0;
+const DOUBLE_CLICK_INTERVAL_MS: u32 = 400;
+
+pub(crate) struct TitleBarClick {
+    id: WindowId,
+    position: Point<f64, Logical>,
+    time: u32,
+}
+
+impl TitleBarClick {
+    fn is_near(&self, position: Point<f64, Logical>) -> bool {
+        let delta = position - self.position;
+        delta.x.hypot(delta.y) < RESTORE_DRAG_THRESHOLD
+    }
+}
 
 pub(crate) struct Interaction {
     pub(crate) id: WindowId,
@@ -451,6 +465,13 @@ impl State {
         {
             self.caption_grab = None;
         }
+        if self
+            .title_bar_click
+            .as_ref()
+            .is_some_and(|click| !self.policy.is_visible(click.id))
+        {
+            self.title_bar_click = None;
+        }
         self.cursor_override = self.compositor_cursor();
         self.update_cursor();
     }
@@ -460,6 +481,7 @@ impl State {
             self.set_resizing(interaction.id, false);
         }
         self.caption_grab = None;
+        self.title_bar_click = None;
         self.release_pointer_constraint();
         if let Some(mut grab) = self.popup_grab.take() {
             grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
@@ -505,6 +527,13 @@ impl State {
     }
 
     pub(crate) fn cancel_window_pointer_input(&mut self, id: WindowId) {
+        if self
+            .title_bar_click
+            .as_ref()
+            .is_some_and(|click| click.id == id)
+        {
+            self.title_bar_click = None;
+        }
         if self.interaction.as_ref().is_some_and(|grab| grab.id == id)
             || self.pointer_grab_window() == Some(id)
         {
@@ -561,6 +590,13 @@ impl State {
         let old_cursor =
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = position;
+        if self
+            .title_bar_click
+            .as_ref()
+            .is_some_and(|click| !click.is_near(position))
+        {
+            self.title_bar_click = None;
+        }
         self.update_interaction();
         if let Some(pointer) = self.seat.get_pointer() {
             let focus = self.pointer_motion_focus();
@@ -656,6 +692,11 @@ impl State {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
+        let previous_title_click = if state == ButtonState::Pressed {
+            self.title_bar_click.take()
+        } else {
+            None
+        };
         let mut interaction_ended = false;
         if button == 0x110
             && state == ButtonState::Released
@@ -703,7 +744,7 @@ impl State {
                                 );
                             }
                             crate::decorations::Hit::TitleBar => {
-                                self.start_interaction(id, None, false, self.pointer_location);
+                                self.title_bar_press(id, time, previous_title_click);
                             }
                         }
                         self.update_pointer_cursor();
@@ -738,6 +779,25 @@ impl State {
             self.motion(self.pointer_location, time);
         }
         self.update_pointer_cursor();
+    }
+
+    fn title_bar_press(&mut self, id: WindowId, time: u32, previous: Option<TitleBarClick>) {
+        if self.interaction.is_none()
+            && previous.is_some_and(|click| {
+                click.id == id
+                    && click.is_near(self.pointer_location)
+                    && time.wrapping_sub(click.time) <= DOUBLE_CLICK_INTERVAL_MS
+            })
+        {
+            self.apply_action(Action::Maximize, Some(id));
+            return;
+        }
+        self.start_interaction(id, None, false, self.pointer_location);
+        self.title_bar_click = Some(TitleBarClick {
+            id,
+            position: self.pointer_location,
+            time,
+        });
     }
 
     fn snap_at_pointer(&mut self, id: WindowId) {

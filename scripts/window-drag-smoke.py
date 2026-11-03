@@ -232,6 +232,22 @@ def check_constrained_title_click(session, name, placement):
     time.sleep(0.4)
 
 
+def check_title_double_click(session, name):
+    floating = session.window()["geometry"]
+    for placement in ["maximized", "floating"]:
+        before = session.window()["geometry"]
+        x, y = before[0] + before[2] // 2, before[1] + 16
+        session.click(x, y)
+        time.sleep(0.08)
+        session.click(x, y)
+        session.wait_for(lambda: session.window()["placement"] == placement,
+                         f"{name} title double-click to {placement}")
+        session.wait_for_animations()
+        time.sleep(0.45)
+    assert session.window()["geometry"] == floating, (name, "double-click restore geometry", session.window())
+    print(f"{name}: title double-click maximizes and restores", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
@@ -273,6 +289,7 @@ def main():
             session.window_id = window["id"]
             session.action("activate")
             session.wait_for_animations()
+            check_title_double_click(session, name)
             window = session.window()
             client_log = artifacts / f"{name}.log"
             for placement, action in [("floating", None), ("maximized", "maximize"), ("snapped", "snap_left")]:

@@ -774,6 +774,119 @@ fn request_client_move(
 }
 
 #[test]
+fn title_bar_double_clicks_toggle_maximization() -> anyhow::Result<()> {
+    use floaters_core::{Placement, Snap};
+
+    for placement in [
+        Placement::Floating,
+        Placement::Maximized,
+        Placement::Snapped(Snap::Left),
+    ] {
+        for first_press in [10, u32::MAX - 100] {
+            let event_loop = EventLoop::<State>::try_new()?;
+            let mut display = Display::<State>::new()?;
+            let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+            let (_wire, _, id) = window_client(&mut display, &mut state, true)?;
+            let floating = state.policy.window(id).expect("test window").geometry();
+            match placement {
+                Placement::Maximized => state.policy.maximize(id)?,
+                Placement::Snapped(snap) => state.policy.snap(id, snap)?,
+                Placement::Floating => {}
+                Placement::Fullscreen => unreachable!("test placements"),
+            }
+            state.configure_windows();
+            state.animations.finish();
+            let geometry = state.policy.window(id).expect("test window").geometry();
+            hover(
+                &mut state,
+                f64::from(geometry.x() + 40),
+                f64::from(geometry.y() + 16),
+            );
+            state.button(0x110, ButtonState::Pressed, first_press);
+            state.button(0x110, ButtonState::Released, first_press.wrapping_add(20));
+            assert_eq!(
+                state.policy.window(id).expect("test window").placement(),
+                placement
+            );
+            state.button(0x110, ButtonState::Pressed, first_press.wrapping_add(150));
+            let expected = if placement == Placement::Maximized {
+                Placement::Floating
+            } else {
+                Placement::Maximized
+            };
+            assert_eq!(
+                state.policy.window(id).expect("test window").placement(),
+                expected
+            );
+            assert!(
+                state.interaction.is_none(),
+                "double-click cannot leave a drag"
+            );
+            assert!(
+                state.title_bar_click.is_none(),
+                "the click pair is consumed"
+            );
+            state.button(0x110, ButtonState::Released, first_press.wrapping_add(170));
+            assert!(!state.seat.get_pointer().expect("test pointer").is_grabbed());
+            assert!(state.pointer_buttons.is_empty());
+            if expected == Placement::Floating {
+                assert_eq!(
+                    state.policy.window(id).expect("test window").geometry(),
+                    floating
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn title_bar_double_clicks_require_nearby_uninterrupted_clicks() -> anyhow::Result<()> {
+    for interruption in [
+        "timeout",
+        "distance",
+        "other button",
+        "client click",
+        "cancel",
+    ] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (_wire, _, id) = window_client(&mut display, &mut state, true)?;
+        hover(&mut state, 140.0, 116.0);
+        state.button(0x110, ButtonState::Pressed, 100);
+        state.button(0x110, ButtonState::Released, 120);
+        let mut next_press = 250;
+        match interruption {
+            "timeout" => next_press = 501,
+            "distance" => {
+                hover(&mut state, 148.0, 116.0);
+            }
+            "other button" => {
+                state.button(0x111, ButtonState::Pressed, 150);
+                state.button(0x111, ButtonState::Released, 170);
+            }
+            "client click" => {
+                hover(&mut state, 180.0, 200.0);
+                state.button(0x110, ButtonState::Pressed, 150);
+                state.button(0x110, ButtonState::Released, 170);
+                hover(&mut state, 140.0, 116.0);
+            }
+            "cancel" => state.cancel_pointer_input(),
+            _ => unreachable!("test interruptions"),
+        }
+        state.button(0x110, ButtonState::Pressed, next_press);
+        state.button(0x110, ButtonState::Released, next_press + 20);
+        assert_eq!(
+            state.policy.window(id).expect("test window").placement(),
+            floaters_core::Placement::Floating,
+            "{interruption} must prevent a double-click"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn constrained_title_bar_clicks_preserve_placement() -> anyhow::Result<()> {
     for decorated in [false, true] {
         for placement in [
