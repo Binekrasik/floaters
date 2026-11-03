@@ -146,6 +146,37 @@ impl State {
     }
 
     fn configure_device(&self, mut device: smithay::reexports::input::Device) {
+        let tap_fingers = device.config_tap_finger_count();
+        if tap_fingers > 0 {
+            if let Err(error) = device
+                .config_tap_set_button_map(smithay::reexports::input::TapButtonMap::LeftRightMiddle)
+            {
+                tracing::warn!(
+                    device = device.name(),
+                    ?error,
+                    "set touchpad tap button map"
+                );
+            }
+            if let Err(error) = device.config_tap_set_enabled(true) {
+                tracing::warn!(
+                    device = device.name(),
+                    ?error,
+                    "enable touchpad tap-to-click"
+                );
+            }
+        }
+        if device
+            .config_scroll_methods()
+            .contains(&smithay::reexports::input::ScrollMethod::TwoFinger)
+            && device.config_scroll_has_natural_scroll()
+            && let Err(error) = device.config_scroll_set_natural_scroll_enabled(true)
+        {
+            tracing::warn!(
+                device = device.name(),
+                ?error,
+                "enable touchpad natural scrolling"
+            );
+        }
         if device.has_capability(smithay::reexports::input::DeviceCapability::Pointer) {
             if let Some(profile) = self.pointer_settings.profile
                 && let Err(error) = device.config_accel_set_profile(profile)
@@ -165,6 +196,10 @@ impl State {
             keyboard = device.has_capability(smithay::reexports::input::DeviceCapability::Keyboard),
             acceleration = ?device.config_accel_profile(),
             speed = device.config_accel_speed(),
+            tap_fingers,
+            tap_enabled = device.config_tap_enabled(),
+            tap_button_map = ?device.config_tap_button_map(),
+            natural_scroll = device.config_scroll_natural_scroll_enabled(),
             "input device added"
         );
     }

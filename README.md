@@ -90,6 +90,8 @@ Each monitor selects its own rate and has an independent frame scheduler. The op
 
 Native pointer comparison settings are `--pointer-accel flat|adaptive` and `--pointer-speed -1..1`. Device logs report the actual libinput settings. `--latency-trace` reports bounded timing percentiles and presentation counters. See [input-latency.md](input-latency.md) for metric definitions and measurement limits.
 
+Native touchpads enable tap-to-click automatically: one-finger taps left-click, two-finger taps right-click and three-finger taps middle-click, where supported by the device. Two-finger scrolling uses natural scrolling, so content follows your fingers. These settings also apply to newly connected touchpads. Nested mode uses the parent compositor's touchpad settings.
+
 ## Taskbar and launcher
 
 `--shell` starts the separate `floaters-shell` process with a Vulkan taskbar on each output and a searchable application launcher:
