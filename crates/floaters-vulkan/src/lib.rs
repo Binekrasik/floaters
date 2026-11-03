@@ -530,6 +530,28 @@ impl Frame for VulkanFrame<'_, '_> {
     }
 }
 impl VulkanFrame<'_, '_> {
+    /// Use `filter` for texture quads recorded by `draw`, leaving later draws unchanged.
+    ///
+    /// # Errors
+    /// Propagates the drawing error.
+    pub fn draw_with_filter(
+        &mut self,
+        filter: TextureFilter,
+        draw: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let start = self.commands.len();
+        draw(self)?;
+        for command in self.commands.iter_mut().skip(start) {
+            if let ffi::Draw::Quad {
+                filter: sampling, ..
+            } = command
+            {
+                *sampling = filter;
+            }
+        }
+        Ok(())
+    }
+
     /// Multiply the premultiplied colors of quads recorded by `draw` by `opacity`.
     ///
     /// # Errors

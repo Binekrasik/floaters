@@ -156,6 +156,175 @@ fn commit_geometry(
 }
 
 #[test]
+fn maximizing_configures_the_final_layout_without_stretching_a_delayed_client() -> anyhow::Result<()>
+{
+    for decorated in [false, true] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (_wire, surface, id) = window_client(&mut display, &mut state, decorated)?;
+        state.policy.maximize(id)?;
+        state.configure_windows();
+        let window = state.policy.window(id).unwrap();
+        let managed = &state.windows[&id];
+        let title = crate::scene::title_height(&managed.surface, window.placement());
+        let WindowSurface::Wayland(toplevel) = &managed.surface else {
+            unreachable!("test Wayland client")
+        };
+        assert_eq!(
+            toplevel.with_pending_state(|pending| pending.size),
+            Some((1280, 800 - title).into())
+        );
+        assert_eq!(
+            crate::scene::content_scale(managed, window.geometry(), window.placement()),
+            (1.0, 1.0)
+        );
+        state.animations.finish();
+        state.pointer_location = (40.0, 60.0).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface, (-20.0, f64::from(title - 20)).into()))
+        );
+        state.pointer_location = (1000.0, 700.0).into();
+        assert!(state.pointer_motion_focus().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn restoring_maximized_keeps_delayed_client_input_native_and_clipped() -> anyhow::Result<()> {
+    for decorated in [false, true] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (mut wire, surface, id) = window_client(&mut display, &mut state, decorated)?;
+        let output = floaters_core::OutputId(1);
+        state
+            .policy
+            .add_output(output, Rect::new(0, 0, 180, 160)?)?;
+        let title = crate::scene::title_height(
+            &state.windows[&id].surface,
+            floaters_core::Placement::Floating,
+        );
+        let floating = Rect::new(30, 30, 80, u32::try_from(80 + title)?)?;
+        state.policy.move_resize(id, output, floating)?;
+        state.configure_windows();
+        state.animations.finish();
+        state.policy.maximize(id)?;
+        state.configure_windows();
+        state.animations.finish();
+        state.policy.restore(id)?;
+        // Future sampling pins the first animation frame while real pointer dispatch uses Instant::now().
+        state.animations.sync(
+            &state.policy,
+            &mut state.windows,
+            &HashMap::new(),
+            None,
+            Instant::now() + std::time::Duration::from_secs(1),
+        );
+        state.configure_windows();
+        let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+            unreachable!("test Wayland client")
+        };
+        toplevel.with_pending_state(|pending| {
+            assert_eq!(pending.size, Some((80, 80).into()));
+            assert!(!pending.states.contains(xdg_toplevel::State::Maximized));
+        });
+        assert_eq!(state.policy.window(id).unwrap().geometry(), floating);
+        state.pointer_location = (40.0, f64::from(title + 40)).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface.clone(), (-20.0, f64::from(title - 20)).into()))
+        );
+        for point in [(190.0, f64::from(title + 40)), (40.0, 190.0)] {
+            state.pointer_location = point.into();
+            assert!(
+                state.pointer_motion_focus().is_none(),
+                "clipped client content cannot receive input"
+            );
+        }
+        let serial = pending_serial(&state, id);
+        commit_geometry(
+            &mut display,
+            &mut state,
+            &mut wire,
+            serial,
+            [20, 20, 80, 80],
+        )?;
+        state.pointer_location = (40.0, f64::from(title + 40)).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface.clone(), (-20.0, f64::from(title - 20)).into()))
+        );
+        state.animations.finish();
+        state.pointer_location = (70.0, f64::from(title + 70)).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface, (10.0, f64::from(title + 10)).into()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn restored_content_waits_for_the_client_layout_after_the_animation_finishes() -> anyhow::Result<()>
+{
+    for decorated in [false, true] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (mut wire, surface, id) = window_client(&mut display, &mut state, decorated)?;
+        let title = crate::scene::title_height(
+            &state.windows[&id].surface,
+            floaters_core::Placement::Floating,
+        );
+        let rect = Rect::new(30, 30, 80, u32::try_from(80 + title)?)?;
+        state
+            .policy
+            .move_resize(id, floaters_core::OutputId(1), rect)?;
+        state.configure_windows();
+        state.animations.finish();
+        state.policy.maximize(id)?;
+        state.configure_windows();
+        state.animations.finish();
+        state.policy.restore(id)?;
+        state.configure_windows();
+        state.animations.finish();
+        let viewport = |state: &State| {
+            crate::scene::window_content_viewport(
+                &state.animations,
+                &state.windows[&id],
+                state.policy.window(id).unwrap(),
+                Instant::now(),
+            )
+        };
+        assert_eq!(viewport(&state), Some(rect));
+        state.pointer_location = (70.0, f64::from(title + 70)).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface.clone(), (10.0, f64::from(title + 10)).into()))
+        );
+        state.pointer_location = (160.0, f64::from(title + 70)).into();
+        assert!(state.pointer_motion_focus().is_none());
+        let serial = pending_serial(&state, id);
+        commit_geometry(
+            &mut display,
+            &mut state,
+            &mut wire,
+            serial,
+            [20, 20, 80, 80],
+        )?;
+        assert_eq!(viewport(&state), None);
+        state.pointer_location = (70.0, f64::from(title + 70)).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface, (10.0, f64::from(title + 10)).into()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> anyhow::Result<()> {
     for decorated in [false, true] {
         let event_loop = EventLoop::<State>::try_new()?;

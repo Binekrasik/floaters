@@ -1,4 +1,7 @@
 //! Front-to-back render elements, decorations and KMS presentation bookkeeping.
+#[cfg(test)]
+mod tests;
+
 use crate::{
     backend::NativeOutput,
     protocol::{ManagedWindow, State},
@@ -19,7 +22,7 @@ use smithay::{
                 solid::{SolidColorBuffer, SolidColorRenderElement},
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
                 texture::{TextureBuffer, TextureRenderElement},
-                utils::RescaleRenderElement,
+                utils::{CropRenderElement, RescaleRenderElement},
             },
             utils::{Buffer, RendererSurfaceStateUserData},
         },
@@ -42,6 +45,9 @@ use smithay::{
     wayland::{compositor::with_states, presentation::Refresh, shell::xdg::SurfaceCachedState},
 };
 use std::time::Duration;
+
+mod edges;
+
 render_elements! {
     #[derive(Debug)]
     pub(crate) SceneElement<=VulkanRenderer>;
@@ -50,6 +56,8 @@ render_elements! {
     Texture=TextureRenderElement<floaters_vulkan::VulkanTexture>,
     Cursor=crate::cursor::MemoryCursorElement,
     Motion=crate::animations::MotionElement,
+    Crop=CropRenderElement<crate::animations::MotionElement>,
+    Edge=edges::EdgeStretchElement,
 }
 pub(crate) const TITLE_HEIGHT: i32 = 32;
 pub(crate) struct Decoration {
@@ -294,8 +302,21 @@ pub(crate) fn content_origin(
     rect: Rect,
     placement: Placement,
 ) -> Point<i32, Logical> {
+    content_origin_at_scale(
+        window,
+        rect,
+        placement,
+        content_scale(window, rect, placement),
+    )
+}
+pub(crate) fn content_origin_at_scale(
+    window: &ManagedWindow,
+    rect: Rect,
+    placement: Placement,
+    scale: (f64, f64),
+) -> Point<i32, Logical> {
     let geometry = surface_geometry(window.surface.wl_surface());
-    let (sx, sy) = content_scale(window, rect, placement);
+    let (sx, sy) = scale;
     let offset = Point::<f64, Logical>::from((
         f64::from(geometry.loc.x) * sx,
         f64::from(geometry.loc.y) * sy,
@@ -314,6 +335,9 @@ pub(crate) fn content_scale(
     rect: Rect,
     placement: Placement,
 ) -> (f64, f64) {
+    if placement == Placement::Maximized {
+        return (1.0, 1.0);
+    }
     let content = surface_geometry(window.surface.wl_surface());
     let height = i32::try_from(rect.height())
         .expect("validated height")
@@ -325,6 +349,26 @@ pub(crate) fn content_scale(
     )
 }
 
+pub(crate) fn window_content_viewport(
+    animations: &crate::animations::Animations,
+    managed: &ManagedWindow,
+    window: &floaters_core::Window,
+    now: std::time::Instant,
+) -> Option<Rect> {
+    animations.content_viewport(window.id(), now).or_else(|| {
+        let rect = window.geometry();
+        let content = surface_geometry(managed.surface.wl_surface()).size;
+        let width = i32::try_from(rect.width()).expect("validated width");
+        let height = i32::try_from(rect.height())
+            .expect("validated height")
+            .saturating_sub(title_height(&managed.surface, window.placement()))
+            .max(1);
+        // A client can commit its final layout after the decoration animation has finished.
+        (animations.keeps_native_content(window.id()) && content != (width, height).into())
+            .then_some(rect)
+    })
+}
+
 fn surface_elements(
     renderer: &mut VulkanRenderer,
     surface: &WlSurface,
@@ -333,6 +377,82 @@ fn surface_elements(
     kind: Kind,
 ) -> Vec<SceneElement> {
     render_elements_from_surface_tree::<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>(renderer, surface, position.to_physical(1), 1.0, 1.0, kind).into_iter().map(|element| RescaleRenderElement::from_element(element, position.to_physical(1), scale).into()).collect()
+}
+
+fn crop_element(element: std::rc::Rc<SceneElement>, bounds: Rect) -> Option<SceneElement> {
+    let element = crate::animations::MotionElement::new(element, bounds, bounds.into(), (0, 0));
+    CropRenderElement::from_element(
+        element,
+        1.0,
+        Rectangle::new(
+            (bounds.x(), bounds.y()).into(),
+            (
+                i32::try_from(bounds.width()).expect("validated content width"),
+                i32::try_from(bounds.height()).expect("validated content height"),
+            )
+                .into(),
+        ),
+    )
+    .map(Into::into)
+}
+
+fn window_snapshot(
+    renderer: &mut VulkanRenderer,
+    managed: &mut ManagedWindow,
+    window: &floaters_core::Window,
+    viewport: Option<Rect>,
+    focused: bool,
+    hover: Option<crate::actions::Action>,
+) -> crate::animations::Snapshot {
+    let rect = viewport.unwrap_or(window.geometry());
+    let placement = window.placement();
+    let title_height = title_height(&managed.surface, placement);
+    let scale = viewport.map_or_else(|| content_scale(managed, rect, placement), |_| (1.0, 1.0));
+    let mut elements = surface_elements(
+        renderer,
+        managed.surface.wl_surface(),
+        content_origin_at_scale(managed, rect, placement, scale),
+        scale,
+        Kind::Unspecified,
+    );
+    if viewport.is_some() || placement == Placement::Maximized {
+        let content = u32::try_from(title_height)
+            .ok()
+            .and_then(|title| rect.height().checked_sub(title))
+            .and_then(|height| {
+                Rect::new(
+                    rect.x(),
+                    rect.y().saturating_add(title_height),
+                    rect.width(),
+                    height,
+                )
+                .ok()
+            });
+        elements = content.map_or_else(Vec::new, |bounds| {
+            edges::native_content_elements(
+                elements,
+                bounds,
+                surface_geometry(managed.surface.wl_surface()).size,
+            )
+        });
+    }
+    if title_height > 0 {
+        elements.extend(managed.decoration.elements(
+            renderer,
+            &managed.surface.metadata().0,
+            rect,
+            focused,
+            placement,
+            hover,
+        ));
+    }
+    let mut buffers = Vec::new();
+    retain_buffers(managed.surface.wl_surface(), &mut buffers);
+    crate::animations::Snapshot {
+        elements: elements.into_iter().map(std::rc::Rc::new).collect(),
+        buffers,
+        rect: Some(rect),
+    }
 }
 #[derive(Clone)]
 pub(crate) struct SurfaceBuffer {
@@ -550,7 +670,6 @@ impl Scene<'_> {
             };
             let rect = window.geometry();
             let position = content_origin(managed, rect, window.placement()) - Point::from(origin);
-            let scale = content_scale(managed, rect, window.placement());
             for (popup, offset) in PopupManager::popups_for_surface(managed.surface.wl_surface()) {
                 elements.extend(surface_elements(
                     renderer,
@@ -562,42 +681,31 @@ impl Scene<'_> {
                 retain_buffers(popup.wl_surface(), &mut guards);
                 surfaces.push(popup.wl_surface().clone());
             }
-            let mut window_elements = Vec::new();
-            window_elements.extend(surface_elements(
+            let viewport = window_content_viewport(self.animations, managed, window, now);
+            let snapshot = window_snapshot(
                 renderer,
-                managed.surface.wl_surface(),
-                content_origin(managed, rect, window.placement()),
-                scale,
-                Kind::Unspecified,
-            ));
-            let (title, _) = managed.surface.metadata();
-            if title_height(&managed.surface, window.placement()) > 0 {
-                window_elements.extend(
-                    managed.decoration.elements(
-                        renderer,
-                        &title,
-                        rect,
-                        self.policy.focused() == Some(managed.id),
-                        window.placement(),
-                        self.caption_hover
-                            .filter(|(id, _)| *id == window.id())
-                            .map(|(_, action)| action),
-                    ),
-                );
-            }
-
-            let mut buffers = Vec::new();
-            retain_buffers(managed.surface.wl_surface(), &mut buffers);
-            let snapshot = crate::animations::Snapshot {
-                elements: window_elements.into_iter().map(std::rc::Rc::new).collect(),
-                buffers,
-                rect: Some(rect),
-            };
+                managed,
+                window,
+                viewport,
+                self.policy.focused() == Some(managed.id),
+                self.caption_hover
+                    .filter(|(id, _)| *id == window.id())
+                    .map(|(_, action)| action),
+            );
             let visual = self.animations.rect(window.id(), rect, now);
+            let source = snapshot.rect.expect("live snapshot has window bounds");
+            let visual = if viewport.is_some() {
+                crate::animations::VisualRect {
+                    opacity: visual.opacity,
+                    ..source.into()
+                }
+            } else {
+                visual
+            };
             elements.extend(snapshot.elements.iter().map(|element| {
                 crate::animations::MotionElement::new(
                     std::rc::Rc::clone(element),
-                    rect,
+                    source,
                     visual,
                     origin,
                 )

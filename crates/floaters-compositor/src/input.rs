@@ -2,7 +2,10 @@
 use crate::actions::Action;
 use crate::{
     protocol::State,
-    scene::{content_origin, content_scale, title_height},
+    scene::{
+        content_origin, content_origin_at_scale, content_scale, title_height,
+        window_content_viewport,
+    },
 };
 use floaters_core::Snap;
 use floaters_core::{Rect, ResizeEdge, WindowId};
@@ -301,24 +304,11 @@ impl State {
                 window: None,
             });
         }
-        for popup in self
-            .xwayland
-            .popups
-            .iter()
-            .rev()
-            .filter(|popup| popup.visible(&self.policy, &self.windows))
-        {
-            if let Some((surface, location)) = under_from_surface_tree(
-                &popup.surface,
-                self.pointer_location,
-                popup.window.geometry().loc,
-                WindowSurfaceType::ALL,
-            ) {
-                return Some(PointerTarget::Surface {
-                    focus: (surface, location.to_f64()),
-                    window: None,
-                });
-            }
+        if let Some(focus) = self.x11_popup_pointer_focus() {
+            return Some(PointerTarget::Surface {
+                focus,
+                window: None,
+            });
         }
         for window in self
             .policy
@@ -343,13 +333,27 @@ impl State {
                     });
                 }
             }
-            let window_point = self
-                .animations
-                .rect(window.id(), window.geometry(), std::time::Instant::now())
-                .untransform(window.geometry(), self.pointer_location);
+            let now = std::time::Instant::now();
+            let viewport = window_content_viewport(&self.animations, managed, window, now);
+            let (rect, window_point) = self.animations.input_coordinates(
+                window.id(),
+                window.geometry(),
+                self.pointer_location,
+                now,
+            );
+            if window.placement() == floaters_core::Placement::Maximized
+                && !rect.contains(window_point.x, window_point.y)
+            {
+                continue;
+            }
+            let (sx, sy) = viewport.map_or_else(
+                || content_scale(managed, rect, window.placement()),
+                |_| (1.0, 1.0),
+            );
+            let origin = content_origin_at_scale(managed, rect, window.placement(), (sx, sy));
             if self.pointer_constraint.is_none()
                 && let Some(hit) = crate::decorations::hit(
-                    window.geometry(),
+                    rect,
                     window.placement(),
                     title_height(&managed.surface, window.placement()),
                     window_point.x,
@@ -358,7 +362,9 @@ impl State {
             {
                 return Some(PointerTarget::Decoration(window.id(), hit));
             }
-            let (sx, sy) = content_scale(managed, window.geometry(), window.placement());
+            if viewport.is_some() && !rect.contains(window_point.x, window_point.y) {
+                continue;
+            }
             let unscaled = origin.to_f64()
                 + Point::from((
                     (window_point.x - f64::from(origin.x)) / sx,
@@ -378,7 +384,7 @@ impl State {
                     window: Some(window.id()),
                 });
             }
-            if window.geometry().contains(window_point.x, window_point.y) {
+            if rect.contains(window_point.x, window_point.y) {
                 return None;
             }
         }
@@ -386,6 +392,23 @@ impl State {
             .map(|focus| PointerTarget::Surface {
                 focus,
                 window: None,
+            })
+    }
+
+    fn x11_popup_pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.xwayland
+            .popups
+            .iter()
+            .rev()
+            .filter(|popup| popup.visible(&self.policy, &self.windows))
+            .find_map(|popup| {
+                under_from_surface_tree(
+                    &popup.surface,
+                    self.pointer_location,
+                    popup.window.geometry().loc,
+                    WindowSurfaceType::ALL,
+                )
+                .map(|(surface, location)| (surface, location.to_f64()))
             })
     }
 
@@ -784,7 +807,7 @@ impl State {
         let visual = self
             .animations
             .rect(id, window.geometry(), std::time::Instant::now());
-        let geometry = visual_geometry(visual).unwrap_or(window.geometry());
+        let geometry = visual.rounded_rect().unwrap_or(window.geometry());
         if placement != floaters_core::Placement::Floating {
             if let Err(error) = self.policy.restore(id) {
                 tracing::debug!(?error, "restore dragged window");
@@ -874,16 +897,6 @@ impl State {
             }
         }
     }
-}
-
-fn visual_geometry(visual: crate::animations::VisualRect) -> Option<Rect> {
-    Rect::new(
-        rounded_i32(visual.x)?,
-        rounded_i32(visual.y)?,
-        u32::try_from(rounded_i32(visual.w.max(1.0))?).ok()?,
-        u32::try_from(rounded_i32(visual.h.max(1.0))?).ok()?,
-    )
-    .ok()
 }
 
 #[expect(

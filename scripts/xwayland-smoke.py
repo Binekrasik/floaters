@@ -190,6 +190,7 @@ def main():
         for action, placement in [("maximize", "maximized"), ("fullscreen", "fullscreen"), ("fullscreen", "maximized"), ("restore", "floating")]:
             session.action(action)
             assert session.window()["placement"] == placement
+        session.wait_for_animations()
         before = session.window()["geometry"]
         session.motion(before[0] + before[2] - 2, before[1] + before[3] - 2)
         session.button(True)
