@@ -31,6 +31,7 @@ impl Companion {
                 executable.display()
             )
         })?;
+        tracing::info!(pid = child.id(), ?socket, "shell process started");
         Ok(Some(Self(child)))
     }
 }

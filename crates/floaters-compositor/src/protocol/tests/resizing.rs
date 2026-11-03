@@ -87,6 +87,8 @@ pub(super) fn window_client(
         },
     );
     state.focus(id);
+    // These protocol fixtures use settled geometry; animation behavior has separate tests.
+    state.animations.finish();
     display.flush_clients()?;
     drain(&mut wire)?;
     Ok((wire, surface, id))
@@ -380,6 +382,7 @@ fn server_borders_own_all_eight_resize_cursors_and_keep_them_through_release() -
     );
     state.policy.restore(id)?;
     state.configure_windows();
+    state.animations.finish();
     hover(&mut state, 299.0, 200.0);
     state.button(0x110, ButtonState::Pressed, 2);
     assert!(state.interaction.is_some());
@@ -548,6 +551,7 @@ fn hiding_a_clicked_window_releases_pointer_focus_and_border_control() -> anyhow
     assert_ne!(pointer.current_focus(), Some(surface));
     state.policy.focus(id)?;
     state.configure_windows();
+    state.animations.finish();
     hover(&mut state, 299.0, 200.0);
     assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::EResize));
     state.button(0x110, ButtonState::Pressed, 3);

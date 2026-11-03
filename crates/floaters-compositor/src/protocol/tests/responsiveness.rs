@@ -78,7 +78,7 @@ fn hung_client_force_quit_disconnects_only_the_selected_client() -> anyhow::Resu
     let event_loop = EventLoop::<State>::try_new()?;
     let mut display = Display::<State>::new()?;
     let mut state = State::new(display.handle(), "test", event_loop.handle())?;
-    let (mut wire, _, id) = window_client(&mut display, &mut state, true)?;
+    let (mut wire, hung, id) = window_client(&mut display, &mut state, true)?;
     let (mut healthy_wire, healthy, healthy_id) = window_client(&mut display, &mut state, true)?;
     state.focus(id);
     let now = Instant::now() + Duration::from_secs(5);
@@ -92,10 +92,12 @@ fn hung_client_force_quit_disconnects_only_the_selected_client() -> anyhow::Resu
     state.pointer_location = (f64::from(rect.x() + 350), f64::from(rect.y() + 120)).into();
     state.button(0x110, ButtonState::Pressed, 2);
     state.button(0x110, ButtonState::Released, 3);
-    display.dispatch_clients(&mut state)?;
+    // The runtime's bounded dispatch also reaps disconnected clients when no requests are ready.
+    crate::runtime::dispatch_clients(&mut display, &mut state)?;
+    assert!(!hung.is_alive());
     assert!(state.policy.window(id).is_none());
     assert!(state.policy.window(healthy_id).is_some());
-    assert!(healthy.client().is_some());
+    assert!(healthy.is_alive());
     assert!(state.recovery_prompt.is_none());
     let _ = drain(&mut wire);
     Ok(())

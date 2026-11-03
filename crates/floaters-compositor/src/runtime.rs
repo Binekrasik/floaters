@@ -109,6 +109,11 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 
     register_native_sources(&handle, session, notifier, &seat_name, &mut state)?;
 
+    // The initial KMS modeset can block longer than the shell's IPC timeout.
+    state
+        .render()
+        .context("present initial DRM frame before starting clients")?;
+
     let listener = options
         .socket
         .as_deref()

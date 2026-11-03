@@ -145,6 +145,9 @@ pub struct Response {
 pub struct Snapshot {
     /// Active workspace.
     pub workspace: u8,
+    /// Whether window animations are still running.
+    #[serde(default)]
+    pub animating: bool,
     /// Focused opaque window ID.
     pub focused: Option<u64>,
     /// Windows in bottom-to-top stacking order.
@@ -200,6 +203,14 @@ pub struct Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_without_animation_status_remain_compatible() {
+        let snapshot: Snapshot =
+            serde_json::from_str(r#"{"workspace":0,"focused":null,"windows":[],"outputs":[]}"#)
+                .unwrap();
+        assert!(!snapshot.animating);
+    }
 
     #[test]
     fn full_taskbar_layout_fits_a_single_bounded_request() {

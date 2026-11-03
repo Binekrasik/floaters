@@ -326,7 +326,7 @@ fn main() -> Result<()> {
     let applications = catalog::discover();
     let font = ui::load_font()?;
     let ipc = ipc::socket_path()?;
-    let snapshot = ipc::snapshot(&ipc)?;
+    let snapshot = ipc::snapshot(&ipc).context("read initial shell desktop snapshot")?;
     let connection = Connection::connect_to_env().context("connect shell to Wayland")?;
     let (globals, event_queue) = registry_queue_init(&connection)?;
     let queue = event_queue.handle();

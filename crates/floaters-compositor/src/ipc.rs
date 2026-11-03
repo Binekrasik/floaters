@@ -357,6 +357,7 @@ fn snapshot(state: &State) -> Snapshot {
         .collect();
     Snapshot {
         workspace: state.policy.workspace().0,
+        animating: state.animation_timer.is_some(),
         focused,
         windows,
         outputs,

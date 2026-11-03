@@ -88,13 +88,17 @@ class Session:
     def window(self):
         return next(window for window in self.snapshot()["windows"] if window["id"] == self.window_id)
 
+    def wait_for_animations(self):
+        self.wait_for(lambda: not self.snapshot()["animating"], "window animations to finish")
+
     def capture(self, name):
-        time.sleep(0.15)
+        self.wait_for_animations()
         subprocess.run(["grim", str(self.artifacts / f"{name}.png")],
                        env=self.env | dict(WAYLAND_DISPLAY="wayland-0"), check=True, timeout=10)
 
     def check_interactions(self):
         self.action("activate")
+        self.wait_for_animations()
         x, y, width, _ = self.window()["geometry"]
         self.motion(x + width - 60, y + 16)
         self.button(True)
@@ -106,6 +110,7 @@ class Session:
         self.button(True)
         self.button(False)
         assert self.window()["placement"] == "floating"
+        self.wait_for_animations()
         x, y, _, _ = self.window()["geometry"]
         self.motion(x + 180, y + 16)
         self.button(True)
@@ -129,12 +134,15 @@ class Session:
         assert not any(window["minimized"] for window in self.snapshot()["windows"])
         self.action("restore")
         self.action("activate")
+        self.wait_for_animations()
         x, y, width, height = self.window()["geometry"]
-        self.motion(x + width - 2, y + height - 2)
+        # The earlier snap drag can leave the bottom edge below the output after restoration.
+        self.motion(x + width - 2, y + 2)
         self.button(True)
-        self.motion(x + width - 122, y + height - 82)
+        self.motion(x + width - 122, y + 82)
         self.button(False)
-        assert self.window()["geometry"][2] < width
+        expected = [x, y + 80, width - 120, height - 80]
+        self.wait_for(lambda: self.window()["geometry"] == expected, "top-right resize")
         self.capture("resized")
         self.combination(56, 15)
         assert self.snapshot()["focused"] != self.window_id
@@ -148,6 +156,7 @@ class Session:
         assert not self.window()["minimized"]
         shm = next(window for window in self.snapshot()["windows"] if window["id"] != self.window_id)
         self.request(dict(type="action", action="activate", window=shm["id"]))
+        self.wait_for_animations()
         x, y, width, height = shm["geometry"]
         self.motion(x + width / 2, y + height - 44)
         self.button(True)

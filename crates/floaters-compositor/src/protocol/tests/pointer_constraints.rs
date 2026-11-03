@@ -84,6 +84,8 @@ fn pointer_client(
         },
     );
     state.focus(id);
+    // Constraint regions below are specified in the window's settled geometry.
+    state.animations.finish();
     focus_pointer(state, &surface, (120.0, 120.0));
     display.flush_clients()?;
     drain(&mut wire)?;

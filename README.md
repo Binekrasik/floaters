@@ -140,7 +140,7 @@ The compositor creates an owner-only Unix socket next to its Wayland socket, nam
 ./target/debug/floatersctl --socket "$XDG_RUNTIME_DIR/wayland-floaters.floaters-ipc" maximize 1
 ```
 
-The versioned JSON contract lives in `floaters-ipc`. Window IDs are opaque and session-scoped. Snapshots include output work areas and visible layer metadata. Connections have bounded buffers and a two-second timeout. Shell event subscriptions and preview requests are unfinished.
+The versioned JSON contract lives in `floaters-ipc`. Window IDs are opaque and session-scoped. Snapshots include output work areas, visible layer metadata and an `animating` flag for window transitions. Connections have bounded buffers and a two-second timeout. Shell event subscriptions and preview requests are unfinished.
 
 ## Visual verification
 
@@ -159,6 +159,14 @@ python3 scripts/visual-smoke.py
 ```sh
 python3 scripts/visual-smoke.py --release --shell
 ```
+
+To check shell startup on DRM, run the native smoke test from an active local virtual terminal:
+
+```sh
+python3 scripts/native-shell-smoke.py --release --max-refresh-rate
+```
+
+It checks taskbar mapping on every output, reserved work areas, a Vulkan client and clean shutdown. Logs and an IPC snapshot are saved in the reported artifact directory. It uses the monitor directly and requires an active local seat with an available DRM device.
 
 The cursor smoke test checks GTK drag-preview placement and movement, drop data transfer and client-disconnect cleanup with pixel assertions. It requires Python Pillow and GTK 3 PyGObject in addition to Cage and grim:
 
