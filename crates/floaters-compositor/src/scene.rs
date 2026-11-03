@@ -62,7 +62,7 @@ render_elements! {
 pub(crate) const TITLE_HEIGHT: i32 = 32;
 pub(crate) struct Decoration {
     title: SolidColorBuffer,
-    border: SolidColorBuffer,
+    border: [SolidColorBuffer; 4],
     shadow: [SolidColorBuffer; 40],
     buttons: [SolidColorBuffer; 3],
     font: Option<ab_glyph::FontArc>,
@@ -80,7 +80,7 @@ impl Decoration {
             cached_width: 0,
             cached_focus: false,
             title: SolidColorBuffer::new((1, 1), [0.13, 0.15, 0.19, 1.0]),
-            border: SolidColorBuffer::new((1, 1), [0.3, 0.38, 0.5, 1.0]),
+            border: std::array::from_fn(|_| SolidColorBuffer::new((1, 1), [0.3, 0.38, 0.5, 1.0])),
             shadow: std::array::from_fn(|_| SolidColorBuffer::new((1, 1), [0.0; 4])),
             buttons: std::array::from_fn(|index| {
                 SolidColorBuffer::new(
@@ -166,24 +166,29 @@ impl Decoration {
             SolidColorRenderElement::from_buffer(&self.title, (x, y), 1.0, 1.0, Kind::Unspecified)
                 .into(),
         );
-        self.border.update(
-            (width.saturating_add(2), height.saturating_add(2)),
-            if focused {
-                [0.32, 0.46, 0.68, 1.0]
-            } else {
-                [0.22, 0.25, 0.31, 1.0]
-            },
-        );
-        elements.push(
-            SolidColorRenderElement::from_buffer(
-                &self.border,
+        let border_color = if focused {
+            [0.32, 0.46, 0.68, 1.0]
+        } else {
+            [0.22, 0.25, 0.31, 1.0]
+        };
+        for (buffer, (location, size)) in self.border.iter_mut().zip([
+            (
                 (x.saturating_sub(1), y.saturating_sub(1)),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            )
-            .into(),
-        );
+                (width.saturating_add(2), 1),
+            ),
+            (
+                (x.saturating_sub(1), y.saturating_add(height)),
+                (width.saturating_add(2), 1),
+            ),
+            ((x.saturating_sub(1), y), (1, height)),
+            ((x.saturating_add(width), y), (1, height)),
+        ]) {
+            buffer.update(size, border_color);
+            elements.push(
+                SolidColorRenderElement::from_buffer(buffer, location, 1.0, 1.0, Kind::Unspecified)
+                    .into(),
+            );
+        }
         if placement == Placement::Floating {
             elements.extend(self.shadow_elements(rect, focused));
         }

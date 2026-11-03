@@ -20,6 +20,7 @@ Opening uses a 90% centered scale over 167 ms and an 83 ms fade-in. Closing shri
 over 120 ms while fading out. Placement changes that neither enter nor leave maximized
 placement take 200 ms, including snapping and fullscreen changes. Geometry and opacity
 use the same curve, with opening and placement fades completing in 83 ms.
+Server decorations leave the client area transparent and paint borders only around the window's outer edges.
 
 ## Maximize and restore content
 

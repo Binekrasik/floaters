@@ -83,6 +83,54 @@ fn pixel(pixels: &[u8], x: i32, y: i32) -> &[u8] {
     &pixels[offset..offset + 4]
 }
 
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn fading_decorations_leave_the_client_background_transparent() {
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let bounds = Rect::new(8, 6, 40, 48).unwrap();
+    let content = SolidColorBuffer::new((20, 16), [0.0, 1.0, 0.0, 1.0]);
+    let mut decoration = Decoration::new(None);
+    for focused in [false, true] {
+        for opacity in [0.25, 0.5, 1.0] {
+            let mut elements = vec![
+                SolidColorRenderElement::from_buffer(
+                    &content,
+                    (8, 38),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into(),
+            ];
+            elements.extend(decoration.elements(
+                &mut renderer,
+                "",
+                bounds,
+                focused,
+                Placement::Floating,
+                None,
+            ));
+            let visual = VisualRect {
+                opacity,
+                ..bounds.into()
+            };
+            let elements: Vec<_> = elements
+                .into_iter()
+                .map(|element| MotionElement::new(Rc::new(element), bounds, visual, (0, 0)))
+                .collect();
+            let pixels = draw_elements(&mut renderer, &elements, 1.0);
+            let client = pixel(&pixels, 16, 43);
+            assert_eq!(client[0], 0);
+            assert_eq!(client[2], 0);
+            assert!((f32::from(client[1]) - 255.0 * opacity).abs() <= 1.0);
+            assert_eq!(pixel(&pixels, 36, 43), [0, 0, 0, 255]);
+            for (x, y) in [(16, 5), (7, 43), (48, 43), (16, 54)] {
+                assert!(pixel(&pixels, x, y)[..3].iter().all(|channel| *channel > 0));
+            }
+        }
+    }
+}
+
 fn edge_pattern(renderer: &mut VulkanRenderer, location: (i32, i32)) -> SceneElement {
     let mut pixels = Vec::new();
     for y in 0..8_u8 {
