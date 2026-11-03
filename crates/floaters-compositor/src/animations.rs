@@ -19,7 +19,65 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DURATION: Duration = Duration::from_millis(180);
+const OPEN_SCALE: f64 = 0.9;
+const CLOSE_SCALE: f64 = 0.9;
+// The shortened travel is a visual approximation, not a measured Windows 10 DWM constant.
+const FADE_TRAVEL_FRACTION: f64 = 0.45;
+const FADE_IN_DURATION: Duration = Duration::from_millis(83);
+const MAXIMIZE_FADE_OUT_DURATION: Duration = Duration::from_millis(67);
+
+#[derive(Clone, Copy)]
+enum TransitionKind {
+    Open,
+    Close,
+    Minimize,
+    Restore,
+    Maximize,
+    Placement,
+}
+impl TransitionKind {
+    fn duration(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Open | Self::Minimize => 167,
+            Self::Close => 120,
+            Self::Restore | Self::Maximize | Self::Placement => 200,
+        })
+    }
+    fn fade_duration(self) -> Duration {
+        match self {
+            Self::Open | Self::Restore | Self::Maximize | Self::Placement => FADE_IN_DURATION,
+            Self::Close | Self::Minimize => self.duration(),
+        }
+    }
+    fn easing(self) -> [f64; 4] {
+        match self {
+            Self::Open | Self::Restore | Self::Minimize | Self::Maximize | Self::Placement => {
+                [0.16, 0.6, 0.4, 0.8]
+            }
+            Self::Close => [0.7, 0.0, 1.0, 0.5],
+        }
+    }
+}
+
+fn cubic_bezier(time: f64, [x1, y1, x2, y2]: [f64; 4]) -> f64 {
+    if time <= 0.0 || time >= 1.0 {
+        return time.clamp(0.0, 1.0);
+    }
+    let coordinate = |t: f64, p1, p2| {
+        3.0 * (1.0 - t).powi(2) * t * p1 + 3.0 * (1.0 - t) * t * t * p2 + t.powi(3)
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    // Time is the curve's x coordinate; using time directly as its parameter changes the easing.
+    for _ in 0..24 {
+        let mid = f64::midpoint(low, high);
+        if coordinate(mid, x1, x2) < time {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    coordinate(f64::midpoint(low, high), y1, y2)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VisualRect {
@@ -61,6 +119,22 @@ impl VisualRect {
         self.opacity = 0.0;
         self
     }
+    fn geometry_toward(self, target: Self, progress: f64) -> Self {
+        if progress >= 1.0 {
+            return Self {
+                opacity: self.opacity,
+                ..target
+            };
+        }
+        let mix = |from, to| from + (to - from) * progress;
+        Self {
+            x: mix(self.x, target.x),
+            y: mix(self.y, target.y),
+            w: mix(self.w, target.w),
+            h: mix(self.h, target.h),
+            opacity: self.opacity,
+        }
+    }
     fn minimized(self, area: Rect) -> Self {
         Self {
             x: self.x + self.w * 0.4,
@@ -75,31 +149,63 @@ struct Transition {
     from: VisualRect,
     to: VisualRect,
     started: Instant,
+    kind: TransitionKind,
 }
 impl Transition {
     fn sample(&self, now: Instant) -> VisualRect {
-        let t = (now.saturating_duration_since(self.started).as_secs_f64()
-            / DURATION.as_secs_f64())
-        .clamp(0.0, 1.0);
-        let t = 1.0 - (1.0 - t).powi(3);
-        let mix = |a, b| a + (b - a) * t;
+        let elapsed = now.saturating_duration_since(self.started);
+        if matches!(self.kind, TransitionKind::Maximize) {
+            return self.sample_maximize(elapsed);
+        }
+        let time = (elapsed.as_secs_f64() / self.kind.duration().as_secs_f64()).clamp(0.0, 1.0);
+        let progress = cubic_bezier(time, self.kind.easing());
+        let travel = if matches!(self.kind, TransitionKind::Minimize) {
+            progress * FADE_TRAVEL_FRACTION
+        } else {
+            progress
+        };
+        let fade =
+            (elapsed.as_secs_f32() / self.kind.fade_duration().as_secs_f32()).clamp(0.0, 1.0);
+        let opacity = if fade >= 1.0 {
+            self.to.opacity
+        } else {
+            self.from.opacity + (self.to.opacity - self.from.opacity) * fade
+        };
         VisualRect {
-            x: mix(self.from.x, self.to.x),
-            y: mix(self.from.y, self.to.y),
-            w: mix(self.from.w, self.to.w),
-            h: mix(self.from.h, self.to.h),
-            opacity: self.from.opacity
-                + (self.to.opacity - self.from.opacity)
-                    * (1.0
-                        - (1.0
-                            - (now.saturating_duration_since(self.started).as_secs_f32()
-                                / DURATION.as_secs_f32())
-                            .clamp(0.0, 1.0))
-                        .powi(3)),
+            opacity,
+            ..self.from.geometry_toward(self.to, travel)
+        }
+    }
+    fn sample_maximize(&self, elapsed: Duration) -> VisualRect {
+        if elapsed < MAXIMIZE_FADE_OUT_DURATION {
+            let time = elapsed.as_secs_f64() / MAXIMIZE_FADE_OUT_DURATION.as_secs_f64();
+            let progress = cubic_bezier(time, self.kind.easing());
+            let fade = elapsed.as_secs_f32() / MAXIMIZE_FADE_OUT_DURATION.as_secs_f32();
+            return VisualRect {
+                opacity: self.from.opacity * (1.0 - fade),
+                ..self
+                    .from
+                    .geometry_toward(self.to, progress * FADE_TRAVEL_FRACTION)
+            };
+        }
+        let elapsed = elapsed.saturating_sub(MAXIMIZE_FADE_OUT_DURATION);
+        let duration = self
+            .kind
+            .duration()
+            .saturating_sub(MAXIMIZE_FADE_OUT_DURATION);
+        let time = (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
+        let progress = cubic_bezier(time, self.kind.easing());
+        let fade =
+            (elapsed.as_secs_f32() / self.kind.fade_duration().as_secs_f32()).clamp(0.0, 1.0);
+        // Skip the middle of the resize while invisible, then approach the destination from nearby.
+        let from = self.to.geometry_toward(self.from, FADE_TRAVEL_FRACTION);
+        VisualRect {
+            opacity: self.to.opacity * fade,
+            ..from.geometry_toward(self.to, progress)
         }
     }
     fn finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started) >= DURATION
+        now.saturating_duration_since(self.started) >= self.kind.duration()
     }
 }
 #[derive(Default)]
@@ -195,7 +301,7 @@ impl Animations {
                     let rect = VisualRect::from(next.rect);
                     policy
                         .output_bounds(next.output)
-                        .map_or(rect.inset(0.92).faded(), |area| rect.minimized(area))
+                        .map_or(rect.inset(OPEN_SCALE).faded(), |area| rect.minimized(area))
                 },
                 |rect| VisualRect::from(*rect).faded(),
             );
@@ -235,6 +341,7 @@ impl Animations {
                         from: outgoing.transition.sample(now),
                         to: minimized,
                         started: now,
+                        kind: TransitionKind::Minimize,
                     };
                 }
                 return;
@@ -251,35 +358,59 @@ impl Animations {
                             from: old.sample(now),
                             to: minimized,
                             started: now,
+                            kind: TransitionKind::Minimize,
                         },
                     });
                 }
                 None
             } else if next.visible && !old.visible && old.minimized {
                 let outgoing = self.take_departing(id);
-                Some(outgoing.map_or(minimized, |outgoing| {
-                    let from = outgoing.transition.sample(now);
-                    // A second action can arrive before rendering has refreshed the live snapshot.
-                    *snapshot = outgoing.snapshot;
-                    from
-                }))
+                Some((
+                    outgoing.map_or_else(
+                        || {
+                            rect.geometry_toward(minimized, FADE_TRAVEL_FRACTION)
+                                .faded()
+                        },
+                        |outgoing| {
+                            let from = outgoing.transition.sample(now);
+                            // A second action can arrive before rendering has refreshed the live snapshot.
+                            *snapshot = outgoing.snapshot;
+                            from
+                        },
+                    ),
+                    TransitionKind::Restore,
+                ))
             } else if next.visible
                 && old.visible
                 && old.output == next.output
                 && old.workspace == next.workspace
             {
                 if interactive {
-                    next.transition = old.transition.as_ref().map(|motion| Transition {
-                        from: VisualRect {
-                            opacity: motion.from.opacity,
-                            ..rect
-                        },
-                        to: rect,
-                        started: motion.started,
+                    next.transition = old.transition.as_ref().map(|motion| {
+                        let (opacity, started, kind) =
+                            if matches!(motion.kind, TransitionKind::Maximize) {
+                                (motion.sample(now).opacity, now, TransitionKind::Placement)
+                            } else {
+                                (motion.from.opacity, motion.started, motion.kind)
+                            };
+                        Transition {
+                            from: VisualRect { opacity, ..rect },
+                            to: rect,
+                            started,
+                            kind,
+                        }
                     });
                     None
                 } else if old.placement != next.placement || old.transition.is_some() {
-                    Some(old.sample(now))
+                    let kind = if old.placement != next.placement
+                        && (old.placement == Placement::Maximized
+                            || next.placement == Placement::Maximized)
+                    {
+                        TransitionKind::Maximize
+                    } else {
+                        TransitionKind::Placement
+                    };
+                    Some((old.sample(now), kind))
                 } else {
                     None
                 }
@@ -287,13 +418,15 @@ impl Animations {
                 None
             }
         } else {
-            next.visible.then(|| rect.inset(0.92).faded())
+            next.visible
+                .then(|| (rect.inset(OPEN_SCALE).faded(), TransitionKind::Open))
         };
-        if let Some(from) = from {
+        if let Some((from, kind)) = from {
             next.transition = Some(Transition {
                 from,
                 to: rect,
                 started: now,
+                kind,
             });
         }
         self.tracked.insert(id, next);
@@ -348,8 +481,9 @@ impl Animations {
                 output: old.output,
                 transition: Transition {
                     from,
-                    to: from.inset(0.88).faded(),
+                    to: from.inset(CLOSE_SCALE).faded(),
                     started: now,
+                    kind: TransitionKind::Close,
                 },
             });
         }
@@ -566,6 +700,8 @@ impl RenderElement<floaters_vulkan::VulkanRenderer> for MotionElement {
 mod tests {
     use super::*;
 
+    const SETTLE_TIME: Duration = Duration::from_millis(200);
+
     struct Desktop {
         policy: WindowManager,
         animations: Animations,
@@ -628,6 +764,197 @@ mod tests {
     }
 
     #[test]
+    fn bezier_easing_solves_time_and_remains_monotonic_without_overshoot() {
+        assert!((cubic_bezier(0.125, [0.0, 0.0, 0.0, 1.0]) - 0.5).abs() < 0.000_001);
+        for kind in [
+            TransitionKind::Open,
+            TransitionKind::Close,
+            TransitionKind::Minimize,
+            TransitionKind::Restore,
+            TransitionKind::Maximize,
+            TransitionKind::Placement,
+        ] {
+            assert_eq!(cubic_bezier(0.0, kind.easing()), 0.0);
+            assert_eq!(cubic_bezier(1.0, kind.easing()), 1.0);
+            let mut previous = 0.0;
+            for step in 1..=100 {
+                let value = cubic_bezier(f64::from(step) / 100.0, kind.easing());
+                assert!((previous..=1.0).contains(&value));
+                previous = value;
+            }
+        }
+        for kind in [
+            TransitionKind::Open,
+            TransitionKind::Restore,
+            TransitionKind::Minimize,
+            TransitionKind::Maximize,
+            TransitionKind::Placement,
+        ] {
+            assert!((0.65..0.85).contains(&cubic_bezier(0.5, kind.easing())));
+            assert!(1.0 - cubic_bezier(0.75, kind.easing()) > 0.05);
+        }
+        assert!(cubic_bezier(0.5, TransitionKind::Close.easing()) < 0.2);
+    }
+
+    #[test]
+    fn entrances_finish_fading_before_geometry_settles() {
+        let now = Instant::now();
+        let rect = VisualRect::from(Rect::new(100, 100, 400, 300).unwrap());
+        for kind in [TransitionKind::Open, TransitionKind::Restore] {
+            let motion = Transition {
+                from: rect.inset(0.8).faded(),
+                to: rect,
+                started: now,
+                kind,
+            };
+            assert_eq!(
+                motion.sample(now.checked_sub(Duration::from_millis(1)).unwrap()),
+                motion.from
+            );
+            let fading = motion.sample(now + FADE_IN_DURATION / 2);
+            assert!(fading.opacity > 0.0 && fading.opacity < 1.0);
+            let opaque = motion.sample(now + FADE_IN_DURATION);
+            assert_eq!(opaque.opacity, 1.0);
+            assert!(opaque.w < rect.w);
+            let before_end = now
+                + kind
+                    .duration()
+                    .checked_sub(Duration::from_nanos(1))
+                    .unwrap();
+            assert!(!motion.finished(before_end));
+            assert_eq!(motion.sample(now + kind.duration()), rect);
+            assert!(motion.finished(now + kind.duration()));
+        }
+    }
+
+    #[test]
+    fn minimize_fades_after_short_travel_and_releases_its_snapshot_immediately() {
+        let now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        let now = now + SETTLE_TIME;
+        desktop.policy.minimize(desktop.id).unwrap();
+        desktop.sync(now, false);
+        let duration = TransitionKind::Minimize.duration();
+        let midway = desktop.visual(now + duration / 2);
+        assert!(midway.opacity > 0.0 && midway.opacity < 1.0);
+        assert!(midway.x > 100.0 && midway.x < 156.0);
+        let hidden = desktop.visual(now + duration);
+        assert_eq!(hidden.opacity, 0.0);
+        for (actual, expected) in [hidden.x, hidden.y, hidden.w, hidden.h]
+            .into_iter()
+            .zip([156.0, 329.6, 323.0, 210.4])
+        {
+            assert!((actual - expected).abs() < 0.000_001);
+        }
+        let before_end = now + duration.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(desktop.animations.tick(before_end));
+        assert!(!desktop.animations.tick(now + duration));
+        assert!(desktop.animations.departing.is_empty());
+    }
+
+    #[test]
+    fn maximize_and_unmaximize_fade_across_short_paths_and_reach_the_full_bounds() {
+        let mut now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        now += SETTLE_TIME;
+        desktop.animations.tick(now);
+        for maximize in [true, false] {
+            let from = desktop.visual(now);
+            if maximize {
+                desktop.policy.maximize(desktop.id).unwrap();
+            } else {
+                desktop.policy.restore(desktop.id).unwrap();
+            }
+            let to = VisualRect::from(desktop.policy.window(desktop.id).unwrap().geometry());
+            desktop.sync(now, false);
+            assert_eq!(desktop.visual(now), from);
+            let outgoing = desktop.visual(now + MAXIMIZE_FADE_OUT_DURATION / 2);
+            let outgoing_travel = (outgoing.w - from.w) / (to.w - from.w);
+            assert!((0.0..0.35).contains(&outgoing_travel));
+            assert!(outgoing.opacity > 0.0 && outgoing.opacity < 1.0);
+            let hidden = desktop.visual(now + MAXIMIZE_FADE_OUT_DURATION);
+            assert_eq!(hidden.opacity, 0.0);
+            let incoming = desktop.visual(now + MAXIMIZE_FADE_OUT_DURATION + FADE_IN_DURATION / 2);
+            let incoming_travel = (incoming.w - from.w) / (to.w - from.w);
+            assert!((0.65..1.0).contains(&incoming_travel));
+            assert!(incoming.opacity > 0.0 && incoming.opacity < 1.0);
+            now += SETTLE_TIME;
+            assert_eq!(desktop.visual(now), to);
+            assert!(!desktop.animations.tick(now));
+        }
+    }
+
+    #[test]
+    fn dragging_during_maximize_cancels_the_geometry_effect_and_fades_back_in() {
+        for delay in [Duration::from_millis(30), Duration::from_millis(100)] {
+            let now = Instant::now();
+            let mut desktop = Desktop::new(now);
+            let now = now + SETTLE_TIME;
+            desktop.animations.tick(now);
+            desktop.policy.maximize(desktop.id).unwrap();
+            desktop.sync(now, false);
+            let now = now + delay;
+            let opacity = desktop.visual(now).opacity;
+            desktop.policy.restore(desktop.id).unwrap();
+            for step in 0..=3 {
+                let time = now + FADE_IN_DURATION / 4 * step;
+                let rect =
+                    Rect::new(200 + i32::try_from(step).unwrap() * 10, 150, 400, 300).unwrap();
+                desktop
+                    .policy
+                    .move_resize(desktop.id, OutputId(1), rect)
+                    .unwrap();
+                desktop.sync(time, true);
+                let visual = desktop.visual(time);
+                assert_eq!(
+                    visual,
+                    VisualRect {
+                        opacity: visual.opacity,
+                        ..rect.into()
+                    }
+                );
+                if step == 0 {
+                    assert_eq!(visual.opacity, opacity);
+                } else {
+                    assert!(visual.opacity > opacity);
+                }
+            }
+            assert_eq!(desktop.visual(now + FADE_IN_DURATION).opacity, 1.0);
+        }
+    }
+
+    #[test]
+    fn snapping_and_fullscreen_stay_opaque_and_reach_the_full_bounds() {
+        use floaters_core::Snap;
+        let mut now = Instant::now();
+        let mut desktop = Desktop::new(now);
+        now += SETTLE_TIME;
+        desktop.animations.tick(now);
+        for placement in [
+            Placement::Snapped(Snap::Left),
+            Placement::Fullscreen,
+            Placement::Floating,
+        ] {
+            match placement {
+                Placement::Floating => desktop.policy.restore(desktop.id).unwrap(),
+                Placement::Maximized => desktop.policy.maximize(desktop.id).unwrap(),
+                Placement::Snapped(snap) => desktop.policy.snap(desktop.id, snap).unwrap(),
+                Placement::Fullscreen => desktop.policy.set_fullscreen(desktop.id, true).unwrap(),
+            }
+            desktop.sync(now, false);
+            for step in 0..=4 {
+                assert_eq!(desktop.visual(now + SETTLE_TIME / 4 * step).opacity, 1.0);
+            }
+            now += SETTLE_TIME;
+            assert_eq!(
+                desktop.visual(now),
+                desktop.policy.window(desktop.id).unwrap().geometry().into()
+            );
+            assert!(!desktop.animations.tick(now));
+        }
+    }
+
+    #[test]
     fn opening_placement_and_close_transitions_share_current_geometry_and_opacity() {
         use floaters_core::Snap;
         let mut now = Instant::now();
@@ -641,7 +968,7 @@ mod tests {
             Placement::Fullscreen,
             Placement::Maximized,
         ] {
-            now += DURATION / 6;
+            now += SETTLE_TIME / 6;
             let before = desktop.visual(now);
             match placement {
                 Placement::Floating => desktop.policy.restore(desktop.id).unwrap(),
@@ -652,13 +979,13 @@ mod tests {
             desktop.sync(now, false);
             assert_eq!(desktop.visual(now), before, "retargeting to {placement:?}");
         }
-        now += DURATION / 6;
+        now += SETTLE_TIME / 6;
         let before = desktop.visual(now);
         desktop.animations.remove(desktop.id, desktop.snapshot, now);
         let closing = desktop.animations.departing.first().unwrap();
         assert_eq!(closing.transition.sample(now), before);
-        assert_eq!(closing.transition.sample(now + DURATION).opacity, 0.0);
-        assert!(!desktop.animations.tick(now + DURATION));
+        assert_eq!(closing.transition.sample(now + SETTLE_TIME).opacity, 0.0);
+        assert!(!desktop.animations.tick(now + SETTLE_TIME));
     }
 
     #[test]
@@ -666,7 +993,7 @@ mod tests {
         let mut now = Instant::now();
         let mut desktop = Desktop::new(now);
         for _ in 0..20 {
-            now += DURATION / 12;
+            now += SETTLE_TIME / 12;
             let before = desktop.visual(now);
             desktop.policy.minimize(desktop.id).unwrap();
             desktop.sync(now, false);
@@ -674,7 +1001,7 @@ mod tests {
             assert_eq!(desktop.animations.departing.len(), 1);
             assert_eq!(desktop.animations.departing[0].transition.to, desktop.pill);
 
-            now += DURATION / 12;
+            now += SETTLE_TIME / 12;
             let before = desktop.visual(now);
             desktop.policy.focus(desktop.id).unwrap();
             desktop.sync(now, false);
@@ -685,23 +1012,32 @@ mod tests {
     }
 
     #[test]
-    fn completed_minimize_restores_from_the_current_pill_and_close_interrupts_minimize() {
+    fn completed_minimize_restores_partway_toward_the_current_pill_and_close_interrupts_minimize() {
         let now = Instant::now();
         let mut desktop = Desktop::new(now);
         desktop.policy.minimize(desktop.id).unwrap();
-        desktop.sync(now + DURATION, false);
-        assert_eq!(desktop.visual(now + DURATION * 2), desktop.pill);
-        desktop.animations.tick(now + DURATION * 2);
+        desktop.sync(now + SETTLE_TIME, false);
+        let rect = VisualRect::from(desktop.policy.window(desktop.id).unwrap().geometry());
+        assert_eq!(
+            desktop.visual(now + SETTLE_TIME * 2),
+            rect.geometry_toward(desktop.pill, FADE_TRAVEL_FRACTION)
+                .faded()
+        );
+        desktop.animations.tick(now + SETTLE_TIME * 2);
         desktop.pill.x += 100.0;
         desktop.policy.focus(desktop.id).unwrap();
-        desktop.sync(now + DURATION * 3, false);
-        assert_eq!(desktop.visual(now + DURATION * 3), desktop.pill);
+        desktop.sync(now + SETTLE_TIME * 3, false);
+        assert_eq!(
+            desktop.visual(now + SETTLE_TIME * 3),
+            rect.geometry_toward(desktop.pill, FADE_TRAVEL_FRACTION)
+                .faded()
+        );
 
         // The next scene supplies the restored window's rendered content after the previous exit retired.
         desktop.snapshot.rect = Some(desktop.policy.window(desktop.id).unwrap().geometry());
         desktop.policy.minimize(desktop.id).unwrap();
-        desktop.sync(now + DURATION * 3 + DURATION / 4, false);
-        let close_time = now + DURATION * 3 + DURATION / 2;
+        desktop.sync(now + SETTLE_TIME * 3 + SETTLE_TIME / 4, false);
+        let close_time = now + SETTLE_TIME * 3 + SETTLE_TIME / 2;
         let before = desktop.visual(close_time);
         desktop
             .animations
@@ -715,7 +1051,7 @@ mod tests {
         );
         assert_eq!(
             desktop.animations.departing[0].transition.to,
-            before.inset(0.88).faded()
+            before.inset(CLOSE_SCALE).faded()
         );
     }
 
@@ -725,19 +1061,24 @@ mod tests {
         let mut desktop = Desktop::new(now);
         desktop.policy.minimize(desktop.id).unwrap();
         desktop.sync(now, false);
-        let now = now + DURATION / 2;
+        let now = now + SETTLE_TIME / 2;
         let before = desktop.visual(now);
         desktop.pill.x += 180.0;
         desktop.sync(now, false);
         assert_eq!(desktop.visual(now), before);
-        assert_eq!(desktop.visual(now + DURATION), desktop.pill);
+        assert_eq!(
+            desktop.visual(now + SETTLE_TIME),
+            before
+                .geometry_toward(desktop.pill, FADE_TRAVEL_FRACTION)
+                .faded()
+        );
     }
 
     #[test]
     fn geometry_updates_preserve_motion_and_interactive_takeover_preserves_opacity() {
         let now = Instant::now();
         let mut desktop = Desktop::new(now);
-        let now = now + DURATION / 4;
+        let now = now + SETTLE_TIME / 4;
         let before = desktop.visual(now);
         let rect = Rect::new(200, 150, 500, 350).unwrap();
         desktop
@@ -748,7 +1089,7 @@ mod tests {
         assert_eq!(desktop.visual(now), before);
 
         for step in 1..=3 {
-            let now = now + DURATION / 8 * step;
+            let now = now + SETTLE_TIME / 8 * step;
             let opacity = desktop.visual(now).opacity;
             let rect = Rect::new(300 + i32::try_from(step).unwrap(), 200, 300, 250).unwrap();
             desktop
@@ -805,12 +1146,13 @@ mod tests {
             let id = state
                 .policy
                 .create_window(OutputId(1), WorkspaceId(0), rect)?;
-            let from = VisualRect::from(rect).inset(0.92).faded();
+            let from = VisualRect::from(rect).inset(OPEN_SCALE).faded();
             let mut tracked = Tracked::new(state.policy.window(id).unwrap(), true);
             tracked.transition = Some(Transition {
                 from,
                 to: rect.into(),
                 started: now,
+                kind: TransitionKind::Open,
             });
             state.animations.tracked.insert(id, tracked);
             windows.push((id, rect, from));
@@ -832,18 +1174,20 @@ mod tests {
             from: first,
             to: last,
             started: now,
+            kind: TransitionKind::Placement,
         };
         assert_eq!(motion.sample(now), first);
-        assert_eq!(motion.sample(now + DURATION), last);
-        let midway = motion.sample(now + DURATION / 2);
+        assert_eq!(motion.sample(now + SETTLE_TIME), last);
+        let midway = motion.sample(now + SETTLE_TIME / 2);
         assert!(midway.w > first.w && midway.w < last.w);
         let reverse = Transition {
             from: midway,
             to: first,
-            started: now + DURATION / 2,
+            started: now + SETTLE_TIME / 2,
+            kind: TransitionKind::Placement,
         };
-        assert_eq!(reverse.sample(now + DURATION / 2), midway);
-        assert_eq!(reverse.sample(now + DURATION * 2), first);
+        assert_eq!(reverse.sample(now + SETTLE_TIME / 2), midway);
+        assert_eq!(reverse.sample(now + SETTLE_TIME * 2), first);
     }
     #[test]
     fn transformed_elements_keep_geometry_and_idle_occlusion_correct() {
@@ -897,14 +1241,15 @@ mod tests {
                 workspace: WorkspaceId(0),
                 output: OutputId(1),
                 transition: Some(Transition {
-                    from: VisualRect::from(rect).inset(0.92).faded(),
+                    from: VisualRect::from(rect).inset(OPEN_SCALE).faded(),
                     to: rect.into(),
                     started: now,
+                    kind: TransitionKind::Open,
                 }),
             },
         );
         assert!(animations.tick(now));
-        assert!(!animations.tick(now + DURATION));
+        assert!(!animations.tick(now + SETTLE_TIME));
     }
     #[test]
     fn departing_window_keeps_its_place_below_overlapping_live_windows() {
@@ -931,6 +1276,7 @@ mod tests {
                 from: rect.into(),
                 to: VisualRect::from(rect).faded(),
                 started: now,
+                kind: TransitionKind::Close,
             },
             output: OutputId(1),
         });
