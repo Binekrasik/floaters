@@ -1248,8 +1248,8 @@ impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, surface: ToplevelSurface) {
         self.request_mode(surface, Mode::ServerSide);
     }
-    fn request_mode(&mut self, surface: ToplevelSurface, _mode: Mode) {
-        surface.with_pending_state(|pending| pending.decoration_mode = Some(Mode::ServerSide));
+    fn request_mode(&mut self, surface: ToplevelSurface, mode: Mode) {
+        surface.with_pending_state(|pending| pending.decoration_mode = Some(mode));
         surface.send_pending_configure();
     }
     fn unset_mode(&mut self, surface: ToplevelSurface) {
