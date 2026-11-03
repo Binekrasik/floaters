@@ -11,6 +11,8 @@ Smithay adds `DrmCompositor::queue_cursor_position`, its `CursorUpdate` result, 
 
 Xwayland readiness reports an error when its display pipe closes before startup completes. XWM clipboard offers flush immediately so clients receive them without waiting for another X11 event. X11 surfaces expose EWMH ping support and client disconnection. The XWM delivers root-window ping replies with their originating window and timestamp so Floaters can detect hung X11 applications without signalling Xwayland itself.
 
+XWM event and clipboard-transfer callbacks hold weak event-loop handles so shutdown releases native seat and device sources. The libseat notifier acknowledges session suspension after the compositor pauses its input and DRM devices.
+
 Implicit pointer grabs retain their target while accepting updated target origins from motion events. Moving a grabbed window keeps surface coordinates relative to its current position.
 
 Pointer focus departure deactivates only active constraints. Explicit compositor deactivation followed by a pointer leave sends one unlock event; inactive one-shot constraints remain available for activation.

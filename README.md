@@ -84,6 +84,8 @@ An active local seat and available DRM device are required:
 
 `--check` queries DRM connectors and Vulkan capabilities without modesetting. `--device /dev/dri/cardN` selects a primary DRM device. Both backends require a valid `XDG_RUNTIME_DIR`.
 
+Ctrl+Alt+F1 through Ctrl+Alt+F12 switch to the corresponding virtual terminal. Return with Ctrl+Alt+Fn for the terminal where Floaters is running. The native backend pauses input and DRM while away and resumes when its terminal becomes active. Ctrl+Alt+Delete or Ctrl+Alt+Escape exits Floaters and releases the seat so the launching terminal accepts keyboard input again. VT switching requires the native DRM backend; nested mode leaves VT switching to the parent compositor.
+
 Use `--max-refresh-rate` to select each monitor's highest advertised refresh rate at its preferred resolution and scan type:
 
 ```sh
@@ -127,6 +129,7 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 | Input | Action |
 | --- | --- |
 | Ctrl+Alt+Delete or Ctrl+Alt+Escape | Exit the compositor |
+| Ctrl+Alt+F1 through Ctrl+Alt+F12 | Switch virtual terminal on the native DRM backend |
 | Alt+F4 | Request close |
 | Alt+Tab or Alt+Shift+Tab | Cycle windows |
 | Alt+F11 | Toggle fullscreen |
@@ -172,7 +175,13 @@ To check shell startup on DRM, run the native smoke test from an active local vi
 python3 scripts/native-shell-smoke.py --release --max-refresh-rate
 ```
 
-It checks taskbar mapping on every output, reserved work areas, a Vulkan client and clean shutdown. Logs and an IPC snapshot are saved in the reported artifact directory. It uses the monitor directly and requires an active local seat with an available DRM device.
+It checks taskbar mapping on every output, reserved work areas, a Vulkan client, clean shutdown and restoration of the console display mode, keyboard mode and terminal attributes. Logs and an IPC snapshot are saved in the reported artifact directory. It uses the monitor directly and requires an active local seat with an available DRM device. To check VT switching and shortcut shutdown, run Floaters from a local terminal, switch away with Ctrl+Alt+Fn, return to its terminal, verify client input, then exit with Ctrl+Alt+Delete and type at the console prompt.
+
+Xwayland shutdown ownership has regression tests that require its executable and local Unix sockets, without taking control of the seat or display:
+
+```sh
+cargo test --locked -p floaters-compositor xwm_shutdown -- --ignored
+```
 
 The cursor smoke test checks GTK drag-preview placement and movement, drop data transfer and client-disconnect cleanup with pixel assertions. It requires Python Pillow and GTK 3 PyGObject in addition to Cage and grim:
 

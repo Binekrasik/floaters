@@ -227,8 +227,13 @@ impl State {
         let suppressed = state == KeyState::Released && self.shortcut_keys.remove(&keycode);
         let modal = self.recovery_prompt.is_some();
         let mut wait = false;
-        let action = keyboard.input(self, keycode, state, serial, time, |_, modifiers, key| {
-            if modal {
+        let action = keyboard.input(
+            self,
+            keycode,
+            state,
+            serial,
+            time,
+            |data, modifiers, key| {
                 if state == KeyState::Released {
                     return if suppressed {
                         FilterResult::Intercept(None)
@@ -236,33 +241,27 @@ impl State {
                         FilterResult::Forward
                     };
                 }
-                if state == KeyState::Pressed {
-                    if crate::actions::shortcut(modifiers, key.modified_sym().raw())
-                        == Some(Action::Exit)
-                    {
-                        return FilterResult::Intercept(Some(Action::Exit));
+                let action = crate::actions::shortcut(modifiers, key.modified_sym().raw()).filter(
+                    |action| {
+                        !matches!(action, Action::SwitchVt(_)) || data.native_session.is_some()
+                    },
+                );
+                if modal {
+                    if matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
+                        return FilterResult::Intercept(action);
                     }
                     wait = matches!(
                         key.modified_sym().raw(),
                         smithay::input::keyboard::keysyms::KEY_Escape
                             | smithay::input::keyboard::keysyms::KEY_Return
                     );
+                    return FilterResult::Intercept(None);
                 }
-                return FilterResult::Intercept(None);
-            }
-            if state == KeyState::Released {
-                if suppressed {
-                    FilterResult::Intercept(None)
-                } else {
-                    FilterResult::Forward
-                }
-            } else {
-                crate::actions::shortcut(modifiers, key.modified_sym().raw())
-                    .map_or(FilterResult::Forward, |action| {
-                        FilterResult::Intercept(Some(action))
-                    })
-            }
-        });
+                action.map_or(FilterResult::Forward, |action| {
+                    FilterResult::Intercept(Some(action))
+                })
+            },
+        );
         if modal && state == KeyState::Pressed {
             self.shortcut_keys.insert(keycode);
         }
@@ -278,6 +277,16 @@ impl State {
         if !keyboard.modifier_state().alt {
             self.window_cycle.clear();
         }
+    }
+    pub(crate) fn release_keyboard_input(&mut self) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let time = self.clock.now().as_millis();
+            for keycode in keyboard.pressed_keys() {
+                self.keyboard_input(keycode, KeyState::Released, time);
+            }
+        }
+        self.shortcut_keys.clear();
+        self.window_cycle.clear();
     }
     pub(crate) fn caption_hover(&self) -> Option<(WindowId, Action)> {
         match self.pointer_target() {
@@ -1025,6 +1034,69 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+
+    #[test]
+    fn ctrl_alt_function_keys_resolve_through_the_active_xkb_keymap() -> anyhow::Result<()> {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let keyboard = state.seat.get_keyboard().expect("test keyboard");
+        for code in [29u32, 56] {
+            state.keyboard_input((code + 8).into(), KeyState::Pressed, 0);
+        }
+        for (code, vt) in (59u32..=68).chain([87, 88]).zip(1u8..=12) {
+            let action = keyboard.input(
+                &mut state,
+                (code + 8).into(),
+                KeyState::Pressed,
+                SERIAL_COUNTER.next_serial(),
+                0,
+                |_, modifiers, key| {
+                    FilterResult::Intercept(crate::actions::shortcut(
+                        modifiers,
+                        key.modified_sym().raw(),
+                    ))
+                },
+            );
+            assert_eq!(action, Some(Some(Action::SwitchVt(vt))));
+            state.keyboard_input((code + 8).into(), KeyState::Released, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_pause_clears_held_keys_and_nested_mode_forwards_vt_shortcuts() -> anyhow::Result<()>
+    {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let keyboard = state.seat.get_keyboard().expect("test keyboard");
+        for code in [29u32, 56, 62] {
+            state.keyboard_input((code + 8).into(), KeyState::Pressed, 0);
+        }
+        assert!(
+            state.shortcut_keys.is_empty(),
+            "nested Ctrl+Alt+F4 must be forwarded"
+        );
+        assert_eq!(keyboard.pressed_keys().len(), 3);
+        assert!(keyboard.modifier_state().ctrl && keyboard.modifier_state().alt);
+        assert!(state.running);
+        state.shortcut_keys.insert((62u32 + 8).into());
+        state.release_keyboard_input();
+        assert!(keyboard.pressed_keys().is_empty());
+        assert!(!keyboard.modifier_state().ctrl && !keyboard.modifier_state().alt);
+        assert!(state.shortcut_keys.is_empty());
+        assert!(state.running);
+        state.keyboard_input((30u32 + 8).into(), KeyState::Pressed, 0);
+        assert_eq!(keyboard.pressed_keys().len(), 1);
+        assert!(
+            state.shortcut_keys.is_empty(),
+            "ordinary typing must resume"
+        );
+        Ok(())
+    }
+
     #[test]
     fn restoring_a_drag_preserves_the_horizontal_anchor_and_title_offset() {
         let maximized = Rect::new(100, 200, 1200, 800).unwrap();

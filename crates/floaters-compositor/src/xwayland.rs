@@ -25,6 +25,9 @@ use smithay::{
 };
 use std::process::Stdio;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct XwaylandState {
     shell: XWaylandShellState,
     pub(crate) wm: Option<X11Wm>,

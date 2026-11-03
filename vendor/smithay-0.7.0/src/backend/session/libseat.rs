@@ -228,8 +228,8 @@ impl EventSource for LibSeatSessionNotifier {
                     }
                     SeatEvent::Disable => {
                         internal.active.store(false, Ordering::SeqCst);
-                        internal.seat.borrow_mut().disable().unwrap();
                         callback(SessionEvent::PauseSession, &mut ());
+                        internal.seat.borrow_mut().disable().unwrap();
                     }
                 },
                 channel::Event::Closed => {

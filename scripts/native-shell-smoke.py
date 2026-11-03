@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
 """Check DRM shell startup, panel reservations and client mapping on an active local VT."""
 import argparse
+import array
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import termios
+
+
+def console_state(fd):
+    def mode(request):
+        value = array.array("i", [0])
+        fcntl.ioctl(fd, request, value)
+        return value[0]
+
+    return dict(display=mode(0x4B3B), keyboard=mode(0x4B44), termios=termios.tcgetattr(fd))
 
 
 def check_panels(snapshot):
@@ -36,6 +48,7 @@ def main():
         terminal = ""
     if not terminal.startswith("/dev/tty") or not terminal.removeprefix("/dev/tty").isdigit():
         parser.error("run from an active local virtual terminal, such as /dev/tty3")
+    before = console_state(sys.stdin.fileno())
 
     repository = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location("visual_smoke", repository / "scripts/visual-smoke.py")
@@ -74,10 +87,12 @@ def main():
         (artifacts / "snapshot.json").write_text(json.dumps(snapshot, indent=2) + "\n")
         session.request(dict(type="exit"))
         assert process.wait(timeout=10) == 0, "native compositor did not exit cleanly"
+        after = console_state(sys.stdin.fileno())
+        assert after == before, f"TTY state was not restored: {before!r} -> {after!r}"
         log = (artifacts / "compositor.log").read_text()
         assert "read initial shell desktop snapshot" not in log, "shell failed its initial IPC request"
         assert "panicked at" not in log
-        print(f"PASS DRM taskbars, reserved work areas, Vulkan client and clean shutdown. Artifacts: {artifacts}")
+        print(f"PASS DRM taskbars, reserved work areas, Vulkan client, clean shutdown and TTY restoration. Artifacts: {artifacts}")
     finally:
         session.close()
 

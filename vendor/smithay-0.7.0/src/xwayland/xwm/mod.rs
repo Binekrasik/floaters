@@ -913,9 +913,13 @@ impl X11Wm {
             span,
         };
 
-        let event_handle = handle.clone();
+        // Event sources must not retain the loop that owns them and its native seat.
+        let event_handle = handle.downgrade();
         handle.insert_source(source, move |event, _, data| match event {
             calloop::channel::Event::Msg(event) => {
+                let Some(event_handle) = event_handle.upgrade() else {
+                    return;
+                };
                 if let Err(err) = handle_event(&event_handle, data, id, event) {
                     warn!(id = id.0, err = ?err, "Failed to handle X11 event");
                 }
@@ -1252,11 +1256,14 @@ impl X11Wm {
         }
 
         let selection_type = selection.type_;
-        let loop_handle_clone = loop_handle.clone();
+        let transfer_handle = loop_handle.downgrade();
         let token = loop_handle
             .insert_source(
                 Generic::new(fd, Interest::WRITE, Mode::Level),
                 move |_, fd, data| {
+                    let Some(loop_handle) = transfer_handle.upgrade() else {
+                        return Ok(PostAction::Remove);
+                    };
                     let xwm = data.xwm_state(xwm_id);
                     let conn = &xwm.conn;
                     let atoms = &xwm.atoms;
@@ -1280,7 +1287,7 @@ impl X11Wm {
                                     .iter()
                                     .position(|t| t.window == incoming_window)
                                 {
-                                    selection.incoming.remove(pos).destroy(&loop_handle_clone);
+                                    selection.incoming.remove(pos).destroy(&loop_handle);
                                 }
                             }
                         };

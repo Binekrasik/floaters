@@ -6,6 +6,7 @@ use smithay::input::keyboard::{ModifiersState, keysyms};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Exit,
+    SwitchVt(u8),
     Close,
     Minimize,
     Maximize,
@@ -17,6 +18,20 @@ pub(crate) enum Action {
     ShowDesktop,
 }
 pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action> {
+    if modifiers.ctrl && modifiers.alt {
+        let first = match symbol {
+            keysyms::KEY_F1..=keysyms::KEY_F12 => Some(keysyms::KEY_F1),
+            keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12 => {
+                Some(keysyms::KEY_XF86Switch_VT_1)
+            }
+            _ => None,
+        };
+        if let Some(first) = first {
+            return Some(Action::SwitchVt(
+                u8::try_from(symbol - first + 1).expect("VT key range is 1 through 12"),
+            ));
+        }
+    }
     if modifiers.ctrl
         && modifiers.alt
         && matches!(symbol, keysyms::KEY_Delete | keysyms::KEY_Escape)
@@ -111,6 +126,15 @@ impl State {
                 self.running = false;
                 return;
             }
+            Action::SwitchVt(vt) => {
+                use smithay::backend::session::Session;
+                if let Some(session) = &mut self.native_session
+                    && let Err(error) = session.change_vt(i32::from(vt))
+                {
+                    tracing::warn!(vt, ?error, "switch virtual terminal");
+                }
+                return;
+            }
             Action::Cycle(backwards) => {
                 if let Some(id) = self.window_cycle.next(&self.policy, backwards) {
                     self.focus(id);
@@ -159,6 +183,10 @@ impl State {
             }
             _ => {}
         }
+        self.apply_window_action(action, target);
+    }
+
+    fn apply_window_action(&mut self, action: Action, target: Option<WindowId>) {
         let Some(id) = target.or(self.policy.focused()) else {
             return;
         };
@@ -200,7 +228,11 @@ impl State {
                 self.policy.set_fullscreen(id, !fullscreen)
             }
             Action::Snap(snap) => self.policy.snap(id, snap),
-            Action::Exit | Action::Cycle(_) | Action::Workspace(_) | Action::ShowDesktop => return,
+            Action::Exit
+            | Action::SwitchVt(_)
+            | Action::Cycle(_)
+            | Action::Workspace(_)
+            | Action::ShowDesktop => return,
         };
         if let Err(error) = result {
             tracing::debug!(?error, "window action rejected");
@@ -211,6 +243,40 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn virtual_terminal_shortcuts_accept_function_keys_and_xkb_vt_symbols() {
+        for first in [keysyms::KEY_F1, keysyms::KEY_XF86Switch_VT_1] {
+            for vt in 1u8..=12 {
+                let symbol = first + u32::from(vt) - 1;
+                let modifiers = ModifiersState {
+                    ctrl: true,
+                    alt: true,
+                    ..ModifiersState::default()
+                };
+                assert_eq!(shortcut(&modifiers, symbol), Some(Action::SwitchVt(vt)));
+                assert!(!matches!(
+                    shortcut(
+                        &ModifiersState {
+                            alt: false,
+                            ..modifiers
+                        },
+                        symbol
+                    ),
+                    Some(Action::SwitchVt(_))
+                ));
+                assert!(!matches!(
+                    shortcut(
+                        &ModifiersState {
+                            ctrl: false,
+                            ..modifiers
+                        },
+                        symbol
+                    ),
+                    Some(Action::SwitchVt(_))
+                ));
+            }
+        }
+    }
     #[test]
     fn emergency_exit_needs_both_modifiers_and_accepts_delete() {
         let mut modifiers = ModifiersState::default();

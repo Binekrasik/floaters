@@ -79,6 +79,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     }
     let seat_name = session.seat();
     let mut state = State::new(display.handle(), &seat_name, handle.clone())?;
+    state.native_session = Some(session.clone());
     smithay::wayland::presentation::PresentationState::new::<State>(
         &display.handle(),
         u32::try_from(state.clock.id() as i32).expect("monotonic clock ID is positive"),
@@ -269,6 +270,7 @@ fn register_native_sources(
                     backend.active = false;
                     backend.device.pause();
                     state.cancel_pointer_input();
+                    state.release_keyboard_input();
                 }
                 Event::ActivateSession => {
                     if let Err(error) = session_input.resume() {
