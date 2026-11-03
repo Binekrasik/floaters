@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from PIL import Image
+
 
 CLIENT = '''
 import gi
@@ -248,12 +250,83 @@ def check_title_double_click(session, name):
     print(f"{name}: title double-click maximizes and restores", flush=True)
 
 
+def check_tiling_preview(session, name, artifacts):
+    output = session.snapshot()["outputs"][0]
+    _, _, width, height = output["geometry"]
+    work = output["work_area"]
+
+    def capture(label):
+        filename = f"{name}-preview-{label}"
+        session.capture(filename)
+        with Image.open(artifacts / f"{filename}.png") as frame:
+            return frame.convert("RGB")
+
+    def highlighted(pixel):
+        red, green, blue = pixel
+        return blue > red + 20 and green > red + 10 and blue > 30
+
+    baseline = capture("baseline")
+    x, y, w, _ = session.window()["geometry"]
+    client_pixel = baseline.getpixel((x + w - 30, y + 100))
+    background = baseline.getpixel((width - 10, 80))
+    start = (x + w // 2, y + 20)
+    session.motion(*start)
+    session.button(True)
+    for step in range(1, 5):
+        session.motion(start[0] + (2 - start[0]) * step / 4,
+                       start[1] + (height // 2 - start[1]) * step / 4)
+        time.sleep(0.03)
+    frame = capture("left")
+    assert highlighted(frame.getpixel((width // 4, 80))), (name, "left zone missing")
+    assert frame.getpixel((width * 3 // 4, 80)) == background, (name, "left zone exceeds its bounds")
+    x, y, w, _ = session.window()["geometry"]
+    assert frame.getpixel((x + w - 30, y + 100)) == client_pixel, (name, "preview covers the window")
+    assert session.window()["placement"] == "floating", (name, "hover snapped before release")
+
+    for label, pointer, sample in [
+        ("right", (width - 2, height // 2), (width * 3 // 4, 80)),
+        ("top-left", (2, 2), (width // 2 - 16, height // 4)),
+        ("top-right", (width - 2, 2), (width // 2 + 16, height // 4)),
+        ("bottom-left", (2, height - 2), (width // 2 - 16, height * 3 // 4)),
+        ("bottom-right", (width - 2, height - 2), (width // 2 + 16, height * 3 // 4)),
+        ("maximize", (width // 2, 2), (40, height // 2)),
+    ]:
+        session.motion(*pointer)
+        frame = capture(label)
+        assert highlighted(frame.getpixel(sample)), (name, label, "zone missing")
+
+    session.motion(width // 2, height // 2)
+    frame = capture("retracted")
+    assert frame.getpixel((40, height // 2)) == background, (name, "preview survived retraction")
+    session.motion(2, height // 2)
+    frame = capture("reentered")
+    assert highlighted(frame.getpixel((width // 4, 80))), (name, "zone did not reactivate")
+    session.button(False)
+    session.wait_for_animations()
+    assert session.window()["geometry"] == [work[0], work[1], max(1, work[2] // 2), work[3]]
+    session.action("restore")
+    session.wait_for_animations()
+    x, y, w, _ = session.window()["geometry"]
+    start = (max(30, x + w // 2), y + 20)
+    session.motion(*start)
+    session.button(True)
+    for step in range(1, 5):
+        session.motion(start[0] + (width // 2 - start[0]) * step / 4,
+                       start[1] + (height // 2 - start[1]) * step / 4)
+        time.sleep(0.03)
+    session.button(False)
+    frame = capture("released")
+    assert frame.getpixel((40, height // 2)) == background, (name, "preview survived release")
+    assert session.window()["placement"] == "floating"
+    print(f"{name}: tiling preview, window stacking, retraction, reentry and drop passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
-    for tool in ["cage", "Xwayland", "/usr/bin/python3"]:
+    for tool in ["cage", "Xwayland", "grim", "/usr/bin/python3"]:
         if not shutil.which(tool):
             parser.error(f"{tool} is required")
     repository = Path(__file__).resolve().parent.parent
@@ -290,6 +363,7 @@ def main():
             session.action("activate")
             session.wait_for_animations()
             check_title_double_click(session, name)
+            check_tiling_preview(session, name, artifacts)
             window = session.window()
             client_log = artifacts / f"{name}.log"
             for placement, action in [("floating", None), ("maximized", "maximize"), ("snapped", "snap_left")]:

@@ -502,42 +502,49 @@ impl WindowManager {
         window.geometry = match window.placement {
             Placement::Floating => window.restore_geometry,
             Placement::Maximized => area,
-            Placement::Snapped(snap) => snap_rect(area, snap),
+            Placement::Snapped(snap) => snap.geometry(area),
             Placement::Fullscreen => output.bounds,
         };
     }
 }
-fn snap_rect(area: Rect, snap: Snap) -> Rect {
-    let left_width = (area.width() / 2).max(1);
-    let top_height = (area.height() / 2).max(1);
-    let right = matches!(snap, Snap::Right | Snap::TopRight | Snap::BottomRight);
-    let bottom = matches!(snap, Snap::BottomLeft | Snap::BottomRight);
-    let quarter = !matches!(snap, Snap::Left | Snap::Right);
-    let dx = if right {
-        left_width.min(area.width().saturating_sub(1))
-    } else {
-        0
-    };
-    let dy = if bottom {
-        top_height.min(area.height().saturating_sub(1))
-    } else {
-        0
-    };
-    Rect::new(
-        i32::try_from(i64::from(area.x()) + i64::from(dx)).expect("inside valid area"),
-        i32::try_from(i64::from(area.y()) + i64::from(dy)).expect("inside valid area"),
-        if right { area.width() - dx } else { left_width },
-        if quarter {
-            if bottom {
-                area.height() - dy
-            } else {
-                top_height
-            }
+impl Snap {
+    /// Half or quarter of the supplied work area, with odd pixels assigned to the right and bottom.
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "subrectangles of a validated area have positive dimensions and representable edges"
+    )]
+    pub fn geometry(self, area: Rect) -> Rect {
+        let left_width = (area.width() / 2).max(1);
+        let top_height = (area.height() / 2).max(1);
+        let right = matches!(self, Self::Right | Self::TopRight | Self::BottomRight);
+        let bottom = matches!(self, Self::BottomLeft | Self::BottomRight);
+        let quarter = !matches!(self, Self::Left | Self::Right);
+        let dx = if right {
+            left_width.min(area.width().saturating_sub(1))
         } else {
-            area.height()
-        },
-    )
-    .expect("subrectangle of valid area")
+            0
+        };
+        let dy = if bottom {
+            top_height.min(area.height().saturating_sub(1))
+        } else {
+            0
+        };
+        Rect::new(
+            i32::try_from(i64::from(area.x()) + i64::from(dx)).expect("inside valid area"),
+            i32::try_from(i64::from(area.y()) + i64::from(dy)).expect("inside valid area"),
+            if right { area.width() - dx } else { left_width },
+            if quarter {
+                if bottom {
+                    area.height() - dy
+                } else {
+                    top_height
+                }
+            } else {
+                area.height()
+            },
+        )
+        .expect("subrectangle of valid area")
+    }
 }
 
 #[cfg(test)]
@@ -903,7 +910,7 @@ mod tests {
                         Placement::Floating => continue,
                         Placement::Fullscreen => desktop.output_bounds(window.output()).unwrap(),
                         Placement::Maximized => area,
-                        Placement::Snapped(snap) => snap_rect(area, snap),
+                        Placement::Snapped(snap) => snap.geometry(area),
                     };
                     assert_eq!(geometry, expected);
                 } else {
@@ -928,8 +935,8 @@ mod tests {
         for width in 1..100 {
             for height in 1..100 {
                 let area = Rect::new(-50, -50, width, height).unwrap();
-                let left = snap_rect(area, Snap::Left);
-                let right = snap_rect(area, Snap::Right);
+                let left = Snap::Left.geometry(area);
+                let right = Snap::Right.geometry(area);
                 assert!(i64::from(left.x()) + i64::from(left.width()) >= i64::from(right.x()));
                 assert_eq!(
                     i64::from(right.x()) + i64::from(right.width()),
@@ -941,7 +948,7 @@ mod tests {
                     Snap::BottomLeft,
                     Snap::BottomRight,
                 ] {
-                    let rect = snap_rect(area, snap);
+                    let rect = snap.geometry(area);
                     assert_eq!(rect.constrained_to(area), rect);
                 }
             }
@@ -1017,7 +1024,7 @@ mod tests {
         assert_eq!(m.window(id).unwrap().output(), OutputId(3));
         assert_eq!(
             m.window(id).unwrap().geometry(),
-            snap_rect(area, Snap::BottomRight)
+            Snap::BottomRight.geometry(area)
         );
         assert_eq!(m.focused(), Some(id));
     }

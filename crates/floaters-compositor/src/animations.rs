@@ -1,5 +1,8 @@
 //! Desktop window transitions run on the event-loop thread; popup and layer trees never enter this module.
 //! Snapshots own render elements and buffer guards until the last exit frame retires.
+mod tiling;
+pub(crate) use tiling::TilingPreview;
+
 use crate::{
     protocol::State,
     scene::{SceneElement, SurfaceBuffer},
@@ -293,6 +296,7 @@ pub(crate) struct Animations {
     tracked: HashMap<WindowId, Tracked>,
     departing: Vec<Departing>,
     stack: Vec<WindowId>,
+    pub(crate) tiling_preview: Option<TilingPreview>,
 }
 impl Animations {
     pub(crate) fn sync(
@@ -554,12 +558,22 @@ impl Animations {
         self.stack.retain(|id| {
             self.tracked.contains_key(id) || self.departing.iter().any(|old| old.id == *id)
         });
+        if let Some(preview) = &self.tiling_preview {
+            if preview.finished(now) {
+                if preview.returning() {
+                    self.tiling_preview = None;
+                }
+            } else {
+                active = true;
+            }
+        }
         active || !self.departing.is_empty()
     }
     pub(crate) fn finish(&mut self) {
         for old in self.tracked.values_mut() {
             old.transition = None;
         }
+        self.tiling_preview = None;
     }
     pub(crate) fn departing(
         &self,
@@ -588,14 +602,16 @@ impl Animations {
 }
 impl State {
     pub(crate) fn sync_animations(&mut self) {
+        let now = Instant::now();
         let targets = self.taskbar_targets();
         self.animations.sync(
             &self.policy,
             &mut self.windows,
             &targets,
             self.interaction.as_ref().map(|interaction| interaction.id),
-            Instant::now(),
+            now,
         );
+        self.sync_tiling_preview(now);
         if self.animation_timer.is_some() || !self.animations.tick(Instant::now()) {
             return;
         }

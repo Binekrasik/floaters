@@ -714,6 +714,11 @@ impl Scene<'_> {
             guards.extend(snapshot.buffers.iter().cloned());
             managed.snapshot = snapshot;
             surfaces.push(managed.surface.wl_surface().clone());
+            if let Some(preview) = &self.animations.tiling_preview
+                && preview.id == id
+            {
+                elements.extend(preview.elements(output_id, origin, now));
+            }
         }
         (elements, surfaces, guards)
     }

@@ -52,6 +52,7 @@ pub(crate) struct Interaction {
     placement: Placement,
     edge: Option<ResizeEdge>,
     client: bool,
+    moved: bool,
 }
 
 enum PointerTarget {
@@ -480,6 +481,9 @@ impl State {
         if let Some(interaction) = self.interaction.take() {
             self.set_resizing(interaction.id, false);
         }
+        if self.animations.tiling_preview.take().is_some() {
+            self.request_redraw();
+        }
         self.caption_grab = None;
         self.title_bar_click = None;
         self.release_pointer_constraint();
@@ -714,9 +718,11 @@ impl State {
             && let Some(interaction) = self.interaction.take()
         {
             self.set_resizing(interaction.id, false);
-            if interaction.edge.is_none() && interaction.placement == Placement::Floating {
+            if interaction.edge.is_none() && interaction.moved {
                 self.snap_at_pointer(interaction.id);
             }
+            self.sync_animations();
+            self.request_redraw();
             if !interaction.client {
                 self.motion(self.pointer_location, time);
                 return;
@@ -801,31 +807,52 @@ impl State {
     }
 
     fn snap_at_pointer(&mut self, id: WindowId) {
-        let Some((_, area)) = self
+        if let Some((action, _)) = self.tiling_zone() {
+            self.apply_action(action, Some(id));
+        }
+    }
+
+    fn tiling_zone(&self) -> Option<(Action, Rect)> {
+        let (output, area) = self
             .output_areas()
             .into_iter()
-            .find(|(_, area)| area.contains(self.pointer_location.x, self.pointer_location.y))
-        else {
+            .find(|(_, area)| area.contains(self.pointer_location.x, self.pointer_location.y))?;
+        let action = tiling_action(area, self.pointer_location)?;
+        let work_area = self.policy.work_area(output)?;
+        let target = match action {
+            Action::Snap(snap) => snap.geometry(work_area),
+            Action::Maximize => work_area,
+            _ => unreachable!("tiling actions only snap or maximize"),
+        };
+        Some((action, target))
+    }
+
+    pub(crate) fn sync_tiling_preview(&mut self, now: std::time::Instant) {
+        let Some(interaction) = &self.interaction else {
+            self.animations.tiling_preview = None;
             return;
         };
-        let x = self.pointer_location.x - f64::from(area.x());
-        let y = self.pointer_location.y - f64::from(area.y());
-        let right = x >= f64::from(area.width()) - 12.0;
-        let left = x < 12.0;
-        let top = y < 12.0;
-        let bottom = y >= f64::from(area.height()) - 12.0;
-        let action = match (left, right, top, bottom) {
-            (true, _, true, _) => Some(Action::Snap(Snap::TopLeft)),
-            (_, true, true, _) => Some(Action::Snap(Snap::TopRight)),
-            (true, _, _, true) => Some(Action::Snap(Snap::BottomLeft)),
-            (_, true, _, true) => Some(Action::Snap(Snap::BottomRight)),
-            (true, _, _, _) => Some(Action::Snap(Snap::Left)),
-            (_, true, _, _) => Some(Action::Snap(Snap::Right)),
-            (_, _, true, _) => Some(Action::Maximize),
-            _ => None,
+        let Some(window) = self.policy.window(interaction.id).filter(|window| {
+            interaction.edge.is_none()
+                && interaction.moved
+                && window.placement() == Placement::Floating
+                && self.policy.is_visible(window.id())
+        }) else {
+            self.animations.tiling_preview = None;
+            return;
         };
-        if let Some(action) = action {
-            self.apply_action(action, Some(id));
+        let zone = self.tiling_zone().map(|(_, rect)| rect);
+        let visual = self.animations.rect(window.id(), window.geometry(), now);
+        if let Some(preview) = &mut self.animations.tiling_preview {
+            preview.retarget(window.output(), visual, zone, now);
+        } else if let Some(zone) = zone {
+            self.animations.tiling_preview = Some(crate::animations::TilingPreview::new(
+                window.id(),
+                window.output(),
+                visual,
+                zone,
+                now,
+            ));
         }
     }
     pub(crate) fn start_client_interaction(
@@ -902,6 +929,7 @@ impl State {
             placement,
             edge,
             client,
+            moved: false,
         });
         self.set_resizing(id, edge.is_some());
         self.motion(self.pointer_location, self.clock.now().as_millis());
@@ -928,6 +956,7 @@ impl State {
         };
         let id = interaction.id;
         let delta = self.pointer_location - interaction.pointer;
+        interaction.moved |= delta.x.hypot(delta.y) >= RESTORE_DRAG_THRESHOLD;
         let Some(dx) = rounded_i32(delta.x) else {
             return;
         };
@@ -977,9 +1006,28 @@ impl State {
             Ok(()) => self.configure_interaction(id, old_output),
             Err(error) => {
                 tracing::debug!(?error, "interactive geometry rejected");
-                self.interaction = None;
+                self.cancel_pointer_input();
             }
         }
+    }
+}
+
+fn tiling_action(area: Rect, pointer: Point<f64, Logical>) -> Option<Action> {
+    let x = pointer.x - f64::from(area.x());
+    let y = pointer.y - f64::from(area.y());
+    let right = x >= f64::from(area.width()) - 12.0;
+    let left = x < 12.0;
+    let top = y < 12.0;
+    let bottom = y >= f64::from(area.height()) - 12.0;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(Action::Snap(Snap::TopLeft)),
+        (_, true, true, _) => Some(Action::Snap(Snap::TopRight)),
+        (true, _, _, true) => Some(Action::Snap(Snap::BottomLeft)),
+        (_, true, _, true) => Some(Action::Snap(Snap::BottomRight)),
+        (true, _, _, _) => Some(Action::Snap(Snap::Left)),
+        (_, true, _, _) => Some(Action::Snap(Snap::Right)),
+        (_, _, true, _) => Some(Action::Maximize),
+        _ => None,
     }
 }
 
@@ -1110,6 +1158,69 @@ impl State {
 mod tests {
     use super::*;
     use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+
+    #[test]
+    fn tiling_activation_uses_output_edges_with_priority_for_corners() {
+        let area = Rect::new(-1280, -100, 1280, 800).unwrap();
+        for (point, expected) in [
+            ((-1279.0, 200.0), Some(Action::Snap(Snap::Left))),
+            ((-1.0, 200.0), Some(Action::Snap(Snap::Right))),
+            ((-1279.0, -99.0), Some(Action::Snap(Snap::TopLeft))),
+            ((-1.0, -99.0), Some(Action::Snap(Snap::TopRight))),
+            ((-1279.0, 699.0), Some(Action::Snap(Snap::BottomLeft))),
+            ((-1.0, 699.0), Some(Action::Snap(Snap::BottomRight))),
+            ((-640.0, -99.0), Some(Action::Maximize)),
+            ((-640.0, 699.0), None),
+            ((-1268.0, -88.0), None),
+            ((-13.0, 200.0), None),
+        ] {
+            assert_eq!(tiling_action(area, point.into()), expected, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn tiling_preview_clears_on_release_cancellation_and_placement_changes() -> anyhow::Result<()> {
+        use floaters_core::{OutputId, WorkspaceId};
+
+        for interruption in ["release", "cancel", "minimize", "maximize"] {
+            let event_loop = EventLoop::<State>::try_new()?;
+            let display = Display::<State>::new()?;
+            let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+            let area = Rect::new(0, 0, 1280, 800)?;
+            let geometry = Rect::new(-200, 300, 440, 260)?;
+            let output = OutputId(1);
+            state.policy.add_output(output, area)?;
+            let id = state
+                .policy
+                .create_window(output, WorkspaceId(0), geometry)?;
+            state.interaction = Some(Interaction {
+                id,
+                geometry,
+                pointer: (2.0, 320.0).into(),
+                placement: Placement::Floating,
+                edge: None,
+                client: false,
+                moved: true,
+            });
+            state.animations.tiling_preview = Some(crate::animations::TilingPreview::new(
+                id,
+                output,
+                geometry.into(),
+                Snap::Left.geometry(area),
+                std::time::Instant::now(),
+            ));
+            match interruption {
+                "release" => state.button(0x110, ButtonState::Released, 1),
+                "cancel" => state.cancel_pointer_input(),
+                "minimize" => state.apply_action(Action::Minimize, Some(id)),
+                "maximize" => state.apply_action(Action::Maximize, Some(id)),
+                _ => unreachable!("test interruptions"),
+            }
+            assert!(state.animations.tiling_preview.is_none(), "{interruption}");
+            assert!(state.interaction.is_none(), "{interruption}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn ctrl_alt_function_keys_resolve_through_the_active_xkb_keymap() -> anyhow::Result<()> {
