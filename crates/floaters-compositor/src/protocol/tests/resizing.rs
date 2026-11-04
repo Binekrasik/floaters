@@ -175,10 +175,6 @@ fn maximizing_configures_the_final_layout_without_stretching_a_delayed_client() 
             toplevel.with_pending_state(|pending| pending.size),
             Some((1280, 800 - title).into())
         );
-        assert_eq!(
-            crate::scene::content_scale(managed, window.geometry(), window.placement()),
-            (1.0, 1.0)
-        );
         state.animations.finish();
         state.pointer_location = (40.0, 60.0).into();
         assert_eq!(
@@ -356,8 +352,12 @@ fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> any
                 Rect::new(x, y, geometry[2], geometry[3] + title)?
             );
             assert_eq!(
-                crate::scene::content_scale(managed, window.geometry(), window.placement()),
-                (1.0, 1.0)
+                crate::scene::content_origin(managed, window.geometry(), window.placement()),
+                (
+                    x - i32::try_from(geometry[0])?,
+                    y + i32::try_from(title)? - i32::try_from(geometry[1])?,
+                )
+                    .into()
             );
             let WindowSurface::Wayland(surface) = &managed.surface else {
                 unreachable!("test Wayland client")
@@ -367,6 +367,70 @@ fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> any
                 Some((i32::try_from(geometry[2])?, i32::try_from(geometry[3])?).into())
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_resizes_keep_input_native_and_clip_old_content() -> anyhow::Result<()> {
+    for decorated in [false, true] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (mut wire, surface, id) = window_client(&mut display, &mut state, decorated)?;
+        let title = crate::scene::title_height(
+            &state.windows[&id].surface,
+            floaters_core::Placement::Floating,
+        );
+        for (width, height) in [(320, 300), (120, 100), (320, 100), (120, 300)] {
+            let rect = Rect::new(80, 90, width, height + u32::try_from(title)?)?;
+            state
+                .policy
+                .move_resize(id, floaters_core::OutputId(1), rect)?;
+            state.configure_windows();
+            state.animations.finish();
+            assert!(!crate::scene::content_size_matches(
+                &state.windows[&id],
+                rect,
+                floaters_core::Placement::Floating,
+            ));
+            state.pointer_location = (130.0, f64::from(140 + title)).into();
+            assert_eq!(
+                state.pointer_motion_focus(),
+                Some((surface.clone(), (60.0, f64::from(70 + title)).into())),
+                "pending resize preserves the client's geometry offset and input scale"
+            );
+            for (x, y) in [
+                (80 + width.min(200) + 5, 140),
+                (130, 90 + height.min(200) + 5),
+            ] {
+                state.pointer_location = (f64::from(x), f64::from(y) + f64::from(title)).into();
+                assert!(
+                    state.pointer_motion_focus().is_none(),
+                    "cropped pixels and edge copies cannot receive client input"
+                );
+            }
+        }
+        let serial = pending_serial(&state, id);
+        commit_geometry(
+            &mut display,
+            &mut state,
+            &mut wire,
+            serial,
+            [20, 20, 120, 220],
+        )?;
+        let rect = state.policy.window(id).expect("test window").geometry();
+        assert!(crate::scene::content_size_matches(
+            &state.windows[&id],
+            rect,
+            floaters_core::Placement::Floating,
+        ));
+        state.pointer_location = (210.0, f64::from(140 + title)).into();
+        assert_eq!(
+            state.pointer_motion_focus(),
+            Some((surface, (60.0, f64::from(70 + title)).into())),
+            "client decoration margins become available again after the redraw"
+        );
     }
     Ok(())
 }

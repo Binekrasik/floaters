@@ -340,8 +340,8 @@ fn confinement_intersects_the_surface_input_region_and_client_region() -> anyhow
     state.sync_pointer_constraint();
     let clipped = state
         .constrained_pointer_position((1000.0, 120.0).into())
-        .expect("scaled confinement");
-    assert!(clipped.x < 160.0 && clipped.x > 159.0);
+        .expect("native confinement during a pending resize");
+    assert!(clipped.x < 130.0 && clipped.x > 129.0);
     Ok(())
 }
 

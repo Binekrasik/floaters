@@ -125,15 +125,8 @@ impl State {
             });
         }
         let old = crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
-        let scale = self.constraint_scale(&active.surface);
         if let Some(hint) = active.cursor_hint
-            && let Some(position) = self.clamp_pointer_position(
-                self.pointer_location
-                    + Point::from((
-                        (hint.x - (self.pointer_location.x - active.origin.x)) * scale.0,
-                        (hint.y - (self.pointer_location.y - active.origin.y)) * scale.1,
-                    )),
-            )
+            && let Some(position) = self.clamp_pointer_position(active.origin + hint)
         {
             self.pointer_location = position;
         }
@@ -178,31 +171,15 @@ impl State {
                 .input_region
                 .clone()
         });
-        let scale = self.constraint_scale(&active.surface);
         let local = self.pointer_location - active.origin;
-        let delta = position - self.pointer_location;
         let clipped = confine_motion(
             local,
-            local + Point::from((delta.x / scale.0, delta.y / scale.1)),
+            position - active.origin,
             Rectangle::from_size(size),
             input.as_ref(),
             region.as_ref(),
         );
-        Some(
-            self.pointer_location
-                + Point::from((
-                    (clipped.x - local.x) * scale.0,
-                    (clipped.y - local.y) * scale.1,
-                )),
-        )
-    }
-
-    fn constraint_scale(&self, surface: &WlSurface) -> (f64, f64) {
-        self.window_id(&root_surface(surface))
-            .and_then(|id| Some((self.windows.get(&id)?, self.policy.window(id)?)))
-            .map_or((1.0, 1.0), |(managed, window)| {
-                crate::scene::content_scale(managed, window.geometry(), window.placement())
-            })
+        Some(active.origin + clipped)
     }
 }
 

@@ -38,6 +38,9 @@ Geometry changes during either transition retain this crop while adjusting to th
 
 Client buffers arrive asynchronously. A pending redraw keeps the existing buffer at native
 scale until the client commits its final layout, including after the decorations settle.
+Ordinary compositor resizes use the same native-size content and edge copies while waiting
+for the client. Shrinking crops the old frame; growing extends its right and bottom edges.
+Once the client layout matches the requested size, its decoration margins render normally.
 Minimize and close retain the clipped content and edge copies when they interrupt either
 transition. Restore from maximized uses the shared curve over 250 ms. Minimize and restore
 align their taskbar endpoints by the window's bottom edge and ease geometry and opacity together.

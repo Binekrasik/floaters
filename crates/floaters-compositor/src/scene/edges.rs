@@ -1,4 +1,4 @@
-//! Native client pixels fill animated bounds by extending the final row, column and corner.
+//! Native client pixels fill window bounds by extending the final row, column and corner.
 //! Elements share their source buffers and stay on the compositor event-loop thread.
 use super::{SceneElement, crop_element};
 use crate::animations::MotionElement;

@@ -5,13 +5,14 @@ import importlib.util
 from pathlib import Path
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 
 CLIENT = '''
@@ -99,15 +100,87 @@ def make_theme(artifacts):
                 XCURSOR_THEME="FloatersResizeTest", XCURSOR_SIZE="24")
 
 
-def cursor_pixel(session, name, point):
+def cursor_pixel(session, name, point, expected):
     session.motion(*point)
-    session.capture(name)
-    with Image.open(session.artifacts / f"{name}.png") as image:
-        return image.convert("RGB").getpixel(point)
+
+    def cursor_presented():
+        session.capture(name)
+        with Image.open(session.artifacts / f"{name}.png") as image:
+            pixel = image.convert("RGB").getpixel(point)
+        return pixel if pixel in expected else None
+
+    return session.wait_for(cursor_presented, name + " cursor presentation")
 
 
 def rgb(color):
     return (color >> 16) & 255, (color >> 8) & 255, color & 255
+
+
+def check_delayed_resize(session, process):
+    x, y, width, height = session.window()["geometry"]
+    point = (x + width - 2, y + height - 2)
+    session.motion(*point)
+    session.button(True)
+    session.motion(point[0] - 160, point[1] - 120)
+    session.button(False)
+    width, height = width - 160, height - 120
+    session.wait_for(lambda: session.window()["geometry"] == [x, y, width, height],
+                     "room to grow the paused client's frame within the output")
+    time.sleep(0.2)
+    title_height = 32
+    session.motion(1, 1)
+    process.send_signal(signal.SIGSTOP)
+    try:
+        session.capture("delayed-original")
+        with Image.open(session.artifacts / "delayed-original.png") as image:
+            border = image.convert("RGB").getpixel((x + width, y + title_height + 12))
+            original = image.convert("RGB").crop((x, y + title_height, x + width, y + height))
+        for index, (dw, dh) in enumerate([(80, 60), (-80, -60), (80, -60), (-80, 60)]):
+            current = session.window()["geometry"]
+            point = (x + current[2] - 2, y + current[3] - 2)
+            target_width, target_height = width + dw, height + dh
+            session.motion(*point)
+            session.button(True)
+            session.motion(point[0] + target_width - current[2],
+                           point[1] + target_height - current[3])
+            session.button(False)
+            session.wait_for(lambda: session.window()["geometry"] == [x, y, target_width, target_height],
+                             "resize while the client is paused")
+            name = f"delayed-resize-{index}"
+
+            def presented_resize():
+                session.capture(name)
+                with Image.open(session.artifacts / f"{name}.png") as image:
+                    image = image.convert("RGB")
+                    if image.getpixel((x + target_width, y + title_height + 12)) == border:
+                        return image
+                return None
+
+            image = session.wait_for(presented_resize, "resized server border to be presented")
+            actual = image.crop((x, y + title_height, x + target_width, y + target_height))
+            expected = Image.new("RGB", actual.size)
+            expected.paste(original, (0, 0))
+            extra_width = target_width - original.width
+            extra_height = actual.height - original.height
+            if extra_width > 0:
+                edge = original.crop((original.width - 1, 0, original.width, original.height))
+                expected.paste(edge.resize((extra_width, original.height), Image.Resampling.NEAREST),
+                               (original.width, 0))
+            if extra_height > 0:
+                edge = original.crop((0, original.height - 1, original.width, original.height))
+                expected.paste(edge.resize((original.width, extra_height), Image.Resampling.NEAREST),
+                               (0, original.height))
+            if extra_width > 0 and extra_height > 0:
+                expected.paste(original.getpixel((original.width - 1, original.height - 1)),
+                               (original.width, original.height, expected.width, expected.height))
+            difference = ImageChops.difference(actual, expected)
+            # The compositor cursor overlaps the bottom-right resize corner in the capture.
+            difference.paste(0, (actual.width - 16, actual.height - 16, actual.width, actual.height))
+            assert difference.getbbox() is None, (name, difference.getbbox())
+        print("delayed client: native pixels, clipping and right/bottom/corner copies passed", flush=True)
+    finally:
+        process.send_signal(signal.SIGCONT)
+    time.sleep(0.2)
 
 
 def check_edges(session, name, client_decorated, margins, inset):
@@ -122,11 +195,11 @@ def check_edges(session, name, client_decorated, margins, inset):
         visible_width, visible_height = width - left - right, height - top - bottom
         point = (visible_x + inset if horizontal < 0 else visible_x + visible_width - 1 - inset if horizontal else visible_x + visible_width // 2,
                  visible_y + inset if vertical < 0 else visible_y + visible_height - 1 - inset if vertical else visible_y + visible_height // 2)
-        pixel = cursor_pixel(session, f"{name}-{edge}-hover", point)
         if client_decorated:
-            assert pixel in {rgb(color) for key, color in COLORS.items() if key != "default"}, (name, edge, pixel)
+            expected_cursor = {rgb(color) for key, color in COLORS.items() if key != "default"}
         else:
-            assert pixel == rgb(COLORS[edge + "-resize"]), (name, edge, pixel)
+            expected_cursor = {rgb(COLORS[edge + "-resize"])}
+        cursor_pixel(session, f"{name}-{edge}-hover", point, expected_cursor)
         session.button(True)
         delta = (-horizontal * 12, -vertical * 12)
         session.motion(point[0] + delta[0], point[1] + delta[1])
@@ -239,11 +312,13 @@ def main():
             title = "Floaters Vulkan client" if toolkit == "vulkan" else name
             command = [str(repository / "target" / profile / "examples/window")] if toolkit == "vulkan" else [
                 "/usr/bin/python3", str(client_path), toolkit, title, "fixed" if fixed else "resizable"]
-            session.launch(name, command, dict(GDK_BACKEND=backend, WAYLAND_DEBUG="client"))
+            process = session.launch(name, command, dict(GDK_BACKEND=backend, WAYLAND_DEBUG="client"))
             window = session.wait_for(lambda: next((window for window in session.snapshot()["windows"]
                                                    if window["title"] == title), None), title)
             session.window_id = window["id"]
             time.sleep(0.3)
+            if toolkit == "vulkan":
+                check_delayed_resize(session, process)
             margins = (0, 0, 0, 0)
             inset = -2 if decoration == "client" and backend == "wayland" else 1
             if backend == "x11" and decoration == "client":

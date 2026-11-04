@@ -3,7 +3,7 @@ use crate::actions::Action;
 use crate::{
     protocol::State,
     scene::{
-        content_origin, content_origin_at_scale, content_scale, title_height,
+        content_origin, content_size_matches, surface_geometry, title_height,
         window_content_viewport,
     },
 };
@@ -373,11 +373,7 @@ impl State {
             {
                 continue;
             }
-            let (sx, sy) = viewport.map_or_else(
-                || content_scale(managed, rect, window.placement()),
-                |_| (1.0, 1.0),
-            );
-            let origin = content_origin_at_scale(managed, rect, window.placement(), (sx, sy));
+            let origin = content_origin(managed, rect, window.placement());
             if self.pointer_constraint.is_none()
                 && let Some(hit) = crate::decorations::hit(
                     rect,
@@ -389,24 +385,28 @@ impl State {
             {
                 return Some(PointerTarget::Decoration(window.id(), hit));
             }
-            if viewport.is_some() && !rect.contains(window_point.x, window_point.y) {
-                continue;
+            if viewport.is_some()
+                || window.placement() == floaters_core::Placement::Maximized
+                || !content_size_matches(managed, rect, window.placement())
+            {
+                if !rect.contains(window_point.x, window_point.y) {
+                    continue;
+                }
+                let content = surface_geometry(managed.surface.wl_surface());
+                if !content.to_f64().contains(window_point - origin.to_f64()) {
+                    return None;
+                }
             }
-            let unscaled = origin.to_f64()
-                + Point::from((
-                    (window_point.x - f64::from(origin.x)) / sx,
-                    (window_point.y - f64::from(origin.y)) / sy,
-                ));
             if let Some((surface, location)) = under_from_surface_tree(
                 managed.surface.wl_surface(),
-                unscaled,
+                window_point,
                 origin,
                 WindowSurfaceType::ALL,
             ) {
                 return Some(PointerTarget::Surface {
                     focus: (
                         surface,
-                        self.pointer_location - (unscaled - location.to_f64()),
+                        self.pointer_location - (window_point - location.to_f64()),
                     ),
                     window: Some(window.id()),
                 });

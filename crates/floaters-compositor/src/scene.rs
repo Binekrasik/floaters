@@ -307,51 +307,27 @@ pub(crate) fn content_origin(
     rect: Rect,
     placement: Placement,
 ) -> Point<i32, Logical> {
-    content_origin_at_scale(
-        window,
-        rect,
-        placement,
-        content_scale(window, rect, placement),
-    )
-}
-pub(crate) fn content_origin_at_scale(
-    window: &ManagedWindow,
-    rect: Rect,
-    placement: Placement,
-    scale: (f64, f64),
-) -> Point<i32, Logical> {
     let geometry = surface_geometry(window.surface.wl_surface());
-    let (sx, sy) = scale;
-    let offset = Point::<f64, Logical>::from((
-        f64::from(geometry.loc.x) * sx,
-        f64::from(geometry.loc.y) * sy,
-    ))
-    .to_i32_round();
     (
-        rect.x().saturating_sub(offset.x),
+        rect.x().saturating_sub(geometry.loc.x),
         rect.y()
             .saturating_add(title_height(&window.surface, placement))
-            .saturating_sub(offset.y),
+            .saturating_sub(geometry.loc.y),
     )
         .into()
 }
-pub(crate) fn content_scale(
+pub(crate) fn content_size_matches(
     window: &ManagedWindow,
     rect: Rect,
     placement: Placement,
-) -> (f64, f64) {
-    if placement == Placement::Maximized {
-        return (1.0, 1.0);
-    }
+) -> bool {
     let content = surface_geometry(window.surface.wl_surface());
+    let width = i32::try_from(rect.width()).expect("validated width");
     let height = i32::try_from(rect.height())
         .expect("validated height")
         .saturating_sub(title_height(&window.surface, placement))
         .max(1);
-    (
-        f64::from(rect.width()) / f64::from(content.size.w.max(1)),
-        f64::from(height) / f64::from(content.size.h.max(1)),
-    )
+    content.size == (width, height).into()
 }
 
 pub(crate) fn window_content_viewport(
@@ -362,15 +338,10 @@ pub(crate) fn window_content_viewport(
 ) -> Option<Rect> {
     animations.content_viewport(window.id(), now).or_else(|| {
         let rect = window.geometry();
-        let content = surface_geometry(managed.surface.wl_surface()).size;
-        let width = i32::try_from(rect.width()).expect("validated width");
-        let height = i32::try_from(rect.height())
-            .expect("validated height")
-            .saturating_sub(title_height(&managed.surface, window.placement()))
-            .max(1);
         // A client can commit its final layout after the decoration animation has finished.
-        (animations.keeps_native_content(window.id()) && content != (width, height).into())
-            .then_some(rect)
+        (animations.keeps_native_content(window.id())
+            && !content_size_matches(managed, rect, window.placement()))
+        .then_some(rect)
     })
 }
 
@@ -412,15 +383,17 @@ fn window_snapshot(
     let rect = viewport.unwrap_or(window.geometry());
     let placement = window.placement();
     let title_height = title_height(&managed.surface, placement);
-    let scale = viewport.map_or_else(|| content_scale(managed, rect, placement), |_| (1.0, 1.0));
     let mut elements = surface_elements(
         renderer,
         managed.surface.wl_surface(),
-        content_origin_at_scale(managed, rect, placement, scale),
-        scale,
+        content_origin(managed, rect, placement),
+        (1.0, 1.0),
         Kind::Unspecified,
     );
-    if viewport.is_some() || placement == Placement::Maximized {
+    if viewport.is_some()
+        || placement == Placement::Maximized
+        || !content_size_matches(managed, rect, placement)
+    {
         let content = u32::try_from(title_height)
             .ok()
             .and_then(|title| rect.height().checked_sub(title))
