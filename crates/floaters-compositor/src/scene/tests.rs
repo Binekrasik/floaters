@@ -85,6 +85,67 @@ fn pixel(pixels: &[u8], x: i32, y: i32) -> &[u8] {
 
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
+fn opaque_motion_culling_preserves_pixels_and_fades() {
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let source = Rect::new(4, 6, 20, 24).unwrap();
+    let bounds = Rect::new(0, 0, 64, 64).unwrap();
+    let foreground = SolidColorBuffer::new((20, 24), [0.0, 1.0, 0.0, 1.0]);
+    let background = SolidColorBuffer::new((64, 64), [1.0, 0.0, 0.0, 1.0]);
+    let foreground = Rc::new(SceneElement::from(SolidColorRenderElement::from_buffer(
+        &foreground,
+        (4, 6),
+        1.0,
+        1.0,
+        Kind::Unspecified,
+    )));
+    let background = Rc::new(SceneElement::from(SolidColorRenderElement::from_buffer(
+        &background,
+        (0, 0),
+        1.0,
+        1.0,
+        Kind::Unspecified,
+    )));
+    for scale in [1.0, 1.25, 2.0] {
+        for opacity in [0.5, 1.0] {
+            let elements = [
+                MotionElement::new(
+                    Rc::clone(&foreground),
+                    source,
+                    VisualRect {
+                        x: 7.25,
+                        y: -2.5,
+                        w: 32.5,
+                        h: 35.25,
+                        opacity,
+                    },
+                    (3, 5),
+                ),
+                MotionElement::new(Rc::clone(&background), bounds, bounds.into(), (0, 0)),
+            ];
+            let expected = draw_elements(&mut renderer, &elements, scale);
+            let mut target: OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, (64, 64).into())
+                .unwrap();
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            let mut tracker = OutputDamageTracker::new((64, 64), scale, Transform::Normal);
+            tracker
+                .render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    0,
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            drop(framebuffer);
+            assert_eq!(renderer.readback(&target).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
 fn fading_decorations_leave_the_client_background_transparent() {
     let mut renderer = VulkanRenderer::new_offscreen().unwrap();
     let bounds = Rect::new(8, 6, 40, 48).unwrap();

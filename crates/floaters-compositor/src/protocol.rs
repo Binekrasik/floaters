@@ -272,7 +272,7 @@ impl State {
         }
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
-                output.schedule.request();
+                output.schedule.request_damage();
             }
         }
     }
@@ -295,10 +295,18 @@ impl State {
                 if crate::cursor::affects(area, old, new)
                     || crate::cursor::affects(area, self.cursor_bounds, new)
                 {
-                    output.schedule.request_cursor();
+                    if old != new || self.cursor_bounds != new {
+                        output.schedule.request_cursor_damage();
+                    } else {
+                        output.schedule.request_cursor();
+                    }
                 }
                 if crate::cursor::affects(area, self.drag_bounds, drag) {
-                    output.schedule.request();
+                    if self.drag_bounds == drag {
+                        output.schedule.request();
+                    } else {
+                        output.schedule.request_damage();
+                    }
                 }
             }
         }
@@ -352,10 +360,17 @@ impl State {
         self.request_cursor_update(old);
     }
     pub(crate) fn request_output_redraw(&mut self, id: floaters_core::OutputId) {
+        self.request_output_frame(id, false);
+    }
+    fn request_output_frame(&mut self, id: floaters_core::OutputId, damage_known: bool) {
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
                 if output.id == id {
-                    output.schedule.request();
+                    if damage_known {
+                        output.schedule.request_damage();
+                    } else {
+                        output.schedule.request();
+                    }
                 }
             }
         }
@@ -421,7 +436,7 @@ impl State {
             .collect();
         for scene in &scenes {
             if !self.output_scenes.contains(scene) {
-                self.request_output_redraw(scene.output);
+                self.request_output_frame(scene.output, true);
             }
         }
         self.output_scenes = scenes;
@@ -911,6 +926,15 @@ impl CompositorHandler for State {
         }
     }
     fn commit(&mut self, surface: &WlSurface) {
+        // Smithay consumes buffer assignments; callback-only commits keep no-op pacing.
+        let buffer_changed = compositor::with_states(surface, |states| {
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer
+                .is_some()
+        });
         on_commit_buffer_handler::<Self>(surface);
         if self.commit_layer(surface) {
             return;
@@ -956,7 +980,7 @@ impl CompositorHandler for State {
                 }
             }
         } else if let Some(id) = self.committed_output(surface) {
-            self.request_output_redraw(id);
+            self.request_output_frame(id, buffer_changed);
         }
     }
 }

@@ -715,12 +715,20 @@ impl Element for MotionElement {
         }
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        if self.target.opacity < 1.0 {
+            return OpaqueRegions::default();
+        }
+        let regions = self.inner.opaque_regions(1.0.into());
         if self.source == self.target {
-            self.inner
-                .opaque_regions(1.0.into())
+            regions
                 .into_iter()
                 .map(|region| region.to_f64().upscale(scale).to_i32_round())
                 .collect()
+        } else if regions.iter().any(|region| {
+            region.contains_rect(Rectangle::from_size(self.inner.geometry(1.0.into()).size))
+        }) {
+            // Full opacity survives resizing; partial regions need filtering-aware bounds.
+            std::iter::once(Rectangle::from_size(self.geometry(scale).size)).collect()
         } else {
             OpaqueRegions::default()
         }
@@ -1491,6 +1499,47 @@ mod tests {
         );
         assert_eq!(moving.alpha(), 0.5);
         assert!(moving.opaque_regions(1.0.into()).is_empty());
+    }
+
+    #[test]
+    fn opaque_motion_keeps_covered_clients_out_of_composition() {
+        use smithay::backend::renderer::{
+            damage::OutputDamageTracker,
+            element::solid::{SolidColorBuffer, SolidColorRenderElement},
+        };
+        let bounds = Rect::new(0, 0, 1200, 800).unwrap();
+        let foreground = SolidColorBuffer::new((1200, 800), [1.0; 4]);
+        let background = SolidColorBuffer::new((1200, 800), [0.5; 4]);
+        let foreground = Rc::new(SceneElement::from(SolidColorRenderElement::from_buffer(
+            &foreground,
+            (0, 0),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        )));
+        let background = Rc::new(SceneElement::from(SolidColorRenderElement::from_buffer(
+            &background,
+            (0, 0),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        )));
+        let target = Rect::new(80, 60, 600, 400).unwrap();
+        let elements = [
+            MotionElement::new(foreground, bounds, target.into(), (0, 0)),
+            MotionElement::new(background, bounds, bounds.into(), (0, 0)),
+        ];
+        let mut tracker = OutputDamageTracker::new((1200, 800), 1.0, Transform::Normal);
+        let (_, states) = tracker.damage_output(0, &elements).unwrap();
+        let background_pixels = states
+            .element_render_state(elements[1].id().clone())
+            .unwrap()
+            .visible_area;
+        assert_eq!(background_pixels, 1200 * 800 - 600 * 400);
+        assert_eq!(
+            elements[0].opaque_regions(1.0.into()).as_ref(),
+            &[Rectangle::from_size((600, 400).into())]
+        );
     }
     #[test]
     fn completed_transitions_release_snapshots_and_stop_ticks() {

@@ -87,11 +87,20 @@ impl Schedule {
     pub(crate) fn request(&mut self) {
         self.scheduler.damage();
     }
+    /// Known scene changes cancel no-op retry pacing, while flip and GPU capacity limits still apply.
+    pub(crate) fn request_damage(&mut self) {
+        self.retry = Duration::ZERO;
+        self.request();
+    }
     pub(crate) fn request_cursor(&mut self) {
         self.cursor_dirty = true;
         if !self.hardware_cursor {
             self.request();
         }
+    }
+    pub(crate) fn request_cursor_damage(&mut self) {
+        self.retry = Duration::ZERO;
+        self.request_cursor();
     }
     pub(crate) fn set_cursor_plane(&mut self, assigned: bool) {
         self.hardware_cursor = assigned;
@@ -223,6 +232,54 @@ mod tests {
         }
         assert_eq!(schedule.presentation, Some(Duration::from_secs(1)));
         assert!(schedule.can_render(now + schedule.interval));
+    }
+
+    #[test]
+    fn scene_changes_do_not_inherit_an_empty_frame_cooldown() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_secs(10);
+        schedule.request();
+        schedule.empty(now);
+        let moved = now + Duration::from_millis(1);
+        schedule.request_damage();
+        assert!(schedule.desktop_due(moved));
+    }
+
+    #[test]
+    fn cursor_motion_does_not_inherit_an_empty_frame_cooldown() {
+        for hardware_cursor in [false, true] {
+            let mut schedule = Schedule::default();
+            schedule.set_cursor_plane(hardware_cursor);
+            let now = Duration::from_secs(10);
+            schedule.request();
+            schedule.empty(now);
+            let moved = now + Duration::from_millis(1);
+            for _ in 0..1000 {
+                schedule.request_cursor();
+                assert!(!schedule.can_render(moved));
+            }
+            schedule.request_cursor_damage();
+            assert!(schedule.can_render(moved));
+            assert_eq!(schedule.desktop_due(moved), !hardware_cursor);
+        }
+    }
+
+    #[test]
+    fn fresh_damage_preserves_flip_and_submission_capacity_limits() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_secs(10);
+        schedule.request();
+        schedule.submitted();
+        schedule.request_damage();
+        schedule.request_cursor_damage();
+        assert!(!schedule.can_render(now));
+        schedule.completed(Some(now), None);
+        schedule.wait_for_capacity();
+        schedule.request_damage();
+        schedule.request_cursor_damage();
+        assert!(!schedule.can_render(now));
+        schedule.capacity_available();
+        assert!(schedule.desktop_due(now));
     }
 
     #[test]
