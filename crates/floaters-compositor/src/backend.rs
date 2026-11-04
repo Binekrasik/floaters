@@ -11,8 +11,8 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType, compositor::DrmCompositor,
-            exporter::gbm::GbmFramebufferExporter,
+            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType,
+            compositor::DrmCompositor, exporter::gbm::GbmFramebufferExporter,
         },
         renderer::Bind,
         session::{Session, libseat::LibSeatSession},
@@ -135,7 +135,7 @@ impl NativeBackend {
         self.outputs.retain(|output| {
             let connected = output
                 .scanout
-                .current_connectors()
+                .pending_connectors()
                 .into_iter()
                 .any(|handle| {
                     connectors
@@ -156,7 +156,7 @@ impl NativeBackend {
             if self.outputs.iter().any(|output| {
                 output
                     .scanout
-                    .current_connectors()
+                    .pending_connectors()
                     .into_iter()
                     .any(|handle| handle == connector.handle())
             }) {
@@ -281,4 +281,70 @@ pub(crate) fn select_device(requested: Option<&Path>, seat: &str) -> Result<Path
     primary_gpu(seat)
         .context("query primary GPU")?
         .context("no DRM GPU found for seat")
+}
+
+pub(crate) fn session_interrupted(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| match cause.downcast_ref::<DrmError>() {
+            Some(DrmError::DeviceInactive) => true,
+            Some(DrmError::Access(access)) => {
+                access.source.kind() == std::io::ErrorKind::PermissionDenied
+            }
+            _ => false,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::drm::compositor::{FrameError, RenderFrameError};
+    use std::{fs::File, io, os::fd::OwnedFd};
+
+    type TestFrameError = FrameError<io::Error, io::Error, io::Error>;
+    type TestRenderError = RenderFrameError<io::Error, io::Error, io::Error, io::Error>;
+
+    fn access_error(kind: io::ErrorKind) -> DrmError {
+        // Smithay keeps AccessError's constructor private; /dev/null cannot acquire a DRM master or change a display.
+        let fd = OwnedFd::from(File::open("/dev/null").expect("open harmless non-DRM device"));
+        let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+        let DrmError::Access(mut access) =
+            DrmDevice::new(fd, false).expect_err("/dev/null is not DRM")
+        else {
+            panic!("expected DRM access error");
+        };
+        access.source = io::Error::from(kind);
+        DrmError::Access(access)
+    }
+
+    #[test]
+    fn session_errors_survive_frame_and_render_contexts() {
+        for drm in [
+            access_error(io::ErrorKind::PermissionDenied),
+            DrmError::DeviceInactive,
+        ] {
+            let frame = TestFrameError::DrmError(drm);
+            let error = anyhow::Error::new(frame).context("queue KMS frame");
+            assert!(session_interrupted(&error));
+        }
+        let render = TestRenderError::PrepareFrame(TestFrameError::DrmError(access_error(
+            io::ErrorKind::PermissionDenied,
+        )));
+        let error = anyhow::Error::new(render).context("render output");
+        assert!(session_interrupted(&error));
+    }
+
+    #[test]
+    fn session_recovery_preserves_unrelated_errors() {
+        for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::OutOfMemory] {
+            let error = anyhow::Error::new(TestFrameError::DrmError(access_error(kind)))
+                .context("queue KMS frame");
+            assert!(!session_interrupted(&error));
+        }
+        let error = anyhow::Error::new(TestFrameError::Allocator(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )))
+        .context("render output");
+        assert!(!session_interrupted(&error));
+    }
 }

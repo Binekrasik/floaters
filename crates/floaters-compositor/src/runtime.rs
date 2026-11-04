@@ -266,6 +266,7 @@ fn register_native_sources(
             };
             match event {
                 Event::PauseSession => {
+                    tracing::info!("pausing native session");
                     session_input.suspend();
                     backend.active = false;
                     backend.device.pause();
@@ -273,12 +274,14 @@ fn register_native_sources(
                     state.release_keyboard_input();
                 }
                 Event::ActivateSession => {
+                    tracing::info!("resuming native session");
                     if let Err(error) = session_input.resume() {
                         tracing::error!(?error, "resume libinput");
                         state.running = false;
                         return;
                     }
-                    if let Err(error) = backend.device.activate(false) {
+                    // Another compositor may have changed connector bindings and plane assignments.
+                    if let Err(error) = backend.device.activate(true) {
                         tracing::error!(?error, "resume DRM");
                         state.running = false;
                         return;
@@ -290,6 +293,10 @@ fn register_native_sources(
                             state.running = false;
                         }
                         output.schedule.resume();
+                    }
+                    if let Err(error) = state.refresh_outputs() {
+                        tracing::error!(?error, "refresh outputs after session activation");
+                        state.running = false;
                     }
                 }
             }
@@ -345,6 +352,10 @@ fn probe(options: &Options) -> Result<()> {
 
 impl State {
     pub(crate) fn refresh_outputs(&mut self) -> Result<()> {
+        // Reconcile hotplug on activation, when DRM access is available again.
+        if !self.backend.as_ref().is_some_and(|backend| backend.active) {
+            return Ok(());
+        }
         let previous = self
             .backend
             .as_ref()

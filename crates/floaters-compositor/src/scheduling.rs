@@ -166,6 +166,10 @@ impl Schedule {
         self.completed(None, None);
         self.retry = now.saturating_add(self.interval);
     }
+    pub(crate) fn retry(&mut self, now: Duration) {
+        self.request();
+        self.retry = now.saturating_add(self.interval);
+    }
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -300,6 +304,32 @@ mod tests {
             let deadline = schedule.deadline(Duration::from_secs(2)).unwrap();
             assert!(schedule.desktop_due(deadline));
         }
+    }
+
+    #[test]
+    fn denied_frame_retries_without_waiting_for_a_flip_that_was_never_queued() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_secs(10);
+        schedule.request();
+        schedule.retry(now);
+        assert!(!schedule.pending());
+        assert!(!schedule.can_render(now));
+        let retry = schedule.deadline(now).unwrap();
+        assert!(retry > now);
+        assert!(schedule.desktop_due(retry));
+        schedule.submitted();
+        assert!(schedule.pending());
+        schedule.completed(Some(retry), None);
+        assert_eq!(schedule.deadline(retry), None);
+    }
+
+    #[test]
+    fn session_resume_cancels_denied_frame_delay() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_secs(10);
+        schedule.retry(now);
+        schedule.resume();
+        assert!(schedule.desktop_due(now));
     }
 
     #[test]

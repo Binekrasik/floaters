@@ -867,7 +867,7 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
-            output.render_scene(
+            if let Err(error) = output.render_scene(
                 &mut backend.renderer,
                 Scene {
                     policy: &self.policy,
@@ -887,7 +887,9 @@ impl State {
                 now,
                 &self.clock,
                 &self.handle,
-            )?;
+            ) {
+                output.retry_session_frame(error, now)?;
+            }
         }
         Ok(())
     }
@@ -978,6 +980,16 @@ impl State {
 }
 
 impl NativeOutput {
+    fn retry_session_frame(&mut self, error: anyhow::Error, now: Duration) -> Result<()> {
+        if !crate::backend::session_interrupted(&error) {
+            return Err(error);
+        }
+        tracing::warn!(?error, output = %self.output.name(), "DRM access interrupted; deferring frame during session switch");
+        self.scanout.reset_buffer_ages();
+        self.schedule.retry(now);
+        Ok(())
+    }
+
     fn update_cursor(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -1001,6 +1013,11 @@ impl NativeOutput {
             {
                 Ok(update) => update,
                 Err(error) => {
+                    let error = anyhow::Error::new(error).context("update KMS cursor");
+                    if crate::backend::session_interrupted(&error) {
+                        self.retry_session_frame(error, now)?;
+                        return Ok(true);
+                    }
                     tracing::warn!(?error, output = %self.output.name(), "cursor plane update rejected; using composition");
                     self.cursor_plane_disabled = true;
                     CursorUpdate::NeedsRender
