@@ -51,8 +51,23 @@ pub(crate) struct Interaction {
     pointer: Point<f64, Logical>,
     placement: Placement,
     edge: Option<ResizeEdge>,
-    client: bool,
+    source: InteractionSource,
     moved: bool,
+}
+
+#[derive(Clone, Copy)]
+enum InteractionSource {
+    Client,
+    Compositor { button: u32 },
+}
+
+impl InteractionSource {
+    fn button(self) -> u32 {
+        match self {
+            Self::Client => 0x110,
+            Self::Compositor { button } => button,
+        }
+    }
 }
 
 enum PointerTarget {
@@ -337,11 +352,13 @@ impl State {
                 window: None,
             });
         }
+        let dragged_toplevel = self.dragged_toplevel();
         for window in self
             .policy
             .windows()
             .rev()
             .filter(|window| self.policy.is_visible(window.id()))
+            .filter(|window| dragged_toplevel != Some(window.id()))
         {
             let Some(managed) = self.windows.get(&window.id()) else {
                 continue;
@@ -550,7 +567,7 @@ impl State {
             return Some(
                 interaction
                     .edge
-                    .map_or(CursorIcon::Default, crate::decorations::resize_cursor),
+                    .map_or(CursorIcon::Grabbing, crate::decorations::resize_cursor),
             );
         }
         if self.caption_grab.is_some() {
@@ -602,6 +619,7 @@ impl State {
             self.title_bar_click = None;
         }
         self.update_interaction();
+        self.update_toplevel_drag();
         if let Some(pointer) = self.seat.get_pointer() {
             let focus = self.pointer_motion_focus();
             pointer.motion(
@@ -667,7 +685,7 @@ impl State {
     pub(crate) fn pointer_motion_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match &self.interaction {
             // Client grabs need the current X11 origin to keep Xwayland's root pointer coordinates accurate.
-            Some(interaction) if interaction.client => {
+            Some(interaction) if matches!(interaction.source, InteractionSource::Client) => {
                 self.windows.get(&interaction.id).and_then(|managed| {
                     let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface else {
                         return None;
@@ -713,8 +731,11 @@ impl State {
             self.motion(self.pointer_location, time);
             return;
         }
-        if button == 0x110
-            && state == ButtonState::Released
+        if state == ButtonState::Released
+            && self
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| interaction.source.button() == button)
             && let Some(interaction) = self.interaction.take()
         {
             self.set_resizing(interaction.id, false);
@@ -723,44 +744,25 @@ impl State {
             }
             self.sync_animations();
             self.request_redraw();
-            if !interaction.client {
+            if matches!(interaction.source, InteractionSource::Compositor { .. }) {
                 self.motion(self.pointer_location, time);
                 return;
             }
             interaction_ended = true;
         }
-        if state == ButtonState::Pressed && !pointer.is_grabbed() {
-            self.dismiss_launcher_outside();
+        if self.interaction.as_ref().is_some_and(|interaction| {
+            matches!(interaction.source, InteractionSource::Compositor { .. })
+        }) {
+            return;
         }
-        if state == ButtonState::Pressed && !pointer.is_grabbed() {
-            match self.pointer_target() {
-                Some(PointerTarget::Decoration(id, hit)) => {
-                    self.focus(id);
-                    if button == 0x110 {
-                        match hit {
-                            crate::decorations::Hit::Caption(action) => {
-                                self.caption_grab = Some((id, action));
-                            }
-                            crate::decorations::Hit::Resize(edge) => {
-                                self.start_interaction(
-                                    id,
-                                    Some(edge),
-                                    false,
-                                    self.pointer_location,
-                                );
-                            }
-                            crate::decorations::Hit::TitleBar => {
-                                self.title_bar_press(id, time, previous_title_click);
-                            }
-                        }
-                        self.update_pointer_cursor();
-                        return;
-                    }
-                }
-                Some(PointerTarget::Surface {
-                    window: Some(id), ..
-                }) => self.focus(id),
-                Some(PointerTarget::Surface { window: None, .. }) | None => {}
+        if state == ButtonState::Pressed
+            && self.interaction.is_none()
+            && self.caption_grab.is_none()
+            && !pointer.is_grabbed()
+        {
+            self.dismiss_launcher_outside();
+            if self.window_button_press(button, time, previous_title_click) {
+                return;
             }
         }
         let changed = match state {
@@ -787,6 +789,88 @@ impl State {
         self.update_pointer_cursor();
     }
 
+    fn window_button_press(
+        &mut self,
+        button: u32,
+        time: u32,
+        previous_title_click: Option<TitleBarClick>,
+    ) -> bool {
+        if self.start_modifier_interaction(button) {
+            return true;
+        }
+        match self.pointer_target() {
+            Some(PointerTarget::Decoration(id, hit)) => {
+                self.focus(id);
+                if button != 0x110 {
+                    return false;
+                }
+                match hit {
+                    crate::decorations::Hit::Caption(action) => {
+                        self.caption_grab = Some((id, action));
+                    }
+                    crate::decorations::Hit::Resize(edge) => {
+                        self.start_interaction(
+                            id,
+                            Some(edge),
+                            InteractionSource::Compositor { button },
+                            self.pointer_location,
+                        );
+                    }
+                    crate::decorations::Hit::TitleBar => {
+                        self.title_bar_press(id, time, previous_title_click);
+                    }
+                }
+                self.update_pointer_cursor();
+                true
+            }
+            Some(PointerTarget::Surface {
+                window: Some(id), ..
+            }) => {
+                self.focus(id);
+                false
+            }
+            Some(PointerTarget::Surface { window: None, .. }) | None => false,
+        }
+    }
+
+    fn start_modifier_interaction(&mut self, button: u32) -> bool {
+        if !matches!(button, 0x110 | 0x111)
+            || !self
+                .seat
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.modifier_state().logo)
+        {
+            return false;
+        }
+        let id = match self.pointer_target() {
+            Some(
+                PointerTarget::Decoration(id, _)
+                | PointerTarget::Surface {
+                    window: Some(id), ..
+                },
+            ) => id,
+            Some(PointerTarget::Surface { window: None, .. }) | None => return false,
+        };
+        let Some(window) = self.policy.window(id) else {
+            return false;
+        };
+        let geometry = self
+            .animations
+            .rect(id, window.geometry(), std::time::Instant::now())
+            .rounded_rect()
+            .unwrap_or(window.geometry());
+        let edge = (button == 0x111).then(|| resize_corner(geometry, self.pointer_location));
+        self.focus(id);
+        self.start_interaction(
+            id,
+            edge,
+            InteractionSource::Compositor { button },
+            self.pointer_location,
+        );
+        self.update_pointer_cursor();
+        true
+    }
+
     fn title_bar_press(&mut self, id: WindowId, time: u32, previous: Option<TitleBarClick>) {
         if self.interaction.is_none()
             && previous.is_some_and(|click| {
@@ -798,7 +882,12 @@ impl State {
             self.apply_action(Action::Maximize, Some(id));
             return;
         }
-        self.start_interaction(id, None, false, self.pointer_location);
+        self.start_interaction(
+            id,
+            None,
+            InteractionSource::Compositor { button: 0x110 },
+            self.pointer_location,
+        );
         self.title_bar_click = Some(TitleBarClick {
             id,
             position: self.pointer_location,
@@ -883,14 +972,14 @@ impl State {
         let Some(id) = self.window_id(surface) else {
             return;
         };
-        self.start_interaction(id, edge, true, grab.location);
+        self.start_interaction(id, edge, InteractionSource::Client, grab.location);
     }
 
     fn start_interaction(
         &mut self,
         id: WindowId,
         edge: Option<ResizeEdge>,
-        client: bool,
+        source: InteractionSource,
         pointer: Point<f64, Logical>,
     ) {
         let Some(window) = self.policy.window(id) else {
@@ -928,7 +1017,7 @@ impl State {
             pointer,
             placement,
             edge,
-            client,
+            source,
             moved: false,
         });
         self.set_resizing(id, edge.is_some());
@@ -1009,6 +1098,17 @@ impl State {
                 self.cancel_pointer_input();
             }
         }
+    }
+}
+
+fn resize_corner(rect: Rect, pointer: Point<f64, Logical>) -> ResizeEdge {
+    let left = pointer.x < f64::from(rect.x()) + f64::from(rect.width()) / 2.0;
+    let top = pointer.y < f64::from(rect.y()) + f64::from(rect.height()) / 2.0;
+    match (left, top) {
+        (true, true) => ResizeEdge::TopLeft,
+        (false, true) => ResizeEdge::TopRight,
+        (true, false) => ResizeEdge::BottomLeft,
+        (false, false) => ResizeEdge::BottomRight,
     }
 }
 
@@ -1150,7 +1250,7 @@ impl State {
         let Some(id) = self.x11_id(window) else {
             return;
         };
-        self.start_interaction(id, edge, true, grab.location);
+        self.start_interaction(id, edge, InteractionSource::Client, grab.location);
     }
 }
 
@@ -1199,7 +1299,7 @@ mod tests {
                 pointer: (2.0, 320.0).into(),
                 placement: Placement::Floating,
                 edge: None,
-                client: false,
+                source: InteractionSource::Compositor { button: 0x110 },
                 moved: true,
             });
             state.animations.tiling_preview = Some(crate::animations::TilingPreview::new(

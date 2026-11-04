@@ -65,6 +65,7 @@ else:
 
 COLORS = {
     "default": 0xFF21C7E3,
+    "grabbing": 0xFF7B51C7,
     "n-resize": 0xFFE32D51,
     "s-resize": 0xFF39E32D,
     "w-resize": 0xFFB32DE3,
@@ -114,6 +115,81 @@ def cursor_pixel(session, name, point, expected):
 
 def rgb(color):
     return (color >> 16) & 255, (color >> 8) & 255, color & 255
+
+
+def check_modifier_actions(session, name, fixed):
+    def cursor_restored(point, label):
+        owned = {rgb(color) for key, color in COLORS.items() if key != "default"}
+
+        def restored():
+            session.capture(label)
+            with Image.open(session.artifacts / f"{label}.png") as image:
+                return image.convert("RGB").getpixel(point) not in owned
+
+        session.wait_for(restored, label + " client cursor restoration")
+
+    original = session.window()["geometry"]
+    x, y, width, height = original
+    start = (x + width // 2, y + height // 2)
+    session.motion(*start)
+    session.input("key", code=125, pressed=True)
+    session.button(True)
+    target = (start[0] + 36, start[1] + 28)
+    session.motion(*target)
+    expected = [x + 36, y + 28, width, height]
+    session.wait_for(lambda: session.window()["geometry"] == expected, name + " modifier move")
+    cursor_pixel(session, name + "-modifier-move", target, {rgb(COLORS["grabbing"])})
+    session.input("button", code=273, pressed=True)
+    session.input("button", code=273, pressed=False)
+    session.input("key", code=125, pressed=False)
+    session.motion(*start)
+    session.wait_for(lambda: session.window()["geometry"] == original,
+                     name + " move continues after modifier and secondary release")
+    cursor_pixel(session, name + "-modifier-move-before-release", start, {rgb(COLORS["grabbing"])})
+    session.button(False)
+    cursor_restored(start, name + "-modifier-move-released")
+
+    for left, top, cursor in [(True, True, "nw-resize"), (False, True, "ne-resize"),
+                              (True, False, "sw-resize"), (False, False, "se-resize")]:
+        start = (x + width * (1 if left else 3) // 4,
+                 y + height * (1 if top else 3) // 4)
+        dx, dy = (-24 if left else 24), (-18 if top else 18)
+        target = (start[0] + dx, start[1] + dy)
+        session.motion(*start)
+        session.input("key", code=126, pressed=True)
+        session.input("button", code=273, pressed=True)
+        session.motion(*target)
+        expected = original if fixed else [x + (dx if left else 0), y + (dy if top else 0),
+                                           width + 24, height + 18]
+        session.wait_for(lambda: session.window()["geometry"] == expected,
+                         name + " modifier " + cursor)
+        cursor_pixel(session, name + "-modifier-" + cursor, target, {rgb(COLORS[cursor])})
+        session.button(True)
+        session.button(False)
+        session.input("key", code=126, pressed=False)
+        session.motion(*start)
+        session.wait_for(lambda: session.window()["geometry"] == original,
+                         name + " resize continues after modifier and secondary release")
+        cursor_pixel(session, name + "-modifier-" + cursor + "-before-release", start,
+                     {rgb(COLORS[cursor])})
+        session.input("button", code=273, pressed=False)
+        cursor_restored(start, name + "-modifier-" + cursor + "-released")
+
+    if not fixed:
+        start = (x + width // 2, y + 20)
+        session.motion(*start)
+        session.button(True)
+        target = (start[0] + 24, start[1] + 24)
+        for step in range(1, 7):
+            session.motion(start[0] + step * 4, start[1] + step * 4)
+            time.sleep(0.05)
+        expected = [x + 24, y + 24, width, height]
+        session.wait_for(lambda: session.window()["geometry"] == expected, name + " title-bar move")
+        cursor_pixel(session, name + "-title-move", target, {rgb(COLORS["grabbing"])})
+        session.motion(*start)
+        session.wait_for(lambda: session.window()["geometry"] == original, name + " title-bar return")
+        session.button(False)
+    print(f"{name}: modifier move, four locked resize corners and grabbing cursor passed", flush=True)
 
 
 def check_delayed_resize(session, process):
@@ -196,7 +272,7 @@ def check_edges(session, name, client_decorated, margins, inset):
         point = (visible_x + inset if horizontal < 0 else visible_x + visible_width - 1 - inset if horizontal else visible_x + visible_width // 2,
                  visible_y + inset if vertical < 0 else visible_y + visible_height - 1 - inset if vertical else visible_y + visible_height // 2)
         if client_decorated:
-            expected_cursor = {rgb(color) for key, color in COLORS.items() if key != "default"}
+            expected_cursor = {rgb(color) for key, color in COLORS.items() if key.endswith("-resize")}
         else:
             expected_cursor = {rgb(COLORS[edge + "-resize"])}
         cursor_pixel(session, f"{name}-{edge}-hover", point, expected_cursor)
@@ -317,6 +393,7 @@ def main():
                                                    if window["title"] == title), None), title)
             session.window_id = window["id"]
             time.sleep(0.3)
+            check_modifier_actions(session, name, fixed)
             if toolkit == "vulkan":
                 check_delayed_resize(session, process)
             margins = (0, 0, 0, 0)

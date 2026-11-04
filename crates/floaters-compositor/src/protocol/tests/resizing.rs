@@ -94,7 +94,7 @@ pub(super) fn window_client(
     Ok((wire, surface, id))
 }
 
-fn hover(state: &mut State, x: f64, y: f64) -> Serial {
+pub(super) fn hover(state: &mut State, x: f64, y: f64) -> Serial {
     state.pointer_location = (x, y).into();
     let focus = state.pointer_motion_focus();
     let serial = SERIAL_COUNTER.next_serial();

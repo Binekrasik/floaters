@@ -245,7 +245,7 @@ impl Decoration {
             let outer_width = width.saturating_add(spread * 2);
             let outer_height = height.saturating_add(spread * 2);
             let left = x.saturating_sub(spread);
-            let top = y.saturating_sub(spread).saturating_add(5);
+            let top = y.saturating_sub(spread);
             for (buffer, (location, size)) in buffers.iter_mut().zip([
                 ((left, top), (outer_width, 2)),
                 (

@@ -18,7 +18,9 @@ mod decorations;
 mod pointer_constraints;
 mod resizing;
 mod responsiveness;
+mod toplevel_drag;
 mod viewporter;
+mod window_actions;
 
 fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_ne_bytes()).collect()

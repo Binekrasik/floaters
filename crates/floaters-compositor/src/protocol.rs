@@ -133,6 +133,7 @@ pub(crate) struct State {
     pub(crate) cursor_override: Option<CursorIcon>,
     pub(crate) cursor_theme: crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
+    pub(crate) toplevel_drags: crate::toplevel_drag::ToplevelDrags,
     drag_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
     cursor_animation: Option<RegistrationToken>,
     pub(crate) pointer_sample: Option<Duration>,
@@ -186,6 +187,7 @@ impl State {
         RelativePointerManagerState::new::<Self>(&display);
         PointerConstraintsState::new::<Self>(&display);
         CursorShapeManagerState::new::<Self>(&display);
+        crate::toplevel_drag::init(&display);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = crate::cursor::ThemedCursor::default();
@@ -212,6 +214,7 @@ impl State {
             cursor_override: None,
             cursor_theme,
             drag_icon: None,
+            toplevel_drags: crate::toplevel_drag::ToplevelDrags::default(),
             drag_bounds: None,
             cursor_animation: None,
             pointer_sample: None,
@@ -539,7 +542,10 @@ impl State {
         });
         if !mapped {
             if let Some(id) = self.window_id(surface) {
-                self.cancel_window_pointer_input(id);
+                self.toplevel_drags.detach(surface);
+                if !self.toplevel_drags.is_active() {
+                    self.cancel_window_pointer_input(id);
+                }
                 self.retire_window(id);
                 let window = self.windows.remove(&id).expect("mapped window");
                 if let Err(error) = self.policy.remove_window(window.id) {
@@ -614,6 +620,7 @@ impl State {
                     },
                 );
                 self.update_constraints(id);
+                self.update_toplevel_drag();
                 self.focus(id);
             }
             Err(error) => {
@@ -941,6 +948,15 @@ impl CompositorHandler for State {
         }
         self.popups.commit(surface);
         self.map_or_unmap(surface);
+        if let Some(toplevel) = self
+            .pending_windows
+            .iter()
+            .find(|toplevel| toplevel.wl_surface() == surface)
+            && !toplevel.is_initial_configure_sent()
+        {
+            // Decoration preferences and size constraints arrive before the initial bufferless commit.
+            toplevel.send_configure();
+        }
         self.commit_x11(surface);
         if let Some(id) = self.window_id(surface) {
             self.update_constraints(id);
@@ -1058,10 +1074,11 @@ impl DataDeviceHandler for State {
 impl ClientDndGrabHandler for State {
     fn started(
         &mut self,
-        _source: Option<WlDataSource>,
+        source: Option<WlDataSource>,
         icon: Option<WlSurface>,
         _seat: Seat<Self>,
     ) {
+        self.toplevel_drags.start(source.as_ref());
         self.drag_icon = icon.map(|surface| crate::cursor::DragIcon {
             surface,
             offset: (0, 0).into(),
@@ -1070,6 +1087,7 @@ impl ClientDndGrabHandler for State {
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        self.toplevel_drags.finish();
         self.drag_icon = None;
         self.request_cursor_update(self.cursor_bounds);
     }
@@ -1137,7 +1155,6 @@ impl XdgShellHandler for State {
         surface.with_pending_state(|pending| {
             pending.size = Some((800, 600).into());
         });
-        surface.send_configure();
         self.pending_windows.push(surface);
     }
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1256,9 +1273,12 @@ impl XdgShellHandler for State {
         }
     }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.toplevel_drags.detach(surface.wl_surface());
         self.pending_windows.retain(|pending| pending != &surface);
         if let Some(id) = self.window_id(surface.wl_surface()) {
-            self.cancel_window_pointer_input(id);
+            if !self.toplevel_drags.is_active() {
+                self.cancel_window_pointer_input(id);
+            }
             self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
@@ -1274,7 +1294,9 @@ impl XdgDecorationHandler for State {
     }
     fn request_mode(&mut self, surface: ToplevelSurface, mode: Mode) {
         surface.with_pending_state(|pending| pending.decoration_mode = Some(mode));
-        surface.send_pending_configure();
+        if surface.is_initial_configure_sent() {
+            surface.send_pending_configure();
+        }
     }
     fn unset_mode(&mut self, surface: ToplevelSurface) {
         self.request_mode(surface, Mode::ServerSide);
@@ -1333,7 +1355,6 @@ smithay::delegate_viewporter!(State);
 smithay::delegate_shm!(State);
 smithay::delegate_seat!(State);
 smithay::delegate_cursor_shape!(State);
-smithay::delegate_data_device!(State);
 smithay::delegate_xdg_shell!(State);
 smithay::delegate_xdg_decoration!(State);
 smithay::delegate_output!(State);

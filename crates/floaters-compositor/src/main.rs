@@ -19,6 +19,7 @@ mod runtime;
 mod scene;
 mod scheduling;
 mod text;
+mod toplevel_drag;
 mod window;
 mod xwayland;
 

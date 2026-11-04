@@ -142,8 +142,14 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 | Super+Down | Restore, or minimize a floating window |
 | Ctrl+Super+Left or Ctrl+Super+Right | Switch workspace |
 | Super+D | Toggle show desktop |
+| Super+left mouse drag anywhere on a window | Move the window |
+| Super+right mouse drag anywhere on a floating window | Resize from the starting quadrant's corner, fixed until release |
 | Double-click a title bar | Toggle maximize |
 | Drag a title bar to an edge or corner | Snap or maximize |
+
+Window moves use the grabbing cursor, including title-bar drags. Super+right-drag uses the
+selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is
+released; releasing Super or another mouse button keeps the drag active.
 
 ## Private IPC
 
@@ -178,6 +184,15 @@ The Chromium decoration test starts the compositor with `XDG_SESSION_TYPE=tty` a
 
 ```sh
 python3 scripts/chromium-decoration-smoke.py --release
+```
+
+Chromium and Helium tab dragging uses `xdg_toplevel_drag_v1`. The tab test checks moving a
+single-tab window, repeated detachment and reinsertion, drops into another window, merging
+a window's last tab and input after release. It uses a temporary browser profile and requires
+Cage, grim and a Chromium browser. `--browser` selects its executable; Helium is the default.
+
+```sh
+python3 scripts/chromium-tab-smoke.py --release --shell --browser helium-browser-bin
 ```
 
 To check shell startup on DRM, run the native smoke test from an active local virtual terminal:
@@ -218,7 +233,7 @@ The window-drag smoke test checks Wayland and X11 custom title bars, X11 server 
 python3 scripts/window-drag-smoke.py --release
 ```
 
-The window-resize test checks cursor pixels and all eight resize directions on Wayland and X11 server decorations and GTK 3, GTK 4 and libadwaita client decorations. It also checks minimum sizes, fixed-size windows and application clicks after resizing. Add `--shell` to check resizing beneath the taskbar and back into the work area. It requires the window-drag test dependencies, grim, xprop, GTK 4 and libadwaita PyGObject bindings:
+The window-resize test checks cursor pixels and all eight resize directions on Wayland and X11 server decorations and GTK 3, GTK 4 and libadwaita client decorations. It also checks Super+mouse movement, the grabbing cursor during title-bar movement, all four locked Super+right-drag corners, minimum sizes, fixed-size windows and application clicks after resizing. Add `--shell` to check resizing beneath the taskbar and back into the work area. It requires the window-drag test dependencies, grim, xprop, GTK 4 and libadwaita PyGObject bindings:
 
 ```sh
 python3 scripts/window-resize-smoke.py --release
@@ -228,6 +243,15 @@ The Calculator resize test checks that floating windows adopt committed client s
 
 ```sh
 python3 scripts/calculator-resize-smoke.py --release --shell
+```
+
+The Prism startup test checks that server decorations and committed content sizes agree before
+pointer input, then clicks the setup wizard's Finish button and the main window's Add Instance
+button. It also checks the new instance dialog. It requires Prism Launcher, Cage and grim and
+uses temporary application settings without accounts or game instances:
+
+```sh
+python3 scripts/prism-startup-smoke.py --release --shell
 ```
 
 The Electron drag test runs a blank local app with CSS drag and no-drag regions in fresh profiles. It checks X11 and Wayland title-bar movement, maximized and snapped restoration, border resizing, release and title-bar button input. It requires an Electron runtime plus the window-drag test dependencies:

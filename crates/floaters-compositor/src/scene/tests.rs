@@ -84,6 +84,80 @@ fn pixel(pixels: &[u8], x: i32, y: i32) -> &[u8] {
 }
 
 #[test]
+fn floating_shadow_stays_centered_on_window_bounds() {
+    let mut decoration = Decoration::new(None);
+    for rect in [
+        Rect::new(100, 120, 800, 632).unwrap(),
+        Rect::new(-40, -20, 640, 452).unwrap(),
+    ] {
+        for focused in [false, true] {
+            let shadow = decoration
+                .shadow_elements(rect, focused)
+                .iter()
+                .map(|element| element.geometry(1.0.into()))
+                .reduce(Rectangle::merge)
+                .unwrap();
+            assert_eq!(
+                rect.x() - shadow.loc.x,
+                shadow.loc.x + shadow.size.w - rect.x() - i32::try_from(rect.width()).unwrap(),
+            );
+            assert_eq!(
+                rect.y() - shadow.loc.y,
+                shadow.loc.y + shadow.size.h - rect.y() - i32::try_from(rect.height()).unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn floating_shadow_pixels_fade_outward_without_gaps() {
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let bounds = Rect::new(22, 20, 20, 24).unwrap();
+    let background = SolidColorBuffer::new((64, 64), [1.0; 4]);
+    let mut decoration = Decoration::new(None);
+    for focused in [false, true] {
+        let mut elements: Vec<_> = decoration
+            .shadow_elements(bounds, focused)
+            .into_iter()
+            .map(|element| MotionElement::new(Rc::new(element), bounds, bounds.into(), (0, 0)))
+            .collect();
+        elements.push(MotionElement::new(
+            Rc::new(
+                SolidColorRenderElement::from_buffer(
+                    &background,
+                    (0, 0),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into(),
+            ),
+            bounds,
+            bounds.into(),
+            (0, 0),
+        ));
+        let pixels = draw_elements(&mut renderer, &elements, 1.0);
+        let mut previous = 0;
+        for distance in 2..=20 {
+            let top = pixel(&pixels, 32, 20 - distance);
+            let bottom = pixel(&pixels, 32, 43 + distance);
+            let left = pixel(&pixels, 22 - distance, 32);
+            let right = pixel(&pixels, 41 + distance, 32);
+            assert_eq!(top, bottom, "vertical shadow alignment at {distance}");
+            assert_eq!(left, right, "horizontal shadow alignment at {distance}");
+            assert_eq!(top, left, "shadow strength on each edge at {distance}");
+            if distance == 2 {
+                assert!(top[0] < 255, "the shadow must meet the window border");
+            }
+            assert!(top[0] >= previous, "the shadow must fade outward");
+            previous = top[0];
+        }
+        assert_eq!(previous, 255, "the shadow must fade into the background");
+    }
+}
+
+#[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
 fn opaque_motion_culling_preserves_pixels_and_fades() {
     use smithay::backend::renderer::damage::OutputDamageTracker;
