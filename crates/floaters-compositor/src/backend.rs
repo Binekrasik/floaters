@@ -39,6 +39,7 @@ pub(crate) type Scanout = DrmCompositor<
     DrmDeviceFd,
 >;
 pub(crate) struct NativeOutput {
+    pub(crate) configuration_modes: Vec<serde_json::Value>,
     pub(crate) id: OutputId,
     pub(crate) output: Output,
     pub(crate) scanout: Scanout,
@@ -235,6 +236,11 @@ impl NativeBackend {
                 "output connected"
             );
             self.outputs.push(NativeOutput {
+                configuration_modes: connector.modes().iter().take(256).map(|mode| {
+                    let timing = serde_json::json!({"clock_khz":mode.clock(),"size":mode.size(),"hsync":mode.hsync(),"vsync":mode.vsync(),"hskew":mode.hskew(),"vscan":mode.vscan(),"flags":mode.flags().bits()});
+                    let id = crate::config::mode_identifier(&timing);
+                    serde_json::json!({"id":id,"timing":timing})
+                }).collect(),
                 id,
                 output,
                 scanout,

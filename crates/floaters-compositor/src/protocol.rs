@@ -113,6 +113,7 @@ impl PolicyScene {
     }
 }
 pub(crate) struct State {
+    pub(crate) config: Option<crate::config::Coordinator>,
     pub(crate) display: DisplayHandle,
     pub(crate) handle: LoopHandle<'static, Self>,
     compositor: CompositorState,
@@ -164,6 +165,7 @@ pub(crate) struct State {
     pub(crate) window_cycle: crate::actions::WindowCycle,
     pub(crate) test_input: bool,
     pub(crate) ipc_clients: usize,
+    pub(crate) ipc_connections: crate::ipc::Connections,
     pub(crate) next_window_id: u64,
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) interaction: Option<Interaction>,
@@ -173,10 +175,19 @@ pub(crate) struct State {
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
 }
 impl State {
+    #[cfg(test)]
     pub(crate) fn new(
         display: DisplayHandle,
         seat_name: &str,
         handle: LoopHandle<'static, Self>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_safe_mode(display, seat_name, handle, false)
+    }
+    pub(crate) fn new_with_safe_mode(
+        display: DisplayHandle,
+        seat_name: &str,
+        handle: LoopHandle<'static, Self>,
+        safe_mode: bool,
     ) -> anyhow::Result<Self> {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display, seat_name);
@@ -190,10 +201,15 @@ impl State {
         crate::toplevel_drag::init(&display);
 
         let clock = Clock::<Monotonic>::new();
-        let cursor_theme = crate::cursor::ThemedCursor::default();
+        let cursor_theme = if safe_mode {
+            crate::cursor::ThemedCursor::builtin()
+        } else {
+            crate::cursor::ThemedCursor::default()
+        };
         let cursor = CursorImageStatus::default_named();
         let cursor_bounds = crate::cursor::bounds(&cursor, &cursor_theme, (0.0, 0.0).into());
         let mut state = Self {
+            config: None,
             compositor: CompositorState::new::<Self>(&display),
             shell: XdgShellState::new::<Self>(&display),
             xwayland: crate::xwayland::XwaylandState::new(&display),
@@ -245,6 +261,7 @@ impl State {
             window_cycle: crate::actions::WindowCycle::default(),
             test_input: false,
             ipc_clients: 0,
+            ipc_connections: crate::ipc::Connections::default(),
             next_window_id: 1,
             clock,
             syncobj: None,
@@ -426,6 +443,13 @@ impl State {
         }
     }
     pub(crate) fn configure_windows(&mut self) {
+        if let Some(config) = &self.config {
+            for managed in self.windows.values_mut() {
+                managed
+                    .decoration
+                    .configure(config.active().decorations.clone());
+            }
+        }
         self.sync_animations();
         self.refresh_recovery_prompt(Instant::now());
         self.reconcile_focus();

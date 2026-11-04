@@ -8,6 +8,13 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn builtin() -> Self {
+        Self {
+            name: "default".into(),
+            size: 24,
+            search_path: None,
+        }
+    }
     pub(super) fn desktop() -> Self {
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -99,11 +106,11 @@ fn search_path() -> Option<OsString> {
 }
 
 fn cursor_size(value: &str) -> Option<u32> {
-    value.parse().ok().filter(|size| (1..=256).contains(size))
+    value.parse().ok().filter(|size| (16..=96).contains(size))
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 1024 && !name.chars().any(char::is_control)
+    !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
 fn setting(text: &str, key: &str) -> Option<String> {

@@ -243,7 +243,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .clone();
     let mut display = Display::<State>::new().context("create nested Wayland display")?;
     let handle = compositor_loop.handle();
-    let mut state = State::new(display.handle(), "floaters-nested", handle.clone())?;
+    let mut state = State::new_with_safe_mode(
+        display.handle(),
+        "floaters-nested",
+        handle.clone(),
+        options.safe_mode,
+    )?;
     let renderer = VulkanRenderer::new_surface_with_priority(
         window.clone(),
         floaters_vulkan::GpuPriority::High,
@@ -293,6 +298,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .window
         .inner_size();
     state.resize_nested(size.width.max(1), size.height.max(1))?;
+    state.start_configuration(options)?;
     let listener = options
         .socket
         .as_deref()
@@ -353,6 +359,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .as_mut()
             .expect("nested state initialized");
         state.popups.cleanup();
+        state.poll_configuration();
         display.flush_clients().context("flush nested input")?;
         state.render_nested()?;
         display

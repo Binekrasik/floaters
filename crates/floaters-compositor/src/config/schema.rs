@@ -1,0 +1,681 @@
+//! Bounded, pure configuration parsing. Values remain private to the coordinator until validated.
+#![warn(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions
+)]
+use floaters_ipc::config::{Diagnostic, Edit};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use toml_edit::{DocumentMut, Item};
+
+pub(super) const MAX_FILE: usize = 65_536;
+pub(super) const MAX_EXPANDED: usize = 262_144;
+const MAX_DIAGNOSTIC_FIELD_BYTES: usize = 128;
+const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Document {
+    pub(crate) schema_version: u32,
+    pub(crate) pointer: Pointer,
+    pub(crate) cursor: Cursor,
+    pub(crate) decorations: Decorations,
+    pub(crate) animations: Animations,
+    pub(crate) bindings: Vec<Binding>,
+    pub(crate) outputs: Outputs,
+}
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            pointer: Pointer::default(),
+            cursor: Cursor::default(),
+            decorations: Decorations::default(),
+            animations: Animations::default(),
+            bindings: Vec::new(),
+            outputs: Outputs::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Pointer {
+    pub(crate) profile: Option<Profile>,
+    pub(crate) speed: Option<f64>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Profile {
+    Flat,
+    Adaptive,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Cursor {
+    pub(crate) theme: Option<String>,
+    pub(crate) size: Option<u32>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Decorations {
+    pub(crate) title_active: [f32; 4],
+    pub(crate) title_inactive: [f32; 4],
+    pub(crate) border_active: [f32; 4],
+    pub(crate) border_inactive: [f32; 4],
+    pub(crate) border_width: u32,
+    pub(crate) title_height: u32,
+    pub(crate) shadow_radius: u32,
+}
+impl Default for Decorations {
+    fn default() -> Self {
+        Self {
+            title_active: [0.16, 0.21, 0.30, 1.0],
+            title_inactive: [0.14, 0.16, 0.20, 1.0],
+            border_active: [0.32, 0.46, 0.68, 1.0],
+            border_inactive: [0.22, 0.25, 0.31, 1.0],
+            border_width: 1,
+            title_height: 32,
+            shadow_radius: 20,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Animations {
+    pub(crate) enabled: bool,
+    pub(crate) duration_scale: f64,
+    pub(crate) curve: [f64; 4],
+}
+impl Default for Animations {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_scale: 1.0,
+            curve: [0.143, 0.737, 0.397, 1.0],
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Binding {
+    chord: String,
+    action: BindingAction,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BindingAction {
+    Close,
+    Minimize,
+    Maximize,
+    Restore,
+    Fullscreen,
+    SnapLeft,
+    SnapRight,
+    Cycle,
+    ShowDesktop,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Outputs {
+    pub(crate) policy: OutputPolicy,
+    pub(crate) primary: Option<Identity>,
+    pub(crate) rules: Vec<OutputRule>,
+}
+impl Default for Outputs {
+    fn default() -> Self {
+        Self {
+            policy: OutputPolicy::Preferred,
+            primary: None,
+            rules: Vec::new(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OutputPolicy {
+    Preferred,
+    MaxRefreshRate,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    pub(crate) connector: String,
+    pub(crate) make: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) serial: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutputRule {
+    pub(crate) identity: Identity,
+    pub(crate) enabled: bool,
+    pub(crate) mode: Option<String>,
+    pub(crate) position: [i32; 2],
+}
+
+pub(crate) fn error(code: &str, field: &str, message: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        code: code.into(),
+        field: diagnostic_text(field, MAX_DIAGNOSTIC_FIELD_BYTES),
+        span: None,
+        message: diagnostic_text(&message.into(), MAX_DIAGNOSTIC_MESSAGE_BYTES),
+    }
+}
+
+fn diagnostic_text(text: &str, limit: usize) -> String {
+    let mut bounded = String::with_capacity(text.len().min(limit));
+    for character in text.chars() {
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        if bounded.len().saturating_add(character.len_utf8()) > limit {
+            break;
+        }
+        bounded.push(character);
+    }
+    bounded
+}
+
+pub(super) fn parse(text: &str) -> Result<Document, Diagnostic> {
+    if text.len() > MAX_FILE {
+        return Err(error("document_too_large", "", "TOML exceeds 64 KiB"));
+    }
+    let syntax: toml_edit::Document<String> =
+        text.parse().map_err(|e: toml_edit::TomlError| Diagnostic {
+            code: "invalid_toml".into(),
+            field: String::new(),
+            span: e.span().map(|s| [s.start, s.end]),
+            message: diagnostic_text(e.message(), MAX_DIAGNOSTIC_MESSAGE_BYTES),
+        })?;
+    bound_item(syntax.as_item(), 0)?;
+    for (path, limit) in [("bindings", 256), ("outputs.rules", 32)] {
+        if let Some(item) = path
+            .split('.')
+            .try_fold(syntax.as_item(), |item, key| item.get(key))
+        {
+            let count = item
+                .as_array()
+                .map(toml_edit::Array::len)
+                .or_else(|| item.as_array_of_tables().map(toml_edit::ArrayOfTables::len));
+            if count.is_some_and(|count| count > limit) {
+                return Err(error(
+                    "resource_limit",
+                    path,
+                    format!("At most {limit} entries are permitted"),
+                ));
+            }
+        }
+    }
+    if !syntax.contains_key("schema_version") {
+        return Err(error(
+            "missing_schema_version",
+            "schema_version",
+            "A configuration document must declare schema_version = 1",
+        ));
+    }
+    let deserializer = toml_edit::de::Deserializer::from(syntax.clone());
+    let document: Document =
+        serde_path_to_error::deserialize(deserializer).map_err(|e| Diagnostic {
+            code: if e.inner().message().contains("unknown field") {
+                "unknown_field"
+            } else {
+                "invalid_value"
+            }
+            .into(),
+            field: diagnostic_text(&e.path().to_string(), MAX_DIAGNOSTIC_FIELD_BYTES),
+            span: e.inner().span().map(|s| [s.start, s.end]),
+            message: diagnostic_text(e.inner().message(), MAX_DIAGNOSTIC_MESSAGE_BYTES),
+        })?;
+    validate(&document).map_err(|mut diagnostic| {
+        let item = diagnostic
+            .field
+            .split('.')
+            .try_fold(syntax.as_item(), |item, part| item.get(part));
+        diagnostic.span = item.and_then(Item::span).map(|span| [span.start, span.end]);
+        diagnostic
+    })?;
+    Ok(document)
+}
+
+fn bound_item(item: &Item, depth: usize) -> Result<(), Diagnostic> {
+    if depth > 16 {
+        return Err(error("nesting_limit", "", "TOML nesting exceeds 16"));
+    }
+    if let Some(table) = item.as_table_like() {
+        for (key, child) in table.iter() {
+            if key.len() > 128 {
+                return Err(error("invalid_key", key, "Key exceeds 128 bytes"));
+            }
+            bound_item(child, depth.saturating_add(1))?;
+        }
+    } else if let Some(array) = item.as_array_of_tables() {
+        for table in array {
+            for (_, child) in table {
+                bound_item(child, depth.saturating_add(1))?;
+            }
+        }
+    } else if let Some(value) = item.as_value() {
+        bound_value(value, depth)?;
+    }
+    Ok(())
+}
+fn bound_value(value: &toml_edit::Value, depth: usize) -> Result<(), Diagnostic> {
+    if depth > 16 {
+        return Err(error("nesting_limit", "", "TOML nesting exceeds 16"));
+    }
+    match value {
+        toml_edit::Value::Array(array) => {
+            for value in array {
+                bound_value(value, depth.saturating_add(1))?;
+            }
+        }
+        toml_edit::Value::InlineTable(table) => {
+            for (_, value) in table {
+                bound_value(value, depth.saturating_add(1))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
+    if document.schema_version != 1 {
+        return Err(error(
+            "unsupported_schema",
+            "schema_version",
+            "Only schema version 1 is supported",
+        ));
+    }
+    if document
+        .pointer
+        .speed
+        .is_some_and(|s| !s.is_finite() || !(-1.0..=1.0).contains(&s))
+    {
+        return Err(error(
+            "out_of_range",
+            "pointer.speed",
+            "Speed must be finite and between -1 and 1",
+        ));
+    }
+    if let Some(theme) = &document.cursor.theme {
+        bounded_name(theme, "cursor.theme", 128)?;
+    }
+    if document
+        .cursor
+        .size
+        .is_some_and(|size| !(16..=96).contains(&size))
+    {
+        return Err(error(
+            "out_of_range",
+            "cursor.size",
+            "Cursor size must be 16 through 96 logical pixels",
+        ));
+    }
+    validate_visuals(document)?;
+    validate_bindings(document)?;
+    if document.outputs.rules.len() > 32 {
+        return Err(error(
+            "resource_limit",
+            "outputs.rules",
+            "At most 32 output rules are permitted",
+        ));
+    }
+    let mut identities = BTreeSet::new();
+    for rule in &document.outputs.rules {
+        validate_identity(&rule.identity)?;
+        let identity = serde_json::to_string(&rule.identity).expect("identity serializes");
+        if !identities.insert(identity) {
+            return Err(error(
+                "ambiguous_output",
+                "outputs.rules",
+                "Duplicate output identity",
+            ));
+        }
+        if let Some(mode) = &rule.mode {
+            bounded_name(mode, "outputs.rules.mode", 256)?;
+        }
+        if rule
+            .position
+            .into_iter()
+            .any(|v| !(-32_768..=32_767).contains(&v))
+        {
+            return Err(error(
+                "out_of_range",
+                "outputs.rules.position",
+                "Output origins must be -32768 through 32767",
+            ));
+        }
+    }
+    if let Some(primary) = &document.outputs.primary {
+        validate_identity(primary)?;
+    }
+    if serde_json::to_vec(document)
+        .expect("finite validated document serializes")
+        .len()
+        > MAX_EXPANDED
+    {
+        return Err(error(
+            "expanded_limit",
+            "",
+            "Resolved document exceeds 256 KiB",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_visuals(document: &Document) -> Result<(), Diagnostic> {
+    let d = &document.decorations;
+    for (field, color) in [
+        ("title_active", d.title_active),
+        ("title_inactive", d.title_inactive),
+        ("border_active", d.border_active),
+        ("border_inactive", d.border_inactive),
+    ] {
+        if color
+            .into_iter()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+            || color[3].to_bits() != 1.0f32.to_bits()
+        {
+            return Err(error(
+                "out_of_range",
+                &format!("decorations.{field}"),
+                "Colors are four finite components in [0, 1], with opaque alpha 1",
+            ));
+        }
+    }
+    for (field, value, min, max) in [
+        ("border_width", d.border_width, 0, 16),
+        ("title_height", d.title_height, 16, 64),
+        ("shadow_radius", d.shadow_radius, 0, 64),
+    ] {
+        if !(min..=max).contains(&value) {
+            return Err(error(
+                "out_of_range",
+                &format!("decorations.{field}"),
+                format!("Value must be {min} through {max} logical pixels"),
+            ));
+        }
+    }
+    if !document.animations.duration_scale.is_finite()
+        || !(0.0..=2.0).contains(&document.animations.duration_scale)
+    {
+        return Err(error(
+            "out_of_range",
+            "animations.duration_scale",
+            "Scale must be finite and between 0 and 2",
+        ));
+    }
+    if document
+        .animations
+        .curve
+        .into_iter()
+        .any(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
+        return Err(error(
+            "out_of_range",
+            "animations.curve",
+            "Bezier control points must be finite and between 0 and 1",
+        ));
+    }
+    Ok(())
+}
+fn validate_bindings(document: &Document) -> Result<(), Diagnostic> {
+    if document.bindings.len() > 256 {
+        return Err(error(
+            "resource_limit",
+            "bindings",
+            "At most 256 bindings are permitted",
+        ));
+    }
+    let mut chords = BTreeSet::new();
+    for binding in &document.bindings {
+        let chord = normalized_chord(&binding.chord)?;
+        if !chords.insert(chord.clone()) {
+            return Err(error(
+                "duplicate_chord",
+                "bindings",
+                "Two bindings select the same chord",
+            ));
+        }
+        if chord.iter().any(|s| s == "Ctrl") && chord.iter().any(|s| s == "Alt") {
+            let key = chord.last().expect("validated chord is nonempty");
+            if matches!(key.as_str(), "BackSpace" | "Delete" | "Escape")
+                || (1..=12).any(|n| key == &format!("F{n}"))
+            {
+                return Err(error(
+                    "reserved_chord",
+                    "bindings",
+                    "Recovery, exit and VT controls are reserved",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+fn bounded_name(name: &str, field: &str, max: usize) -> Result<(), Diagnostic> {
+    if name.is_empty() || name.len() > max || name.chars().any(char::is_control) {
+        return Err(error(
+            "invalid_value",
+            field,
+            format!("Name must contain 1 through {max} bytes without control characters"),
+        ));
+    }
+    Ok(())
+}
+fn validate_identity(identity: &Identity) -> Result<(), Diagnostic> {
+    bounded_name(&identity.connector, "outputs.rules.identity.connector", 128)?;
+    for name in [&identity.make, &identity.model, &identity.serial]
+        .into_iter()
+        .flatten()
+    {
+        bounded_name(name, "outputs.rules.identity", 128)?;
+    }
+    Ok(())
+}
+fn normalized_chord(chord: &str) -> Result<Vec<String>, Diagnostic> {
+    bounded_name(chord, "bindings.chord", 128)?;
+    let mut parts = chord.split('+').map(String::from).collect::<Vec<_>>();
+    let key = parts
+        .pop()
+        .ok_or_else(|| error("invalid_chord", "bindings", "A chord needs a key"))?;
+    let mut modifiers = BTreeSet::new();
+    for modifier in parts {
+        if !matches!(modifier.as_str(), "Ctrl" | "Alt" | "Shift" | "Super")
+            || !modifiers.insert(modifier)
+        {
+            return Err(error(
+                "invalid_chord",
+                "bindings",
+                "Unknown or repeated modifier",
+            ));
+        }
+    }
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(error(
+            "invalid_chord",
+            "bindings",
+            "Key must be an XKB keysym name",
+        ));
+    }
+    let mut result = modifiers.into_iter().collect::<Vec<_>>();
+    result.push(key);
+    Ok(result)
+}
+
+pub(super) const FIELDS: &[&str] = &[
+    "pointer.profile",
+    "pointer.speed",
+    "cursor.theme",
+    "cursor.size",
+    "decorations.title_active",
+    "decorations.title_inactive",
+    "decorations.border_active",
+    "decorations.border_inactive",
+    "decorations.border_width",
+    "decorations.title_height",
+    "decorations.shadow_radius",
+    "animations.enabled",
+    "animations.duration_scale",
+    "animations.curve",
+    "bindings",
+    "outputs.policy",
+    "outputs.primary",
+    "outputs.rules",
+];
+pub(super) fn explicit_fields(text: &str) -> BTreeSet<String> {
+    let Ok(document) = text.parse::<DocumentMut>() else {
+        return BTreeSet::new();
+    };
+    FIELDS
+        .iter()
+        .filter(|path| {
+            path.split('.')
+                .try_fold(document.as_item(), |item, key| item.get(key))
+                .is_some()
+        })
+        .map(|path| (*path).into())
+        .collect()
+}
+pub(super) fn value(document: &Document) -> Value {
+    serde_json::to_value(document).expect("validated document serializes")
+}
+pub(super) fn field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(value, |v, key| v.get(key))
+}
+pub(super) fn edit(base: &Document, edit: &Edit) -> Result<Document, Diagnostic> {
+    match edit {
+        Edit::Document { text } => parse(text),
+        Edit::Patch { fields } => {
+            let mut value = value(base);
+            for (path, replacement) in fields {
+                if !FIELDS.contains(&path.as_str()) {
+                    return Err(error(
+                        "unknown_field",
+                        path,
+                        "Patch path is not a schema field",
+                    ));
+                }
+                let mut target = &mut value;
+                for key in path.split('.') {
+                    target = target.get_mut(key).expect("schema field exists");
+                }
+                *target = replacement.clone();
+            }
+            let document = serde_json::from_value(value)
+                .map_err(|e| error("invalid_value", "", e.to_string()))?;
+            validate(&document)?;
+            Ok(document)
+        }
+    }
+}
+
+/// Replaces only changed fields, retaining comments and formatting on existing values.
+pub(super) fn render(
+    text: &str,
+    before: &Document,
+    after: &Document,
+) -> Result<String, Diagnostic> {
+    let mut syntax: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| error("invalid_toml", "", e.to_string()))?;
+    let before = value(before);
+    let expected = after;
+    let after = value(after);
+    for path in FIELDS {
+        let next = field(&after, path).expect("schema field exists");
+        if field(&before, path) == Some(next) {
+            continue;
+        }
+        let parts = path.split('.').collect::<Vec<_>>();
+        let mut table = syntax.as_table_mut();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !table.contains_key(part) {
+                table.insert(part, Item::Table(toml_edit::Table::new()));
+            }
+            table = table
+                .get_mut(part)
+                .and_then(Item::as_table_mut)
+                .ok_or_else(|| {
+                    error(
+                        "manual_save_required",
+                        path,
+                        "Inline table editing requires a full-document save",
+                    )
+                })?;
+        }
+        let key = parts.last().expect("schema path nonempty");
+        if next.is_null() {
+            table.remove(key);
+            continue;
+        }
+        let encoded = json_to_toml(next)?;
+        let mut item = Item::Value(encoded);
+        if let (Some(old), Some(new)) =
+            (table.get(key).and_then(Item::as_value), item.as_value_mut())
+        {
+            *new.decor_mut() = old.decor().clone();
+        }
+        if let Some(existing) = table.get_mut(key) {
+            *existing = item;
+        } else {
+            table.insert(key, item);
+        }
+    }
+    if !syntax.contains_key("schema_version") {
+        syntax.insert("schema_version", toml_edit::value(1));
+    }
+    let output = syntax.to_string();
+    if output.len() > MAX_FILE {
+        return Err(error("document_too_large", "", "Saved TOML exceeds 64 KiB"));
+    }
+    if parse(&output)? != *expected {
+        return Err(error(
+            "manual_save_required",
+            "",
+            "The edited document cannot be represented without changing unrelated syntax",
+        ));
+    }
+    Ok(output)
+}
+fn json_to_toml(value: &Value) -> Result<toml_edit::Value, Diagnostic> {
+    Ok(match value {
+        Value::Bool(v) => (*v).into(),
+        Value::String(v) => v.as_str().into(),
+        Value::Number(v) => {
+            if let Some(v) = v.as_i64() {
+                v.into()
+            } else {
+                v.as_f64()
+                    .ok_or_else(|| error("invalid_value", "", "Number does not fit TOML"))?
+                    .into()
+            }
+        }
+        Value::Array(values) => toml_edit::Value::Array(
+            values
+                .iter()
+                .map(json_to_toml)
+                .collect::<Result<toml_edit::Array, _>>()?,
+        ),
+        Value::Object(values) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (key, value) in values {
+                if !value.is_null() {
+                    table.insert(key, json_to_toml(value)?);
+                }
+            }
+            toml_edit::Value::InlineTable(table)
+        }
+        Value::Null => {
+            return Err(error(
+                "invalid_value",
+                "",
+                "TOML arrays cannot contain null",
+            ));
+        }
+    })
+}

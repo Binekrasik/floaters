@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 const WINDOW_EASING: [f64; 4] = [0.143, 0.737, 0.397, 1.0];
 const MINIMIZE_END: [f64; 4] = [1.0, 1.0, 0.48, 0.49];
 const RESTORE_START: [f64; 4] = [1.0, 1.0, 0.22, 0.21];
@@ -194,6 +195,7 @@ impl VisualRect {
     }
 }
 struct Transition {
+    settings: crate::config::schema::Animations,
     from: VisualRect,
     to: VisualRect,
     started: Instant,
@@ -202,14 +204,20 @@ struct Transition {
 impl Transition {
     fn sample(&self, now: Instant) -> VisualRect {
         let elapsed = now.saturating_duration_since(self.started);
-        let time = (elapsed.as_secs_f64() / self.kind.duration().as_secs_f64()).clamp(0.0, 1.0);
-        let progress = cubic_bezier(time, WINDOW_EASING);
-        let fade_time = elapsed.as_secs_f64() / self.kind.fade_duration().as_secs_f64();
+        if self.settings.duration_scale == 0.0 {
+            return self.to;
+        }
+        let time = (elapsed.as_secs_f64()
+            / (self.kind.duration().as_secs_f64() * self.settings.duration_scale))
+            .clamp(0.0, 1.0);
+        let progress = cubic_bezier(time, self.settings.curve);
+        let fade_time = elapsed.as_secs_f64()
+            / (self.kind.fade_duration().as_secs_f64() * self.settings.duration_scale);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "Opacity uses f32 precision for progress bounded to 0..=1."
         )]
-        let fade = cubic_bezier(fade_time, WINDOW_EASING) as f32;
+        let fade = cubic_bezier(fade_time, self.settings.curve) as f32;
         let target = if matches!(self.kind, TransitionKind::Minimize) {
             self.from
                 .geometry_toward(self.to, MINIMIZE_END)
@@ -228,7 +236,8 @@ impl Transition {
         }
     }
     fn finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started) >= self.kind.duration()
+        now.saturating_duration_since(self.started)
+            >= self.kind.duration().mul_f64(self.settings.duration_scale)
     }
 }
 #[derive(Default)]
@@ -293,12 +302,24 @@ struct Departing {
 }
 #[derive(Default)]
 pub(crate) struct Animations {
+    settings: crate::config::schema::Animations,
     tracked: HashMap<WindowId, Tracked>,
     departing: Vec<Departing>,
     stack: Vec<WindowId>,
     pub(crate) tiling_preview: Option<TilingPreview>,
 }
 impl Animations {
+    pub(crate) fn configure(&mut self, settings: crate::config::schema::Animations) {
+        if self.settings != settings {
+            self.settings = settings;
+            self.departing.clear();
+            for tracked in self.tracked.values_mut() {
+                tracked.transition = None;
+            }
+            self.tiling_preview = None;
+        }
+    }
+
     pub(crate) fn sync(
         &mut self,
         policy: &WindowManager,
@@ -346,6 +367,10 @@ impl Animations {
             self.departing.drain(..self.departing.len() - 512);
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Retargeting preserves visibility, placement and snapshot ownership in one transition"
+    )]
     fn sync_window(
         &mut self,
         id: WindowId,
@@ -355,6 +380,10 @@ impl Animations {
         now: Instant,
         interactive: bool,
     ) {
+        if !self.settings.enabled || self.settings.duration_scale == 0.0 {
+            self.tracked.insert(id, next);
+            return;
+        }
         let rect = VisualRect::from(next.rect);
         let from = if let Some(old) = self.tracked.get(&id) {
             if old.unchanged(&next) && !(interactive && old.transition.is_some()) {
@@ -364,6 +393,7 @@ impl Animations {
                     && outgoing.transition.to != minimized
                 {
                     outgoing.transition = Transition {
+                        settings: self.settings.clone(),
                         from: outgoing.transition.sample(now),
                         to: minimized,
                         started: now,
@@ -381,6 +411,7 @@ impl Animations {
                         snapshot: std::mem::take(snapshot),
                         output: old.output,
                         transition: Transition {
+                            settings: self.settings.clone(),
                             from: old.sample(now),
                             to: minimized,
                             started: now,
@@ -420,6 +451,7 @@ impl Animations {
                             (motion.from.opacity, motion.started, motion.kind)
                         };
                         Transition {
+                            settings: self.settings.clone(),
                             from: VisualRect { opacity, ..rect },
                             to: rect,
                             started,
@@ -447,6 +479,7 @@ impl Animations {
         if let Some((from, kind)) = from {
             next.native_content = kind.resizes_maximized();
             next.transition = Some(Transition {
+                settings: self.settings.clone(),
                 from,
                 to: rect,
                 started: now,
@@ -485,6 +518,10 @@ impl Animations {
     }
     pub(crate) fn remove(&mut self, id: WindowId, mut snapshot: Snapshot, now: Instant) {
         let old = self.tracked.remove(&id);
+        if !self.settings.enabled || self.settings.duration_scale == 0.0 {
+            self.take_departing(id);
+            return;
+        }
         let outgoing = self.take_departing(id);
         let Some(old) = old else { return };
         let from = if let Some(outgoing) = outgoing {
@@ -504,6 +541,7 @@ impl Animations {
                 snapshot,
                 output: old.output,
                 transition: Transition {
+                    settings: self.settings.clone(),
                     from,
                     to: from.inset(CLOSE_SCALE).faded(),
                     started: now,
@@ -611,7 +649,11 @@ impl State {
             self.interaction.as_ref().map(|interaction| interaction.id),
             now,
         );
-        self.sync_tiling_preview(now);
+        if self.config.as_ref().is_none_or(|config| {
+            config.active().animations.enabled && config.active().animations.duration_scale > 0.0
+        }) {
+            self.sync_tiling_preview(now);
+        }
         if self.animation_timer.is_some() || !self.animations.tick(Instant::now()) {
             return;
         }
@@ -855,6 +897,7 @@ mod tests {
             TransitionKind::Placement,
         ] {
             let motion = Transition {
+                settings: crate::config::schema::Animations::default(),
                 from: VisualRect::from(Rect::new(100, 100, 400, 300).unwrap()).faded(),
                 to: Rect::new(500, 600, 200, 100).unwrap().into(),
                 started: now,
@@ -878,6 +921,7 @@ mod tests {
         let rect = VisualRect::from(Rect::new(100, 100, 400, 300).unwrap());
         let kind = TransitionKind::Open;
         let motion = Transition {
+            settings: crate::config::schema::Animations::default(),
             from: rect.inset(0.8).faded(),
             to: rect,
             started: now,
@@ -1428,6 +1472,7 @@ mod tests {
             let from = VisualRect::from(rect).inset(OPEN_SCALE).faded();
             let mut tracked = Tracked::new(state.policy.window(id).unwrap(), true);
             tracked.transition = Some(Transition {
+                settings: crate::config::schema::Animations::default(),
                 from,
                 to: rect.into(),
                 started: now,
@@ -1450,6 +1495,7 @@ mod tests {
         let first = VisualRect::from(Rect::new(100, 100, 400, 300).unwrap());
         let last = VisualRect::from(Rect::new(0, 0, 1000, 800).unwrap());
         let motion = Transition {
+            settings: crate::config::schema::Animations::default(),
             from: first,
             to: last,
             started: now,
@@ -1460,6 +1506,7 @@ mod tests {
         let midway = motion.sample(now + motion.kind.duration() / 2);
         assert!(midway.w > first.w && midway.w < last.w);
         let reverse = Transition {
+            settings: crate::config::schema::Animations::default(),
             from: midway,
             to: first,
             started: now + SETTLE_TIME / 2,
@@ -1562,6 +1609,7 @@ mod tests {
                 output: OutputId(1),
                 native_content: false,
                 transition: Some(Transition {
+                    settings: crate::config::schema::Animations::default(),
                     from: VisualRect::from(rect).inset(OPEN_SCALE).faded(),
                     to: rect.into(),
                     started: now,
@@ -1594,6 +1642,7 @@ mod tests {
             id: below,
             snapshot: Snapshot::default(),
             transition: Transition {
+                settings: crate::config::schema::Animations::default(),
                 from: rect.into(),
                 to: VisualRect::from(rect).faded(),
                 started: now,

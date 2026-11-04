@@ -78,7 +78,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         bail!("seat is inactive; start Floaters on the active virtual terminal");
     }
     let seat_name = session.seat();
-    let mut state = State::new(display.handle(), &seat_name, handle.clone())?;
+    let mut state = State::new_with_safe_mode(
+        display.handle(),
+        &seat_name,
+        handle.clone(),
+        options.safe_mode,
+    )?;
     state.native_session = Some(session.clone());
     smithay::wayland::presentation::PresentationState::new::<State>(
         &display.handle(),
@@ -107,6 +112,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         }
     }
     state.sync_outputs()?;
+    state.start_configuration(options)?;
 
     register_native_sources(&handle, session, notifier, &seat_name, &mut state)?;
 
@@ -170,6 +176,7 @@ fn run_native_loop(
         if !state.running {
             break;
         }
+        state.poll_configuration();
         state.popups.cleanup();
         display
             .flush_clients()

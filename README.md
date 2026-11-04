@@ -98,6 +98,8 @@ Each monitor selects its own rate and has an independent frame scheduler. The op
 
 Native pointer comparison settings are `--pointer-accel flat|adaptive` and `--pointer-speed -1..1`. Device logs report the actual libinput settings. `--latency-trace` reports bounded timing percentiles and presentation counters. See [input-latency.md](input-latency.md) for metric definitions and measurement limits.
 
+Floaters watches `~/.config/floaters/config.toml` for live decoration colors and animation preferences. `--config PATH` selects another source, and `--safe-mode` selects safe defaults. Settings clients use version-2 IPC, asynchronous transaction receipts and leased previews. See [configuration usage](docs/configuration-usage.md) for supported fields, persistence and recovery, and `floatersctl config capabilities` for backend gates.
+
 Native touchpads enable tap-to-click automatically: one-finger taps left-click, two-finger taps right-click and three-finger taps middle-click, where supported by the device. Two-finger scrolling uses natural scrolling, so content follows your fingers. These settings also apply to newly connected touchpads. Nested mode uses the parent compositor's touchpad settings.
 
 ## Taskbar and launcher
@@ -274,7 +276,7 @@ python3 scripts/pointer-lock-smoke.py --release
 
 ## Remaining scope
 
-Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, rounded shadow masks, configuration and reload, fractional output scaling, complete layer-shell popup and focus handling, text input, shell events and previews.
+Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based shell preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, rounded shadow masks, risky configuration trials and reversible backend plans, fractional output scaling, complete layer-shell popup and focus handling, text input and shell events.
 
 The following protocol extensions are planned:
 

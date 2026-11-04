@@ -10,13 +10,11 @@ use smithay::reexports::calloop::{
 };
 use std::os::unix::fs::FileTypeExt;
 use std::{
-    cell::Cell,
     ffi::OsStr,
     io::{ErrorKind, Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::PathBuf,
-    rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Socket {
@@ -38,10 +36,6 @@ pub(crate) fn listen(handle: &LoopHandle<'static, State>, name: &OsStr) -> Resul
     let path = PathBuf::from(runtime).join(filename);
     listen_at(handle, path)
 }
-#[expect(
-    clippy::too_many_lines,
-    reason = "Connection sources, limits and timeout sources are installed with shared lifecycle ownership"
-)]
 fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socket> {
     if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_socket())
         && std::os::unix::net::UnixStream::connect(&path)
@@ -53,14 +47,13 @@ fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socke
     let socket = Socket { path };
     std::fs::set_permissions(&socket.path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    // Sources use the state's handle so they cannot keep their own event loop and seat alive.
     handle
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            move |_, listener, state| {
+            |_, listener, state| {
                 for _ in 0..16 {
-                    let (stream, _) = match listener.accept() {
-                        Ok(client) => client,
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
                         Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                         Err(error) => {
                             tracing::warn!(?error, "accept IPC client");
@@ -70,103 +63,206 @@ fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socke
                     if state.ipc_clients >= 32 {
                         continue;
                     }
-                    stream.set_nonblocking(true)?;
-                    let mut received = Vec::new();
-                    let mut outgoing = Vec::new();
-                    let mut written = 0;
-                    let done = Rc::new(Cell::new(false));
-                    let connection_done = Rc::clone(&done);
-                    let registration = state.handle.insert_source(
-                        Generic::new(stream, Interest::BOTH, Mode::Edge),
-                        move |ready, stream, state| {
-                            let mut io = &**stream;
-                            if outgoing.is_empty() && ready.readable {
-                                let mut buffer = [0; 4096];
-                                loop {
-                                    match io.read(&mut buffer) {
-                                        Ok(0) => {
-                                            if !connection_done.replace(true) {
-                                                state.ipc_clients =
-                                                    state.ipc_clients.saturating_sub(1);
-                                            }
-                                            return Ok(PostAction::Remove);
-                                        }
-                                        Ok(count) => {
-                                            received.extend_from_slice(&buffer[..count]);
-                                            if received.len() > floaters_ipc::MAX_REQUEST {
-                                                outgoing =
-                                                    error_response("request exceeds maximum size");
-                                                break;
-                                            }
-                                            if received.contains(&b'\n') {
-                                                outgoing = process_request(state, &received);
-                                                break;
-                                            }
-                                        }
-                                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                                            break;
-                                        }
-                                        Err(error) => {
-                                            tracing::debug!(?error, "read IPC client");
-                                            connection_done.set(true);
-                                            state.ipc_clients = state.ipc_clients.saturating_sub(1);
-                                            return Ok(PostAction::Remove);
-                                        }
-                                    }
-                                }
-                            }
-                            while written < outgoing.len() {
-                                match io.write(&outgoing[written..]) {
-                                    Ok(0) => break,
-                                    Ok(count) => written += count,
-                                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                                        return Ok(PostAction::Continue);
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(?error, "write IPC client");
-                                        break;
-                                    }
-                                }
-                            }
-                            if outgoing.is_empty() {
-                                Ok(PostAction::Continue)
-                            } else {
-                                connection_done.set(true);
-                                state.ipc_clients = state.ipc_clients.saturating_sub(1);
-                                Ok(PostAction::Remove)
-                            }
-                        },
-                    );
-                    let token = match registration {
-                        Ok(token) => token,
-                        Err(error) => {
-                            tracing::warn!(?error, "register IPC client");
-                            continue;
-                        }
-                    };
-                    state.ipc_clients += 1;
-                    if let Err(error) = state.handle.insert_source(
-                        Timer::from_duration(Duration::from_secs(2)),
-                        move |_, (), state| {
-                            if !done.replace(true) {
-                                state.handle.remove(token);
-                                state.ipc_clients = state.ipc_clients.saturating_sub(1);
-                            }
-                            TimeoutAction::Drop
-                        },
-                    ) {
-                        state.handle.remove(token);
-                        state.ipc_clients = state.ipc_clients.saturating_sub(1);
-                        tracing::warn!(?error, "register IPC timeout");
+                    if !rustix::net::sockopt::socket_peercred(&stream)
+                        .is_ok_and(|credentials| credentials.uid == rustix::process::getuid())
+                    {
+                        continue;
                     }
+                    stream.set_nonblocking(true)?;
+                    state.ipc_connections.0.push_back(Connection {
+                        stream,
+                        received: Vec::new(),
+                        outgoing: Vec::new(),
+                        written: 0,
+                        owner: None,
+                        event_sequence: 0,
+                        expires: Instant::now() + Duration::from_secs(2),
+                        responded: false,
+                    });
+                    state.ipc_clients += 1;
                 }
                 Ok(PostAction::Continue)
             },
         )
         .map_err(|error| error.error)
         .context("register IPC listener")?;
+    handle
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(4)),
+            |_, (), state| {
+                pump_connections(state);
+                TimeoutAction::ToDuration(Duration::from_millis(4))
+            },
+        )
+        .map_err(|error| error.error)
+        .context("register IPC connection pump")?;
     tracing::info!(path = %socket.path.display(), "private compositor IPC listening");
     Ok(socket)
+}
+
+#[derive(Default)]
+pub(crate) struct Connections(std::collections::VecDeque<Connection>);
+struct Connection {
+    stream: std::os::unix::net::UnixStream,
+    received: Vec<u8>,
+    outgoing: Vec<u8>,
+    written: usize,
+    owner: Option<String>,
+    event_sequence: u64,
+    expires: Instant,
+    responded: bool,
+}
+fn pump_connections(state: &mut State) {
+    let mut connections = std::mem::take(&mut state.ipc_connections.0);
+    let started = Instant::now();
+    for _ in 0..connections.len().min(8) {
+        let mut connection = connections.pop_front().expect("bounded connection count");
+        if connection.pump(state) {
+            connections.push_back(connection);
+        } else {
+            if let (Some(owner), Some(config)) = (&connection.owner, &mut state.config) {
+                config.disconnected(owner, Instant::now());
+            }
+            state.ipc_clients = state.ipc_clients.saturating_sub(1);
+        }
+        if started.elapsed() >= Duration::from_millis(1) {
+            break;
+        }
+    }
+    state.ipc_connections.0 = connections;
+}
+impl Connection {
+    fn pump(&mut self, state: &mut State) -> bool {
+        if Instant::now() >= self.expires {
+            return false;
+        }
+        if !self.responded || self.owner.is_some() {
+            let mut buffer = [0u8; 4096];
+            for _ in 0..17 {
+                match self.stream.read(&mut buffer) {
+                    Ok(0) => return false,
+                    Ok(count) => {
+                        if self.responded {
+                            return false;
+                        }
+                        self.received.extend_from_slice(&buffer[..count]);
+                        if self.received.len() > floaters_ipc::MAX_REQUEST {
+                            self.outgoing = error_response("request exceeds maximum size");
+                            self.responded = true;
+                            break;
+                        }
+                        if self.received.contains(&b'\n') {
+                            self.outgoing = self.execute(state);
+                            self.responded = true;
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        tracing::debug!(?error, "read IPC client");
+                        return false;
+                    }
+                }
+            }
+        }
+        if let (Some(_), Some(config)) = (&self.owner, &state.config)
+            && self.event_sequence != config.event_sequence()
+        {
+            let event = config.response(Ok(
+                serde_json::json!({"event":"state_changed","snapshot":config.subscription_snapshot()}),
+            ));
+            let Ok(mut bytes) = serde_json::to_vec(&event) else {
+                return false;
+            };
+            bytes.push(b'\n');
+            if self.outgoing.len().saturating_sub(self.written) + bytes.len() > 65_536 {
+                return false;
+            }
+            if self.written > 0 {
+                self.outgoing.drain(..self.written);
+                self.written = 0;
+            }
+            self.outgoing.extend(bytes);
+            self.event_sequence = config.event_sequence();
+        }
+        let limit = self.written.saturating_add(65_536).min(self.outgoing.len());
+        while self.written < limit {
+            match self.stream.write(&self.outgoing[self.written..limit]) {
+                Ok(0) => return false,
+                Ok(count) => self.written += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+                Err(error) => {
+                    tracing::debug!(?error, "write IPC client");
+                    return false;
+                }
+            }
+        }
+        if self.written == self.outgoing.len() && self.responded {
+            if self.owner.is_none() {
+                return false;
+            }
+            self.outgoing.clear();
+            self.written = 0;
+        }
+        true
+    }
+    fn execute(&mut self, state: &mut State) -> Vec<u8> {
+        let configuration = serde_json::from_slice::<serde_json::Value>(&self.received)
+            .is_ok_and(|value| value.get("version").and_then(serde_json::Value::as_u64) == Some(2));
+        if !configuration {
+            return process_request(state, &self.received);
+        }
+        let Some(config) = &mut state.config else {
+            return error_response("configuration is unavailable");
+        };
+        let result = match serde_json::from_slice::<floaters_ipc::config::Request>(&self.received) {
+            Ok(request) if request.version == floaters_ipc::config::VERSION => {
+                if matches!(request.command, floaters_ipc::config::Command::Subscribe) {
+                    match config.subscribe(Instant::now()) {
+                        Ok((owner, result)) => {
+                            self.owner = Some(owner);
+                            self.expires = Instant::now() + Duration::from_secs(600);
+                            self.event_sequence = config.event_sequence();
+                            Ok(result)
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    config.request(&request.command, Instant::now())
+                }
+            }
+            Ok(_) => Err(crate::config::schema::error(
+                "unsupported_version",
+                "",
+                "Unsupported configuration version",
+            )),
+            Err(error) => Err(crate::config::schema::error(
+                "invalid_request",
+                "",
+                error.to_string(),
+            )),
+        };
+        let mut bytes = serde_json::to_vec(&config.response(result))
+            .expect("bounded configuration response serializes");
+        let limit = if self.owner.is_some() {
+            65_536
+        } else {
+            floaters_ipc::MAX_RESPONSE
+        };
+        if bytes.len() > limit {
+            if let Some(owner) = self.owner.take() {
+                config.disconnected(&owner, Instant::now());
+            }
+            bytes = serde_json::to_vec(&config.response(Err(crate::config::schema::error(
+                "resync_required",
+                "",
+                "Response exceeds connection budget",
+            ))))
+            .expect("fixed response serializes");
+        }
+        bytes.push(b'\n');
+        bytes
+    }
 }
 fn error_response(error: &str) -> Vec<u8> {
     serde_json::to_vec(&Response {

@@ -24,6 +24,8 @@ pub(crate) struct Options {
     pub(crate) latency_trace: bool,
     pub(crate) shell: bool,
     pub(crate) xwayland: bool,
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) safe_mode: bool,
 }
 impl Options {
     pub(crate) fn parse() -> Result<Option<Self>> {
@@ -42,16 +44,27 @@ impl Options {
             latency_trace: false,
             shell: false,
             xwayland: true,
+            config: None,
+            safe_mode: false,
         };
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--latency-trace    Report bounded timing samples every five seconds\n--shell            Start the Floaters taskbar and application launcher\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--shell            Start the Floaters taskbar and application launcher\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
                 "--latency-trace" => result.latency_trace = true,
+                "--config" => {
+                    result.config = Some(
+                        arguments
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("--config needs a path"))?
+                            .into(),
+                    );
+                }
+                "--safe-mode" => result.safe_mode = true,
                 "--shell" => result.shell = true,
                 "--no-xwayland" => result.xwayland = false,
                 "--pointer-accel" => {
@@ -110,22 +123,30 @@ impl Options {
                 _ => bail!("unknown argument {argument:?}; use --help"),
             }
         }
-        if result.wayland && result.check {
+        if result.safe_mode {
+            result.pointer = PointerSettings::default();
+            result.mode_selection = ModeSelection::Preferred;
+        }
+        result.validate_backend()?;
+        Ok(Some(result))
+    }
+    fn validate_backend(&self) -> Result<()> {
+        if self.wayland && self.check {
             bail!("--check probes DRM capabilities; omit --wayland for capability checks");
         }
-        if result.wayland && result.device.is_some() {
+        if self.wayland && self.device.is_some() {
             bail!("--device applies to the DRM backend");
         }
-        if result.wayland && result.mode_selection == ModeSelection::MaxRefreshRate {
+        if self.wayland && self.mode_selection == ModeSelection::MaxRefreshRate {
             bail!("--max-refresh-rate applies to the DRM backend");
         }
-        if result.wayland && result.pointer != PointerSettings::default() {
+        if self.wayland && self.pointer != PointerSettings::default() {
             bail!("pointer acceleration settings apply to the DRM backend");
         }
-        if result.test_input && !result.wayland {
+        if self.test_input && !self.wayland {
             bail!("--test-input requires --backend wayland");
         }
-        Ok(Some(result))
+        Ok(())
     }
 }
 

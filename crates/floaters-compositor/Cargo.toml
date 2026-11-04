@@ -13,6 +13,12 @@ path = "src/main.rs"
 ab_glyph = "0.2.32"
 floaters-ipc = { path = "../floaters-ipc" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_path_to_error = "0.1"
+toml_edit = { version = "0.25.13", features = ["serde"] }
+sha2 = "0.10"
+notify = "8"
+rustix = { version = "1.1", features = ["fs", "net", "process", "event", "rand"] }
 floaters-core.workspace = true
 floaters-render.workspace = true
 floaters-vulkan.workspace = true
@@ -25,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 drm-ffi = "=0.9.1"
+proptest = "1"
 
 [lints]
 workspace = true

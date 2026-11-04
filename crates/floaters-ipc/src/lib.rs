@@ -1,6 +1,9 @@
 //! Versioned, bounded desktop commands and snapshots. Window IDs are opaque and never reused in a session.
 use serde::{Deserialize, Serialize};
 
+pub mod config;
+pub mod config_cli;
+
 /// Current wire contract version.
 pub const VERSION: u32 = 1;
 /// Maximum encoded request bytes, including the trailing newline.

@@ -109,6 +109,14 @@ impl Default for ThemedCursor {
     }
 }
 impl ThemedCursor {
+    pub(crate) fn builtin() -> Self {
+        Self {
+            settings: Settings::builtin(),
+            cursors: HashMap::from([(CursorIcon::Default, vec![CursorFrame::fallback()])]),
+            current: CursorIcon::Default,
+            frame: 0,
+        }
+    }
     pub(crate) fn set_x11_cursor(&self, wm: &mut smithay::xwayland::X11Wm) -> anyhow::Result<()> {
         let frame = self
             .cursors

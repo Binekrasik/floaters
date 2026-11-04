@@ -4,6 +4,7 @@ mod animations;
 mod backend;
 mod cli;
 mod companion;
+mod config;
 mod cursor;
 mod decorations;
 mod input;
@@ -24,6 +25,13 @@ mod window;
 mod xwayland;
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--internal-config-supervisor") {
+        let parent = std::env::args()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("supervisor needs its parent pid"))?
+            .parse()?;
+        return config::supervisor::child(parent).map_err(Into::into);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -31,6 +39,11 @@ fn main() -> anyhow::Result<()> {
         .init();
     let Some(options) = cli::Options::parse()? else {
         return Ok(());
+    };
+    let _supervisor = if options.check {
+        None
+    } else {
+        Some(config::supervisor::Supervisor::start()?)
     };
     runtime::run(&options)
 }

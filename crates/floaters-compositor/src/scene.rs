@@ -61,6 +61,7 @@ render_elements! {
 }
 pub(crate) const TITLE_HEIGHT: i32 = 32;
 pub(crate) struct Decoration {
+    settings: crate::config::schema::Decorations,
     title: SolidColorBuffer,
     border: [SolidColorBuffer; 4],
     shadow: [SolidColorBuffer; 40],
@@ -74,6 +75,7 @@ pub(crate) struct Decoration {
 impl Decoration {
     pub(crate) fn new(font: Option<ab_glyph::FontArc>) -> Self {
         Self {
+            settings: crate::config::schema::Decorations::default(),
             font,
             title_texture: None,
             cached_title: String::new(),
@@ -92,6 +94,16 @@ impl Decoration {
                     },
                 )
             }),
+        }
+    }
+    pub(crate) fn configure(&mut self, settings: crate::config::schema::Decorations) {
+        self.settings = settings;
+    }
+    fn title_color(&self, focused: bool) -> [f32; 4] {
+        if focused {
+            self.settings.title_active
+        } else {
+            self.settings.title_inactive
         }
     }
     fn elements(
@@ -127,6 +139,7 @@ impl Decoration {
                 .into(),
             );
         }
+        let title_color = self.title_color(focused);
         for (index, buffer) in self.buttons.iter_mut().enumerate() {
             let offset = i32::try_from(index).expect("three buttons");
             let action = [
@@ -141,7 +154,7 @@ impl Decoration {
                     [0.29, 0.35, 0.45, 1.0]
                 }
             } else {
-                title_color(focused)
+                title_color
             };
             buffer.update((40, 32), color);
             elements.push(
@@ -161,15 +174,15 @@ impl Decoration {
             );
         }
         self.title
-            .update((width, TITLE_HEIGHT.min(height)), title_color(focused));
+            .update((width, TITLE_HEIGHT.min(height)), self.title_color(focused));
         elements.push(
             SolidColorRenderElement::from_buffer(&self.title, (x, y), 1.0, 1.0, Kind::Unspecified)
                 .into(),
         );
         let border_color = if focused {
-            [0.32, 0.46, 0.68, 1.0]
+            self.settings.border_active
         } else {
-            [0.22, 0.25, 0.31, 1.0]
+            self.settings.border_inactive
         };
         for (buffer, (location, size)) in self.border.iter_mut().zip([
             (
@@ -272,13 +285,6 @@ impl Decoration {
             }
         }
         elements
-    }
-}
-fn title_color(focused: bool) -> [f32; 4] {
-    if focused {
-        [0.16, 0.21, 0.30, 1.0]
-    } else {
-        [0.14, 0.16, 0.20, 1.0]
     }
 }
 pub(crate) fn title_height(surface: &crate::window::WindowSurface, placement: Placement) -> i32 {

@@ -1,0 +1,98 @@
+# Configuration
+
+Floaters reads UTF-8 TOML from `$XDG_CONFIG_HOME/floaters/config.toml`, or `$HOME/.config/floaters/config.toml`. `--config PATH` selects another source. Missing files select defaults at startup. Deleting a source during a session preserves the active preferences and reports `source_missing`.
+
+```toml
+schema_version = 1
+
+[animations]
+enabled = true
+duration_scale = 1.0
+curve = [0.143, 0.737, 0.397, 1.0]
+
+[decorations]
+title_active = [0.16, 0.21, 0.30, 1.0]
+title_inactive = [0.14, 0.16, 0.20, 1.0]
+border_active = [0.32, 0.46, 0.68, 1.0]
+border_inactive = [0.22, 0.25, 0.31, 1.0]
+```
+
+Each document declares `schema_version = 1`. Missing preference fields use defaults. Unknown or duplicate fields, unsupported schema versions, invalid types, non-finite numbers and out-of-range values reject the whole document. Sources are limited to 64 KiB, expanded preferences to 256 KiB, and nesting to 16 levels. There are no includes, substitutions or executable settings.
+
+The live fields are the seven animation and color fields in the example. Colors use four components between 0 and 1 and require opaque alpha 1. Duration scale is between 0 and 2. A scale of zero disables transitions. Curve control points are between 0 and 1, and evaluation uses a fixed iteration limit. Window transitions last at most 600 ms at the maximum scale. Changing animation settings ends existing transitions and redraws the resulting geometry.
+
+The parser also validates pointer preferences, cursor preferences, decoration dimensions, closed-action bindings and output rules from the design contract. A transaction that would change any of these effective settings rejects with `unsupported`. Output scaling and transforms are unknown fields. Native modesetting is synchronous in the current backend, so configuration never invokes its setters. Nested outputs belong to the parent. `config.capabilities` is authoritative for enabled fields, limits and backend gates.
+
+Explicit `--pointer-accel`, `--pointer-speed` and `--max-refresh-rate` options lock the corresponding fields for that session. Cursor environment overrides lock cursor defaults. A settings patch to a locked field rejects with `locked_by_launch_option`. File edits retain the stored value and report its inactive status through field origins. Launch locks are excluded from saved preferences and recovery baselines. Implicit CLI defaults do not override the file.
+
+`--safe-mode` uses default input, a built-in cursor and disabled effects, and ignores file preferences and launch preference overrides. Ctrl+Alt+Backspace cancels a preview and selects safe policy defaults at the next dispatch boundary. It also suspends automatic file activation for the remainder of that process. Ctrl+Alt+Delete and Ctrl+Alt+Escape exit, and native VT controls remain reserved. Recovery is independent of shell visibility. There is no configuration confirmation UI because risky live changes are disabled.
+
+## File reload and persistence
+
+The storage worker watches the file, its directory and the parent directory. Notifications debounce for 50 ms, with a 250 ms maximum delay. A two-second digest rescan catches lost notifications and directory replacement. Reads use nonblocking regular-file descriptors with size and identity checks. Unstable reads defer processing. A valid paused in-place write can be accepted, so use rename-over saves for changes that must arrive together.
+
+A new stable revision cancels a preview even if the revision is invalid. Identical bytes and watcher echoes preserve it. Rejected source digests remain quarantined until bytes change or an explicit IPC transaction retries the preferences. Invalid input retains the active generation. Semantically identical input updates the stored source without publishing a generation.
+
+Managed saves preserve comments and formatting on changed fields. A patch requiring structural replacement of an inline table returns `manual_save_required`; a complete document can be saved instead. Saves use a mode-0600 temporary file, file synchronization, an expected-revision check, rename and directory synchronization. Symlink destinations and newer schema versions require a manual save. Read-only watching may follow a symlink. A `.floaters-source-backup.toml` file beside the source retains the bytes observed before a managed replacement.
+
+Floaters serializes its source writers with an advisory lock. An external editor can ignore that lock and race the last revision check and rename. This filesystem limitation cannot provide content compare-and-swap. Subsequent divergent revisions are processed separately. Rollback never writes the source file.
+
+A successful save supersedes file observations queued before its completion. Later observations enter normal validation. Session-only applies, preview updates and session-only finish operate independently of source formatting or validity. Source serialization is required for persistence. A confirmed session-only preview finish remains committed if its marker cleanup is late or fails; `recovery_record_pending` reports the unresolved storage state.
+
+Recovery-record errors retain the active preferences' underlying durability. A successful marker write restores that status, preserving the status of any newer emergency generation. A completed cleanup clears its pending state even when the worker returns after its deadline.
+
+Checksummed recovery records and their previous valid backup live under `$XDG_STATE_HOME/floaters/<source-path-digest>/`, or `$HOME/.local/state/floaters/<source-path-digest>/`. A writer lock prevents two processes from changing the same recovery record concurrently. Recovery stores file preferences separately from session overrides. An unfinished preview starts from the durable baseline on restart. A confirmed save intent reconciles the actual source digest before completing the accepted record. Session-only changes never become a startup baseline.
+
+Runtime success and durable success are separate. Snapshots and terminal results expose `active_generation`, `confirmed_generation`, `persisted_revision` and `durability`. `active_not_saved` retains the running candidate after a save failure. A failure after rename can report `durability_uncertain`. Query status before retrying. A timed-out storage operation retains its owner and freezes further storage admission until the completion is reconciled; input, rendering and in-memory recovery continue.
+
+Transaction results name the candidate's `applied_generation`. A successful document save also names its `saved_generation`, and its `durability` reports that save's outcome. `active_generation` and `active_durability` describe the desktop when the result completes; fetch a snapshot for current state. Emergency recovery can publish a newer session-only generation while an earlier confirmed save finishes. That completion records the saved candidate without labeling the recovery preferences as saved. Startup record completion rechecks the current identities and safe-mode state before it can publish. Unfinished preview publications report `provisional` durability; cancellation restores the baseline's durability.
+
+Startup storage has a five-second deadline. A late startup result reconciles the source and durable baseline after any admitted session edit finishes, and preserves the session's active preferences. A completed late storage operation restores write admission when its worker holds the writer lock, including when the operation itself failed.
+
+Worker deadlines are checked before consuming completions or publishing ready candidates. A newer file revision observed during startup finalization enters normal validation after finalization completes. Safe mode retains its active preferences when such a revision arrives.
+
+A separate supervisor starts before GPU initialization. It requests policy recovery after two seconds without event-loop progress and terminates a process still stalled after five seconds. It performs no DRM operations and does not restart the session. Termination disconnects clients. Presentation monitoring, supervised restart and risky trials remain disabled with the live backend gates. A driver or kernel hang can prevent cleanup, so VT and console recovery remain necessary.
+
+## Command-line client
+
+Version-1 desktop commands retain their contract. Configuration requests use version 2 on the same owner-only Unix socket, with same-user peer credential checks.
+
+```sh
+floatersctl config get
+floatersctl config capabilities
+floatersctl config validate ./preferences.toml
+floatersctl config patch '{"animations.duration_scale":1.5}'
+floatersctl config apply ./preferences.toml --save
+floatersctl config reset --save
+floatersctl config status EPOCH SEQUENCE
+```
+
+Mutations return a receipt containing a transaction identity and the request identity needed for `status`. `--save` requests persistence after activation. Without it, preferences last only for the current process. A terminal result can report a rejected candidate or a running candidate that was not saved. The CLI uses blocking socket helpers and is intended for terminal use.
+
+## Settings client workflow
+
+Settings applications perform IPC and serialization away from their UI thread. They use a persistent `config.subscribe` connection to obtain an owner token, an expiring client epoch and an initial snapshot. Large stored documents are fetched with `config.get`; subscription snapshots omit stored source text. Events carry ordered state revisions and complete compact snapshots. Clients can reconcile a skipped revision directly from that snapshot. They must reconnect and fetch state after disconnection.
+
+Every mutation includes a request identity with the issued epoch and an increasing sequence. Apply and reset also include the snapshot's session, generation, topology epoch and exact source revision. Retries retain the same identity and payload. Different payloads under one identity reject. Results are bounded to 256 records across 32 expiring client epochs. Evicted IDs return `unknown` and never execute again. Epochs expire after ten minutes; clients reconnect before further mutations.
+
+One-shot receipt connections close within two seconds. Closing them does not cancel an admitted direct transaction. Subscriptions have separate ownership and a maximum of eight clients. Each subscription has a 64 KiB pending output budget; slow readers disconnect and obtain a new snapshot on reconnect. Requests fit 64 KiB including the JSON envelope, and one-shot responses fit 1 MiB.
+
+A typical preview uses this sequence:
+
+1. Acquire `config.acquire_preview` with the owner token, request ID and current identities. Wait for its durable baseline marker to become ready.
+2. Send `config.preview` with the lease, increasing preview sequence, patch and the lease's original baseline identities. Each update replaces the previous candidate relative to that baseline. The baseline generation remains fixed across preview publications.
+3. Renew the five-second lease with `config.renew_preview`. Renewal is a mutation with its own request ID. Drain subscription events while the control is active.
+4. On Save, freeze the latest admitted sequence with `config.finish_preview(expected_sequence, save)`. Stop sending updates. Finish waits for that exact sequence; failed or superseded sequences cannot finish another candidate.
+5. Display applying and saving separately. Query the original request ID after an uncertain reply. A confirmed finish that has entered persistence completes even if the owner disconnects.
+
+Preview publications are limited to 60 per second. The coordinator retains one preparation and one latest replacement. Malformed updates preserve the last valid preview. Other writers receive `busy`. Cancel, owner loss, lease expiry, topology changes and new stable source revisions restore the lease baseline in a fresh generation. Closing the owner while its frozen final sequence is still preparing cancels that unconfirmed finish. Configuration publication and rollback occur at dispatch boundaries.
+
+Cancellation admission closes the lease to updates, renewals and finish requests immediately; rollback follows at the dispatch boundary. Owner loss preserves an already admitted cancellation receipt. A frozen final sequence can still be cancelled while it is preparing. Once finish has confirmed that exact candidate and entered persistence, cancellation cannot undo the write.
+
+Protocol DTOs are in `floaters-ipc::config`. Edits select named schema paths; bindings and output rule arrays replace as a unit. Errors include a stable code, field path, message and source span when available. An app should preserve unsent edits across conflicts, fetch a fresh snapshot, and require explicit reapplication. It should keep controls responsive while receipts, preparation and persistence are pending.
+
+## Verification
+
+`cargo test -p floaters-compositor config::` covers parsing limits, precedence, transaction conflicts, fixed preview baselines, owner loss, final-sequence freezing, request eviction, file echoes, interrupted saves, corrupt records, symlinks and storage deadlines.
+
+`scripts/configuration-smoke.py` exercises real IPC and graphical redraws under isolated headless Cage, records slider receipt and synthetic-input round-trip percentiles, and checks owner loss, rename-over edits and managed saves. `--supervisor` also stops only that isolated compositor to exercise recovery requests and termination. Its metrics are observations of that run, not native hardware latency guarantees. Live output changes require the native acceptance work in the design contract and remain disabled.

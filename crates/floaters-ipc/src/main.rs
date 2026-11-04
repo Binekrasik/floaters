@@ -19,8 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
     }
+    let configuration = command == "config";
     let command = match command.as_str() {
-        "snapshot" => Command::Snapshot,
+        "config" | "snapshot" => Command::Snapshot,
         "exit" => Command::Exit,
         "workspace" => Command::Workspace {
             index: arguments
@@ -57,6 +58,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(PathBuf::from(runtime).join(format!("{display}.floaters-ipc")))
         })
         .ok_or("use --socket PATH or set FLOATERS_SOCKET")?;
+    if configuration {
+        return floaters_ipc::config_cli::run(&socket, arguments);
+    }
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;

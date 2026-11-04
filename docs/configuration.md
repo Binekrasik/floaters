@@ -1,6 +1,8 @@
 # Live configuration implementation specification
 
-Status: proposed implementation. This document specifies required behavior, not completed functionality.
+This document is the implementation contract. [Configuration usage and protocol](configuration-usage.md) describes the supported settings and client workflow.
+
+The implemented live subset includes decoration colors, animation enablement, duration scale and easing curves. It includes bounded file reloads, recovery records, version-2 inspection and mutation requests, subscriptions and leased previews. Pointer and cursor changes, decoration dimensions, bindings and output changes are gated as `unsupported`. Their defaults and explicit launch overrides remain available. The compositor does not expose risky trials, a confirmation overlay or live backend plans until their independent recovery and presentation requirements are implemented and tested. Capability metadata reports these gates.
 
 ## Intent and scope
 

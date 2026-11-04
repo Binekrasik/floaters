@@ -26,12 +26,14 @@ impl TilingPreview {
         window: VisualRect,
         zone: Rect,
         now: Instant,
+        settings: crate::config::schema::Animations,
     ) -> Self {
         Self {
             id,
             output,
             zone: Some(zone),
             motion: Transition {
+                settings,
                 from: VisualRect {
                     opacity: 1.0,
                     ..window
@@ -60,6 +62,7 @@ impl TilingPreview {
         );
         if self.zone != zone || self.output != output {
             self.motion = Transition {
+                settings: self.motion.settings.clone(),
                 from: self.motion.sample(now),
                 to: target,
                 started: now,
@@ -162,6 +165,7 @@ mod tests {
             window.into(),
             floaters_core::Snap::Left.geometry(area),
             now,
+            crate::config::schema::Animations::default(),
         )
     }
 

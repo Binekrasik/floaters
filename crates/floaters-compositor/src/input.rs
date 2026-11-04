@@ -260,6 +260,7 @@ impl State {
         let suppressed = state == KeyState::Released && self.shortcut_keys.remove(&keycode);
         let modal = self.recovery_prompt.is_some();
         let mut wait = false;
+        let mut configuration_recovery = false;
         let action = keyboard.input(
             self,
             keycode,
@@ -273,6 +274,17 @@ impl State {
                     } else {
                         FilterResult::Forward
                     };
+                }
+                if modifiers.ctrl
+                    && modifiers.alt
+                    && matches!(
+                        key.modified_sym().raw(),
+                        smithay::input::keyboard::keysyms::KEY_BackSpace
+                            | smithay::input::keyboard::keysyms::KEY_Terminate_Server
+                    )
+                {
+                    configuration_recovery = true;
+                    return FilterResult::Intercept(None);
                 }
                 let action = crate::actions::shortcut(modifiers, key.modified_sym().raw()).filter(
                     |action| {
@@ -295,6 +307,12 @@ impl State {
                 })
             },
         );
+        if configuration_recovery {
+            self.shortcut_keys.insert(keycode);
+            if let Some(config) = &mut self.config {
+                config.request_emergency_reset();
+            }
+        }
         if modal && state == KeyState::Pressed {
             self.shortcut_keys.insert(keycode);
         }
@@ -941,6 +959,10 @@ impl State {
                 visual,
                 zone,
                 now,
+                self.config
+                    .as_ref()
+                    .map(|config| config.active().animations.clone())
+                    .unwrap_or_default(),
             ));
         }
     }
@@ -1308,6 +1330,7 @@ mod tests {
                 geometry.into(),
                 Snap::Left.geometry(area),
                 std::time::Instant::now(),
+                crate::config::schema::Animations::default(),
             ));
             match interruption {
                 "release" => state.button(0x110, ButtonState::Released, 1),
