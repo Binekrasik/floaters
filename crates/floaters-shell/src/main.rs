@@ -131,8 +131,9 @@ impl Shell {
     }
 
     fn tick(&mut self) -> Result<()> {
-        let snapshot = ipc::snapshot(&self.ipc)?;
-        if snapshot != self.snapshot {
+        if let Some(snapshot) = ipc::snapshot(&self.ipc)?
+            && snapshot != self.snapshot
+        {
             self.snapshot = snapshot;
             self.dirty_panels();
         }
@@ -208,8 +209,12 @@ impl Shell {
 
     fn action(&mut self, action: WindowAction, window: Option<u64>) {
         self.close_launcher();
-        if let Err(error) = ipc::request(&self.ipc, Command::Action { action, window }) {
-            self.show_error(format!("{error:#}"));
+        match ipc::request(&self.ipc, Command::Action { action, window }) {
+            Ok(Some(_)) => {}
+            Ok(None) => self.show_error(
+                "Floaters did not reply; the action may already have been applied.".into(),
+            ),
+            Err(error) => self.show_error(format!("{error:#}")),
         }
         if let Err(error) = self.tick() {
             self.failure = Some(error);
@@ -279,13 +284,18 @@ impl Shell {
             };
             if panel.taskbar_layout.as_ref() != Some(&layout) {
                 self.connection.flush().context("flush taskbar frame")?;
-                ipc::request(
+                if ipc::request(
                     &self.ipc,
                     Command::Taskbar {
                         output: output.id,
                         layout: layout.clone(),
                     },
-                )?;
+                )?
+                .is_none()
+                {
+                    retry = true;
+                    continue;
+                }
                 panel.taskbar_layout = Some(layout);
             }
         }
@@ -326,7 +336,16 @@ fn main() -> Result<()> {
     let applications = catalog::discover();
     let font = ui::load_font()?;
     let ipc = ipc::socket_path()?;
-    let snapshot = ipc::snapshot(&ipc).context("read initial shell desktop snapshot")?;
+    let snapshot = ipc::snapshot(&ipc)
+        .context("read initial shell desktop snapshot")?
+        .unwrap_or(Snapshot {
+            workspace: 0,
+            animating: false,
+            focused: None,
+            windows: Vec::new(),
+            outputs: Vec::new(),
+            layers: Vec::new(),
+        });
     let connection = Connection::connect_to_env().context("connect shell to Wayland")?;
     let (globals, event_queue) = registry_queue_init(&connection)?;
     let queue = event_queue.handle();

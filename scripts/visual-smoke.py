@@ -241,21 +241,42 @@ class Session:
         self.click(80 + index * width + width / 2, bar_y, code=273)
         self.wait_for(lambda: len(self.snapshot()["windows"]) == 2, "taskbar close")
         self.capture("shell-after-launch")
+        self.check_shell_recovery()
         self.check_shell_restart(profile)
+
+    def child_pid(self, name):
+        pending = [self.processes[0].pid]
+        while pending:
+            pid = pending.pop()
+            if Path(f"/proc/{pid}/comm").read_text().strip() == name:
+                return pid
+            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+            pending.extend(int(child) for child in children)
+        raise AssertionError(f"owned {name} child is missing")
+
+    def check_shell_recovery(self):
+        compositor_pid = self.child_pid("floaters")
+        shell_pid = self.child_pid("floaters-shell")
+        bar = self.layer("floaters-taskbar")
+        bar_y = bar["geometry"][1] + 22
+        for _ in range(2):
+            os.kill(compositor_pid, signal.SIGSTOP)
+            try:
+                # Exceed the shell's 250 ms poll interval and 500 ms IPC timeout.
+                time.sleep(1.5)
+            finally:
+                os.kill(compositor_pid, signal.SIGCONT)
+            self.click(32, bar_y)
+            self.wait_for(lambda: self.layer("floaters-launcher"), "launcher after compositor pause")
+            assert self.child_pid("floaters-shell") == shell_pid, "shell restarted after IPC timeout"
+            self.combination(1)
+            self.wait_for(lambda: not self.layer("floaters-launcher"), "launcher dismissal after compositor pause")
+            assert self.layer("floaters-taskbar"), "taskbar disappeared after compositor pause"
 
     def check_shell_restart(self, profile):
         self.action("maximize")
         before = self.snapshot()
-        pending = [self.processes[0].pid]
-        shell_pid = None
-        while pending:
-            pid = pending.pop()
-            if Path(f"/proc/{pid}/comm").read_text().strip() == "floaters-shell":
-                shell_pid = pid
-                break
-            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-            pending.extend(int(child) for child in children)
-        assert shell_pid is not None, "owned shell child is missing"
+        shell_pid = self.child_pid("floaters-shell")
         os.kill(shell_pid, signal.SIGTERM)
         self.wait_for(lambda: not self.snapshot()["layers"], "shell disconnect cleanup")
         after = self.snapshot()
@@ -328,7 +349,7 @@ def main():
         if args.shell:
             session.check_shell(profile)
         session.check_interactions()
-        shell_result = ", launcher, taskbar and shell restart" if args.shell else ""
+        shell_result = ", launcher, taskbar, IPC timeout recovery and shell restart" if args.shell else ""
         print(f"PASS real SHM/Vulkan clients, window controls, shortcuts, resize{shell_result} and Ctrl+Alt+Delete. Artifacts: {artifacts}")
     finally:
         session.close()
