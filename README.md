@@ -18,7 +18,7 @@ The compositor probes Wayland shell clients and X11 windows that advertise EWMH 
 
 Pointer input cancels when the native session pauses, the nested compositor loses focus, or the grabbed window hides or unmaps. Cancellation releases pressed buttons, dismisses grabbed popups, clears the client's resizing state and cancels drag-and-drop transfers. Placement changes stop active window drags.
 
-Cursor themes use `XCURSOR_THEME` and `XCURSOR_SIZE` when set, then the user's GTK 4 or GTK 3 cursor preferences, then the `default` Xcursor theme at size 24. Theme lookup follows Xcursor search paths and inheritance. Named cursors support `cursor-shape-v1`, hotspots and animation. Theme images load at startup; Vulkan textures are cached as frames are used. Client-provided drag previews follow the pointer above windows and panels, with surface offsets, subsurfaces and frame callbacks. Previews clear when the drag ends or its surface is destroyed.
+Cursor themes use `XCURSOR_THEME` and `XCURSOR_SIZE` when set, then the user's GTK 4 or GTK 3 cursor preferences, then the `default` Xcursor theme at size 24. Theme lookup follows Xcursor search paths and inheritance. The shell and applications launched through it inherit the resolved theme, size and `XCURSOR_PATH`, including user and system icon directories. Xwayland publishes the same defaults through `Gtk/CursorThemeName`, `Gtk/CursorThemeSize`, `Xcursor.theme` and `Xcursor.size`, and its root cursor uses the compositor's default image. Applications retain control of their custom cursor images and explicit overrides. Named cursors support `cursor-shape-v1`, hotspots and animation. Theme images load at startup; Vulkan textures are cached as frames are used. Client-provided drag previews follow the pointer above windows and panels, with surface offsets, subsurfaces and frame callbacks. Previews clear when the drag ends or its surface is destroyed.
 
 Games can lock the pointer or confine it to a surface region through `pointer-constraints-unstable-v1`. Constraints activate inside their region on the focused application, release on focus loss, and follow the client's one-shot or persistent lifetime. Locked pointers receive relative motion, buttons and scrolling while their absolute position stays fixed. Native relative-pointer events include libinput's accelerated and unaccelerated deltas. Xwayland translates these protocols for X11 clients. Nested mode captures the parent pointer and forwards its unaccelerated motion; its timing depends on the parent compositor.
 
@@ -213,6 +213,12 @@ The cursor smoke test checks GTK drag-preview placement and movement, drop data 
 
 ```sh
 python3 scripts/cursor-smoke.py
+```
+
+The cursor-defaults test checks launcher environment inheritance, XSETTINGS, X resources and cursor pixels, sizes and hotspots in GTK 3, GTK 4, SDL and Xlib applications. It checks GTK preferences and environment overrides with themes installed in a temporary home directory, and preserves custom client cursors on both Wayland and X11. It requires the cursor smoke dependencies, GTK 4 PyGObject, SDL2, Xwayland, libXcursor, `xrdb` and `gsettings`:
+
+```sh
+python3 scripts/cursor-defaults-smoke.py --release
 ```
 
 The offscreen pixel test checks solid colors and texture sampling against the actual GPU:

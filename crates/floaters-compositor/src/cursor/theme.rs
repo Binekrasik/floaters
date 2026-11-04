@@ -1,10 +1,9 @@
-//! Desktop cursor preferences and bounded Xcursor decoding, read on the protocol thread.
+//! Bounded Xcursor theme decoding on the protocol thread.
 use smithay::input::pointer::CursorIcon;
 use std::{
-    env,
     fs::File,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use xcursor::{CursorTheme, parser::Image};
 
@@ -17,43 +16,11 @@ pub(super) struct Theme {
 }
 
 impl Theme {
-    pub(super) fn desktop() -> Self {
-        let config = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        let settings = config
-            .into_iter()
-            .flat_map(|config| {
-                [
-                    config.join("gtk-4.0/settings.ini"),
-                    config.join("gtk-3.0/settings.ini"),
-                ]
-            })
-            .filter_map(|path| read_bounded(&path, 64 * 1024).ok())
-            .filter_map(|bytes| String::from_utf8(bytes).ok())
-            .collect::<Vec<_>>();
-        let name = env::var("XCURSOR_THEME")
-            .ok()
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                settings
-                    .iter()
-                    .find_map(|text| setting(text, "gtk-cursor-theme-name"))
-            })
-            .unwrap_or_else(|| "default".into());
-        let size = env::var("XCURSOR_SIZE")
-            .ok()
-            .and_then(|size| cursor_size(&size))
-            .or_else(|| {
-                settings.iter().find_map(|text| {
-                    setting(text, "gtk-cursor-theme-size").and_then(|size| cursor_size(&size))
-                })
-            })
-            .unwrap_or(24);
-        tracing::info!(theme = %name, size, "loading cursor theme");
+    pub(super) fn new(settings: &super::Settings) -> Self {
+        tracing::info!(theme = %settings.name, size = settings.size, "loading cursor theme");
         Self {
-            theme: CursorTheme::load(&name),
-            size,
+            theme: CursorTheme::load(&settings.name),
+            size: settings.size,
         }
     }
 
@@ -82,29 +49,7 @@ impl Theme {
     }
 }
 
-fn cursor_size(value: &str) -> Option<u32> {
-    value.parse().ok().filter(|size| (1..=256).contains(size))
-}
-
-fn setting(text: &str, key: &str) -> Option<String> {
-    let mut settings = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            settings = line == "[Settings]";
-        } else if settings
-            && let Some((name, value)) = line.split_once('=')
-            && name.trim() == key
-        {
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.into());
-            }
-        }
-    }
-    None
-}
-
-fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).expect("file length fits u64") > limit {
@@ -224,20 +169,5 @@ mod tests {
             invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             assert!(decode(&invalid, 24).is_none());
         }
-    }
-
-    #[test]
-    fn reads_gtk_preferences_only_from_settings_section() {
-        let text = "[Other]\ngtk-cursor-theme-name=wrong\n[Settings]\ngtk-cursor-theme-name = 'macOS'\ngtk-cursor-theme-size=24\n";
-        assert_eq!(
-            setting(text, "gtk-cursor-theme-name").as_deref(),
-            Some("macOS")
-        );
-        assert_eq!(
-            cursor_size(&setting(text, "gtk-cursor-theme-size").unwrap()),
-            Some(24)
-        );
-        assert_eq!(cursor_size("0"), None);
-        assert_eq!(cursor_size("999999"), None);
     }
 }

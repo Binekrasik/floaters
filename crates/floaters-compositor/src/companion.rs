@@ -11,6 +11,7 @@ impl Companion {
         enabled: bool,
         socket: &OsStr,
         x11_display: Option<&str>,
+        cursor: &crate::cursor::Settings,
     ) -> Result<Option<Self>> {
         if !enabled {
             return Ok(None);
@@ -18,6 +19,7 @@ impl Companion {
         let executable = std::env::current_exe()?.with_file_name("floaters-shell");
         let mut command = Command::new(&executable);
         command
+            .envs(cursor.environment())
             .env("WAYLAND_DISPLAY", socket)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")

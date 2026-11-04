@@ -25,6 +25,8 @@ use smithay::{
 };
 use std::process::Stdio;
 
+mod cursor;
+
 #[cfg(test)]
 mod tests;
 
@@ -83,7 +85,11 @@ impl State {
         let (server, client) = match XWayland::spawn(
             &self.display,
             None,
-            std::iter::empty::<(&str, &str)>(),
+            self.cursor_theme.settings.environment().chain(
+                ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS"]
+                    .into_iter()
+                    .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+            ),
             true,
             Stdio::null(),
             Stdio::inherit(),
@@ -105,7 +111,10 @@ impl State {
             match event {
                 XWaylandEvent::Ready { x11_socket, display_number } => {
                     match X11Wm::start_wm(state.handle.clone(), x11_socket, client.clone()) {
-                        Ok(wm) => {
+                        Ok(mut wm) => {
+                            if let Err(error) = cursor::configure(&mut wm, display_number, &state.cursor_theme) {
+                                tracing::warn!(?error, "publish X11 cursor defaults");
+                            }
                             state.xwayland.wm = Some(wm);
                             tracing::info!(display = %format_args!(":{display_number}"), "Xwayland ready");
                         }

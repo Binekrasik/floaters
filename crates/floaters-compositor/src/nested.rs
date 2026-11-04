@@ -307,6 +307,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         options.shell,
         listener.socket_name(),
         x11_display.as_deref(),
+        &state.cursor_theme.settings,
     )?;
     tracing::info!(socket = ?listener.socket_name(), device = state.nested.as_ref().map(|nested| nested.renderer.device_name()), "nested compositor ready; Ctrl+Alt+Delete exits");
     handle

@@ -1,5 +1,8 @@
 //! Themed ARGB cursors and pointer-attached surface bounds, owned by the protocol thread.
+mod settings;
 mod theme;
+
+pub(crate) use settings::Settings;
 
 use floaters_vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::{
@@ -21,6 +24,7 @@ use smithay::{
 use std::{collections::HashMap, time::Duration};
 
 pub(crate) struct ThemedCursor {
+    pub(crate) settings: Settings,
     cursors: HashMap<CursorIcon, Vec<CursorFrame>>,
     current: CursorIcon,
     frame: usize,
@@ -40,7 +44,8 @@ impl Default for ThemedCursor {
             NoDrop, NotAllowed, NsResize, NwResize, NwseResize, Pointer, Progress, RowResize,
             SResize, SeResize, SwResize, Text, VerticalText, WResize, Wait, ZoomIn, ZoomOut,
         };
-        let theme = theme::Theme::desktop();
+        let settings = Settings::desktop();
+        let theme = theme::Theme::new(&settings);
         let mut cursors: HashMap<_, Vec<_>> = [
             Default,
             ContextMenu,
@@ -96,6 +101,7 @@ impl Default for ThemedCursor {
             default.push(CursorFrame::fallback());
         }
         Self {
+            settings,
             cursors,
             current: CursorIcon::Default,
             frame: 0,
@@ -103,6 +109,24 @@ impl Default for ThemedCursor {
     }
 }
 impl ThemedCursor {
+    pub(crate) fn set_x11_cursor(&self, wm: &mut smithay::xwayland::X11Wm) -> anyhow::Result<()> {
+        let frame = self
+            .cursors
+            .get(&CursorIcon::Default)
+            .and_then(|frames| frames.first())
+            .expect("default cursor is always loaded");
+        wm.set_cursor(
+            &frame.pixels,
+            (u16::try_from(frame.size.w)?, u16::try_from(frame.size.h)?).into(),
+            (
+                u16::try_from(frame.hotspot.x)?,
+                u16::try_from(frame.hotspot.y)?,
+            )
+                .into(),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn select(&mut self, icon: CursorIcon) {
         if self.current == icon {
             return;

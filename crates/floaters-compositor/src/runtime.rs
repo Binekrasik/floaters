@@ -129,6 +129,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         options.shell,
         listener.socket_name(),
         x11_display.as_deref(),
+        &state.cursor_theme.settings,
     )?;
     tracing::info!(socket = ?listener.socket_name(), "Wayland server listening; Ctrl+Alt+Delete exits");
     handle
