@@ -121,7 +121,6 @@ impl Diagnostics {
     }
 }
 pub(crate) struct FrameTiming {
-    pub(crate) started: std::time::Instant,
     pub(crate) sampled: Duration,
     pub(crate) target: Option<Duration>,
     pub(crate) submitted: std::time::Instant,
@@ -138,7 +137,7 @@ impl FrameTiming {
             return None;
         }
         self.sync = None;
-        Some(self.started.elapsed())
+        Some(self.submitted.elapsed())
     }
 }
 

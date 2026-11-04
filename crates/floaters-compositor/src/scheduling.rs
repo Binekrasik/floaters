@@ -45,14 +45,19 @@ impl Drop for CpuPriority {
     }
 }
 
+enum Presentation {
+    Desktop(FrameToken),
+    Cursor,
+}
+
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
-    pending: Option<FrameToken>,
-    cursor_pending: bool,
+    pending: Option<Presentation>,
     cursor_dirty: bool,
+    hardware_cursor: bool,
     presentation: Option<Duration>,
+    desktop_presentation: Option<Duration>,
     interval: Duration,
-    render_budget: Duration,
     retry: Duration,
     capacity_blocked: bool,
 }
@@ -61,11 +66,11 @@ impl Default for Schedule {
         Self {
             scheduler: FrameScheduler::default(),
             pending: None,
-            cursor_pending: false,
             cursor_dirty: false,
+            hardware_cursor: false,
             presentation: None,
+            desktop_presentation: None,
             interval: Duration::from_nanos(16_666_667),
-            render_budget: Duration::from_millis(2),
             retry: Duration::ZERO,
             capacity_blocked: false,
         }
@@ -79,14 +84,17 @@ impl Schedule {
             u32::try_from(elapsed.as_nanos() / self.interval.as_nanos()).unwrap_or(u32::MAX);
         Some(previous.saturating_add(self.interval.saturating_mul(intervals.saturating_add(1))))
     }
-    pub(crate) fn missed_refresh(&mut self) {
-        self.ready(self.render_budget.saturating_add(self.interval / 4));
-    }
     pub(crate) fn request(&mut self) {
         self.scheduler.damage();
     }
     pub(crate) fn request_cursor(&mut self) {
         self.cursor_dirty = true;
+        if !self.hardware_cursor {
+            self.request();
+        }
+    }
+    pub(crate) fn set_cursor_plane(&mut self, assigned: bool) {
+        self.hardware_cursor = assigned;
     }
     pub(crate) fn cursor_dirty(&self) -> bool {
         self.cursor_dirty
@@ -96,7 +104,7 @@ impl Schedule {
     }
     pub(crate) fn cursor_submitted(&mut self) {
         self.cursor_dirty = false;
-        self.cursor_pending = true;
+        self.pending = Some(Presentation::Cursor);
     }
     pub(crate) fn wait_for_capacity(&mut self) {
         self.capacity_blocked = true;
@@ -115,76 +123,51 @@ impl Schedule {
         {
             return None;
         }
-        // Cursor flips occupy the next vblank too; keep its slot available until the desktop render deadline.
-        if self.cursor_dirty
-            && !self.scheduler.needs_frame()
-            && self
-                .presentation
-                .is_some_and(|previous| previous.saturating_add(self.interval) <= now)
-        {
-            let target = self.target(now).expect("known refresh phase");
-            return Some(floaters_render::render_deadline(
-                target.saturating_sub(self.interval),
-                self.interval,
-                self.render_budget
-                    .saturating_add(Duration::from_micros(750)),
-            ));
+        // GPU contention is unpredictable; give desktop damage the full remaining refresh interval.
+        if self.scheduler.needs_frame() {
+            return Some(now);
         }
-        Some(self.refresh_deadline(now))
+        // Give recently presented clients another refresh to respond; cursor-only flips cannot extend this grace.
+        let desktop_active = self
+            .desktop_presentation
+            .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2));
+        if !desktop_active {
+            return Some(now);
+        }
+        // Active clients get time to commit; retain CPU/KMS headroom without advancing an overdue deadline.
+        Some(self.presentation.map_or(now, |previous| {
+            let allowance = Duration::from_micros(2750).min(self.interval / 2);
+            previous
+                .saturating_add(self.interval)
+                .saturating_sub(allowance)
+        }))
     }
     pub(crate) fn desktop_due(&self, now: Duration) -> bool {
         self.scheduler.needs_frame() && self.can_render(now)
     }
-    fn refresh_deadline(&self, now: Duration) -> Duration {
-        let Some(presentation) = self.presentation else {
-            return now;
-        };
-        let next = presentation.saturating_add(self.interval);
-        if next <= now {
-            return now;
-        }
-        floaters_render::render_deadline(
-            presentation,
-            self.interval,
-            self.render_budget
-                .saturating_add(Duration::from_micros(750)),
-        )
-    }
     pub(crate) fn can_render(&self, now: Duration) -> bool {
         self.deadline(now).is_some_and(|deadline| deadline <= now)
     }
-    pub(crate) fn submitted(&mut self, render_duration: Duration) {
-        self.pending = self.scheduler.begin_frame();
+    pub(crate) fn submitted(&mut self) {
+        self.pending = self.scheduler.begin_frame().map(Presentation::Desktop);
         self.cursor_dirty = false;
-        self.ready(render_duration);
     }
-    pub(crate) fn empty(&mut self, now: Duration, render_duration: Duration) {
-        self.submitted(render_duration);
+    pub(crate) fn empty(&mut self, now: Duration) {
+        self.submitted();
         self.completed(None, None);
         self.retry = now.saturating_add(self.interval);
     }
-    pub(crate) fn ready(&mut self, duration: Duration) {
-        // Increase promptly on slow readiness; decay gradually so one cheap frame cannot hide contention.
-        self.render_budget = if duration > self.render_budget {
-            duration
-        } else {
-            self.render_budget
-                .saturating_mul(7)
-                .saturating_add(duration)
-                / 8
-        };
-        self.render_budget = self
-            .render_budget
-            .clamp(Duration::from_micros(100), self.interval);
-    }
     pub(crate) fn pending(&self) -> bool {
-        self.pending.is_some() || self.cursor_pending
+        self.pending.is_some()
     }
     pub(crate) fn completed(&mut self, presentation: Option<Duration>, refresh: Option<Duration>) {
-        self.cursor_pending = false;
-        if let Some(token) = self.pending.take() {
-            self.scheduler.complete(token);
-        }
+        let desktop = match self.pending.take() {
+            Some(Presentation::Desktop(token)) => {
+                self.scheduler.complete(token);
+                true
+            }
+            Some(Presentation::Cursor) | None => false,
+        };
         if let Some(presentation) = presentation.filter(|timestamp| {
             !timestamp.is_zero()
                 && self
@@ -192,18 +175,22 @@ impl Schedule {
                     .is_none_or(|previous| *timestamp >= previous)
         }) {
             self.presentation = Some(presentation);
+            if desktop {
+                self.desktop_presentation = Some(presentation);
+            }
         }
         if let Some(refresh) = refresh.filter(|refresh| !refresh.is_zero()) {
             self.interval = refresh;
         }
     }
     pub(crate) fn reset(&mut self) {
-        self.cursor_pending = false;
+        self.hardware_cursor = false;
         self.cursor_dirty = true;
-        if let Some(token) = self.pending.take() {
+        if let Some(Presentation::Desktop(token)) = self.pending.take() {
             self.scheduler.failed(token);
         }
         self.presentation = None;
+        self.desktop_presentation = None;
         self.retry = Duration::ZERO;
         self.capacity_blocked = false;
         self.request();
@@ -211,6 +198,7 @@ impl Schedule {
     pub(crate) fn resume(&mut self) {
         // An outstanding KMS flip still owns its completion event across session activation.
         self.presentation = None;
+        self.desktop_presentation = None;
         self.retry = Duration::ZERO;
         self.capacity_blocked = false;
         self.cursor_dirty = true;
@@ -228,7 +216,7 @@ mod tests {
         schedule.completed(Some(Duration::from_secs(1)), None);
         schedule.request();
         assert!(schedule.can_render(now));
-        schedule.empty(now, Duration::from_micros(100));
+        schedule.empty(now);
         for _ in 0..1000 {
             schedule.request();
             assert!(!schedule.can_render(now));
@@ -242,7 +230,7 @@ mod tests {
         for completed_while_paused in [false, true] {
             let mut schedule = Schedule::default();
             schedule.request();
-            schedule.submitted(Duration::from_millis(1));
+            schedule.submitted();
             if completed_while_paused {
                 schedule.completed(Some(Duration::from_secs(1)), None);
             }
@@ -264,12 +252,13 @@ mod tests {
         let presentation = Duration::from_secs(1);
         for (schedule, refresh_millihertz) in [(&mut fast, 144_000), (&mut slow, 75_000)] {
             schedule.request();
-            schedule.submitted(Duration::from_millis(1));
+            schedule.submitted();
             schedule.completed(
                 Some(presentation),
                 Some(Duration::from_nanos(1_000_000_000_000 / refresh_millihertz)),
             );
-            schedule.request();
+            schedule.set_cursor_plane(true);
+            schedule.request_cursor();
         }
 
         let fast_deadline = fast.deadline(presentation).unwrap();
@@ -279,10 +268,13 @@ mod tests {
         assert!(!slow.can_render(fast_deadline));
 
         assert!(slow.can_render(slow_deadline));
-        slow.submitted(Duration::from_millis(1));
+        slow.request();
+        assert!(slow.desktop_due(fast_deadline));
+        slow.submitted();
         assert!(slow.pending());
+        fast.request();
         assert!(fast.can_render(slow_deadline));
-        fast.submitted(Duration::from_millis(1));
+        fast.submitted();
         assert!(fast.pending());
         assert!(slow.pending());
     }
@@ -292,7 +284,7 @@ mod tests {
         let mut schedule = Schedule::default();
         let submitted = Duration::from_secs(10);
         schedule.request();
-        schedule.submitted(Duration::from_millis(1));
+        schedule.submitted();
         schedule.request();
         assert!(!schedule.can_render(submitted));
 
@@ -312,7 +304,7 @@ mod tests {
         assert_eq!(schedule.deadline(Duration::ZERO), None);
         schedule.request();
         assert!(schedule.can_render(Duration::ZERO));
-        schedule.submitted(Duration::from_millis(1));
+        schedule.submitted();
         assert!(schedule.pending());
         schedule.completed(
             Some(Duration::from_millis(16)),
@@ -321,7 +313,7 @@ mod tests {
         assert!(!schedule.pending());
         assert_eq!(schedule.deadline(Duration::from_millis(17)), None);
         schedule.request();
-        assert!(!schedule.can_render(Duration::from_millis(17)));
+        assert!(schedule.can_render(Duration::from_millis(17)));
         assert!(schedule.can_render(Duration::from_millis(32)));
         schedule.reset();
         assert!(!schedule.pending());
@@ -333,10 +325,10 @@ mod tests {
         for timestamp in [None, Some(Duration::ZERO), Some(Duration::from_millis(16))] {
             let mut schedule = Schedule::default();
             schedule.request();
-            schedule.submitted(Duration::from_millis(1));
+            schedule.submitted();
             schedule.completed(Some(Duration::from_millis(16)), None);
             schedule.request();
-            schedule.submitted(Duration::from_millis(1));
+            schedule.submitted();
             schedule.request();
             schedule.completed(timestamp, None);
 
@@ -353,10 +345,11 @@ mod cursor_tests {
 
     fn desktop_frames(poll_interval: Option<Duration>, client_delay: Duration) -> u32 {
         let mut schedule = Schedule::default();
+        schedule.set_cursor_plane(true);
         let start = Duration::from_secs(1);
         let refresh = Duration::from_nanos(1_000_000_000 / 165);
         schedule.request();
-        schedule.submitted(Duration::from_millis(1));
+        schedule.submitted();
         schedule.completed(Some(start), Some(refresh));
         let mut frames = 0;
         let step = poll_interval.unwrap_or(Duration::from_micros(125));
@@ -378,7 +371,7 @@ mod cursor_tests {
                 }
                 if schedule.can_render(now) {
                     if schedule.desktop_due(now) {
-                        schedule.submitted(Duration::from_millis(1));
+                        schedule.submitted();
                         frames += 1;
                     } else {
                         schedule.cursor_submitted();
@@ -409,22 +402,22 @@ mod cursor_tests {
     }
 
     #[test]
-    fn cursor_updates_share_desktop_deadline_and_preserve_damage() {
+    fn cursor_updates_yield_to_desktop_damage_and_preserve_pending_damage() {
         let mut schedule = Schedule::default();
         schedule.request();
-        schedule.submitted(Duration::from_millis(1));
+        schedule.submitted();
         let displayed = Duration::from_secs(1);
         schedule.completed(Some(displayed), Some(Duration::from_millis(16)));
         schedule.request();
-        assert!(!schedule.desktop_due(displayed));
+        assert!(schedule.desktop_due(displayed));
         let deadline = schedule.deadline(displayed).unwrap();
         schedule.request_cursor();
         assert_eq!(schedule.deadline(displayed), Some(deadline));
-        assert!(!schedule.can_render(displayed));
+        assert!(schedule.can_render(displayed));
         schedule.cursor_updated();
         assert_eq!(schedule.deadline(displayed), Some(deadline));
         assert!(schedule.desktop_due(deadline));
-        schedule.submitted(Duration::from_millis(1));
+        schedule.submitted();
         schedule.request();
         for _ in 0..1000 {
             schedule.request_cursor();
@@ -433,7 +426,7 @@ mod cursor_tests {
         let next_displayed = displayed + Duration::from_millis(16);
         schedule.completed(Some(next_displayed), None);
         let next_deadline = schedule.deadline(next_displayed).unwrap();
-        assert!(next_deadline > next_displayed);
+        assert_eq!(next_deadline, next_displayed);
         assert!(schedule.desktop_due(next_deadline));
         assert!(schedule.cursor_dirty());
     }
@@ -441,8 +434,11 @@ mod cursor_tests {
     #[test]
     fn cursor_only_completions_advance_refresh_phase_and_preserve_new_damage() {
         let mut schedule = Schedule::default();
+        schedule.set_cursor_plane(true);
         let displayed = Duration::from_secs(1);
         let refresh = Duration::from_millis(16);
+        schedule.request();
+        schedule.submitted();
         schedule.completed(Some(displayed), Some(refresh));
         schedule.request_cursor();
         let deadline = schedule.deadline(displayed).unwrap();
@@ -457,7 +453,7 @@ mod cursor_tests {
         let next_displayed = displayed + refresh;
         schedule.completed(Some(next_displayed), None);
         let next_deadline = schedule.deadline(next_displayed).unwrap();
-        assert!(next_deadline > next_displayed);
+        assert_eq!(next_deadline, next_displayed);
         assert!(schedule.desktop_due(next_deadline));
         assert_eq!(schedule.presentation, Some(next_displayed));
         assert!(schedule.cursor_dirty());
@@ -466,6 +462,7 @@ mod cursor_tests {
     #[test]
     fn cursor_only_output_returns_to_idle_when_its_position_is_unchanged() {
         let mut schedule = Schedule::default();
+        schedule.set_cursor_plane(true);
         schedule.request_cursor();
         assert!(schedule.can_render(Duration::ZERO));
         schedule.cursor_submitted();
@@ -475,22 +472,31 @@ mod cursor_tests {
         schedule.cursor_updated();
         assert_eq!(schedule.deadline(Duration::from_secs(1)), None);
     }
+
     #[test]
-    fn readiness_and_missed_refreshes_increase_the_budget() {
+    fn software_cursor_damage_gets_the_full_remaining_refresh() {
+        let mut schedule = Schedule::default();
+        let displayed = Duration::from_secs(1);
+        schedule.completed(Some(displayed), Some(Duration::from_millis(16)));
+        schedule.request_cursor();
+        assert!(schedule.desktop_due(displayed));
+        schedule.submitted();
+        schedule.completed(Some(displayed + Duration::from_millis(16)), None);
+        schedule.set_cursor_plane(true);
+        let now = displayed + Duration::from_millis(16);
+        schedule.request_cursor();
+        assert!(!schedule.can_render(now));
+        schedule.reset();
+        assert!(schedule.desktop_due(now));
+    }
+    #[test]
+    fn submission_capacity_blocks_both_desktop_and_cursor_until_completion() {
         let mut schedule = Schedule::default();
         schedule.completed(
             Some(Duration::from_secs(1)),
             Some(Duration::from_millis(16)),
         );
         schedule.request();
-        let before = schedule.deadline(Duration::from_secs(1)).unwrap();
-        schedule.ready(Duration::from_millis(8));
-        assert!(schedule.deadline(Duration::from_secs(1)).unwrap() < before);
-        let ready_budget = schedule.render_budget;
-        schedule.missed_refresh();
-        assert!(schedule.render_budget > ready_budget);
-        schedule.ready(Duration::from_secs(100));
-        assert_eq!(schedule.render_budget, Duration::from_millis(16));
         let now = Duration::from_secs(1);
         schedule.wait_for_capacity();
         schedule.request_cursor();
@@ -498,7 +504,7 @@ mod cursor_tests {
         assert_eq!(schedule.deadline(now + Duration::from_secs(1)), None);
         schedule.capacity_available();
         assert!(schedule.can_render(now));
-        schedule.cursor_submitted();
+        schedule.submitted();
         schedule.reset();
         assert!(!schedule.pending());
         assert!(schedule.cursor_dirty());
@@ -508,19 +514,144 @@ mod cursor_tests {
 #[cfg(test)]
 mod idle_cursor_tests {
     use super::*;
-    #[test]
-    fn cursor_after_idle_leaves_time_for_input_driven_client_damage() {
+
+    fn presented_desktop() -> (Schedule, Duration, Duration) {
         let mut schedule = Schedule::default();
-        schedule.completed(
-            Some(Duration::from_secs(1)),
-            Some(Duration::from_millis(16)),
-        );
-        let now = Duration::from_secs(10);
+        let displayed = Duration::from_secs(1);
+        let interval = Duration::from_millis(16);
+        schedule.request();
+        schedule.submitted();
+        schedule.set_cursor_plane(true);
+        schedule.completed(Some(displayed), Some(interval));
+        (schedule, displayed, interval)
+    }
+
+    #[test]
+    fn cursor_on_an_idle_desktop_is_due_without_a_repaint_timer() {
+        let (mut schedule, displayed, interval) = presented_desktop();
+        let now = displayed + Duration::from_secs(10);
+        schedule.request_cursor();
+        assert!(schedule.can_render(now));
+        schedule.cursor_submitted();
+        let next = now + interval;
+        schedule.completed(Some(next), Some(interval));
+        schedule.request_cursor();
+        assert!(schedule.can_render(next));
+        schedule.cursor_updated();
+        assert_eq!(schedule.deadline(next), None);
+    }
+
+    #[test]
+    fn overdue_cursor_work_does_not_move_to_a_later_refresh() {
+        let (mut schedule, displayed, interval) = presented_desktop();
+        schedule.request_cursor();
+        let deadline = schedule.deadline(displayed).unwrap();
+        let late = displayed + interval + Duration::from_millis(1);
+        assert!(deadline < late);
+        assert!(schedule.can_render(late));
+        assert_eq!(schedule.deadline(late), Some(deadline));
+    }
+
+    #[test]
+    fn cursor_on_an_active_desktop_leaves_time_for_client_damage() {
+        let (mut schedule, displayed, _) = presented_desktop();
+        let now = displayed + Duration::from_millis(1);
         schedule.request_cursor();
         let deadline = schedule.deadline(now).unwrap();
         assert!(deadline > now);
         assert!(!schedule.can_render(now));
         schedule.request();
         assert!(schedule.desktop_due(now + Duration::from_millis(1)));
+    }
+}
+
+#[cfg(test)]
+mod contention_tests {
+    use super::*;
+
+    fn presented_frames(refresh_hz: u32, pointer_polling: bool) -> u32 {
+        let mut schedule = Schedule::default();
+        schedule.set_cursor_plane(true);
+        let start = Duration::from_secs(1);
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(refresh_hz));
+        let turns = refresh_hz * 3;
+        let step = Duration::from_micros(125);
+        let client_delay = Duration::from_millis(1);
+        let cpu = Duration::from_micros(200);
+        let mut completion: Option<(Duration, bool)> = None;
+        let mut submitted = 0;
+        let mut presented = 0;
+        schedule.request();
+        schedule.submitted();
+        schedule.completed(Some(start), Some(interval));
+
+        for turn in 0..=turns {
+            let vblank = start + interval * turn;
+            if let Some((ready, desktop)) = completion
+                && ready <= vblank
+            {
+                schedule.completed(Some(vblank), Some(interval));
+                completion = None;
+                presented += u32::from(desktop);
+            }
+            if turn == turns {
+                break;
+            }
+            let mut committed = false;
+            let mut offset = Duration::ZERO;
+            while offset < interval {
+                let now = vblank + offset;
+                if !committed && offset >= client_delay {
+                    schedule.request();
+                    committed = true;
+                }
+                if pointer_polling {
+                    schedule.request_cursor();
+                }
+                if schedule.can_render(now) {
+                    if schedule.desktop_due(now) {
+                        let duration = if turn < refresh_hz {
+                            cpu
+                        } else {
+                            match submitted % 4 {
+                                0 => interval * 3 / 4,
+                                1 => interval / 12,
+                                2 => interval / 2,
+                                _ => interval / 8,
+                            }
+                        };
+                        assert!(duration + client_delay + step < interval);
+                        completion = Some((now + duration, true));
+                        schedule.submitted();
+                        submitted += 1;
+                    } else {
+                        schedule.cursor_submitted();
+                        completion = Some((now, false));
+                    }
+                }
+                offset += step;
+            }
+        }
+        presented
+    }
+
+    #[test]
+    fn variable_gpu_delays_that_fit_a_refresh_preserve_desktop_cadence() {
+        let mut results = Vec::new();
+        for refresh_hz in [60, 144, 165] {
+            for pointer_polling in [false, true] {
+                let presented = presented_frames(refresh_hz, pointer_polling);
+                eprintln!(
+                    "{refresh_hz} Hz, pointer={pointer_polling}: {presented}/{} presentations",
+                    refresh_hz * 3
+                );
+                results.push((presented, refresh_hz * 3));
+            }
+        }
+        assert!(
+            results
+                .iter()
+                .all(|(presented, expected)| presented == expected)
+        );
     }
 }

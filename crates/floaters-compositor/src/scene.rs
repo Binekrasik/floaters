@@ -841,11 +841,9 @@ impl State {
             if let Some(timing) = &mut output.timing
                 && let Some(readiness) = timing.ready()
             {
-                output.schedule.ready(readiness);
-                output.latency.record(
-                    crate::latency::Metric::FenceReady,
-                    timing.submitted.elapsed(),
-                );
+                output
+                    .latency
+                    .record(crate::latency::Metric::FenceReady, readiness);
             }
             output.latency.report(now, &output.output.name());
             if !output.schedule.can_render(now) {
@@ -914,11 +912,9 @@ impl State {
         }
         if let Some(timing) = &mut output.timing {
             if let Some(readiness) = timing.ready() {
-                output.schedule.ready(readiness);
-                output.latency.record(
-                    crate::latency::Metric::FenceReady,
-                    timing.submitted.elapsed(),
-                );
+                output
+                    .latency
+                    .record(crate::latency::Metric::FenceReady, readiness);
             }
             if let Some(timestamp) = timestamp {
                 output.latency.record(
@@ -930,7 +926,6 @@ impl State {
                         timestamp > target.saturating_add(Duration::from_millis(1))
                     })
                 {
-                    output.schedule.missed_refresh();
                     output.latency.missed();
                 }
             }
@@ -1019,7 +1014,6 @@ impl NativeOutput {
                 self.schedule.cursor_submitted();
                 self.cursor_only = true;
                 self.timing = Some(crate::latency::FrameTiming {
-                    started: std::time::Instant::now(),
                     sampled: now,
                     target: self.schedule.target(now),
                     submitted: std::time::Instant::now(),
@@ -1094,6 +1088,8 @@ impl NativeOutput {
             );
         }
         let empty = result.is_empty;
+        self.schedule
+            .set_cursor_plane(result.cursor_element.is_some());
         let sync = match &result.primary_element {
             PrimaryPlaneElement::Swapchain(element) if !empty => Some(element.sync.clone()),
             _ => None,
@@ -1122,7 +1118,7 @@ impl NativeOutput {
         }
         drop(result);
         if empty {
-            self.schedule.empty(now, render_started.elapsed());
+            self.schedule.empty(now);
             feedback.discarded();
         } else {
             self.scanout
@@ -1142,7 +1138,6 @@ impl NativeOutput {
                 );
             }
             self.timing = Some(crate::latency::FrameTiming {
-                started: render_started,
                 sampled: now,
                 target: self.schedule.target(now),
                 submitted,
@@ -1157,7 +1152,7 @@ impl NativeOutput {
                 .timing
                 .as_ref()
                 .map_or(0, |timing| timing.submission_id);
-            self.schedule.submitted(render_started.elapsed());
+            self.schedule.submitted();
         }
         let now = clock.now();
         for surface in surfaces {

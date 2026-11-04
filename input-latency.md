@@ -1,8 +1,8 @@
 # Input and cursor latency
 
-Native cursor movement has its own scheduling request and atomic position path. It keeps only the latest pointer position and updates an existing hardware cursor without constructing a desktop scene. Cursor and desktop updates share the output render deadline. Smithay owns all plane claims, buffers, commits and flip completions.
+Native cursor movement has its own scheduling request and atomic position path. It keeps only the latest pointer position and updates an existing hardware cursor without constructing a desktop scene. Desktop damage renders promptly. Position-only hardware cursor commits also submit promptly on idle outputs and leave time for client damage on recently active outputs. Smithay owns all plane claims, buffers, commits and flip completions.
 
-A CRTC admits one outstanding flip, including cursor-only commits. Movement during a pending flip survives its completion and is coalesced until the next render deadline. Desktop damage ready at that deadline includes the latest cursor position in its frame. This keeps high polling rate motion from taking a flip slot ahead of an application frame. Driver presentation timing determines when a nonblocking atomic update becomes visible. Floaters has no physical input-to-photon measurement or measured comparison with GNOME or Windows.
+A CRTC admits one outstanding flip, including cursor-only commits. Movement during a pending flip survives its completion. Desktop damage starts rendering when the flip slot becomes available and includes the latest cursor position. For two refresh intervals after the last desktop presentation, a position-only hardware cursor commit leaves the slot available for client damage until 2.75 milliseconds before the next refresh, capped at half the refresh interval. After that activity window, cursor updates submit promptly. Cursor-only presentations do not extend desktop activity. An overdue cursor deadline stays due even when the event loop wakes after its target refresh. This keeps high polling rate motion from taking a flip slot ahead of an application frame. Driver presentation timing determines when a nonblocking atomic update becomes visible. Floaters has no physical input-to-photon measurement or measured comparison with GNOME or Windows.
 
 ```mermaid
 flowchart TD
@@ -11,11 +11,11 @@ flowchart TD
     C --> D[Ordered client events and batch flush]
     C --> E[Cursor requests on intersecting outputs]
     E --> F[Retain latest position during pending flip]
-    F --> L[Shared render deadline using frame readiness]
-    L --> G[Existing unchanged hardware cursor with no desktop damage]
+    F --> L[Available presentation slot]
+    L --> G[Hardware cursor submits promptly when desktop is idle]
     G --> H[Cursor-only atomic position commit]
     L --> I[Desktop damage, image change, output crossing or software fallback]
-    I --> J[Scene and Vulkan composition]
+    I --> J[Start scene and Vulkan composition promptly]
     K[Window and client damage] --> L
     H --> M[KMS presentation and completion]
     J --> M
@@ -27,7 +27,7 @@ Named cursor frames use persistent ARGB memory images with cached Vulkan texture
 
 `queue_cursor_position` in the local Smithay patch accepts an unchanged element already assigned to a cursor plane. It checks the output scale, transform, image identity, content commit, size and visibility. It copies the owned plane state, changes only the cursor destination, and submits a nonblocking atomic flip with the normal completion event. The current desktop buffers remain retained through cursor-only completions. No legacy cursor ioctl changes Smithay's plane state.
 
-A changed cursor, a hidden cursor, output entry or departure, multiple cursor elements, an active drag preview, or unavailable planes uses scene rendering. A rejected cursor position commit disables cursor-plane assignment for that output and uses Vulkan composition. Cursor fallback uses the shared render deadline. Due desktop damage takes precedence over another cursor-only update. Both cursor-only and desktop completions update the output's refresh phase, keeping subsequent submissions paced to the display.
+A changed cursor, a hidden cursor, output entry or departure, multiple cursor elements, an active drag preview, or unavailable planes uses scene rendering. A rejected cursor position commit disables cursor-plane assignment for that output and uses Vulkan composition. Outputs without an assigned cursor plane treat movement as desktop damage, giving software cursor rendering the remaining refresh interval. The first rejected position-only update falls back to composition in the same turn. Due desktop damage takes precedence over another cursor-only update. Both cursor-only and desktop completions update the output's refresh phase, keeping subsequent submissions paced to the display.
 
 Hardware assignment depends on size, format, scaling, transform and driver support. Nonblocking submission does not guarantee an immediate display update. The [kernel KMS documentation](https://docs.kernel.org/gpu/drm-kms.html#standard-plane-properties) describes atomic plane ownership and cursor ioctl restrictions.
 
@@ -65,7 +65,7 @@ After workers and the shell start, the event-loop thread requests nice level -10
 
 Explicit acquire points and implicit DMA-BUF readiness defer client commits through event sources. A waiting commit retains the surface's current state and does not block input or other clients' commits. Vulkan submissions and presentation retirement poll completion without waiting on the event-loop thread. GPU priorities improve scheduling preference but cannot bound GPU preemption, memory eviction or driver delays.
 
-Each output measures scene CPU time, submission CPU time, observed fence readiness and presentation separately. The render budget increases immediately for slower total readiness, decays gradually for cheaper samples, and grows after a missed target refresh. It remains bounded by the output interval and includes a 750 microsecond margin. Sync-file readiness, DRM events and the nested presentation worker wake the event loop. Fence checks never block; their timing includes event-loop delay.
+Each output measures scene CPU time, submission CPU time, observed fence readiness and presentation separately. Native desktop rendering starts as soon as damage, presentation admission and GPU capacity permit. It does not delay work based on recent cheap GPU samples. This leaves more time for unpredictable application GPU contention, at the cost of sampling desktop state earlier in the refresh interval. Recently active outputs retain a separate CPU/KMS allowance for hardware cursor positions. Idle outputs avoid that deliberate wait. Sync-file readiness, DRM events and the nested presentation worker wake the event loop. Fence checks never block; their timing includes event-loop delay.
 
 Vulkan timestamp queries measure command-buffer execution where the graphics queue supports timestamps. These intervals can include GPU synchronization stalls. Query pools belong to the two submission slots and are read only after the corresponding fence signals. Completed timing storage holds at most 64 submissions.
 
@@ -98,7 +98,21 @@ Capture idle desktop, dragging, CPU load, GPU load and simultaneous mixed-refres
 
 GPU-priority tests cover ordinary application queues, KHR and EXT extension selection, a single normal-priority retry after denial or exhaustion, and preserving unrelated device errors. A surface regression holds one client's commit behind an unsignaled blocker, checks that its current state remains available while another client's commit progresses, and applies the waiting state after release.
 
-Regression tests cover shared cursor and desktop deadlines, pending movement, preserved desktop damage, cursor-only refresh pacing, idle transitions, readiness budgeting, reset, output intersections, bounded request draining, request order, zero dispatch budgets and fixed-size statistics. A deterministic scheduler test requires all 165 desktop refresh slots during one simulated second with 2,000 Hz and 8,000 Hz motion, including client damage arriving one millisecond after vblank. This tests admission without measuring native FPS or per-event input processing costs. GPU tests cover cursor identity/storage, solid and textured rendering, partial uploads preserving surrounding pixels, and completed timestamp queries. The isolated visual smoke test exercises real Vulkan and GTK SHM clients with Vulkan validation enabled.
+Regression tests cover immediate desktop admission, cursor submission on idle outputs, overdue cursor deadlines, hardware cursor deferral on active outputs, software cursor damage, pending movement, preserved desktop damage, cursor-only refresh pacing, idle transitions, submission capacity, reset, output intersections, bounded request draining, request order, zero dispatch budgets and fixed-size statistics. A deterministic scheduler test requires all 165 desktop refresh slots during one simulated second with 2,000 Hz and 8,000 Hz motion, including client damage arriving one millisecond after vblank. This tests admission without measuring native FPS or per-event input processing costs. GPU tests cover cursor identity/storage, solid and textured rendering, partial uploads preserving surrounding pixels, and completed timestamp queries. The isolated visual smoke test exercises real Vulkan and GTK SHM clients with Vulkan validation enabled.
+
+A 2026-11-04 scheduler regression models three seconds at 60, 144 and 165 Hz, with client damage arriving one millisecond after each vblank. After one second of cheap frames, GPU completion alternates between one twelfth and three quarters of the refresh interval. Every frame fits within its refresh interval when started promptly. Runs cover both a stationary pointer and 8,000 Hz motion.
+
+| Simulated refresh rate | Presentations before | Presentations after | Available refreshes |
+| --- | ---: | ---: | ---: |
+| 60 Hz | 156 | 180 | 180 |
+| 144 Hz | 374 | 432 | 432 |
+| 165 Hz | 428 | 495 | 495 |
+
+The old scheduler delayed desktop rendering toward vblank based on recent readiness samples. Variable GPU delays exceeded that allowance and lost refreshes despite fitting in the available interval. GPU readiness also advanced hardware cursor deadlines, allowing cursor-only flips to take a slot before client damage. The regression reproduces scheduling losses without a graphics driver, so these counts are simulated presentations, not measured native FPS. [Niri's redraw loop](https://github.com/niri-wm/niri/blob/main/docs/wiki/Development%3A-Redraw-Loop.md) also starts queued redraws promptly after presentation admission. Physical GPU load and Blender acceptance remain necessary to establish the effect on the reported slowdown.
+
+Native testing then exposed cursor lag on an empty desktop. The initial cursor-only policy deferred every output until 750 microseconds before the next refresh and recalculated a future target on each readiness check. A late wake could therefore postpone an already overdue cursor update by another refresh. Regression tests reproduce both the idle wait and the advancing overdue deadline. Cursor-only updates now submit promptly after desktop activity expires, and active-output deadlines stay anchored to the previous presentation with a larger CPU/KMS allowance. The GPU-contention regression continues to preserve every simulated desktop refresh. Physical cursor latency remains unmeasured.
+
+The 2026-11-04 release visual smoke run uses an isolated headless Cage display on the Radeon 780M with a concurrent offscreen Vulkan job issuing 32 blended 4096 by 4096 draws per submission. GPU busy samples have median 91%, minimum 49% and maximum 98%. SHM and Vulkan client mapping, window controls, resize, shortcuts and shutdown pass with Vulkan validation enabled and no validation errors or panics. This is a functional contention check of the nested backend, whose scheduling is unchanged. It does not measure the native scheduling improvement. Artifacts and the temporary load driver are in `/tmp/floaters-stability/`.
 
 Native cursor-plane commits, pending-flip movement on physical displays, mixed-refresh load, device acceleration behavior and suspend/resume require native hardware acceptance. The nested backend and offscreen tests cannot establish those results. Dependency patches and their upstream versions are described in [vendor/README.md](vendor/README.md).
 
