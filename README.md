@@ -36,6 +36,8 @@ cargo test --workspace --locked
 
 ## Scheduling under load
 
+The native backend composites with a compute shader on an asynchronous compute queue. On GPUs that run compute queues alongside the graphics queue, such as AMD RDNA, desktop frames don't wait for other processes' graphics work to finish. Devices without a compute-only queue, format-less storage image access for every composited format, or partially bound descriptors fall back to the graphics pipeline. `--composition graphics` selects the graphics pipeline explicitly for comparison. `--check` and the startup log report the selected queue as `Vulkan composition queue composition=Compute` or `Graphics`. The nested backend and the shell present through Vulkan swapchains and always use the graphics queue.
+
 Both compositor backends request high system-wide GPU queue priority through `VK_KHR_global_priority` or `VK_EXT_global_priority`. The event-loop thread requests CPU nice level -10 after starting workers and the shell. Application renderers retain normal GPU priority, and shell-launched applications retain the shell's CPU priority. Unfinished client commits wait on event sources while their current surface state remains available for composition. Startup logs report the granted GPU and CPU priorities and warn when permissions or driver support prevent elevation.
 
 On drivers that require `CAP_SYS_NICE` for high GPU priority, grant it to the built compositor executable:
@@ -96,7 +98,7 @@ Use `--max-refresh-rate` to select each monitor's highest advertised refresh rat
 
 Each monitor selects its own rate and has an independent frame scheduler. The option also applies to newly connected monitors. Without it, Floaters selects each monitor's preferred mode. If no mode is marked preferred, the first advertised mode supplies the resolution and scan type. The native startup log reports the connector, selected resolution and refresh rate in millihertz. `--max-refresh-rate` requires the DRM backend.
 
-Native pointer comparison settings are `--pointer-accel flat|adaptive` and `--pointer-speed -1..1`. Device logs report the actual libinput settings. `--latency-trace` reports bounded timing percentiles and presentation counters. See [input-latency.md](input-latency.md) for metric definitions and measurement limits.
+Native pointer comparison settings are `--pointer-accel flat|adaptive` and `--pointer-speed -1..1`. Device logs report the actual libinput settings. `--latency-trace` reports bounded timing percentiles and presentation counters. `--frame-trace` logs every completed native flip with its stage timings. See [input-latency.md](input-latency.md) for metric definitions and measurement limits.
 
 Floaters watches `~/.config/floaters/config.toml` for live decoration colors and animation preferences. `--config PATH` selects another source, and `--safe-mode` selects safe defaults. Settings clients use version-2 IPC, asynchronous transaction receipts and leased previews. See [configuration usage](docs/configuration-usage.md) for supported fields, persistence and recovery, and `floatersctl config capabilities` for backend gates.
 

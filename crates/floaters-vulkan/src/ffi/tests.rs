@@ -32,6 +32,7 @@ destroy!(free_memory, vk::DeviceMemory);
 destroy!(destroy_sampler, vk::Sampler);
 destroy!(destroy_layout, vk::PipelineLayout);
 destroy!(destroy_descriptor_layout, vk::DescriptorSetLayout);
+destroy!(destroy_pipeline, vk::Pipeline);
 unsafe extern "system" fn reset_pool(
     _: vk::Device,
     _: vk::CommandPool,
@@ -69,6 +70,7 @@ fn loader(name: &CStr) -> *const c_void {
         b"vkDestroySampler" => (destroy_sampler as *const ()).cast(),
         b"vkDestroyPipelineLayout" => (destroy_layout as *const ()).cast(),
         b"vkDestroyDescriptorSetLayout" => (destroy_descriptor_layout as *const ()).cast(),
+        b"vkDestroyPipeline" => (destroy_pipeline as *const ()).cast(),
         b"vkResetCommandPool" => (reset_pool as *const ()).cast(),
         b"vkResetDescriptorPool" => (reset_descriptors as *const ()).cast(),
         b"vkResetFences" => (reset_fences as *const ()).cast(),
@@ -128,6 +130,8 @@ fn device() -> Rc<Device> {
         physical: vk::PhysicalDevice::null(),
         queue: vk::Queue::null(),
         family: 0,
+        composition: Composition::Graphics,
+        storage_alignment: 16,
         external: Some(ash::khr::external_semaphore_fd::Device::new(
             &instance.raw,
             &raw,
@@ -183,6 +187,9 @@ fn engine(device: &Rc<Device>) -> Engine {
             variants: Vec::new(),
             linear: vk::Sampler::null(),
             nearest: vk::Sampler::null(),
+            compose: vk::Pipeline::null(),
+            compose_layout: vk::PipelineLayout::null(),
+            compose_descriptor: vk::DescriptorSetLayout::null(),
         },
         device: Rc::clone(device),
         images: Vec::new(),

@@ -77,9 +77,13 @@ An unchanged frame paces further callback-only requests for one refresh interval
 
 Fully opaque window elements retain their opaque coverage during motion and scaling, allowing Smithay to omit covered client pixels and background clears. Fades and partially opaque elements keep conservative coverage. This reduces work during transitions; ordinary dragging already preserves coverage when the snapshot and displayed geometry match.
 
-Vulkan timestamp queries measure command-buffer execution where the graphics queue supports timestamps. These intervals can include GPU synchronization stalls. Query pools belong to the two submission slots and are read only after the corresponding fence signals. Completed timing storage holds at most 64 submissions.
+Native composition runs `compose.comp` on a compute-only queue when the device supports it (see [README.md](README.md)). The CPU encodes each frame's clears and quads, clipped to their scissors, into a host-visible storage buffer, together with the 16x16 pixel tiles they cover. Each workgroup loads one tile's pixels once, applies the commands in order with premultiplied-alpha blending, and stores only the pixels a command touched. A dispatch holds at most 256 commands, the length of its sampler array; later dispatches wait on a storage-image barrier. Axis-aligned rectangles with linear texture coordinates, the shape of every untransformed or 90-degree-rotated element, arrive with exact pixel bounds under the top-left rule, so the shader evaluates only their texture coordinates. Other quads use the graphics pipeline's two-triangle split. A sample on an edge shared by two triangles belongs to exactly one of them, so translucent quads never blend twice along their diagonal. Render targets use storage usage and `GENERAL` layout. Scanout modifiers are advertised only when they allow storage images. A GPU test renders a mixed scene through both pipelines and requires every channel to match within one step. Another composites into a GBM scanout buffer for every advertised modifier and samples it back.
 
-`--latency-trace` reports median, p95, p99 and worst values from a rolling window of at most 256 samples per metric every five seconds of event-loop activity. Native output reports also include cursor-path and missed-refresh counters. Input dispatch and client dispatch use the event-loop report. Native logs include pointer timestamp age at submission. Nested reports include client dispatch, GPU execution and fence observation; parent presentation determines their timing.
+Vulkan timestamp queries measure command-buffer execution where the composition queue supports timestamps. These intervals can include GPU synchronization stalls. Query pools belong to the two submission slots and are read only after the corresponding fence signals. Completed timing storage holds at most 64 submissions.
+
+`--latency-trace` reports median, p95, p99 and worst values from a rolling window of at most 256 samples per metric every five seconds of event-loop activity. Native output reports also include cursor-path and missed-refresh counters. `cursor_interval` is the time between consecutive flips that moved the visible cursor on that output; a gap of 100 ms or more counts as the pointer having stopped and is not recorded.
+
+`--frame-trace` logs one `frame` line per completed native flip, separately from the rolling reports. `kind` is `desktop` or `cursor`, and `sample_at_us` is the monotonic time the scene or cursor position was sampled. The other times are microsecond offsets from that sample: `render_us` ends scene building and Vulkan submission, `ready_us` is when the event loop observed the GPU fence, `commit_us` is the KMS commit, `flip_us` the completion timestamp and `target_us` the refresh the scheduler aimed for. `gpu_us` is the GPU timestamp execution time. `missed` marks a desktop flip more than one millisecond after its target. `cursor_moved` and `cursor_interval_us` describe visible cursor motion as above. At 165 Hz with two outputs, the trace adds a few hundred lines per second. Input dispatch and client dispatch use the event-loop report. Native logs include pointer timestamp age at submission. Nested reports include client dispatch, GPU execution and fence observation; parent presentation determines their timing.
 
 For detailed cursor-plane rejection messages, enable Smithay tracing:
 
@@ -96,11 +100,13 @@ Use an optimized build for latency comparisons:
 
 ```sh
 cargo build --release --locked --workspace --bins --examples
-./target/release/floaters --backend drm --max-refresh-rate --latency-trace \
+./target/release/floaters --backend drm --max-refresh-rate --latency-trace --frame-trace \
   --pointer-accel flat --pointer-speed 0
 ```
 
 `--pointer-accel flat|adaptive` and `--pointer-speed -1..1` apply to native pointer devices, including hotplug. Without them, libinput uses its device defaults. Startup logs report each device's actual profile and speed. Match mouse DPI, speed, profile, output mode and workload when comparing desktops. A flat acceleration profile changes movement mapping; it does not establish lower presentation latency. See the [libinput acceleration documentation](https://wayland.freedesktop.org/libinput/doc/latest/pointer-acceleration.html).
+
+Add `--composition graphics` to compare against the graphics pipeline under the same workload.
 
 Capture idle desktop, dragging, CPU load, GPU load and simultaneous mixed-refresh output runs separately. Physical comparisons need the same mouse and display settings and an external input-to-photon measurement.
 

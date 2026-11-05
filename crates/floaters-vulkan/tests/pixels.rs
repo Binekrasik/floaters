@@ -1,5 +1,5 @@
 //! Pixel assertions exercise the driver and checked-in shaders on the reference machine.
-use floaters_vulkan::{OffscreenBuffer, VulkanRenderer};
+use floaters_vulkan::{Composition, OffscreenBuffer, VulkanRenderer};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -8,10 +8,25 @@ use smithay::{
     utils::{Rectangle, Transform},
 };
 
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// Runs `test` with a renderer for each composition queue. The reference machine supports
+/// compute composition, so a fallback there is a failure rather than a skipped path.
+fn each_composition(test: impl Fn(&mut VulkanRenderer) -> TestResult) -> TestResult {
+    for composition in [Composition::Compute, Composition::Graphics] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition)?;
+        assert_eq!(renderer.composition(), composition, "composition fallback");
+        test(&mut renderer).map_err(|error| format!("{composition:?}: {error}"))?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
-fn composed_pixels_match_solid_and_texture_colors() -> Result<(), Box<dyn std::error::Error>> {
-    let mut renderer = VulkanRenderer::new_offscreen()?;
+fn composed_pixels_match_solid_and_texture_colors() -> TestResult {
+    each_composition(composed_pixels)
+}
+fn composed_pixels(renderer: &mut VulkanRenderer) -> TestResult {
     let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, (32, 32).into())?;
     let texture = renderer.import_memory(
         &[255, 0, 0, 255].repeat(16),
@@ -61,9 +76,10 @@ fn composed_pixels_match_solid_and_texture_colors() -> Result<(), Box<dyn std::e
 
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
-fn partial_upload_preserves_pixels_and_collects_completed_gpu_timestamps()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut renderer = VulkanRenderer::new_offscreen()?;
+fn partial_upload_preserves_pixels_and_collects_completed_gpu_timestamps() -> TestResult {
+    each_composition(partial_upload)
+}
+fn partial_upload(renderer: &mut VulkanRenderer) -> TestResult {
     let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, (4, 4).into())?;
     let texture = renderer.import_memory(
         &[255, 0, 0, 255].repeat(16),
@@ -88,12 +104,12 @@ fn partial_upload_preserves_pixels_and_collects_completed_gpu_timestamps()
         let _sync = frame.finish()?;
         Ok(())
     };
-    draw(&mut renderer, &mut target)?;
+    draw(renderer, &mut target)?;
     assert_eq!(&renderer.readback(&target)?[..4], &[255, 0, 0, 255]);
     let mut changed = [0, 0, 255, 255].repeat(16);
     changed[..4].copy_from_slice(&[0, 255, 0, 255]);
     renderer.update_memory(&texture, &changed, Rectangle::from_size((1, 1).into()))?;
-    draw(&mut renderer, &mut target)?;
+    draw(renderer, &mut target)?;
     let pixels = renderer.readback(&target)?;
     assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
     assert_eq!(
@@ -120,9 +136,10 @@ fn partial_upload_preserves_pixels_and_collects_completed_gpu_timestamps()
 
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
-fn window_opacity_blends_solids_and_textures_without_affecting_later_draws()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut renderer = VulkanRenderer::new_offscreen()?;
+fn window_opacity_blends_solids_and_textures_without_affecting_later_draws() -> TestResult {
+    each_composition(window_opacity)
+}
+fn window_opacity(renderer: &mut VulkanRenderer) -> TestResult {
     let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, (4, 1).into())?;
     let texture = renderer.import_memory(
         &[255, 255, 255, 255],
@@ -168,5 +185,123 @@ fn window_opacity_blends_solids_and_textures_without_affecting_later_draws()
         assert_eq!(pixels.get(offset + 3), Some(&255));
     }
     assert_eq!(pixels.get(8..12), Some([255, 255, 255, 255].as_slice()));
+    Ok(())
+}
+
+/// Draws translucent solids, scaled and rotated textures with both filters, opacity groups,
+/// an output transform and more damage rectangles than one compute batch holds.
+fn mixed_scene(renderer: &mut VulkanRenderer) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let size = (97, 61);
+    let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+    let gradient: Vec<u8> = (0..15u8)
+        .flat_map(|i| {
+            let alpha = 96 + i * 10;
+            [alpha / 3, alpha / 2, alpha.saturating_sub(i * 4), alpha]
+        })
+        .collect();
+    let translucent = renderer.import_memory(&gradient, Fourcc::Argb8888, (5, 3).into(), false)?;
+    let checker: Vec<u8> = (0..49u8)
+        .flat_map(|i| {
+            if i % 2 == 0 {
+                [250, 40, 10, 0]
+            } else {
+                [5, 200, 90, 17]
+            }
+        })
+        .collect();
+    let opaque = renderer.import_memory(&checker, Fourcc::Xrgb8888, (7, 7).into(), true)?;
+    let full = Rectangle::from_size(size.into());
+    {
+        let mut framebuffer = renderer.bind(&mut target)?;
+        let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+        frame.clear([0.1, 0.2, 0.3, 1.0].into(), &[full])?;
+        frame.draw_solid(
+            Rectangle::new((3, 2).into(), (60, 40).into()),
+            &[full],
+            [0.2, 0.0, 0.4, 0.5].into(),
+        )?;
+        frame.render_texture_from_to(
+            &translucent,
+            Rectangle::new((0.5, 0.25).into(), (3.7, 2.1).into()),
+            Rectangle::new((10, 5).into(), (41, 23).into()),
+            &[Rectangle::from_size((41, 23).into())],
+            &[],
+            Transform::_90,
+            0.8,
+        )?;
+        let grid: Vec<_> = (0..300)
+            .map(|i| Rectangle::new(((i % 30) * 3, (i / 30) * 4).into(), (3, 2).into()))
+            .collect();
+        frame.draw_with_opacity(0.5, |frame| {
+            frame.render_texture_from_to(
+                &opaque,
+                Rectangle::from_size((7.0, 7.0).into()),
+                Rectangle::new((20, 12).into(), (90, 40).into()),
+                &grid,
+                &[],
+                Transform::Flipped,
+                1.0,
+            )
+        })?;
+        let _sync = frame.finish()?;
+    }
+    // Readback waits for its copy, freeing both submission slots for the second frame.
+    renderer.readback(&target)?;
+    renderer.upscale_filter(smithay::backend::renderer::TextureFilter::Nearest)?;
+    renderer.downscale_filter(smithay::backend::renderer::TextureFilter::Nearest)?;
+    {
+        let mut framebuffer = renderer.bind(&mut target)?;
+        let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Flipped180)?;
+        frame.render_texture_from_to(
+            &translucent,
+            Rectangle::from_size((5.0, 3.0).into()),
+            Rectangle::new((40, 20).into(), (50, 33).into()),
+            &[
+                Rectangle::new((0, 0).into(), (25, 33).into()),
+                Rectangle::new((30, 5).into(), (20, 20).into()),
+            ],
+            &[],
+            Transform::_270,
+            1.0,
+        )?;
+        let _sync = frame.finish()?;
+    }
+    Ok(renderer.readback(&target)?)
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn compute_composition_matches_the_graphics_pipeline() -> TestResult {
+    let mut outputs = Vec::new();
+    for composition in [Composition::Compute, Composition::Graphics] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition)?;
+        assert_eq!(renderer.composition(), composition, "composition fallback");
+        outputs.push(mixed_scene(&mut renderer)?);
+    }
+    let (compute, graphics) = (&outputs[0], &outputs[1]);
+    assert_eq!(compute.len(), graphics.len());
+    let mismatches: Vec<_> = compute
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(graphics.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (a, b))| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 1))
+        .map(|(index, (a, b))| (index % 97, index / 97, *a, *b))
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} pixels differ by more than one step, first: {:?}",
+        mismatches.len(),
+        mismatches.iter().take(8).collect::<Vec<_>>()
+    );
+    assert!(
+        compute
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..] != compute[..4]),
+        "the scene draws more than the clear color"
+    );
     Ok(())
 }

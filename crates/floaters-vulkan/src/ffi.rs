@@ -8,11 +8,12 @@
     reason = "Vulkan and DMA-BUF FFI are isolated behind owned, validated resources"
 )]
 
+mod compose;
 mod priority;
 mod wsi;
 
 use crate::PresentationWindow;
-use crate::{Error, GpuPriority, SubmissionTiming};
+use crate::{Composition, Error, GpuPriority, SubmissionTiming};
 use ash::{Entry, vk};
 use raw_window_handle::HasDisplayHandle;
 use smithay::{
@@ -74,6 +75,10 @@ struct Device {
     physical: vk::PhysicalDevice,
     queue: vk::Queue,
     family: u32,
+    /// Compute devices record composition with `compose.comp` on a compute-only queue.
+    composition: Composition,
+    /// Storage-buffer offset alignment for compute command segments, a power of two.
+    storage_alignment: usize,
     external: Option<ash::khr::external_semaphore_fd::Device>,
     memory: vk::PhysicalDeviceMemoryProperties,
     surface: Option<Rc<wsi::Surface>>,
@@ -258,10 +263,22 @@ impl Flight {
                 )
             }?;
         }
-        let sizes = [vk::DescriptorPoolSize {
+        let mut sizes = vec![vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             descriptor_count: super::MAX_COMMANDS_U32,
         }];
+        if flight.device.composition == Composition::Compute {
+            // Each compute batch binds two buffer segments and the target.
+            let batches = compose::max_batches();
+            sizes.push(vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: batches * 2,
+            });
+            sizes.push(vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: batches,
+            });
+        }
         // SAFETY: The bounded descriptor pool is owned by this flight.
         flight.descriptors = unsafe {
             flight.device.raw.create_descriptor_pool(
@@ -488,6 +505,10 @@ struct Pipelines {
     variants: Vec<(Fourcc, [vk::Pipeline; 2])>,
     linear: vk::Sampler,
     nearest: vk::Sampler,
+    /// Null on graphics devices.
+    compose: vk::Pipeline,
+    compose_layout: vk::PipelineLayout,
+    compose_descriptor: vk::DescriptorSetLayout,
 }
 impl Drop for Pipelines {
     fn drop(&mut self) {
@@ -495,6 +516,20 @@ impl Drop for Pipelines {
             // SAFETY: Engine drops flights before pipelines.
             unsafe { self.device.raw.destroy_pipeline(pipeline, None) };
         }
+        // SAFETY: Engine drops flights before pipelines; null handles are permitted.
+        unsafe { self.device.raw.destroy_pipeline(self.compose, None) };
+        // SAFETY: The compute pipeline using this layout is destroyed; null handles are permitted.
+        unsafe {
+            self.device
+                .raw
+                .destroy_pipeline_layout(self.compose_layout, None);
+        };
+        // SAFETY: Its pipeline layout and all descriptor pools are destroyed; null handles are permitted.
+        unsafe {
+            self.device
+                .raw
+                .destroy_descriptor_set_layout(self.compose_descriptor, None);
+        };
         // SAFETY: Engine has drained submissions and uniquely owns each handle.
         unsafe { self.device.raw.destroy_sampler(self.linear, None) };
         // SAFETY: Engine has drained submissions and uniquely owns each handle.
@@ -585,21 +620,26 @@ impl std::fmt::Debug for Engine {
     }
 }
 impl Engine {
-    pub(super) fn new(node: Option<&Path>, priority: GpuPriority) -> Result<Self, Error> {
-        Self::create(node, None, priority)
+    pub(super) fn new(
+        node: Option<&Path>,
+        priority: GpuPriority,
+        composition: Composition,
+    ) -> Result<Self, Error> {
+        Self::create(node, None, priority, composition)
     }
     pub(super) fn new_window(
         window: Rc<dyn PresentationWindow>,
         priority: GpuPriority,
     ) -> Result<Self, Error> {
-        Self::create(None, Some(window), priority)
+        Self::create(None, Some(window), priority, Composition::Graphics)
     }
     fn create(
         node: Option<&Path>,
         window: Option<Rc<dyn PresentationWindow>>,
         priority: GpuPriority,
+        composition: Composition,
     ) -> Result<Self, Error> {
-        let device = create_device(node, window, priority)?;
+        let device = create_device(node, window, priority, composition)?;
         let pipelines = create_pipelines(&device)?;
         let formats = if node.is_some() || device.surface.is_some() {
             query_formats(&device)?
@@ -638,6 +678,9 @@ impl Engine {
     }
     pub(super) fn device_name(&self) -> &str {
         &self.device.name
+    }
+    pub(super) fn composition(&self) -> Composition {
+        self.device.composition
     }
     pub(super) fn check_image(&self, image: &Image) -> Result<(), Error> {
         if Rc::ptr_eq(&self.device, &image.device) {
@@ -977,6 +1020,8 @@ impl Engine {
             }
         }
         let uploads = self.record_uploads(flight)?;
+        let composition = self.device.composition;
+        let target_layout = target_layout(composition);
         let mut dependencies = self
             .pending_waits
             .iter()
@@ -1006,7 +1051,7 @@ impl Engine {
                     image.layout.get()
                 },
                 if is_target {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    target_layout
                 } else {
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                 },
@@ -1014,6 +1059,80 @@ impl Engine {
                 false,
             );
         }
+        match composition {
+            Composition::Graphics => self.record_rendering(flight, target, draws)?,
+            Composition::Compute => self.record_composition(flight, target, draws)?,
+        }
+        for image in &flight.images {
+            let is_target = Rc::ptr_eq(image, target);
+            let layout = if is_target {
+                target_layout
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            };
+            if image.dma.is_some() {
+                barrier(flight, image, layout, vk::ImageLayout::GENERAL, false, true);
+            }
+        }
+        if target.swapchain.is_some() {
+            barrier(
+                flight,
+                target,
+                target_layout,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                false,
+                false,
+            );
+        }
+        let images = flight.images.clone();
+        let sync = self.submit(reservation, dependencies, true, acquired)?;
+        self.pending_waits.clear();
+        for image in uploads {
+            image.dirty.set(None);
+        }
+        for image in &images {
+            let is_target = Rc::ptr_eq(image, target);
+            image.layout.set(if image.swapchain.is_some() {
+                vk::ImageLayout::PRESENT_SRC_KHR
+            } else if image.dma.is_some() {
+                vk::ImageLayout::GENERAL
+            } else if is_target {
+                target_layout
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            });
+        }
+        let publication = (|| {
+            for image in &images {
+                let is_target = Rc::ptr_eq(image, target);
+                if let Some(dma) = &image.dma {
+                    let fd = sync
+                        .export()
+                        .ok_or(Error::Unsupported("submission sync-file export"))?;
+                    for handle in dma.handles() {
+                        import_dma_sync(handle.as_raw_fd(), fd.as_raw_fd(), is_target)?;
+                    }
+                }
+            }
+            if let Some(acquired) = acquired {
+                acquired.present()?;
+                self.window_presented();
+                acquired.image.age.set(1);
+            }
+            Ok(sync)
+        })();
+        if publication.is_err() {
+            self.failed = true;
+        }
+        publication
+    }
+    /// Records `draws` with dynamic rendering into a target in `COLOR_ATTACHMENT_OPTIMAL`.
+    fn record_rendering(
+        &self,
+        flight: &Flight,
+        target: &Image,
+        draws: &[Draw],
+    ) -> Result<(), Error> {
         let attachment = [vk::RenderingAttachmentInfo::default()
             .image_view(target.attachment)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -1060,68 +1179,173 @@ impl Engine {
         }
         // SAFETY: Dynamic rendering was begun above and no nested rendering exists.
         unsafe { self.device.raw.cmd_end_rendering(flight.command) };
-        for image in &flight.images {
-            let is_target = Rc::ptr_eq(image, target);
-            let layout = if is_target {
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            };
-            if image.dma.is_some() {
-                barrier(flight, image, layout, vk::ImageLayout::GENERAL, false, true);
-            }
+        Ok(())
+    }
+    /// Records `draws` as `compose.comp` dispatches into a target in `GENERAL` layout.
+    ///
+    /// Sampled images must already be in `SHADER_READ_ONLY_OPTIMAL`. Batches after the
+    /// first wait for the previous batch's storage writes.
+    fn record_composition(
+        &self,
+        flight: &mut Flight,
+        target: &Image,
+        draws: &[Draw],
+    ) -> Result<(), Error> {
+        let encoded = compose::encode(
+            draws,
+            target.width,
+            target.height,
+            self.device.storage_alignment,
+        )?;
+        if encoded.batches.is_empty() {
+            return Ok(());
         }
-        if target.swapchain.is_some() {
-            barrier(
-                flight,
-                target,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::PRESENT_SRC_KHR,
-                false,
-                false,
+        let buffer = flight.stage(&encoded.bytes)?;
+        // SAFETY: The compute pipeline was created on this device and the command buffer is recording.
+        unsafe {
+            self.device.raw.cmd_bind_pipeline(
+                flight.command,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines.compose,
+            );
+        };
+        for (index, batch) in encoded.batches.iter().enumerate() {
+            if index > 0 {
+                let ordering = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(target.raw)
+                    .subresource_range(color_range())
+                    .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+                // SAFETY: The retained target stays in GENERAL; this orders consecutive dispatches.
+                unsafe {
+                    self.device.raw.cmd_pipeline_barrier(
+                        flight.command,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &ordering,
+                    );
+                };
+            }
+            let set = self.composition_set(flight, buffer, target, batch)?;
+            // SAFETY: Set zero matches the compute pipeline's descriptor layout.
+            unsafe {
+                self.device.raw.cmd_bind_descriptor_sets(
+                    flight.command,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipelines.compose_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            };
+            let mut push = [0u8; 12];
+            for (output, value) in push.as_chunks_mut::<4>().0.iter_mut().zip([
+                batch.command_count,
+                target.width,
+                target.height,
+            ]) {
+                output.copy_from_slice(&value.to_ne_bytes());
+            }
+            // SAFETY: The initialized 12-byte payload matches the shader's push-constant block.
+            unsafe {
+                self.device.raw.cmd_push_constants(
+                    flight.command,
+                    self.pipelines.compose_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &push,
+                );
+            };
+            // SAFETY: Every listed tile and command lies within the bound buffer segments.
+            unsafe {
+                self.device
+                    .raw
+                    .cmd_dispatch(flight.command, batch.tile_count, 1, 1);
+            };
+        }
+        Ok(())
+    }
+    /// Allocates and writes the descriptor set for one compute batch.
+    fn composition_set(
+        &self,
+        flight: &Flight,
+        buffer: vk::Buffer,
+        target: &Image,
+        batch: &compose::Batch<'_>,
+    ) -> Result<vk::DescriptorSet, Error> {
+        let layouts = [self.pipelines.compose_descriptor];
+        // SAFETY: Descriptor pool and layout remain alive through this flight.
+        let set = unsafe {
+            self.device.raw.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(flight.descriptors)
+                    .set_layouts(&layouts),
+            )
+        }?
+        .into_iter()
+        .next()
+        .ok_or(Error::Invalid("no descriptor set"))?;
+        let segment = |range: &std::ops::Range<usize>| -> Result<_, Error> {
+            Ok([vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(u64::try_from(range.start).map_err(|_| Error::Invalid("buffer offset"))?)
+                .range(u64::try_from(range.len()).map_err(|_| Error::Invalid("buffer range"))?)])
+        };
+        let commands = segment(&batch.commands)?;
+        let tiles = segment(&batch.tiles)?;
+        let storage = [vk::DescriptorImageInfo::default()
+            .image_view(target.attachment)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let textures: Vec<_> = batch
+            .textures
+            .iter()
+            .map(|(image, filter)| {
+                vk::DescriptorImageInfo::default()
+                    .sampler(if *filter == TextureFilter::Linear {
+                        self.pipelines.linear
+                    } else {
+                        self.pipelines.nearest
+                    })
+                    .image_view(image.view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            })
+            .collect();
+        let mut writes = vec![
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&commands),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&tiles),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&storage),
+        ];
+        if !textures.is_empty() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&textures),
             );
         }
-        let images = flight.images.clone();
-        let sync = self.submit(reservation, dependencies, true, acquired)?;
-        self.pending_waits.clear();
-        for image in uploads {
-            image.dirty.set(None);
-        }
-        for image in &images {
-            let is_target = Rc::ptr_eq(image, target);
-            image.layout.set(if image.swapchain.is_some() {
-                vk::ImageLayout::PRESENT_SRC_KHR
-            } else if image.dma.is_some() {
-                vk::ImageLayout::GENERAL
-            } else if is_target {
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            });
-        }
-        let publication = (|| {
-            for image in &images {
-                let is_target = Rc::ptr_eq(image, target);
-                if let Some(dma) = &image.dma {
-                    let fd = sync
-                        .export()
-                        .ok_or(Error::Unsupported("submission sync-file export"))?;
-                    for handle in dma.handles() {
-                        import_dma_sync(handle.as_raw_fd(), fd.as_raw_fd(), is_target)?;
-                    }
-                }
-            }
-            if let Some(acquired) = acquired {
-                acquired.present()?;
-                self.window_presented();
-                acquired.image.age.set(1);
-            }
-            Ok(sync)
-        })();
-        if publication.is_err() {
-            self.failed = true;
-        }
-        publication
+        // SAFETY: The new set is not pending; the buffer, views and samplers outlive the submission.
+        unsafe { self.device.raw.update_descriptor_sets(&writes, &[]) };
+        Ok(set)
     }
     fn record_draw(&self, flight: &Flight, format: Fourcc, draw: &Draw) -> Result<(), Error> {
         if let Draw::Clear { color, scissor } = draw {
@@ -1476,7 +1700,11 @@ fn color_layers() -> vk::ImageSubresourceLayers {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .layer_count(1)
 }
-fn layout_scope(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+/// Stage and access scope of `layout`; shader reads belong to the compute stage on compute devices.
+fn layout_scope(
+    layout: vk::ImageLayout,
+    composition: Composition,
+) -> (vk::PipelineStageFlags, vk::AccessFlags) {
     match layout {
         vk::ImageLayout::UNDEFINED => (
             vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1491,7 +1719,10 @@ fn layout_scope(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessF
             vk::AccessFlags::TRANSFER_READ,
         ),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            match composition {
+                Composition::Graphics => vk::PipelineStageFlags::FRAGMENT_SHADER,
+                Composition::Compute => vk::PipelineStageFlags::COMPUTE_SHADER,
+            },
             vk::AccessFlags::SHADER_READ,
         ),
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
@@ -1516,8 +1747,9 @@ fn barrier(
     acquire: bool,
     release: bool,
 ) {
-    let (source_stage, source_access) = layout_scope(old);
-    let (destination_stage, destination_access) = layout_scope(new);
+    let composition = flight.device.composition;
+    let (source_stage, source_access) = layout_scope(old, composition);
+    let (destination_stage, destination_access) = layout_scope(new, composition);
     let external = acquire || release;
     let barrier = [vk::ImageMemoryBarrier::default()
         .old_layout(old)
@@ -1611,6 +1843,7 @@ fn create_device(
     node: Option<&Path>,
     window: Option<Rc<dyn PresentationWindow>>,
     priority: GpuPriority,
+    composition: Composition,
 ) -> Result<Rc<Device>, Error> {
     // SAFETY: ash loads the process Vulkan loader and owns its library lifetime in Instance.
     let entry = unsafe { Entry::load() }?;
@@ -1741,7 +1974,10 @@ fn create_device(
             }
         }
         let mut dynamic = vk::PhysicalDeviceDynamicRenderingFeatures::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic);
+        let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut dynamic)
+            .push_next(&mut indexing);
         let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
         if surface.is_some() {
             features = features.push_next(&mut maintenance);
@@ -1752,6 +1988,7 @@ fn create_device(
                 .raw
                 .get_physical_device_features2(physical, &mut features);
         };
+        let base = features.features;
         if dynamic.dynamic_rendering == 0 {
             continue;
         }
@@ -1764,7 +2001,18 @@ fn create_device(
                 .raw
                 .get_physical_device_queue_family_properties(physical)
         };
-        let Some(family) = families
+        let compute_family = if surface.is_none() && composition == Composition::Compute {
+            compute_family(
+                &instance.raw,
+                physical,
+                &families,
+                &base,
+                indexing.descriptor_binding_partially_bound != 0,
+            )
+        } else {
+            None
+        };
+        let graphics_family = families
             .iter()
             .enumerate()
             .position(|(index, f)| {
@@ -1774,10 +2022,20 @@ fn create_device(
                         u32::try_from(index).is_ok_and(|index| s.supports(physical, index))
                     })
             })
-            .and_then(|i| u32::try_from(i).ok())
-        else {
-            continue;
+            .and_then(|i| u32::try_from(i).ok());
+        let (family, selected) = match (compute_family, graphics_family) {
+            (Some(family), _) => (family, Composition::Compute),
+            (None, Some(family)) => (family, Composition::Graphics),
+            (None, None) => continue,
         };
+        if surface.is_none() {
+            tracing::info!(
+                composition = ?selected,
+                requested = ?composition,
+                family,
+                "Vulkan composition queue"
+            );
+        }
         let priority_extension = priority::extension(priority, has);
         let mut ext: Vec<_> =
             if requested.is_some() || (surface.is_some() && names.iter().all(|name| has(name))) {
@@ -1796,11 +2054,22 @@ fn create_device(
             vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
         let mut enabled_maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
             .swapchain_maintenance1(true);
+        let compute_features = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_read_without_format(true)
+            .shader_storage_image_write_without_format(true)
+            .shader_sampled_image_array_dynamic_indexing(true);
+        let mut enabled_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+            .descriptor_binding_partially_bound(true);
         let mut info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&ext)
             .push_next(&mut enabled);
         if surface.is_some() {
             info = info.push_next(&mut enabled_maintenance);
+        }
+        if selected == Composition::Compute {
+            info = info
+                .enabled_features(&compute_features)
+                .push_next(&mut enabled_indexing);
         }
         let raw = priority::create(
             &instance.raw,
@@ -1828,6 +2097,14 @@ fn create_device(
             physical,
             queue,
             family,
+            composition: selected,
+            storage_alignment: usize::try_from(
+                properties.limits.min_storage_buffer_offset_alignment,
+            )
+            .ok()
+            .filter(|alignment| alignment.is_power_of_two())
+            .unwrap_or(256)
+            .max(16),
             external,
             memory,
             surface,
@@ -1852,6 +2129,50 @@ fn create_device(
     Err(Error::Unsupported(
         "no Vulkan 1.3 graphics device matches requested DRM node and synchronization capabilities",
     ))
+}
+/// A compute-only queue family usable by `compose.comp`, or `None` when the device lacks
+/// format-less storage access for every composited format, partially bound descriptors,
+/// or dynamically indexed sampler arrays.
+fn compute_family(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    families: &[vk::QueueFamilyProperties],
+    features: &vk::PhysicalDeviceFeatures,
+    partially_bound: bool,
+) -> Option<u32> {
+    if features.shader_storage_image_read_without_format == 0
+        || features.shader_storage_image_write_without_format == 0
+        || features.shader_sampled_image_array_dynamic_indexing == 0
+        || !partially_bound
+    {
+        return None;
+    }
+    let required = vk::FormatFeatureFlags2::STORAGE_IMAGE
+        | vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT
+        | vk::FormatFeatureFlags2::STORAGE_WRITE_WITHOUT_FORMAT
+        | vk::FormatFeatureFlags2::SAMPLED_IMAGE;
+    let formats_supported = FORMATS.iter().all(|code| {
+        vk_format(*code).is_ok_and(|format| {
+            let mut features3 = vk::FormatProperties3::default();
+            let mut properties = vk::FormatProperties2::default().push_next(&mut features3);
+            // SAFETY: Vulkan 1.3 devices accept FormatProperties3 in the output chain.
+            unsafe {
+                instance.get_physical_device_format_properties2(physical, format, &mut properties);
+            };
+            features3.optimal_tiling_features.contains(required)
+        })
+    });
+    if !formats_supported {
+        return None;
+    }
+    families
+        .iter()
+        .position(|family| {
+            family.queue_count > 0
+                && family.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+        })
+        .and_then(|index| u32::try_from(index).ok())
 }
 #[expect(
     clippy::too_many_lines,
@@ -1898,14 +2219,15 @@ fn create_image(
         attachment: vk::ImageView::null(),
         swapchain: None,
     };
+    let target_usage = target_usage(device.composition);
     let usage = if dma.is_some() {
         if renderable {
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
+            target_usage
         } else {
             vk::ImageUsageFlags::SAMPLED
         }
     } else {
-        vk::ImageUsageFlags::COLOR_ATTACHMENT
+        target_usage
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -2040,6 +2362,20 @@ fn create_image(
     }
     Ok(Rc::new(image))
 }
+/// Usage a render target needs: color attachment for the graphics pipeline, storage for `compose.comp`.
+fn target_usage(composition: Composition) -> vk::ImageUsageFlags {
+    match composition {
+        Composition::Graphics => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        Composition::Compute => vk::ImageUsageFlags::STORAGE,
+    }
+}
+/// Image layout of a render target while commands write it.
+fn target_layout(composition: Composition) -> vk::ImageLayout {
+    match composition {
+        Composition::Graphics => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        Composition::Compute => vk::ImageLayout::GENERAL,
+    }
+}
 fn host_buffer(device: &Rc<Device>, len: usize) -> Result<HostBuffer, Error> {
     let size = u64::try_from(len).map_err(|_| Error::Invalid("host buffer size"))?;
     let mut buffer = HostBuffer {
@@ -2053,7 +2389,11 @@ fn host_buffer(device: &Rc<Device>, len: usize) -> Result<HostBuffer, Error> {
         device.raw.create_buffer(
             &vk::BufferCreateInfo::default()
                 .size(size)
-                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+                .usage(
+                    vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::STORAGE_BUFFER,
+                )
                 .sharing_mode(vk::SharingMode::EXCLUSIVE),
             None,
         )
@@ -2176,15 +2516,24 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                 modifier.drm_format_modifier,
                 vk::ImageUsageFlags::SAMPLED,
             );
-            let render = modifier.drm_format_modifier_tiling_features.contains(
-                vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
-            ) && supports_dma_usage(
-                device,
-                native,
-                modifier.drm_format_modifier,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            );
+            // Compute devices already require format-less storage access for this format with
+            // optimal tiling; the modifier must also allow storage images.
+            let render_features = match device.composition {
+                Composition::Graphics => {
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
+                }
+                Composition::Compute => vk::FormatFeatureFlags::STORAGE_IMAGE,
+            };
+            let render = modifier
+                .drm_format_modifier_tiling_features
+                .contains(render_features)
+                && supports_dma_usage(
+                    device,
+                    native,
+                    modifier.drm_format_modifier,
+                    target_usage(device.composition),
+                );
             if sampled || render {
                 formats.push(DmaFormat {
                     format: Format {
@@ -2268,6 +2617,9 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
         variants: Vec::new(),
         linear: vk::Sampler::null(),
         nearest: vk::Sampler::null(),
+        compose: vk::Pipeline::null(),
+        compose_layout: vk::PipelineLayout::null(),
+        compose_descriptor: vk::DescriptorSetLayout::null(),
     };
     let binding = [vk::DescriptorSetLayoutBinding::default()
         .binding(0)
@@ -2397,7 +2749,89 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
         }
         pipelines.variants.push((code, pair));
     }
+    if device.composition == Composition::Compute {
+        create_compose_pipeline(device, &mut pipelines)?;
+    }
     Ok(pipelines)
+}
+/// Creates `compose.comp` with its descriptor layout: command and tile buffers, the storage
+/// target, and a partially bound array of [`compose::BATCH_COMMANDS`] samplers.
+fn create_compose_pipeline(device: &Rc<Device>, pipelines: &mut Pipelines) -> Result<(), Error> {
+    let stage = vk::ShaderStageFlags::COMPUTE;
+    let binding = |index: u32, ty: vk::DescriptorType, count: u32| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(index)
+            .descriptor_type(ty)
+            .descriptor_count(count)
+            .stage_flags(stage)
+    };
+    let bindings = [
+        binding(0, vk::DescriptorType::STORAGE_BUFFER, 1),
+        binding(1, vk::DescriptorType::STORAGE_BUFFER, 1),
+        binding(2, vk::DescriptorType::STORAGE_IMAGE, 1),
+        binding(
+            3,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            u32::try_from(compose::BATCH_COMMANDS).expect("sampler array length fits u32"),
+        ),
+    ];
+    let flags = [
+        vk::DescriptorBindingFlags::empty(),
+        vk::DescriptorBindingFlags::empty(),
+        vk::DescriptorBindingFlags::empty(),
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+    ];
+    let mut binding_flags =
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+    // SAFETY: Partially bound descriptors were enabled for compute devices; no immutable samplers are used.
+    pipelines.compose_descriptor = unsafe {
+        device.raw.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default()
+                .bindings(&bindings)
+                .push_next(&mut binding_flags),
+            None,
+        )
+    }?;
+    let layouts = [pipelines.compose_descriptor];
+    let constants = [vk::PushConstantRange::default().stage_flags(stage).size(12)];
+    // SAFETY: The descriptor layout is live and 12 bytes is within the guaranteed push-constant limit.
+    pipelines.compose_layout = unsafe {
+        device.raw.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&layouts)
+                .push_constant_ranges(&constants),
+            None,
+        )
+    }?;
+    let module = shader(device, include_bytes!("../shaders/compose.comp.spv"))?;
+    let info = [vk::ComputePipelineCreateInfo::default()
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(stage)
+                .module(module.raw)
+                .name(c"main"),
+        )
+        .layout(pipelines.compose_layout)];
+    // SAFETY: The shader interface matches the layout, and format-less storage access is enabled.
+    let created = unsafe {
+        device
+            .raw
+            .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+    };
+    pipelines.compose = match created {
+        Ok(created) => created
+            .into_iter()
+            .next()
+            .ok_or(Error::Invalid("no compute pipeline"))?,
+        Err((partial, error)) => {
+            for pipeline in partial {
+                // SAFETY: Partially constructed pipelines have never been submitted.
+                unsafe { device.raw.destroy_pipeline(pipeline, None) };
+            }
+            return Err(error.into());
+        }
+    };
+    Ok(())
 }
 
 #[repr(C)]

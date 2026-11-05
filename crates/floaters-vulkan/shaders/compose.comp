@@ -1,0 +1,144 @@
+#version 450
+// Composites one batch of clears and premultiplied-alpha quads into a storage image.
+// One workgroup covers one 16x16 tile listed by the CPU encoder; each invocation owns one
+// pixel, applies the batch's commands in order, and stores only pixels a command touched.
+// Axis-aligned rectangles arrive with exact pixel bounds and linear texture coordinates.
+// Other quads are the triangles (v0, v1, v2) and (v2, v1, v3), matching the graphics pipeline.
+#extension GL_EXT_shader_image_load_formatted : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct Command {
+    vec4 positions01;
+    vec4 positions23;
+    vec4 uvs01;
+    vec4 uvs23;
+    vec4 color;
+    ivec4 rect;
+    uvec4 meta;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Commands { Command commands[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tiles { uint tiles[]; };
+layout(set = 0, binding = 2) uniform image2D target;
+layout(set = 0, binding = 3) uniform sampler2D textures[256];
+
+layout(push_constant) uniform Push {
+    uint command_count;
+    uint width;
+    uint height;
+} p;
+
+const uint CLEAR = 0u;
+const uint SOLID = 1u;
+const uint TEXTURED = 2u;
+const uint TRIANGLES = 0u;
+
+float edge(vec2 a, vec2 b, vec2 point) {
+    return (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+}
+
+// Exactly one of two opposite edge directions owns samples lying on the edge.
+bool owns(vec2 from, vec2 to) {
+    vec2 d = to - from;
+    return d.y > 0.0 || (d.y == 0.0 && d.x < 0.0);
+}
+
+bool inside(float w, vec2 from, vec2 to) {
+    return w > 0.0 || (w == 0.0 && owns(from, to));
+}
+
+// Returns barycentric weights for a, b, c when the sample is covered, or a negative x otherwise.
+vec3 cover(vec2 a, vec2 b, vec2 c, vec2 point) {
+    float area = edge(a, b, c);
+    if (area == 0.0) {
+        return vec3(-1.0);
+    }
+    if (area < 0.0) {
+        // Orient counter-clockwise in edge-function terms, swapping weights back on return.
+        vec2 t = b;
+        b = c;
+        c = t;
+        area = -area;
+        float wa = edge(b, c, point);
+        float wb = edge(c, a, point);
+        float wc = edge(a, b, point);
+        if (!inside(wa, b, c) || !inside(wb, c, a) || !inside(wc, a, b)) {
+            return vec3(-1.0);
+        }
+        return vec3(wa, wc, wb) / area;
+    }
+    float wa = edge(b, c, point);
+    float wb = edge(c, a, point);
+    float wc = edge(a, b, point);
+    if (!inside(wa, b, c) || !inside(wb, c, a) || !inside(wc, a, b)) {
+        return vec3(-1.0);
+    }
+    return vec3(wa, wb, wc) / area;
+}
+
+void main() {
+    uint packed = tiles[gl_WorkGroupID.x];
+    ivec2 origin = ivec2(packed & 0xffffu, packed >> 16) * 16;
+    ivec2 pixel = origin + ivec2(gl_LocalInvocationID.xy);
+    bool in_bounds = uint(pixel.x) < p.width && uint(pixel.y) < p.height;
+    vec2 point = vec2(pixel) + 0.5;
+    vec4 color = vec4(0.0);
+    bool loaded = false;
+    bool touched = false;
+    for (uint i = 0u; i < p.command_count; i++) {
+        ivec4 rect = commands[i].rect;
+        // Whole-tile rejection is uniform across the workgroup.
+        if (rect.x >= origin.x + 16 || rect.z <= origin.x || rect.y >= origin.y + 16 || rect.w <= origin.y) {
+            continue;
+        }
+        if (!in_bounds || pixel.x < rect.x || pixel.x >= rect.z || pixel.y < rect.y || pixel.y >= rect.w) {
+            continue;
+        }
+        uint kind = commands[i].meta.x;
+        if (kind == CLEAR) {
+            color = commands[i].color;
+            loaded = true;
+            touched = true;
+            continue;
+        }
+        vec2 uv;
+        if (commands[i].meta.z == TRIANGLES) {
+            vec2 v0 = commands[i].positions01.xy;
+            vec2 v1 = commands[i].positions01.zw;
+            vec2 v2 = commands[i].positions23.xy;
+            vec2 v3 = commands[i].positions23.zw;
+            vec2 uv0 = commands[i].uvs01.xy;
+            vec2 uv1 = commands[i].uvs01.zw;
+            vec2 uv2 = commands[i].uvs23.xy;
+            vec2 uv3 = commands[i].uvs23.zw;
+            vec3 weights = cover(v0, v1, v2, point);
+            if (weights.x >= 0.0) {
+                uv = weights.x * uv0 + weights.y * uv1 + weights.z * uv2;
+            } else {
+                weights = cover(v2, v1, v3, point);
+                if (weights.x < 0.0) {
+                    continue;
+                }
+                uv = weights.x * uv2 + weights.y * uv1 + weights.z * uv3;
+            }
+        } else {
+            vec2 offset = point - commands[i].positions01.xy;
+            uv = commands[i].uvs01.xy + commands[i].uvs01.zw * offset.x + commands[i].uvs23.xy * offset.y;
+        }
+        vec4 source = commands[i].color;
+        if (kind == TEXTURED) {
+            // The slot comes from the same command for every invocation, so it is dynamically uniform.
+            source *= textureLod(textures[commands[i].meta.y], uv, 0.0);
+        }
+        if (!loaded) {
+            color = imageLoad(target, pixel);
+            loaded = true;
+        }
+        color = source + color * (1.0 - source.a);
+        touched = true;
+    }
+    if (touched) {
+        imageStore(target, pixel, color);
+    }
+}

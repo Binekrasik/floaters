@@ -902,13 +902,16 @@ impl State {
                     crate::latency::Metric::Presentation,
                     timestamp.saturating_sub(timing.sampled),
                 );
-                if !output.cursor_only
+                let missed = !output.cursor_only
                     && timing.target.is_some_and(|target| {
                         timestamp > target.saturating_add(Duration::from_millis(1))
-                    })
-                {
+                    });
+                if missed {
                     output.latency.missed();
                 }
+                output
+                    .latency
+                    .frame(&output.output.name(), timing, timestamp, missed);
             }
         }
         match output.scanout.frame_submitted() {
@@ -978,6 +981,16 @@ impl crate::backend::NativeBackend {
                 output
                     .latency
                     .record(crate::latency::Metric::GpuExecution, execution);
+                let frame = output
+                    .prepared
+                    .as_mut()
+                    .map(|frame| &mut frame.timing)
+                    .into_iter()
+                    .chain(output.timing.as_mut())
+                    .find(|frame| frame.submission_id == timing.id);
+                if let Some(frame) = frame {
+                    frame.gpu = Some(execution);
+                }
             }
         }
         self.retired_buffers.retain(|(sync, _)| !sync.is_reached());
@@ -986,6 +999,19 @@ impl crate::backend::NativeBackend {
 }
 
 impl NativeOutput {
+    /// The pointer position as `(x, y)` when it lies on this output, for cursor cadence tracking.
+    fn shown_cursor(&self, pointer: Point<f64, Logical>) -> Option<(f64, f64)> {
+        let mode = self.output.current_mode()?;
+        let size = self
+            .output
+            .current_transform()
+            .transform_size(mode.size)
+            .to_f64()
+            .to_logical(self.output.current_scale().fractional_scale());
+        let x = pointer.x - f64::from(self.origin.0);
+        let y = pointer.y - f64::from(self.origin.1);
+        ((0.0..size.w).contains(&x) && (0.0..size.h).contains(&y)).then_some((pointer.x, pointer.y))
+    }
     fn retire_buffers_and_timing(&mut self) {
         self.rendering_buffers
             .retain(|(sync, _)| !sync.is_reached());
@@ -1028,9 +1054,16 @@ impl NativeOutput {
             {
                 let (elements, _) =
                     cursor_elements(renderer, cursor, cursor_theme, pointer.0, self.origin)?;
-                !drag_icon
+                let refreshed = !drag_icon
                     && elements.len() == 1
-                    && self.scanout.refresh_prepared_cursor(&elements[0])
+                    && self.scanout.refresh_prepared_cursor(&elements[0]);
+                if refreshed {
+                    let shown = self.shown_cursor(pointer.0);
+                    if let Some(frame) = &mut self.prepared {
+                        frame.timing.cursor = shown;
+                    }
+                }
+                refreshed
             } else {
                 true
             };
@@ -1072,7 +1105,9 @@ impl NativeOutput {
             return Err(anyhow::Error::new(error).context("queue ready KMS frame"));
         }
         self.pending_buffers = frame.buffers;
-        self.timing = Some(frame.timing);
+        let mut timing = frame.timing;
+        timing.committed = Some(now);
+        self.timing = Some(timing);
         self.cursor_only = false;
         self.schedule.set_cursor_plane(frame.hardware_cursor);
         self.schedule.submitted();
@@ -1131,13 +1166,17 @@ impl NativeOutput {
                 self.schedule.cursor_submitted();
                 self.schedule.flip_started(now);
                 self.cursor_only = true;
-                self.timing = Some(crate::latency::FrameTiming {
-                    sampled: now,
-                    target: self.schedule.target(now),
-                    submitted: std::time::Instant::now(),
-                    sync: None,
-                    submission_id: 0,
-                });
+                let mut timing = crate::latency::FrameTiming::new(
+                    now,
+                    self.schedule.target(now),
+                    std::time::Instant::now(),
+                    None,
+                    0,
+                );
+                timing.cursor_only = true;
+                timing.committed = Some(now);
+                timing.cursor = self.shown_cursor(pointer_location);
+                self.timing = Some(timing);
                 self.latency.cursor(true);
                 if let Some(sample) = pointer_sample {
                     self.latency.record(
@@ -1177,6 +1216,7 @@ impl NativeOutput {
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
     ) -> Result<()> {
         let render_started = std::time::Instant::now();
+        let shown_cursor = self.shown_cursor(scene.pointer_location);
         let (elements, surfaces, guards) = scene.elements(renderer, self.id, self.origin)?;
         let scene_cpu = render_started.elapsed();
         self.latency
@@ -1249,17 +1289,19 @@ impl NativeOutput {
                     Duration::from_micros(clock.now().as_micros()).saturating_sub(sample),
                 );
             }
-            let timing = crate::latency::FrameTiming {
-                sampled: now,
-                target: self.schedule.target(now),
+            let mut timing = crate::latency::FrameTiming::new(
+                now,
+                self.schedule.target(now),
                 submitted,
                 sync,
-                submission_id: if submission_before == renderer.submission_id() {
+                if submission_before == renderer.submission_id() {
                     0
                 } else {
                     renderer.submission_id()
                 },
-            };
+            );
+            timing.rendered = render_started.elapsed();
+            timing.cursor = shown_cursor;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(crate::backend::PreparedDesktop {
                 feedback,

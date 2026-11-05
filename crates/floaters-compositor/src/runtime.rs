@@ -93,6 +93,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         session.clone(),
         options.device.as_deref(),
         options.mode_selection,
+        options.composition,
         &handle,
         &display.handle(),
     )?;
@@ -106,9 +107,11 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     state.backend = Some(backend);
     state.pointer_settings = options.pointer;
     state.latency.enabled = options.latency_trace;
+    state.latency.frames = options.frame_trace;
     if let Some(backend) = &mut state.backend {
         for output in &mut backend.outputs {
             output.latency.enabled = options.latency_trace;
+            output.latency.frames = options.frame_trace;
         }
     }
     state.sync_outputs()?;
@@ -352,9 +355,10 @@ fn probe(options: &Options) -> Result<()> {
         .node_with_type(NodeType::Render)
         .context("GPU has no render node")??;
     let render_path = render.dev_path().context("render node has no path")?;
-    let renderer = floaters_vulkan::VulkanRenderer::new_with_priority(
+    let renderer = floaters_vulkan::VulkanRenderer::new_with_options(
         &render_path,
         floaters_vulkan::GpuPriority::High,
+        options.composition,
     )
     .context("probe Vulkan")?;
     let fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(
@@ -369,6 +373,7 @@ fn probe(options: &Options) -> Result<()> {
     }
     tracing::info!(
         device = renderer.device_name(),
+        composition = ?renderer.composition(),
         formats = renderer.dmabuf_formats().iter().count(),
         "Vulkan probe complete"
     );
@@ -420,6 +425,7 @@ impl State {
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
                 output.latency.enabled = self.latency.enabled;
+                output.latency.frames = self.latency.frames;
             }
         }
         self.configure_windows();

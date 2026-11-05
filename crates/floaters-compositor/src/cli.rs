@@ -20,8 +20,10 @@ pub(crate) struct Options {
     pub(crate) wayland: bool,
     pub(crate) test_input: bool,
     pub(crate) mode_selection: ModeSelection,
+    pub(crate) composition: floaters_vulkan::Composition,
     pub(crate) pointer: PointerSettings,
     pub(crate) latency_trace: bool,
+    pub(crate) frame_trace: bool,
     pub(crate) shell: bool,
     pub(crate) xwayland: bool,
     pub(crate) config: Option<PathBuf>,
@@ -40,8 +42,10 @@ impl Options {
             wayland: false,
             test_input: false,
             mode_selection: ModeSelection::Preferred,
+            composition: floaters_vulkan::Composition::default(),
             pointer: PointerSettings::default(),
             latency_trace: false,
+            frame_trace: false,
             shell: false,
             xwayland: true,
             config: None,
@@ -51,11 +55,12 @@ impl Options {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--shell            Start the Floaters taskbar and application launcher\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--wayland          Alias for --backend wayland\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary device for the native backend\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native outputs on a compute (default) or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native flip with per-stage timings\n--shell            Start the Floaters taskbar and application launcher\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
                 "--latency-trace" => result.latency_trace = true,
+                "--frame-trace" => result.frame_trace = true,
                 "--config" => {
                     result.config = Some(
                         arguments
@@ -75,19 +80,15 @@ impl Options {
                     });
                 }
                 "--pointer-speed" => {
-                    let speed: f64 = arguments
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--pointer-speed needs a number"))?
-                        .parse()?;
-                    if !speed.is_finite() || !(-1.0..=1.0).contains(&speed) {
-                        bail!("--pointer-speed must be between -1 and 1");
-                    }
-                    result.pointer.speed = Some(speed);
+                    result.pointer.speed = Some(parse_pointer_speed(arguments.next())?);
                 }
                 "--test-input" => result.test_input = true,
                 "--wayland" => result.wayland = true,
                 "--check" => result.check = true,
                 "--max-refresh-rate" => result.mode_selection = ModeSelection::MaxRefreshRate,
+                "--composition" => {
+                    result.composition = parse_composition(arguments.next().as_deref())?;
+                }
                 "--socket" => {
                     let name = arguments
                         .next()
@@ -140,6 +141,12 @@ impl Options {
         if self.wayland && self.mode_selection == ModeSelection::MaxRefreshRate {
             bail!("--max-refresh-rate applies to the DRM backend");
         }
+        if self.wayland && self.composition != floaters_vulkan::Composition::default() {
+            bail!("--composition applies to the DRM backend");
+        }
+        if self.wayland && self.frame_trace {
+            bail!("--frame-trace applies to the DRM backend");
+        }
         if self.wayland && self.pointer != PointerSettings::default() {
             bail!("pointer acceleration settings apply to the DRM backend");
         }
@@ -147,6 +154,24 @@ impl Options {
             bail!("--test-input requires --backend wayland");
         }
         Ok(())
+    }
+}
+
+fn parse_pointer_speed(value: Option<String>) -> Result<f64> {
+    let speed: f64 = value
+        .ok_or_else(|| anyhow::anyhow!("--pointer-speed needs a number"))?
+        .parse()?;
+    if !speed.is_finite() || !(-1.0..=1.0).contains(&speed) {
+        bail!("--pointer-speed must be between -1 and 1");
+    }
+    Ok(speed)
+}
+
+fn parse_composition(value: Option<&str>) -> Result<floaters_vulkan::Composition> {
+    match value {
+        Some("compute") => Ok(floaters_vulkan::Composition::Compute),
+        Some("graphics") => Ok(floaters_vulkan::Composition::Graphics),
+        _ => bail!("--composition needs compute or graphics"),
     }
 }
 
@@ -170,6 +195,20 @@ mod tests {
         .unwrap();
         assert_eq!(options.mode_selection, ModeSelection::MaxRefreshRate);
         assert!(!options.wayland);
+    }
+
+    #[test]
+    fn composition_queue_defaults_to_compute_and_applies_to_drm_only() {
+        let parse = |arguments: &[&str]| {
+            Options::parse_arguments(arguments.iter().copied().map(String::from))
+        };
+        let defaults = parse(&[]).unwrap().unwrap();
+        assert_eq!(defaults.composition, floaters_vulkan::Composition::Compute);
+        let graphics = parse(&["--composition", "graphics"]).unwrap().unwrap();
+        assert_eq!(graphics.composition, floaters_vulkan::Composition::Graphics);
+        assert!(parse(&["--composition"]).is_err());
+        assert!(parse(&["--composition", "vertex"]).is_err());
+        assert!(parse(&["--wayland", "--composition", "graphics"]).is_err());
     }
 
     #[test]

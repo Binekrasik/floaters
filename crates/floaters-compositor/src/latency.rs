@@ -1,5 +1,12 @@
-//! Fixed-size latency samples. Optional reports sort at most 256 values per metric every five seconds.
+//! Fixed-size latency samples and an optional per-frame trace.
+//!
+//! Reports sort at most 256 values per metric every five seconds. The frame trace logs one
+//! line per completed native flip with offsets from the frame's scene sample, so frame
+//! cadence and each pipeline stage can be read without rolling aggregation.
 use std::time::Duration;
+
+/// Cursor movement gaps at or above this end a motion run instead of counting as an interval.
+const CURSOR_RUN_GAP: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Metric {
@@ -11,9 +18,10 @@ pub(crate) enum Metric {
     GpuExecution,
     FenceReady,
     Presentation,
+    CursorInterval,
 }
 impl Metric {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::InputDispatch,
         Self::ClientDispatch,
         Self::SceneCpu,
@@ -22,6 +30,7 @@ impl Metric {
         Self::GpuExecution,
         Self::FenceReady,
         Self::Presentation,
+        Self::CursorInterval,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -33,6 +42,7 @@ impl Metric {
             Self::GpuExecution => "gpu_execution",
             Self::FenceReady => "fence_ready",
             Self::Presentation => "presentation",
+            Self::CursorInterval => "cursor_interval",
         }
     }
 }
@@ -71,11 +81,15 @@ impl Samples {
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     pub(crate) enabled: bool,
-    samples: [Samples; 8],
+    /// Log every completed flip; independent of the rolling reports.
+    pub(crate) frames: bool,
+    samples: [Samples; 9],
     last_report: Duration,
     hardware: u64,
     fallback: u64,
     missed: u64,
+    /// Cursor position and flip time of the last presentation that moved the cursor.
+    last_cursor: Option<((f64, f64), Duration)>,
 }
 impl Diagnostics {
     pub(crate) fn record(&mut self, metric: Metric, value: Duration) {
@@ -92,6 +106,61 @@ impl Diagnostics {
     }
     pub(crate) fn missed(&mut self) {
         self.missed = self.missed.saturating_add(1);
+    }
+    /// Records a completed flip at `flip` (monotonic) and logs it when the frame trace is on.
+    ///
+    /// A flip moves the cursor when its committed position differs from the last presented
+    /// one. The interval to the previous moving flip counts only when it is under 100 ms;
+    /// longer gaps are treated as the pointer having stopped.
+    pub(crate) fn frame(
+        &mut self,
+        output: &str,
+        timing: &FrameTiming,
+        flip: Duration,
+        missed: bool,
+    ) {
+        let moved = timing
+            .cursor
+            .filter(|position| self.last_cursor.is_none_or(|(last, _)| last != *position));
+        let interval = moved.and_then(|_| {
+            let (_, previous) = self.last_cursor?;
+            let gap = flip.saturating_sub(previous);
+            (gap < CURSOR_RUN_GAP).then_some(gap)
+        });
+        if let Some(position) = moved {
+            self.last_cursor = Some((position, flip));
+        }
+        if let Some(interval) = interval {
+            self.record(Metric::CursorInterval, interval);
+        }
+        if !self.frames {
+            return;
+        }
+        let micros = |value: Duration| u64::try_from(value.as_micros()).unwrap_or(u64::MAX);
+        let offset = |value: Option<Duration>| value.map(micros);
+        tracing::info!(
+            output,
+            kind = if timing.cursor_only {
+                "cursor"
+            } else {
+                "desktop"
+            },
+            sample_at_us = micros(timing.sampled),
+            render_us = micros(timing.rendered),
+            gpu_us = offset(timing.gpu),
+            ready_us = offset(
+                timing
+                    .readiness
+                    .map(|ready| timing.rendered.saturating_add(ready))
+            ),
+            commit_us = offset(timing.committed.map(|at| at.saturating_sub(timing.sampled))),
+            flip_us = micros(flip.saturating_sub(timing.sampled)),
+            target_us = offset(timing.target.map(|at| at.saturating_sub(timing.sampled))),
+            missed,
+            cursor_moved = moved.is_some(),
+            cursor_interval_us = offset(interval),
+            "frame"
+        );
     }
     pub(crate) fn report(&mut self, now: Duration, output: &str) {
         if !self.enabled || now.saturating_sub(self.last_report) < Duration::from_secs(5) {
@@ -120,14 +189,50 @@ impl Diagnostics {
         );
     }
 }
+/// One frame's progress from its scene sample to KMS completion.
 pub(crate) struct FrameTiming {
+    /// Monotonic time the scene or cursor position was sampled.
     pub(crate) sampled: Duration,
     pub(crate) target: Option<Duration>,
     pub(crate) submitted: std::time::Instant,
     pub(crate) sync: Option<smithay::backend::renderer::sync::SyncPoint>,
     pub(crate) submission_id: u64,
+    pub(crate) cursor_only: bool,
+    /// Offset from `sampled` to the end of scene building and Vulkan submission.
+    pub(crate) rendered: Duration,
+    /// Submission-to-observed fence readiness, once observed.
+    pub(crate) readiness: Option<Duration>,
+    /// Monotonic time of the KMS commit.
+    pub(crate) committed: Option<Duration>,
+    /// GPU timestamp execution time of the submission.
+    pub(crate) gpu: Option<Duration>,
+    /// Logical cursor position the commit shows, when it shows a cursor.
+    pub(crate) cursor: Option<(f64, f64)>,
 }
 impl FrameTiming {
+    /// Starts timing a frame sampled at `sampled` and submitted at `submitted`.
+    pub(crate) fn new(
+        sampled: Duration,
+        target: Option<Duration>,
+        submitted: std::time::Instant,
+        sync: Option<smithay::backend::renderer::sync::SyncPoint>,
+        submission_id: u64,
+    ) -> Self {
+        Self {
+            sampled,
+            target,
+            submitted,
+            sync,
+            submission_id,
+            cursor_only: false,
+            rendered: Duration::ZERO,
+            readiness: None,
+            committed: None,
+            gpu: None,
+            cursor: None,
+        }
+    }
+    /// Returns submission-to-observation time once, the first time the fence is seen signaled.
     pub(crate) fn ready(&mut self) -> Option<Duration> {
         if !self
             .sync
@@ -137,7 +242,9 @@ impl FrameTiming {
             return None;
         }
         self.sync = None;
-        Some(self.submitted.elapsed())
+        let readiness = self.submitted.elapsed();
+        self.readiness = Some(readiness);
+        Some(readiness)
     }
 }
 
@@ -153,5 +260,29 @@ mod tests {
         }
         assert_eq!(samples.count, 256);
         assert_eq!(samples.percentiles(), Some([383, 499, 509, 511]));
+    }
+
+    #[test]
+    fn cursor_intervals_count_within_motion_runs_only() {
+        let ms = Duration::from_millis;
+        let mut diagnostics = Diagnostics {
+            enabled: true,
+            ..Diagnostics::default()
+        };
+        let mut flip = |at: Duration, cursor: Option<(f64, f64)>| {
+            let mut timing = FrameTiming::new(at, None, std::time::Instant::now(), None, 0);
+            timing.cursor = cursor;
+            diagnostics.frame("test", &timing, at, false);
+        };
+        flip(ms(0), Some((0.0, 0.0)));
+        flip(ms(6), Some((1.0, 0.0)));
+        flip(ms(12), Some((1.0, 0.0)));
+        flip(ms(18), Some((2.0, 0.0)));
+        flip(ms(500), Some((3.0, 0.0)));
+        flip(ms(506), None);
+        flip(ms(512), Some((4.0, 0.0)));
+        let samples = &diagnostics.samples[Metric::CursorInterval as usize];
+        assert_eq!(samples.count, 3, "the 482 ms pause starts a new run");
+        assert_eq!(&samples.values[..3], &[6_000, 12_000, 12_000]);
     }
 }

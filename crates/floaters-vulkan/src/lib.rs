@@ -20,6 +20,21 @@ pub enum GpuPriority {
     High,
 }
 
+/// Queue and pipeline that record composition for renderers without a presentation window.
+///
+/// Composition on an asynchronous compute queue does not wait behind other processes'
+/// graphics-queue work on GPUs that run compute queues alongside the graphics queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Composition {
+    /// Compute shaders on a compute-only queue. A device without a compute-only queue,
+    /// format-less storage image access for every supported format, or partially bound
+    /// descriptors falls back to [`Composition::Graphics`].
+    #[default]
+    Compute,
+    /// The graphics pipeline on a graphics queue. Window renderers always use this.
+    Graphics,
+}
+
 use smithay::{
     backend::{
         allocator::{Fourcc, dmabuf::Dmabuf, format::FormatSet},
@@ -152,14 +167,33 @@ impl VulkanRenderer {
     /// # Errors
     /// Returns an error when the node cannot be matched or required Vulkan features are absent.
     pub fn new_with_priority(render_node: &Path, priority: GpuPriority) -> Result<Self, Error> {
-        Self::create(Some(render_node), priority)
+        Self::create(Some(render_node), priority, Composition::default())
+    }
+    /// Opens the DRM render node with a GPU scheduling preference and composition queue.
+    /// [`Self::composition`] reports the queue selected after any fallback.
+    ///
+    /// # Errors
+    /// Returns an error when the node cannot be matched or required Vulkan features are absent.
+    pub fn new_with_options(
+        render_node: &Path,
+        priority: GpuPriority,
+        composition: Composition,
+    ) -> Result<Self, Error> {
+        Self::create(Some(render_node), priority, composition)
     }
     /// Opens a Vulkan 1.3 device for offscreen rendering without native DMA-BUF requirements.
     ///
     /// # Errors
     /// Returns an error if no device supports the rendering pipeline.
     pub fn new_offscreen() -> Result<Self, Error> {
-        Self::create(None, GpuPriority::Normal)
+        Self::new_offscreen_with(Composition::default())
+    }
+    /// Opens an offscreen renderer with the requested composition queue, subject to fallback.
+    ///
+    /// # Errors
+    /// Returns an error if no device supports the rendering pipeline.
+    pub fn new_offscreen_with(composition: Composition) -> Result<Self, Error> {
+        Self::create(None, GpuPriority::Normal, composition)
     }
     /// Creates a Vulkan Wayland swapchain, retaining the window until GPU and presentation work retire.
     ///
@@ -204,9 +238,13 @@ impl VulkanRenderer {
             .acquire_window()?
             .map(|image| OffscreenBuffer { image }))
     }
-    fn create(node: Option<&Path>, priority: GpuPriority) -> Result<Self, Error> {
+    fn create(
+        node: Option<&Path>,
+        priority: GpuPriority,
+        composition: Composition,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            engine: ffi::Engine::new(node, priority)?,
+            engine: ffi::Engine::new(node, priority, composition)?,
             context: ContextId::new(),
             downscale: TextureFilter::Linear,
             upscale: TextureFilter::Linear,
@@ -254,6 +292,10 @@ impl VulkanRenderer {
     /// The device name reported by Vulkan.
     pub fn device_name(&self) -> &str {
         self.engine.device_name()
+    }
+    /// The composition queue in use, after any fallback from [`Composition::Compute`].
+    pub fn composition(&self) -> Composition {
+        self.engine.composition()
     }
 }
 

@@ -83,6 +83,7 @@ impl NativeBackend {
         mut session: LibSeatSession,
         requested: Option<&Path>,
         mode_selection: ModeSelection,
+        composition: floaters_vulkan::Composition,
         handle: &LoopHandle<'static, State>,
         display: &smithay::reexports::wayland_server::DisplayHandle,
     ) -> Result<Self> {
@@ -94,9 +95,12 @@ impl NativeBackend {
         let render_path = render_node
             .dev_path()
             .context("render node has no device path")?;
-        let renderer =
-            VulkanRenderer::new_with_priority(&render_path, floaters_vulkan::GpuPriority::High)
-                .context("initialize Vulkan renderer")?;
+        let renderer = VulkanRenderer::new_with_options(
+            &render_path,
+            floaters_vulkan::GpuPriority::High,
+            composition,
+        )
+        .context("initialize Vulkan renderer")?;
         let fd = session
             .open(
                 &path,
@@ -369,5 +373,108 @@ mod tests {
         )))
         .context("render output");
         assert!(!session_interrupted(&error));
+    }
+
+    /// Composites into a GBM scanout buffer for every advertised target modifier, then samples
+    /// that buffer into an offscreen image, so compute storage writes reach the DMA-BUF memory
+    /// that KMS would scan out.
+    #[test]
+    #[ignore = "requires a GPU render node with GBM and Vulkan DMA-BUF support"]
+    fn compute_composition_writes_every_scanout_modifier() {
+        use smithay::backend::{
+            allocator::{Allocator, dmabuf::AsDmabuf},
+            renderer::{Frame, ImportDma, Offscreen, Renderer},
+        };
+        use smithay::utils::Rectangle;
+        let node = std::fs::read_dir("/dev/dri")
+            .expect("list DRM nodes")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .min()
+            .expect("render node");
+        let mut renderer = VulkanRenderer::new_with_options(
+            &node,
+            floaters_vulkan::GpuPriority::Normal,
+            floaters_vulkan::Composition::Compute,
+        )
+        .unwrap();
+        assert_eq!(
+            renderer.composition(),
+            floaters_vulkan::Composition::Compute
+        );
+        let file = File::options().read(true).write(true).open(&node).unwrap();
+        let gbm = GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)))).unwrap();
+        let mut allocator =
+            GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+        let sampled = renderer.dmabuf_formats();
+        let targets: Vec<_> =
+            Bind::<smithay::backend::allocator::dmabuf::Dmabuf>::supported_formats(&renderer)
+                .unwrap()
+                .iter()
+                .filter(|format| format.code == Fourcc::Argb8888)
+                .copied()
+                .collect();
+        assert!(!targets.is_empty(), "no storage-capable scanout modifiers");
+        let full = Rectangle::from_size((32, 32).into());
+        let mut verified = 0;
+        for format in targets {
+            let buffer = allocator
+                .create_buffer(32, 32, Fourcc::Argb8888, &[format.modifier])
+                .unwrap();
+            let mut dmabuf = buffer.export().unwrap();
+            {
+                let mut framebuffer = renderer.bind(&mut dmabuf).unwrap();
+                let mut frame = renderer
+                    .render(&mut framebuffer, (32, 32).into(), Transform::Normal)
+                    .unwrap();
+                frame.clear([1.0, 0.0, 0.0, 1.0].into(), &[full]).unwrap();
+                frame
+                    .draw_solid(
+                        Rectangle::from_size((8, 8).into()),
+                        &[full],
+                        [0.0, 1.0, 0.0, 1.0].into(),
+                    )
+                    .unwrap();
+                frame.finish().unwrap().wait().unwrap();
+            }
+            renderer.reap().unwrap();
+            if !sampled.contains(&format) {
+                continue;
+            }
+            let texture = renderer.import_dmabuf(&dmabuf, None).unwrap();
+            let mut target: floaters_vulkan::OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, (32, 32).into())
+                .unwrap();
+            {
+                let mut framebuffer = renderer.bind(&mut target).unwrap();
+                let mut frame = renderer
+                    .render(&mut framebuffer, (32, 32).into(), Transform::Normal)
+                    .unwrap();
+                frame
+                    .render_texture_from_to(
+                        &texture,
+                        Rectangle::from_size((32.0, 32.0).into()),
+                        full,
+                        &[full],
+                        &[],
+                        Transform::Normal,
+                        1.0,
+                    )
+                    .unwrap();
+                frame.finish().unwrap().wait().unwrap();
+            }
+            renderer.reap().unwrap();
+            let pixels = renderer.readback(&target).unwrap();
+            let pixel = |x: usize, y: usize| &pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+            assert_eq!(pixel(1, 1), [0, 255, 0, 255], "green quad, {format:?}");
+            assert_eq!(pixel(20, 20), [0, 0, 255, 255], "red clear, {format:?}");
+            verified += 1;
+        }
+        assert!(verified > 0, "no scanout modifier could be sampled back");
     }
 }
