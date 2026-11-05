@@ -162,7 +162,7 @@ pub(crate) struct State {
     pub(crate) nested: Option<crate::nested::NestedBackend>,
     pub(crate) running: bool,
     pub(crate) desktop_windows: Vec<WindowId>,
-    pub(crate) window_cycle: crate::actions::WindowCycle,
+    pub(crate) switcher: crate::switcher::WindowSwitcher,
     pub(crate) test_input: bool,
     pub(crate) ipc_clients: usize,
     pub(crate) ipc_connections: crate::ipc::Connections,
@@ -258,7 +258,7 @@ impl State {
             nested: None,
             running: true,
             desktop_windows: Vec::new(),
-            window_cycle: crate::actions::WindowCycle::default(),
+            switcher: crate::switcher::WindowSwitcher::default(),
             test_input: false,
             ipc_clients: 0,
             ipc_connections: crate::ipc::Connections::default(),
@@ -424,7 +424,7 @@ impl State {
         self.configure_windows();
     }
     pub(crate) fn reconcile_focus(&mut self) {
-        let focused = if self.recovery_prompt.is_some() {
+        let focused = if self.recovery_prompt.is_some() || self.switcher.is_open() {
             None
         } else {
             self.exclusive_layer_focus()
@@ -443,6 +443,7 @@ impl State {
         }
     }
     pub(crate) fn configure_windows(&mut self) {
+        self.refresh_switcher();
         if let Some(config) = &self.config {
             for managed in self.windows.values_mut() {
                 managed

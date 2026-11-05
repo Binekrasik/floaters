@@ -261,6 +261,8 @@ impl State {
         let modal = self.recovery_prompt.is_some();
         let mut wait = false;
         let mut configuration_recovery = false;
+        let switcher_open = self.switcher.is_open();
+        let mut switcher_key = None;
         let action = keyboard.input(
             self,
             keycode,
@@ -302,6 +304,16 @@ impl State {
                     );
                     return FilterResult::Intercept(None);
                 }
+                if switcher_open {
+                    if matches!(
+                        action,
+                        Some(Action::Exit | Action::SwitchVt(_) | Action::Workspace(_))
+                    ) {
+                        return FilterResult::Intercept(action);
+                    }
+                    switcher_key = Some((key.modified_sym().raw(), modifiers.shift));
+                    return FilterResult::Intercept(None);
+                }
                 action.map_or(FilterResult::Forward, |action| {
                     FilterResult::Intercept(Some(action))
                 })
@@ -316,6 +328,10 @@ impl State {
         if modal && state == KeyState::Pressed {
             self.shortcut_keys.insert(keycode);
         }
+        if let Some((symbol, shift)) = switcher_key {
+            self.shortcut_keys.insert(keycode);
+            self.switcher_key(symbol, shift);
+        }
         if wait {
             self.recovery_wait();
         }
@@ -326,10 +342,11 @@ impl State {
             self.apply_action(action, None);
         }
         if !keyboard.modifier_state().alt {
-            self.window_cycle.clear();
+            self.finish_switcher(true);
         }
     }
     pub(crate) fn release_keyboard_input(&mut self) {
+        self.finish_switcher(false);
         if let Some(keyboard) = self.seat.get_keyboard() {
             let time = self.clock.now().as_millis();
             for keycode in keyboard.pressed_keys() {
@@ -337,7 +354,6 @@ impl State {
             }
         }
         self.shortcut_keys.clear();
-        self.window_cycle.clear();
     }
     pub(crate) fn caption_hover(&self) -> Option<(WindowId, Action)> {
         match self.pointer_target() {
@@ -355,7 +371,7 @@ impl State {
     }
 
     fn pointer_target(&self) -> Option<PointerTarget> {
-        if self.recovery_prompt.is_some() {
+        if self.recovery_prompt.is_some() || self.switcher.is_open() {
             return None;
         }
         if let Some(focus) = self.layer_pointer_focus(true) {
@@ -629,6 +645,7 @@ impl State {
         let old_cursor =
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = position;
+        self.switcher_motion();
         if self
             .title_bar_click
             .as_ref()
@@ -722,6 +739,9 @@ impl State {
     }
 
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if self.switcher_button(button, state) {
+            return;
+        }
         if self.recovery_button(button, state) {
             return;
         }

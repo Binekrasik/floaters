@@ -28,6 +28,9 @@ tracing.workspace = true
 winit.workspace = true
 xcursor = "=0.3.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+freedesktop-icons = "0.4"
+png = "0.18"
+resvg = { version = "0.45", default-features = false }
 
 [dev-dependencies]
 drm-ffi = "=0.9.1"

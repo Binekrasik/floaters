@@ -18,6 +18,9 @@ durations and scale endpoints.
 | Maximize | 300 ms | Most resizing occurs early, followed by a small settling movement. |
 | Restore from maximized | 250 ms | Position and size follow the shared curve toward the floating bounds. |
 
+Alt+Tab activation settles the selected window immediately, including restoration from minimized.
+The switcher has no opening, dismissal or selection transitions.
+
 Opening uses a 90% centered scale over 167 ms and an 83 ms fade-in. Closing shrinks to 90%
 over 120 ms while fading out. Placement changes that neither enter nor leave maximized
 placement take 200 ms, including snapping and fullscreen changes. Geometry and opacity

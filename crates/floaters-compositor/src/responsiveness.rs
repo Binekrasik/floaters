@@ -247,6 +247,7 @@ impl State {
             pressed: None,
         });
         if self.recovery_prompt.is_some() {
+            self.finish_switcher(false);
             self.cancel_pointer_input();
         }
         self.reconcile_focus();

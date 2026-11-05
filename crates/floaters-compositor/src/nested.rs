@@ -464,6 +464,7 @@ impl State {
         let scene = Scene {
             policy: &self.policy,
             animations: &self.animations,
+            switcher: &mut self.switcher,
             recovery_prompt: self.recovery_prompt.as_mut(),
             title_font: self.title_font.as_ref(),
             caption_hover,

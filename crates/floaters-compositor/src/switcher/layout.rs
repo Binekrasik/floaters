@@ -1,0 +1,186 @@
+//! Shared card geometry for rendering and pointer hit testing, bounded by the output size.
+use super::Hit;
+use floaters_core::{Rect, WindowId};
+use smithay::utils::{Logical, Point};
+
+pub(super) const PADDING: i32 = 16;
+pub(super) const PAGE_HEIGHT: i32 = 32;
+pub(super) const TITLE_PADDING: i32 = 2;
+const GAP: i32 = 8;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Card {
+    pub id: WindowId,
+    pub rect: Rect,
+    pub preview: Rect,
+    pub close: Rect,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use floaters_core::{OutputId, WindowManager, WorkspaceId};
+
+    #[test]
+    fn switcher_layout_keeps_selection_and_controls_inside_the_output() {
+        let mut policy = WindowManager::new(512);
+        let area = Rect::new(-1280, 100, 1280, 800).unwrap();
+        policy.add_output(OutputId(1), area).unwrap();
+        let order: Vec<_> = (0..512)
+            .map(|_| {
+                policy
+                    .create_window(OutputId(1), WorkspaceId(0), area)
+                    .unwrap()
+            })
+            .collect();
+        for (width, height) in [(1, 1), (80, 80), (320, 200), (1280, 800), (3840, 2160)] {
+            let area = Rect::new(-1280, 100, width, height).unwrap();
+            for count in [1, 2, 10, 512] {
+                for selected in [order[0], order[count - 1]] {
+                    let layout = Layout::new(area, &order[..count], selected);
+                    assert!(layout.cards.iter().any(|card| card.id == selected));
+                    assert_eq!(layout.panel.constrained_to(area), layout.panel);
+                    for card in &layout.cards {
+                        assert_eq!(card.rect.constrained_to(layout.panel), card.rect);
+                        assert_eq!(card.preview.constrained_to(card.rect), card.preview);
+                        assert_eq!(card.close.constrained_to(card.rect), card.close);
+                        assert_eq!(
+                            layout
+                                .hit((f64::from(card.close.x()), f64::from(card.close.y())).into()),
+                            Some(Hit::Close(card.id))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Layout {
+    pub panel: Rect,
+    pub cards: Vec<Card>,
+    pub columns: usize,
+    pub page: Option<String>,
+}
+
+impl Layout {
+    pub(super) fn new(area: Rect, order: &[WindowId], selected: WindowId) -> Self {
+        let width = i32::try_from(area.width())
+            .expect("validated output")
+            .clamp(1, 2560);
+        let height = i32::try_from(area.height())
+            .expect("validated output")
+            .clamp(1, 1440);
+        let available_w = (width - 64).max(1);
+        let available_h = (height - 80).max(1);
+        let columns = order
+            .len()
+            .min(usize::try_from((available_w / (260 + GAP)).max(1)).expect("positive columns"))
+            .max(1);
+        let rows = order.len().div_ceil(columns).max(1);
+        let visible_rows =
+            rows.min(usize::try_from((available_h / 152).max(1)).expect("positive rows"));
+        let footer_height = if rows > visible_rows {
+            GAP + PAGE_HEIGHT
+        } else {
+            0
+        };
+        let card_w = ((available_w - PADDING * 2 + GAP)
+            / i32::try_from(columns).expect("bounded columns")
+            - GAP)
+            .clamp(1, 260);
+        let card_h = ((available_h - PADDING * 2 + GAP - footer_height)
+            / i32::try_from(visible_rows).expect("bounded rows")
+            - GAP)
+            .clamp(1, 196 + TITLE_PADDING * 2);
+        let panel_w =
+            ((card_w + GAP) * i32::try_from(columns).expect("bounded columns") + PADDING * 2 - GAP)
+                .min(width);
+        let panel_h = ((card_h + GAP) * i32::try_from(visible_rows).expect("bounded rows")
+            + PADDING * 2
+            - GAP
+            + footer_height)
+            .min(height);
+        let panel = Rect::new(
+            area.x() + (i32::try_from(area.width()).expect("output width") - panel_w) / 2,
+            area.y() + (i32::try_from(area.height()).expect("output height") - panel_h) / 2,
+            u32::try_from(panel_w).expect("positive width"),
+            u32::try_from(panel_h).expect("positive height"),
+        )
+        .expect("panel stays within output");
+        let selected_row = order.iter().position(|id| *id == selected).unwrap_or(0) / columns;
+        let first_row = selected_row
+            .saturating_sub(visible_rows - 1)
+            .min(rows - visible_rows);
+        let cards = order
+            .iter()
+            .enumerate()
+            .skip(first_row * columns)
+            .take(visible_rows * columns)
+            .filter_map(|(index, id)| {
+                let row = index / columns - first_row;
+                let column = index % columns;
+                let row_count = (order.len() - index / columns * columns).min(columns);
+                let x = panel.x()
+                    + i32::midpoint(
+                        panel_w - (card_w + GAP) * i32::try_from(row_count).ok()?,
+                        GAP,
+                    )
+                    + i32::try_from(column).ok()? * (card_w + GAP);
+                let y = panel.y() + PADDING + i32::try_from(row).ok()? * (card_h + GAP);
+                let rect = Rect::new(
+                    x,
+                    y,
+                    u32::try_from(card_w).ok()?.min(panel.width()),
+                    u32::try_from(card_h).ok()?.min(panel.height()),
+                )
+                .ok()?
+                .constrained_to(panel);
+                let (x, y) = (rect.x(), rect.y());
+                Some(Card {
+                    id: *id,
+                    rect,
+                    close: Rect::new(
+                        x.saturating_add((card_w - 32 - TITLE_PADDING).max(0)),
+                        y.saturating_add(2 + TITLE_PADDING),
+                        30u32.min(rect.width()),
+                        30u32.min(rect.height()),
+                    )
+                    .ok()?
+                    .constrained_to(rect),
+                    preview: Rect::new(
+                        x.saturating_add(8),
+                        y.saturating_add(36 + TITLE_PADDING * 2),
+                        u32::try_from((card_w - 16).max(1)).ok()?,
+                        u32::try_from((card_h - 44 - TITLE_PADDING * 2).max(1)).ok()?,
+                    )
+                    .ok()?
+                    .constrained_to(rect),
+                })
+            })
+            .collect();
+        Self {
+            panel,
+            cards,
+            columns,
+            page: (rows > visible_rows).then(|| format!("{} / {}", selected_row + 1, rows)),
+        }
+    }
+
+    pub(super) fn hit(&self, point: Point<f64, Logical>) -> Option<Hit> {
+        if !self.panel.contains(point.x, point.y) {
+            return Some(Hit::Outside);
+        }
+        self.cards
+            .iter()
+            .find(|card| card.rect.contains(point.x, point.y))
+            .map(|card| {
+                if card.close.contains(point.x, point.y) {
+                    Hit::Close(card.id)
+                } else {
+                    Hit::Window(card.id)
+                }
+            })
+    }
+}

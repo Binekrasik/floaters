@@ -19,6 +19,7 @@ mod responsiveness;
 mod runtime;
 mod scene;
 mod scheduling;
+mod switcher;
 mod text;
 mod toplevel_drag;
 mod window;

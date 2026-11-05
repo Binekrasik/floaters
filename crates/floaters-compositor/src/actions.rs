@@ -1,6 +1,6 @@
 //! User actions share policy, whether requested by a shortcut, decoration, or shell.
 use crate::protocol::State;
-use floaters_core::{Placement, Snap, WindowId, WindowManager, WorkspaceId};
+use floaters_core::{Placement, Snap, WindowId, WorkspaceId};
 use smithay::input::keyboard::{ModifiersState, keysyms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
     if modifiers.alt && symbol == keysyms::KEY_F4 {
         return Some(Action::Close);
     }
-    if modifiers.alt && symbol == keysyms::KEY_Tab {
+    if modifiers.alt && matches!(symbol, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab) {
         return Some(Action::Cycle(modifiers.shift));
     }
     if modifiers.logo {
@@ -66,59 +66,6 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
     }
     None
 }
-#[derive(Default)]
-pub(crate) struct WindowCycle {
-    order: Vec<WindowId>,
-    workspace: WorkspaceId,
-}
-impl WindowCycle {
-    pub(crate) fn clear(&mut self) {
-        self.order.clear();
-    }
-    fn next(&mut self, policy: &WindowManager, backwards: bool) -> Option<WindowId> {
-        if self.workspace != policy.workspace() {
-            self.clear();
-        }
-        self.workspace = policy.workspace();
-        self.order.retain(|id| {
-            policy.window(*id).is_some_and(|window| {
-                window.workspace() == self.workspace
-                    && policy.output_bounds(window.output()).is_some()
-            })
-        });
-        if self.order.is_empty() {
-            self.order = policy
-                .windows()
-                .rev()
-                .filter(|window| {
-                    window.workspace() == self.workspace
-                        && policy.output_bounds(window.output()).is_some()
-                })
-                .map(floaters_core::Window::id)
-                .collect();
-        }
-        let count = self.order.len();
-        if count == 0 {
-            return None;
-        }
-        let current = policy
-            .focused()
-            .and_then(|id| self.order.iter().position(|candidate| *candidate == id));
-        let next = match (current, backwards) {
-            (Some(index), true) => {
-                if index == 0 {
-                    count - 1
-                } else {
-                    index - 1
-                }
-            }
-            (Some(index), false) => (index + 1) % count,
-            (None, false) => 0,
-            (None, true) => count - 1,
-        };
-        self.order.get(next).copied()
-    }
-}
 impl State {
     pub(crate) fn apply_action(&mut self, action: Action, target: Option<WindowId>) {
         match action {
@@ -136,19 +83,18 @@ impl State {
                 return;
             }
             Action::Cycle(backwards) => {
-                if let Some(id) = self.window_cycle.next(&self.policy, backwards) {
-                    self.focus(id);
-                }
+                self.cycle_switcher(backwards);
                 if !self
                     .seat
                     .get_keyboard()
                     .is_some_and(|keyboard| keyboard.modifier_state().alt)
                 {
-                    self.window_cycle.clear();
+                    self.finish_switcher(true);
                 }
                 return;
             }
             Action::Workspace(direction) => {
+                self.finish_switcher(false);
                 let current = self.policy.workspace().0;
                 self.policy.switch_workspace(WorkspaceId(if direction < 0 {
                     current.saturating_sub(1)
@@ -292,24 +238,5 @@ mod tests {
             shortcut(&modifiers, keysyms::KEY_Escape),
             Some(Action::Exit)
         );
-    }
-    #[test]
-    fn holding_alt_cycles_through_three_windows_even_as_focus_raises_them() {
-        let mut policy = WindowManager::new(8);
-        let output = floaters_core::OutputId(1);
-        let rect = floaters_core::Rect::new(0, 0, 800, 600).unwrap();
-        policy.add_output(output, rect).unwrap();
-        let first = policy.create_window(output, WorkspaceId(0), rect).unwrap();
-        let second = policy.create_window(output, WorkspaceId(0), rect).unwrap();
-        let third = policy.create_window(output, WorkspaceId(0), rect).unwrap();
-        policy.focus(third).unwrap();
-        let mut cycle = WindowCycle::default();
-        assert_eq!(cycle.next(&policy, false), Some(second));
-        policy.focus(second).unwrap();
-        assert_eq!(cycle.next(&policy, false), Some(first));
-        policy.focus(first).unwrap();
-        assert_eq!(cycle.next(&policy, false), Some(third));
-        policy.remove_window(third).unwrap();
-        assert_ne!(cycle.next(&policy, false), Some(third));
     }
 }

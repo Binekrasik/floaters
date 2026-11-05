@@ -137,7 +137,7 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 | Ctrl+Alt+Delete or Ctrl+Alt+Escape | Exit the compositor |
 | Ctrl+Alt+F1 through Ctrl+Alt+F12 | Switch virtual terminal on the native DRM backend |
 | Alt+F4 | Request close |
-| Alt+Tab or Alt+Shift+Tab | Cycle windows |
+| Alt+Tab or Alt+Shift+Tab | Open the window switcher and cycle forward or backward |
 | Alt+F11 | Toggle fullscreen |
 | Super+Left or Super+Right | Snap to a half |
 | Super+Up | Toggle maximize |
@@ -152,6 +152,17 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 Window moves use the grabbing cursor, including title-bar drags. Super+right-drag uses the
 selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is
 released; releasing Super or another mouse button keeps the drag active.
+
+Alt+Tab shows a centered Windows 10-style grid of windows on the current workspace, including
+minimized windows and windows on other outputs. Each card has a live preview, title, application
+icon and close button. Icons come from desktop entries and installed PNG/SVG icon themes, with a
+built-in fallback. The switcher works with or without `--shell` and appears on the focused window's
+output. Large window lists keep the selected row visible and show a row counter.
+
+Hold Alt and press Tab, Shift+Tab or the arrow keys to change the selection. Release Alt, press
+Enter or click a card to activate it. Escape or a click outside cancels. Click a card's close button,
+or press Delete or Alt+F4, to request close. Opening, dismissing and changing the selection are
+immediate. Activating a minimized window through the switcher restores it without an animation.
 
 ## Private IPC
 
@@ -180,6 +191,14 @@ python3 scripts/visual-smoke.py
 
 ```sh
 python3 scripts/visual-smoke.py --release --shell
+```
+
+The Alt+Tab test checks Wayland, X11 and minimized Vulkan previews, title and icon pixels,
+workspace filtering, keyboard and mouse selection, close buttons and immediate activation.
+It requires Cage, grim, Xwayland, Python Pillow and GTK 3 PyGObject:
+
+```sh
+python3 scripts/alt-tab-smoke.py --release --shell
 ```
 
 The Chromium decoration test starts the compositor with `XDG_SESSION_TYPE=tty` and opens Chromium through the shell launcher with an isolated profile and desktop settings. It checks that the application inherits a Wayland session, requests and receives client decorations, and maximizes and restores through its own title-bar buttons. It requires `chromium-browser`, GIO and `gsettings` with the GNOME desktop schemas in addition to Cage and grim:
@@ -276,7 +295,7 @@ python3 scripts/pointer-lock-smoke.py --release
 
 ## Remaining scope
 
-Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based shell preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, complete Alt-Tab presentation, rounded shadow masks, risky configuration trials and reversible backend plans, fractional output scaling, complete layer-shell popup and focus handling, text input and shell events.
+Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based shell preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, rounded shadow masks, risky configuration trials and reversible backend plans, fractional output scaling, complete layer-shell popup and focus handling, text input and shell events.
 
 The following protocol extensions are planned:
 

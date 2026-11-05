@@ -613,6 +613,12 @@ impl Animations {
         }
         self.tiling_preview = None;
     }
+    pub(crate) fn settle_window(&mut self, id: WindowId) {
+        if let Some(tracked) = self.tracked.get_mut(&id) {
+            tracked.transition = None;
+        }
+        self.departing.retain(|departing| departing.id != id);
+    }
     pub(crate) fn departing(
         &self,
         id: WindowId,
@@ -691,6 +697,7 @@ impl State {
 // The shared immutable elements keep a departing client's last committed textures and buffers alive.
 #[derive(Debug)]
 pub(crate) struct MotionElement {
+    id: Id,
     inner: Rc<SceneElement>,
     source: VisualRect,
     target: VisualRect,
@@ -704,16 +711,21 @@ impl MotionElement {
         origin: (i32, i32),
     ) -> Self {
         Self {
+            id: inner.id().clone(),
             inner,
             source: source.into(),
             target,
             origin,
         }
     }
+    pub(crate) fn with_id(mut self, id: Id) -> Self {
+        self.id = id;
+        self
+    }
 }
 impl Element for MotionElement {
     fn id(&self) -> &Id {
-        self.inner.id()
+        &self.id
     }
     fn current_commit(&self) -> CommitCounter {
         self.inner.current_commit()

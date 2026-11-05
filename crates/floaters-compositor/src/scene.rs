@@ -378,7 +378,7 @@ fn crop_element(element: std::rc::Rc<SceneElement>, bounds: Rect) -> Option<Scen
     .map(Into::into)
 }
 
-fn window_snapshot(
+pub(crate) fn window_snapshot(
     renderer: &mut VulkanRenderer,
     managed: &mut ManagedWindow,
     window: &floaters_core::Window,
@@ -536,6 +536,7 @@ pub(crate) fn cursor_elements(
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) animations: &'a crate::animations::Animations,
+    pub(crate) switcher: &'a mut crate::switcher::WindowSwitcher,
     pub(crate) recovery_prompt: Option<&'a mut crate::responsiveness::Prompt>,
     pub(crate) title_font: Option<&'a ab_glyph::FontArc>,
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
@@ -586,6 +587,19 @@ impl Scene<'_> {
             retain_buffers(&icon.surface, &mut guards);
             surfaces.push(icon.surface.clone());
         }
+        let (window_elements, window_surfaces, window_guards) =
+            scene.window_elements(renderer, output_id, origin);
+        let (switcher_elements, switcher_surfaces, switcher_buffers) = scene.switcher.elements(
+            renderer,
+            scene.policy,
+            scene.windows,
+            scene.title_font,
+            output_id,
+            origin,
+        );
+        elements.extend(switcher_elements);
+        surfaces.extend(switcher_surfaces);
+        guards.extend(switcher_buffers);
         if let Some(prompt) = scene.recovery_prompt.as_mut()
             && scene
                 .policy
@@ -617,8 +631,6 @@ impl Scene<'_> {
             retain_buffers(&popup.surface, &mut guards);
             surfaces.push(popup.surface.clone());
         }
-        let (window_elements, window_surfaces, window_guards) =
-            scene.window_elements(renderer, output_id, origin);
         elements.extend(window_elements);
         surfaces.extend(window_surfaces);
         guards.extend(window_guards);
@@ -851,6 +863,7 @@ impl State {
                 Scene {
                     policy: &self.policy,
                     animations: &self.animations,
+                    switcher: &mut self.switcher,
                     recovery_prompt: self.recovery_prompt.as_mut(),
                     title_font: self.title_font.as_ref(),
                     caption_hover,
