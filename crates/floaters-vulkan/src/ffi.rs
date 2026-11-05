@@ -44,6 +44,10 @@ const FORMATS: [Fourcc; 4] = [
     Fourcc::Abgr8888,
     Fourcc::Xbgr8888,
 ];
+/// Formats without an alpha channel; their views swizzle alpha to one.
+fn opaque_format(format: Fourcc) -> bool {
+    matches!(format, Fourcc::Xrgb8888 | Fourcc::Xbgr8888)
+}
 
 pub(super) enum Draw {
     Clear {
@@ -55,6 +59,8 @@ pub(super) enum Draw {
         vertices: [[f32; 4]; 4],
         color: [f32; 4],
         scissors: Vec<[u32; 4]>,
+        /// `[x, y, w, h]` target rectangles where the source is opaque before `color` applies.
+        opaque: Vec<[u32; 4]>,
         filter: TextureFilter,
     },
 }
@@ -1245,15 +1251,16 @@ impl Engine {
                     &[],
                 );
             };
-            let mut push = [0u8; 12];
-            for (output, value) in push.as_chunks_mut::<4>().0.iter_mut().zip([
-                batch.command_count,
-                target.width,
-                target.height,
-            ]) {
+            let mut push = [0u8; 8];
+            for (output, value) in push
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip([target.width, target.height])
+            {
                 output.copy_from_slice(&value.to_ne_bytes());
             }
-            // SAFETY: The initialized 12-byte payload matches the shader's push-constant block.
+            // SAFETY: The initialized 8-byte payload matches the shader's push-constant block.
             unsafe {
                 self.device.raw.cmd_push_constants(
                     flight.command,
@@ -1263,7 +1270,7 @@ impl Engine {
                     &push,
                 );
             };
-            // SAFETY: Every listed tile and command lies within the bound buffer segments.
+            // SAFETY: Every tile record and listed command lies within the bound buffer segments.
             unsafe {
                 self.device
                     .raw
@@ -1371,6 +1378,7 @@ impl Engine {
             filter,
             color,
             scissors,
+            ..
         } = draw
         else {
             return Ok(());
@@ -2330,7 +2338,7 @@ fn create_image(
     }
     // SAFETY: Allocation satisfies image memory requirements and dedicated binding offset is zero.
     unsafe { device.raw.bind_image_memory(image.raw, image.memory, 0) }?;
-    let alpha = if matches!(format, Fourcc::Xrgb8888 | Fourcc::Xbgr8888) {
+    let alpha = if opaque_format(format) {
         vk::ComponentSwizzle::ONE
     } else {
         vk::ComponentSwizzle::IDENTITY
@@ -2755,7 +2763,7 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
     Ok(pipelines)
 }
 /// Creates `compose.comp` with its descriptor layout: command and tile buffers, the storage
-/// target, and a partially bound array of [`compose::BATCH_COMMANDS`] samplers.
+/// target, and a partially bound array of [`compose::BATCH_TEXTURES`] samplers.
 fn create_compose_pipeline(device: &Rc<Device>, pipelines: &mut Pipelines) -> Result<(), Error> {
     let stage = vk::ShaderStageFlags::COMPUTE;
     let binding = |index: u32, ty: vk::DescriptorType, count: u32| {
@@ -2772,7 +2780,7 @@ fn create_compose_pipeline(device: &Rc<Device>, pipelines: &mut Pipelines) -> Re
         binding(
             3,
             vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            u32::try_from(compose::BATCH_COMMANDS).expect("sampler array length fits u32"),
+            u32::try_from(compose::BATCH_TEXTURES).expect("sampler array length fits u32"),
         ),
     ];
     let flags = [
@@ -2793,8 +2801,8 @@ fn create_compose_pipeline(device: &Rc<Device>, pipelines: &mut Pipelines) -> Re
         )
     }?;
     let layouts = [pipelines.compose_descriptor];
-    let constants = [vk::PushConstantRange::default().stage_flags(stage).size(12)];
-    // SAFETY: The descriptor layout is live and 12 bytes is within the guaranteed push-constant limit.
+    let constants = [vk::PushConstantRange::default().stage_flags(stage).size(8)];
+    // SAFETY: The descriptor layout is live and 8 bytes is within the guaranteed push-constant limit.
     pipelines.compose_layout = unsafe {
         device.raw.create_pipeline_layout(
             &vk::PipelineLayoutCreateInfo::default()

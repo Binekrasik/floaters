@@ -189,7 +189,7 @@ fn window_opacity(renderer: &mut VulkanRenderer) -> TestResult {
 }
 
 /// Draws translucent solids, scaled and rotated textures with both filters, opacity groups,
-/// an output transform and more damage rectangles than one compute batch holds.
+/// an output transform, and [`occluding_batches`].
 fn mixed_scene(renderer: &mut VulkanRenderer) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let size = (97, 61);
     let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
@@ -266,7 +266,84 @@ fn mixed_scene(renderer: &mut VulkanRenderer) -> Result<Vec<u8>, Box<dyn std::er
         )?;
         let _sync = frame.finish()?;
     }
+    renderer.readback(&target)?;
+    occluding_batches(renderer, &mut target, &opaque)?;
     Ok(renderer.readback(&target)?)
+}
+
+/// Draws more distinct textures than one compute batch samples, then opaque layers and a
+/// clear that cover whole tiles drawn by the first batch, edge tiles included.
+fn occluding_batches(
+    renderer: &mut VulkanRenderer,
+    target: &mut OffscreenBuffer,
+    opaque: &floaters_vulkan::VulkanTexture,
+) -> TestResult {
+    let size = (97, 61);
+    let swatches = (0..260u32)
+        .map(|i| {
+            let alpha = u8::try_from(160 + i % 90)?;
+            let channel = |step: u32| u8::try_from(i * step % u32::from(alpha));
+            let pixel = [channel(7)?, channel(13)?, channel(29)?, alpha];
+            Ok(renderer.import_memory(&pixel, Fourcc::Argb8888, (1, 1).into(), false)?)
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let opaque_argb = renderer.import_memory(
+        &[30, 60, 90, 255, 200, 10, 70, 255].repeat(2),
+        Fourcc::Argb8888,
+        (2, 2).into(),
+        false,
+    )?;
+    {
+        let mut framebuffer = renderer.bind(target)?;
+        let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+        // The first dispatch samples 256 swatches; the rest and everything below follow.
+        for (i, swatch) in (0..).zip(&swatches) {
+            frame.render_texture_from_to(
+                swatch,
+                Rectangle::from_size((1.0, 1.0).into()),
+                Rectangle::new(((i % 24) * 4, (i / 24) * 4).into(), (4, 4).into()),
+                &[Rectangle::from_size((4, 4).into())],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+        }
+        frame.draw_solid(
+            Rectangle::new((16, 16).into(), (32, 16).into()),
+            &[Rectangle::from_size((32, 16).into())],
+            [0.9, 0.5, 0.1, 1.0].into(),
+        )?;
+        frame.render_texture_from_to(
+            opaque,
+            Rectangle::from_size((7.0, 7.0).into()),
+            Rectangle::new((48, 0).into(), (49, 16).into()),
+            &[Rectangle::from_size((49, 16).into())],
+            &[],
+            Transform::Normal,
+            1.0,
+        )?;
+        let dst = Rectangle::new((0, 32).into(), (32, 29).into());
+        frame.render_texture_from_to(
+            &opaque_argb,
+            Rectangle::from_size((2.0, 2.0).into()),
+            dst,
+            &[Rectangle::from_size(dst.size)],
+            &[Rectangle::from_size(dst.size)],
+            Transform::Normal,
+            1.0,
+        )?;
+        frame.clear(
+            [0.4, 0.0, 0.2, 0.5].into(),
+            &[Rectangle::new((64, 32).into(), (33, 29).into())],
+        )?;
+        frame.draw_solid(
+            Rectangle::new((8, 8).into(), (82, 42).into()),
+            &[Rectangle::from_size((82, 42).into())],
+            [0.0, 0.15, 0.3, 0.3].into(),
+        )?;
+        let _sync = frame.finish()?;
+    }
+    Ok(())
 }
 
 #[test]

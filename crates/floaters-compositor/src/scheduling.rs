@@ -59,12 +59,17 @@ enum Presentation {
     Cursor,
 }
 
+/// Consecutive render waits that must all reach half the refresh interval before a
+/// preparation may overlap a pending flip, so one slow frame does not enable overlap.
+const SLOW_WAITS: usize = 3;
+
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
     pending: Option<Presentation>,
     rendering: Option<FrameToken>,
     pending_since: Option<Duration>,
-    observed_render_wait: Duration,
+    /// Most recent render waits, newest first.
+    render_waits: [Duration; SLOW_WAITS],
     cursor_dirty: bool,
     hardware_cursor: bool,
     presentation: Option<Duration>,
@@ -80,7 +85,7 @@ impl Default for Schedule {
             pending: None,
             rendering: None,
             pending_since: None,
-            observed_render_wait: Duration::ZERO,
+            render_waits: [Duration::ZERO; SLOW_WAITS],
             cursor_dirty: false,
             hardware_cursor: false,
             presentation: None,
@@ -142,7 +147,11 @@ impl Schedule {
     }
     fn overlap_deadline(&self) -> Option<Duration> {
         self.pending_since.map(|since| {
-            if self.observed_render_wait >= self.interval / 2 {
+            if self
+                .render_waits
+                .iter()
+                .all(|wait| *wait >= self.interval / 2)
+            {
                 since
             } else {
                 since.saturating_add(self.interval)
@@ -208,7 +217,8 @@ impl Schedule {
         self.rendering = self.scheduler.begin_frame();
     }
     pub(crate) fn observe_render_wait(&mut self, wait: Duration) {
-        self.observed_render_wait = wait;
+        self.render_waits.rotate_right(1);
+        self.render_waits[0] = wait;
     }
     pub(crate) fn flip_started(&mut self, now: Duration) {
         self.pending_since = Some(now);
@@ -259,7 +269,7 @@ impl Schedule {
         self.cursor_dirty = true;
         self.pending = None;
         self.cancel_render();
-        self.observed_render_wait = Duration::ZERO;
+        self.render_waits = [Duration::ZERO; SLOW_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;
         self.retry = Duration::ZERO;
@@ -268,7 +278,7 @@ impl Schedule {
     }
     pub(crate) fn resume(&mut self) {
         // An outstanding KMS flip still owns its completion event across session activation.
-        self.observed_render_wait = Duration::ZERO;
+        self.render_waits = [Duration::ZERO; SLOW_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;
         self.retry = Duration::ZERO;
@@ -862,15 +872,23 @@ mod long_stall_tests {
     }
 
     #[test]
-    fn long_render_wait_enables_overlap_and_quick_recovery_restores_shallow_admission() {
+    fn sustained_render_waits_enable_overlap_and_quick_recovery_restores_shallow_admission() {
         let mut schedule = Schedule::default();
         let now = Duration::from_secs(1);
+        let slow = schedule.interval / 2;
         schedule.request();
         schedule.submitted();
         schedule.flip_started(now);
         schedule.request_damage();
         assert!(!schedule.desktop_due(now));
-        schedule.observe_render_wait(schedule.interval * 4);
+        for _ in 1..SLOW_WAITS {
+            schedule.observe_render_wait(schedule.interval * 4);
+            assert!(
+                !schedule.desktop_due(now),
+                "isolated slow frames keep shallow admission"
+            );
+        }
+        schedule.observe_render_wait(slow);
         assert!(schedule.desktop_due(now));
         schedule.render_started();
         assert!(!schedule.desktop_due(now));
@@ -880,6 +898,11 @@ mod long_stall_tests {
         schedule.flip_started(now);
         schedule.request_damage();
         assert!(!schedule.desktop_due(now));
+        schedule.observe_render_wait(slow);
+        assert!(
+            !schedule.desktop_due(now),
+            "one quick frame in the window disables overlap"
+        );
     }
 
     #[test]

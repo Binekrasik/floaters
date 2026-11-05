@@ -1,7 +1,9 @@
 #version 450
 // Composites one batch of clears and premultiplied-alpha quads into a storage image.
-// One workgroup covers one 16x16 tile listed by the CPU encoder; each invocation owns one
-// pixel, applies the batch's commands in order, and stores only pixels a command touched.
+// One workgroup covers one 16x16 tile listed by the CPU encoder, which also lists the
+// batch's commands that touch the tile, in order. Each invocation owns one pixel, applies
+// those commands, reads the target only beneath a translucent source, and stores only
+// pixels a command touched.
 // Axis-aligned rectangles arrive with exact pixel bounds and linear texture coordinates.
 // Other quads are the triangles (v0, v1, v2) and (v2, v1, v3), matching the graphics pipeline.
 #extension GL_EXT_shader_image_load_formatted : require
@@ -19,12 +21,13 @@ struct Command {
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer Commands { Command commands[]; };
+// Per tile: packed coordinate x | y << 16, first list word, list length. Lists hold
+// batch-local command indices, two per word with the even entry in the low half.
 layout(std430, set = 0, binding = 1) readonly buffer Tiles { uint tiles[]; };
 layout(set = 0, binding = 2) uniform image2D target;
 layout(set = 0, binding = 3) uniform sampler2D textures[256];
 
 layout(push_constant) uniform Push {
-    uint command_count;
     uint width;
     uint height;
 } p;
@@ -78,7 +81,10 @@ vec3 cover(vec2 a, vec2 b, vec2 c, vec2 point) {
 }
 
 void main() {
-    uint packed = tiles[gl_WorkGroupID.x];
+    uint record = gl_WorkGroupID.x * 3u;
+    uint packed = tiles[record];
+    uint first = tiles[record + 1u];
+    uint count = tiles[record + 2u];
     ivec2 origin = ivec2(packed & 0xffffu, packed >> 16) * 16;
     ivec2 pixel = origin + ivec2(gl_LocalInvocationID.xy);
     bool in_bounds = uint(pixel.x) < p.width && uint(pixel.y) < p.height;
@@ -86,12 +92,10 @@ void main() {
     vec4 color = vec4(0.0);
     bool loaded = false;
     bool touched = false;
-    for (uint i = 0u; i < p.command_count; i++) {
+    for (uint k = 0u; k < count; k++) {
+        uint word = tiles[first + (k >> 1u)];
+        uint i = (k & 1u) == 0u ? word & 0xffffu : word >> 16u;
         ivec4 rect = commands[i].rect;
-        // Whole-tile rejection is uniform across the workgroup.
-        if (rect.x >= origin.x + 16 || rect.z <= origin.x || rect.y >= origin.y + 16 || rect.w <= origin.y) {
-            continue;
-        }
         if (!in_bounds || pixel.x < rect.x || pixel.x >= rect.z || pixel.y < rect.y || pixel.y >= rect.w) {
             continue;
         }
@@ -132,7 +136,10 @@ void main() {
             source *= textureLod(textures[commands[i].meta.y], uv, 0.0);
         }
         if (!loaded) {
-            color = imageLoad(target, pixel);
+            // An opaque source ignores the target: source + color * 0 equals source.
+            if (source.a < 1.0) {
+                color = imageLoad(target, pixel);
+            }
             loaded = true;
         }
         color = source + color * (1.0 - source.a);

@@ -532,6 +532,7 @@ impl Frame for VulkanFrame<'_, '_> {
             Rectangle::from_size((1.0, 1.0).into()),
             dst,
             damage,
+            &[],
             Transform::Normal,
             color.components(),
         )
@@ -542,7 +543,7 @@ impl Frame for VulkanFrame<'_, '_> {
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
-        _opaque: &[Rectangle<i32, Physical>],
+        opaque: &[Rectangle<i32, Physical>],
         transform: Transform,
         alpha: f32,
     ) -> Result<(), Error> {
@@ -553,7 +554,15 @@ impl Frame for VulkanFrame<'_, '_> {
         if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
             return Err(Error::Invalid("alpha outside 0..=1"));
         }
-        self.quad(Some(texture), src, dst, damage, transform, [alpha; 4])
+        self.quad(
+            Some(texture),
+            src,
+            dst,
+            damage,
+            opaque,
+            transform,
+            [alpha; 4],
+        )
     }
     fn transformation(&self) -> Transform {
         self.transform
@@ -636,12 +645,18 @@ impl VulkanFrame<'_, '_> {
             u32::try_from(transformed.size.h).ok()?,
         ])
     }
+    /// Records a quad drawn into `damage`; `damage` and `opaque` are relative to `dst`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors render_texture_from_to, which callers fill directly"
+    )]
     fn quad(
         &mut self,
         texture: Option<&VulkanTexture>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
+        opaque: &[Rectangle<i32, Physical>],
         src_transform: Transform,
         color: [f32; 4],
     ) -> Result<(), Error> {
@@ -703,16 +718,41 @@ impl VulkanFrame<'_, '_> {
                 self.renderer.upscale
             }
         });
+        let scissors = self.target_rects(dst, damage)?;
+        if !scissors.is_empty() {
+            let opaque = if texture.is_some() {
+                self.target_rects(dst, opaque)?
+            } else {
+                Vec::new()
+            };
+            self.reserve(scissors.len())?;
+            self.commands.push(ffi::Draw::Quad {
+                image: texture.map(|texture| Rc::clone(&texture.image)),
+                vertices,
+                color,
+                scissors,
+                opaque,
+                filter,
+            });
+        }
+        Ok(())
+    }
+    /// Converts `dst`-relative rectangles into target scissors, dropping empty ones.
+    fn target_rects(
+        &self,
+        dst: Rectangle<i32, Physical>,
+        rects: &[Rectangle<i32, Physical>],
+    ) -> Result<Vec<[u32; 4]>, Error> {
         let mut scissors = Vec::new();
-        for rect in damage {
+        for rect in rects {
             let Some(local) = rect.intersection(Rectangle::from_size(dst.size)) else {
                 continue;
             };
             let Some(x) = dst.loc.x.checked_add(local.loc.x) else {
-                return Err(Error::Invalid("damage coordinate overflow"));
+                return Err(Error::Invalid("draw rectangle coordinate overflow"));
             };
             let Some(y) = dst.loc.y.checked_add(local.loc.y) else {
-                return Err(Error::Invalid("damage coordinate overflow"));
+                return Err(Error::Invalid("draw rectangle coordinate overflow"));
             };
             if let Some(scissor) = self.scissor(Rectangle::new((x, y).into(), local.size)) {
                 scissors.push(scissor);
@@ -721,16 +761,6 @@ impl VulkanFrame<'_, '_> {
                 }
             }
         }
-        if !scissors.is_empty() {
-            self.reserve(scissors.len())?;
-            self.commands.push(ffi::Draw::Quad {
-                image: texture.map(|texture| Rc::clone(&texture.image)),
-                vertices,
-                color,
-                scissors,
-                filter,
-            });
-        }
-        Ok(())
+        Ok(scissors)
     }
 }
