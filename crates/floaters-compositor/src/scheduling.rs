@@ -2,6 +2,15 @@
 use floaters_render::{FrameScheduler, FrameToken};
 use std::time::Duration;
 
+/// Oldest admission wins shared GPU capacity; deadlines break ties without queuing scene snapshots.
+pub(crate) fn admission_order(
+    outputs: impl Iterator<Item = (usize, Duration, Option<Duration>)>,
+) -> Vec<usize> {
+    let mut candidates: Vec<_> = outputs.collect();
+    candidates.sort_by_key(|(index, admitted, deadline)| (*admitted, *deadline, *index));
+    candidates.into_iter().map(|(index, _, _)| index).collect()
+}
+
 /// Restores the calling thread's nice level when its event loop exits.
 pub(crate) struct CpuPriority {
     previous: i32,
@@ -46,13 +55,16 @@ impl Drop for CpuPriority {
 }
 
 enum Presentation {
-    Desktop(FrameToken),
+    Desktop,
     Cursor,
 }
 
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
     pending: Option<Presentation>,
+    rendering: Option<FrameToken>,
+    pending_since: Option<Duration>,
+    observed_render_wait: Duration,
     cursor_dirty: bool,
     hardware_cursor: bool,
     presentation: Option<Duration>,
@@ -66,6 +78,9 @@ impl Default for Schedule {
         Self {
             scheduler: FrameScheduler::default(),
             pending: None,
+            rendering: None,
+            pending_since: None,
+            observed_render_wait: Duration::ZERO,
             cursor_dirty: false,
             hardware_cursor: false,
             presentation: None,
@@ -125,45 +140,90 @@ impl Schedule {
         self.requested_deadline(now)
             .map(|deadline| deadline.max(self.retry))
     }
-    fn requested_deadline(&self, now: Duration) -> Option<Duration> {
-        if self.capacity_blocked
-            || self.pending()
-            || (!self.cursor_dirty && !self.scheduler.needs_frame())
-        {
+    fn overlap_deadline(&self) -> Option<Duration> {
+        self.pending_since.map(|since| {
+            if self.observed_render_wait >= self.interval / 2 {
+                since
+            } else {
+                since.saturating_add(self.interval)
+            }
+        })
+    }
+    fn desktop_deadline(&self, now: Duration) -> Option<Duration> {
+        if self.capacity_blocked || self.rendering.is_some() || !self.scheduler.needs_frame() {
             return None;
         }
-        // GPU contention is unpredictable; give desktop damage the full remaining refresh interval.
-        if self.scheduler.needs_frame() {
-            return Some(now);
+        if self.pending() {
+            self.overlap_deadline()
+        } else {
+            Some(now)
         }
-        // Give recently presented clients another refresh to respond; cursor-only flips cannot extend this grace.
-        let desktop_active = self
+    }
+    fn cursor_deadline(&self, now: Duration) -> Option<Duration> {
+        if !self.hardware_cursor || !self.cursor_dirty || self.pending() {
+            return None;
+        }
+        let active = self
             .desktop_presentation
             .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2));
-        if !desktop_active {
-            return Some(now);
-        }
-        // Active clients get time to commit; retain CPU/KMS headroom without advancing an overdue deadline.
-        Some(self.presentation.map_or(now, |previous| {
-            let allowance = Duration::from_micros(2750).min(self.interval / 2);
-            previous
-                .saturating_add(self.interval)
-                .saturating_sub(allowance)
-        }))
+        Some(if active {
+            self.presentation.map_or(now, |previous| {
+                previous
+                    .saturating_add(self.interval)
+                    .saturating_sub(Duration::from_micros(2750).min(self.interval / 2))
+            })
+        } else {
+            now
+        })
+    }
+    fn requested_deadline(&self, now: Duration) -> Option<Duration> {
+        self.desktop_deadline(now)
+            .into_iter()
+            .chain(self.cursor_deadline(now))
+            .min()
+    }
+    pub(crate) fn cursor_due(&self, now: Duration) -> bool {
+        self.cursor_deadline(now)
+            .is_some_and(|deadline| deadline.max(self.retry) <= now)
     }
     pub(crate) fn desktop_due(&self, now: Duration) -> bool {
-        self.scheduler.needs_frame() && self.can_render(now)
+        self.desktop_deadline(now)
+            .is_some_and(|deadline| deadline.max(self.retry) <= now)
     }
     pub(crate) fn can_render(&self, now: Duration) -> bool {
         self.deadline(now).is_some_and(|deadline| deadline <= now)
     }
     pub(crate) fn submitted(&mut self) {
-        self.pending = self.scheduler.begin_frame().map(Presentation::Desktop);
+        if self.rendering.is_none() {
+            self.render_started();
+        }
+        if let Some(token) = self.rendering.take() {
+            self.scheduler.complete(token);
+            self.pending = Some(Presentation::Desktop);
+        }
         self.cursor_dirty = false;
     }
+    pub(crate) fn render_started(&mut self) {
+        assert!(self.rendering.is_none(), "one prepared desktop per output");
+        self.rendering = self.scheduler.begin_frame();
+    }
+    pub(crate) fn observe_render_wait(&mut self, wait: Duration) {
+        self.observed_render_wait = wait;
+    }
+    pub(crate) fn flip_started(&mut self, now: Duration) {
+        self.pending_since = Some(now);
+    }
+    pub(crate) fn cancel_render(&mut self) {
+        if let Some(token) = self.rendering.take() {
+            self.scheduler.failed(token);
+        }
+        self.request_damage();
+    }
     pub(crate) fn empty(&mut self, now: Duration) {
-        self.submitted();
-        self.completed(None, None);
+        self.cursor_dirty = false;
+        if let Some(token) = self.scheduler.begin_frame() {
+            self.scheduler.complete(token);
+        }
         self.retry = now.saturating_add(self.interval);
     }
     pub(crate) fn retry(&mut self, now: Duration) {
@@ -174,11 +234,9 @@ impl Schedule {
         self.pending.is_some()
     }
     pub(crate) fn completed(&mut self, presentation: Option<Duration>, refresh: Option<Duration>) {
+        self.pending_since = None;
         let desktop = match self.pending.take() {
-            Some(Presentation::Desktop(token)) => {
-                self.scheduler.complete(token);
-                true
-            }
+            Some(Presentation::Desktop) => true,
             Some(Presentation::Cursor) | None => false,
         };
         if let Some(presentation) = presentation.filter(|timestamp| {
@@ -199,9 +257,9 @@ impl Schedule {
     pub(crate) fn reset(&mut self) {
         self.hardware_cursor = false;
         self.cursor_dirty = true;
-        if let Some(Presentation::Desktop(token)) = self.pending.take() {
-            self.scheduler.failed(token);
-        }
+        self.pending = None;
+        self.cancel_render();
+        self.observed_render_wait = Duration::ZERO;
         self.presentation = None;
         self.desktop_presentation = None;
         self.retry = Duration::ZERO;
@@ -210,6 +268,7 @@ impl Schedule {
     }
     pub(crate) fn resume(&mut self) {
         // An outstanding KMS flip still owns its completion event across session activation.
+        self.observed_render_wait = Duration::ZERO;
         self.presentation = None;
         self.desktop_presentation = None;
         self.retry = Duration::ZERO;
@@ -740,5 +799,145 @@ mod contention_tests {
                 .iter()
                 .all(|(presented, expected)| presented == expected)
         );
+    }
+}
+
+#[cfg(test)]
+mod long_stall_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_flips_progress_during_a_multi_refresh_render_without_completing_it() {
+        let mut schedule = Schedule::default();
+        schedule.set_cursor_plane(true);
+        schedule.request();
+        schedule.render_started();
+        schedule.wait_for_capacity();
+        let token = schedule.rendering;
+        for frame in 1..=8 {
+            let now = Duration::from_millis(frame * 17);
+            schedule.request_cursor_damage();
+            assert!(schedule.cursor_due(now));
+            schedule.cursor_submitted();
+            schedule.flip_started(now);
+            assert!(!schedule.cursor_due(now));
+            schedule.completed(Some(now), None);
+            assert_eq!(schedule.rendering, token);
+            assert!(!schedule.desktop_due(now));
+        }
+        schedule.submitted();
+        assert!(schedule.pending());
+        assert!(schedule.rendering.is_none());
+        schedule.completed(Some(Duration::from_millis(160)), None);
+        assert!(!schedule.pending());
+    }
+
+    #[test]
+    fn overdue_flip_admits_one_latest_snapshot_and_retains_damage_under_backpressure() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_secs(1);
+        schedule.request();
+        schedule.submitted();
+        schedule.flip_started(now);
+        schedule.request_damage();
+        assert!(!schedule.desktop_due(now));
+        let overdue = now + schedule.interval * 3;
+        assert!(schedule.desktop_due(overdue));
+        schedule.render_started();
+        for _ in 0..1000 {
+            schedule.request_damage();
+            assert!(!schedule.desktop_due(overdue));
+        }
+        schedule.completed(Some(overdue), None);
+        assert!(!schedule.pending());
+        assert!(schedule.rendering.is_some());
+        assert!(!schedule.desktop_due(overdue));
+        schedule.submitted();
+        schedule.flip_started(overdue);
+        schedule.completed(Some(overdue + schedule.interval), None);
+        assert!(schedule.desktop_due(overdue + schedule.interval));
+        schedule.submitted();
+        schedule.completed(None, None);
+        assert_eq!(schedule.deadline(overdue), None);
+    }
+
+    #[test]
+    fn long_render_wait_enables_overlap_and_quick_recovery_restores_shallow_admission() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_secs(1);
+        schedule.request();
+        schedule.submitted();
+        schedule.flip_started(now);
+        schedule.request_damage();
+        assert!(!schedule.desktop_due(now));
+        schedule.observe_render_wait(schedule.interval * 4);
+        assert!(schedule.desktop_due(now));
+        schedule.render_started();
+        assert!(!schedule.desktop_due(now));
+        schedule.observe_render_wait(Duration::from_micros(100));
+        schedule.completed(Some(now), None);
+        schedule.submitted();
+        schedule.flip_started(now);
+        schedule.request_damage();
+        assert!(!schedule.desktop_due(now));
+    }
+
+    #[test]
+    fn empty_overlap_does_not_release_an_earlier_flip() {
+        let mut schedule = Schedule::default();
+        schedule.request();
+        schedule.submitted();
+        schedule.flip_started(Duration::ZERO);
+        schedule.request();
+        schedule.empty(Duration::from_secs(1));
+        assert!(schedule.pending());
+        schedule.completed(None, None);
+        assert!(!schedule.pending());
+    }
+
+    #[test]
+    fn cancel_and_resume_preserve_pending_flip_and_retry_latest_damage() {
+        for reset in [false, true] {
+            let mut schedule = Schedule::default();
+            schedule.request();
+            schedule.submitted();
+            schedule.flip_started(Duration::ZERO);
+            schedule.request();
+            schedule.render_started();
+            schedule.cancel_render();
+            assert!(schedule.rendering.is_none());
+            assert!(schedule.pending());
+            if reset {
+                schedule.reset();
+                assert!(!schedule.pending());
+            } else {
+                schedule.resume();
+                assert!(schedule.pending());
+                schedule.completed(None, None);
+            }
+            assert!(schedule.desktop_due(Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn shared_capacity_rotates_mixed_refresh_outputs_even_after_long_stalls() {
+        let mut admitted = [Duration::ZERO; 2];
+        let mut counts = [0; 2];
+        for turn in 1..=200 {
+            let now = Duration::from_millis(turn * 23);
+            let order = admission_order(admitted.iter().enumerate().map(|(index, last)| {
+                (
+                    index,
+                    *last,
+                    Some(now + Duration::from_millis(if index == 0 { 6 } else { 14 })),
+                )
+            }));
+            // Only one of the two shared slots became free on this turn.
+            let selected = order[0];
+            admitted[selected] = now;
+            counts[selected] += 1;
+            assert!(i32::abs(counts[0] - counts[1]) <= 1);
+        }
+        assert_eq!(counts, [100, 100]);
     }
 }

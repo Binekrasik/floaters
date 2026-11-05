@@ -6,7 +6,7 @@ use crate::{
     backend::NativeOutput,
     protocol::{ManagedWindow, State},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use floaters_core::{Placement, Rect};
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
@@ -790,30 +790,13 @@ impl State {
         if !backend.active {
             return Ok(());
         }
-        backend
-            .renderer
-            .reap()
-            .context("retire Vulkan submissions")?;
-        if backend.renderer.has_submission_capacity() {
-            for output in &mut backend.outputs {
-                output.schedule.capacity_available();
-            }
-        }
-        let timings: Vec<_> = backend.renderer.take_timings().collect();
-        for timing in timings {
-            if let Some(output) = backend
-                .outputs
-                .iter_mut()
-                .find(|output| output.last_submission_id == timing.id)
-                && let Some(execution) = timing.execution
-            {
-                output
-                    .latency
-                    .record(crate::latency::Metric::GpuExecution, execution);
-            }
-        }
-        let output_count = backend.outputs.len();
-        for index in 0..output_count {
+        backend.retire_submissions()?;
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        let order =
+            crate::scheduling::admission_order(backend.outputs.iter().enumerate().map(
+                |(index, output)| (index, output.last_rendered, output.schedule.deadline(now)),
+            ));
+        for index in order {
             self.poll_input()?;
             let now = Duration::from_micros(self.clock.now().as_micros());
             let Some(backend) = &mut self.backend else {
@@ -822,23 +805,26 @@ impl State {
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
-            output
-                .rendering_buffers
-                .retain(|(sync, _)| !sync.is_reached());
-            if let Some(timing) = &mut output.timing
-                && let Some(readiness) = timing.ready()
-            {
-                output
-                    .latency
-                    .record(crate::latency::Metric::FenceReady, readiness);
+            output.retire_buffers_and_timing();
+            if self.drag_icon.is_some() && output.schedule.cursor_dirty() {
+                output.schedule.set_cursor_plane(false);
+                output.schedule.request();
             }
             output.latency.report(now, &output.output.name());
+            output.advance_prepared(
+                &mut backend.renderer,
+                &self.cursor,
+                &mut self.cursor_theme,
+                (self.pointer_location, self.pointer_sample),
+                self.drag_icon.is_some(),
+                now,
+            )?;
             if !output.schedule.can_render(now) {
                 continue;
             }
-            if output.schedule.cursor_dirty()
+            if output.schedule.cursor_due(now)
                 && self.drag_icon.is_none()
-                && !output.schedule.desktop_due(now)
+                && (!output.schedule.desktop_due(now) || output.prepared.is_some())
                 && output.update_cursor(
                     &mut backend.renderer,
                     &self.cursor,
@@ -850,10 +836,14 @@ impl State {
             {
                 continue;
             }
+            if !output.schedule.desktop_due(now) {
+                continue;
+            }
             if !backend.renderer.has_submission_capacity() {
                 output.schedule.wait_for_capacity();
                 continue;
             }
+            output.last_rendered = now;
             if let Err(error) = output.render_scene(
                 &mut backend.renderer,
                 Scene {
@@ -876,6 +866,7 @@ impl State {
                 &self.clock,
                 &self.handle,
             ) {
+                output.cancel_prepared();
                 output.retry_session_frame(error, now)?;
             }
         }
@@ -961,13 +952,134 @@ impl State {
             }
             Err(error) => {
                 tracing::error!(?error, "KMS completion failed");
+                output.cancel_prepared();
                 output.schedule.reset();
             }
         }
     }
 }
 
+impl crate::backend::NativeBackend {
+    fn retire_submissions(&mut self) -> Result<()> {
+        self.renderer.reap().context("retire Vulkan submissions")?;
+        if self.renderer.has_submission_capacity() {
+            for output in &mut self.outputs {
+                output.schedule.capacity_available();
+            }
+        }
+        let timings: Vec<_> = self.renderer.take_timings().collect();
+        for timing in timings {
+            if let Some(output) = self
+                .outputs
+                .iter_mut()
+                .find(|output| output.last_submission_id == timing.id)
+                && let Some(execution) = timing.execution
+            {
+                output
+                    .latency
+                    .record(crate::latency::Metric::GpuExecution, execution);
+            }
+        }
+        self.retired_buffers.retain(|(sync, _)| !sync.is_reached());
+        Ok(())
+    }
+}
+
 impl NativeOutput {
+    fn retire_buffers_and_timing(&mut self) {
+        self.rendering_buffers
+            .retain(|(sync, _)| !sync.is_reached());
+        if let Some(timing) = &mut self.timing
+            && let Some(readiness) = timing.ready()
+        {
+            self.latency
+                .record(crate::latency::Metric::FenceReady, readiness);
+        }
+        if let Some(frame) = &mut self.prepared
+            && let Some(readiness) = frame.timing.ready()
+        {
+            self.schedule.observe_render_wait(readiness);
+            self.latency
+                .record(crate::latency::Metric::FenceReady, readiness);
+        }
+    }
+
+    fn advance_prepared(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        cursor: &smithay::input::pointer::CursorImageStatus,
+        cursor_theme: &mut crate::cursor::ThemedCursor,
+        pointer: (Point<f64, Logical>, Option<Duration>),
+        drag_icon: bool,
+        now: Duration,
+    ) -> Result<()> {
+        if self.prepared.as_ref().is_some_and(|frame| {
+            frame
+                .timing
+                .sync
+                .as_ref()
+                .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached)
+        }) && !self.schedule.pending()
+        {
+            let valid = if self
+                .prepared
+                .as_ref()
+                .is_some_and(|frame| frame.hardware_cursor)
+            {
+                let (elements, _) =
+                    cursor_elements(renderer, cursor, cursor_theme, pointer.0, self.origin)?;
+                !drag_icon
+                    && elements.len() == 1
+                    && self.scanout.refresh_prepared_cursor(&elements[0])
+            } else {
+                true
+            };
+            if !valid {
+                self.scanout.clear_prepared_cursor();
+                if let Some(frame) = &mut self.prepared {
+                    frame.hardware_cursor = false;
+                }
+                self.schedule.request_damage();
+            }
+            if let Some(sample) = pointer.1 {
+                self.latency.record(
+                    crate::latency::Metric::PointerAge,
+                    now.saturating_sub(sample),
+                );
+            }
+            if let Err(error) = self.submit_prepared(now) {
+                self.retry_session_frame(error, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_prepared(&mut self) {
+        if let Some(mut frame) = self.prepared.take() {
+            frame.feedback.discarded();
+            self.scanout.discard_prepared_frame();
+            self.schedule.cancel_render();
+        }
+    }
+
+    fn submit_prepared(&mut self, now: Duration) -> Result<()> {
+        let Some(frame) = self.prepared.take() else {
+            return Ok(());
+        };
+        if let Err(error) = self.scanout.queue_frame(frame.feedback) {
+            self.scanout.discard_prepared_frame();
+            self.schedule.cancel_render();
+            return Err(anyhow::Error::new(error).context("queue ready KMS frame"));
+        }
+        self.pending_buffers = frame.buffers;
+        self.timing = Some(frame.timing);
+        self.cursor_only = false;
+        self.schedule.set_cursor_plane(frame.hardware_cursor);
+        self.schedule.submitted();
+        self.schedule.flip_started(now);
+        Ok(())
+    }
+
     fn retry_session_frame(&mut self, error: anyhow::Error, now: Duration) -> Result<()> {
         if !crate::backend::session_interrupted(&error) {
             return Err(error);
@@ -1017,6 +1129,7 @@ impl NativeOutput {
         match update {
             CursorUpdate::Queued => {
                 self.schedule.cursor_submitted();
+                self.schedule.flip_started(now);
                 self.cursor_only = true;
                 self.timing = Some(crate::latency::FrameTiming {
                     sampled: now,
@@ -1042,6 +1155,7 @@ impl NativeOutput {
             }
             CursorUpdate::Deferred => return Ok(true),
             CursorUpdate::NeedsRender => {
+                self.schedule.set_cursor_plane(false);
                 self.schedule.request();
                 self.latency.cursor(false);
             }
@@ -1051,7 +1165,7 @@ impl NativeOutput {
     }
     #[expect(
         clippy::too_many_lines,
-        reason = "Visibility, feedback and buffer lifetimes follow the same KMS submission"
+        reason = "Scene feedback and buffer guards follow the same prepared frame"
     )]
     fn render_scene(
         &mut self,
@@ -1087,18 +1201,15 @@ impl NativeOutput {
             result => result,
         }
         .context("render output")?;
-        if result.needs_sync() {
-            bail!(
-                "KMS primary plane cannot consume the Vulkan completion fence; nonblocking presentation requires IN_FENCE_FD"
-            );
-        }
         let empty = result.is_empty;
-        self.schedule
-            .set_cursor_plane(result.cursor_element.is_some());
+        let hardware_cursor = result.cursor_element.is_some();
         let sync = match &result.primary_element {
             PrimaryPlaneElement::Swapchain(element) if !empty => Some(element.sync.clone()),
             _ => None,
         };
+        if sync.is_none() {
+            self.schedule.observe_render_wait(Duration::ZERO);
+        }
         tracing::debug!(output = %self.output.name(), hardware_cursor = result.cursor_element.is_some(),
                 "cursor plane assignment; fallback covers unsupported storage, size, transform or driver rejection");
         update_surface_outputs(&surfaces, &self.output, &result.states);
@@ -1115,9 +1226,9 @@ impl NativeOutput {
         }
         let (mut scanout_guards, rendering_guards) = partition_buffers(guards, &result.states);
         if let Some(sync) = &sync {
-            crate::runtime::watch_sync(handle, sync)?;
             self.rendering_buffers
                 .push((sync.clone(), rendering_guards));
+            crate::runtime::watch_sync(handle, sync)?;
         } else if !empty {
             scanout_guards.extend(rendering_guards);
         }
@@ -1126,11 +1237,7 @@ impl NativeOutput {
             self.schedule.empty(now);
             feedback.discarded();
         } else {
-            self.scanout
-                .queue_frame(feedback)
-                .context("queue KMS frame")?;
-            self.pending_buffers.extend(scanout_guards);
-            self.cursor_only = false;
+            self.schedule.render_started();
             let submitted = std::time::Instant::now();
             self.latency.record(
                 crate::latency::Metric::SubmitCpu,
@@ -1142,7 +1249,7 @@ impl NativeOutput {
                     Duration::from_micros(clock.now().as_micros()).saturating_sub(sample),
                 );
             }
-            self.timing = Some(crate::latency::FrameTiming {
+            let timing = crate::latency::FrameTiming {
                 sampled: now,
                 target: self.schedule.target(now),
                 submitted,
@@ -1152,12 +1259,14 @@ impl NativeOutput {
                 } else {
                     renderer.submission_id()
                 },
+            };
+            self.last_submission_id = timing.submission_id;
+            self.prepared = Some(crate::backend::PreparedDesktop {
+                feedback,
+                buffers: scanout_guards,
+                timing,
+                hardware_cursor,
             });
-            self.last_submission_id = self
-                .timing
-                .as_ref()
-                .map_or(0, |timing| timing.submission_id);
-            self.schedule.submitted();
         }
         let now = clock.now();
         for surface in surfaces {

@@ -38,7 +38,15 @@ pub(crate) type Scanout = DrmCompositor<
     OutputPresentationFeedback,
     DrmDeviceFd,
 >;
+pub(crate) struct PreparedDesktop {
+    pub(crate) feedback: OutputPresentationFeedback,
+    pub(crate) buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+    pub(crate) timing: crate::latency::FrameTiming,
+    pub(crate) hardware_cursor: bool,
+}
 pub(crate) struct NativeOutput {
+    pub(crate) prepared: Option<PreparedDesktop>,
+    pub(crate) last_rendered: std::time::Duration,
     pub(crate) configuration_modes: Vec<serde_json::Value>,
     pub(crate) id: OutputId,
     pub(crate) output: Output,
@@ -63,6 +71,10 @@ pub(crate) struct NativeBackend {
     pub(crate) device: DrmDevice,
     pub(crate) outputs: Vec<NativeOutput>,
     pub(crate) active: bool,
+    pub(crate) retired_buffers: Vec<(
+        smithay::backend::renderer::sync::SyncPoint,
+        Vec<smithay::backend::renderer::utils::Buffer>,
+    )>,
     gbm: GbmDevice<DrmDeviceFd>,
     mode_selection: ModeSelection,
 }
@@ -106,6 +118,7 @@ impl NativeBackend {
             device,
             outputs: Vec::new(),
             active: true,
+            retired_buffers: Vec::new(),
             gbm,
             mode_selection,
         };
@@ -133,7 +146,7 @@ impl NativeBackend {
             .filter_map(|handle| self.device.get_connector(*handle, true).ok())
             .filter(|connector| connector.state() == connector::State::Connected)
             .collect::<Vec<_>>();
-        self.outputs.retain(|output| {
+        self.outputs.retain_mut(|output| {
             let connected = output
                 .scanout
                 .pending_connectors()
@@ -144,6 +157,8 @@ impl NativeBackend {
                         .any(|connector| connector.handle() == handle)
                 });
             if !connected {
+                output.cancel_prepared();
+                self.retired_buffers.append(&mut output.rendering_buffers);
                 display.remove_global::<State>(output.global.clone());
             }
             connected
@@ -236,6 +251,8 @@ impl NativeBackend {
                 "output connected"
             );
             self.outputs.push(NativeOutput {
+                prepared: None,
+                last_rendered: std::time::Duration::ZERO,
                 configuration_modes: connector.modes().iter().take(256).map(|mode| {
                     let timing = serde_json::json!({"clock_khz":mode.clock(),"size":mode.size(),"hsync":mode.hsync(),"vsync":mode.vsync(),"hskew":mode.hskew(),"vscan":mode.vscan(),"flags":mode.flags().bits()});
                     let id = crate::config::mode_identifier(&timing);

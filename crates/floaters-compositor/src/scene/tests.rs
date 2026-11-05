@@ -429,3 +429,53 @@ fn cropped_maximize_snapshot_can_shrink_and_fade_when_interrupted() {
     assert_eq!(red[3], 255);
     assert_eq!(pixel(&pixels, 5, 3), [0, 0, 0, 255]);
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Result<()> {
+    use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+    let mut renderer = VulkanRenderer::new_offscreen()?;
+    let mut theme = crate::cursor::ThemedCursor::default();
+    let image = CursorImageStatus::Named(CursorIcon::Default);
+    let origin = (1920, 0);
+    let initial = (2000.0, 100.0).into();
+    let (before, _) = cursor_elements(&mut renderer, &image, &mut theme, initial, origin)?;
+    let mut schedule = crate::scheduling::Schedule::default();
+    schedule.set_cursor_plane(true);
+    schedule.request();
+    schedule.render_started();
+    for refresh in 1..=8 {
+        schedule.request_cursor_damage();
+        let now = Duration::from_millis(refresh * 17);
+        assert!(schedule.cursor_due(now));
+        schedule.cursor_submitted();
+        schedule.completed(Some(now), None);
+        assert!(!schedule.desktop_due(now));
+    }
+    let latest = (2260.0, 250.0).into();
+    let (at_submission, _) = cursor_elements(&mut renderer, &image, &mut theme, latest, origin)?;
+    assert_eq!(before.len(), 1);
+    assert_eq!(at_submission.len(), 1);
+    assert_eq!(before[0].id(), at_submission[0].id());
+    assert_eq!(
+        before[0].current_commit(),
+        at_submission[0].current_commit()
+    );
+    let delta = at_submission[0].location(1.0.into()) - before[0].location(1.0.into());
+    assert_eq!(delta, (260, 150).into());
+    let (on_first_output, _) = cursor_elements(&mut renderer, &image, &mut theme, latest, (0, 0))?;
+    assert_eq!(
+        on_first_output[0].location(1.0.into()) - at_submission[0].location(1.0.into()),
+        (1920, 0).into()
+    );
+    let (hidden, guards) = cursor_elements(
+        &mut renderer,
+        &CursorImageStatus::Hidden,
+        &mut theme,
+        latest,
+        origin,
+    )?;
+    assert!(hidden.is_empty());
+    assert!(guards.is_empty());
+    Ok(())
+}

@@ -190,7 +190,21 @@ fn run_native_loop(
             .filter(|backend| backend.active)
             .into_iter()
             .flat_map(|backend| &backend.outputs)
-            .filter_map(|output| output.schedule.deadline(now))
+            .filter_map(|output| {
+                if !output.schedule.pending()
+                    && output.prepared.as_ref().is_some_and(|frame| {
+                        frame
+                            .timing
+                            .sync
+                            .as_ref()
+                            .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached)
+                    })
+                {
+                    Some(now)
+                } else {
+                    output.schedule.deadline(now)
+                }
+            })
             .min();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop
@@ -276,6 +290,9 @@ fn register_native_sources(
                 Event::PauseSession => {
                     tracing::info!("pausing native session");
                     session_input.suspend();
+                    for output in &mut backend.outputs {
+                        output.cancel_prepared();
+                    }
                     backend.active = false;
                     backend.device.pause();
                     state.cancel_pointer_input();

@@ -2440,7 +2440,7 @@ where
         element: &E,
         user_data: U,
     ) -> FrameResult<CursorUpdate, A, F> {
-        if self.pending_frame.is_some() || self.queued_frame.is_some() || self.next_frame.is_some() {
+        if self.pending_frame.is_some() || self.queued_frame.is_some() {
             return Ok(CursorUpdate::Deferred);
         }
         if self.reset_pending || self.surface.commit_pending() || !self.surface.is_active() {
@@ -2496,6 +2496,54 @@ where
         frame.page_flip(&self.surface, self.supports_fencing, true, true)?;
         self.pending_frame = Some(PendingFrame { frame, user_data });
         Ok(CursorUpdate::Queued)
+    }
+
+    /// Drops a prepared frame and invalidates its damage history without changing a pending flip.
+    pub fn discard_prepared_frame(&mut self) {
+        self.next_frame = None;
+        self.reset_buffer_ages();
+    }
+
+    /// Disables cursor planes in the prepared frame without discarding its desktop contents.
+    pub fn clear_prepared_cursor(&mut self) {
+        if let Some(prepared) = self.next_frame.as_mut() {
+            for (plane, state) in &mut prepared.frame.planes {
+                if self.planes.cursor.iter().any(|info| info.handle == *plane) {
+                    state.config = None;
+                    state.element_state = None;
+                    state.skip = false;
+                }
+            }
+        }
+    }
+
+    /// Updates a prepared hardware cursor from the latest matching image and output coordinates.
+    /// Returns false when image, visibility or output geometry requires a fresh render.
+    pub fn refresh_prepared_cursor<E: Element>(&mut self, element: &E) -> bool {
+        let Ok((size, scale, transform)) = (&self.output_mode_source).try_into() else {
+            return false;
+        };
+        let transform: Transform = transform;
+        let transform = transform.invert();
+        let geometry = Rectangle::from_size(transform.transform_size(size));
+        if !geometry.overlaps(element.geometry(scale)) {
+            return false;
+        }
+        let Some(prepared) = self.next_frame.as_mut() else { return false; };
+        let Some((_, state)) = prepared.frame.planes.iter_mut().find(|(plane, state)| {
+            self.planes.cursor.iter().any(|info| info.handle == *plane)
+                && state.element_state.as_ref().is_some_and(|previous| {
+                    previous.id == *element.id()
+                        && previous.commit == element.current_commit()
+                        && previous.cursor_size == Some(element.geometry(scale).size)
+                })
+        }) else { return false; };
+        let Some(config) = state.config.as_mut() else { return false; };
+        config.properties.dst.loc = transform.transform_point_in(element.location(scale), &geometry.size)
+            - transform.transform_point_in(Point::default(), &config.properties.dst.size);
+        // A cursor-only flip may have changed the current position since preparation.
+        state.skip = false;
+        true
     }
 
     /// Queues the current frame for scan-out.

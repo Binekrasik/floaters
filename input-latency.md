@@ -2,7 +2,7 @@
 
 Native cursor movement has its own scheduling request and atomic position path. It keeps only the latest pointer position and updates an existing hardware cursor without constructing a desktop scene. Desktop damage renders promptly. Position-only hardware cursor commits also submit promptly on idle outputs and leave time for client damage on recently active outputs. Smithay owns all plane claims, buffers, commits and flip completions.
 
-A CRTC admits one outstanding flip, including cursor-only commits. Movement during a pending flip survives its completion. Desktop damage starts rendering when the flip slot becomes available and includes the latest cursor position. For two refresh intervals after the last desktop presentation, a position-only hardware cursor commit leaves the slot available for client damage until 2.75 milliseconds before the next refresh, capped at half the refresh interval. After that activity window, cursor updates submit promptly. Cursor-only presentations do not extend desktop activity. An overdue cursor deadline stays due even when the event loop wakes after its target refresh. This keeps high polling rate motion from taking a flip slot ahead of an application frame. Driver presentation timing determines when a nonblocking atomic update becomes visible. Floaters has no physical input-to-photon measurement or measured comparison with GNOME or Windows.
+A CRTC admits one outstanding flip, including cursor-only commits. Movement during a pending flip survives its completion. Desktop rendering and KMS presentation have separate ownership. One prepared desktop retains its feedback and buffers until the completion fence signals through calloop. Only ready compositor frames enter KMS. Hardware cursor position commits remain available while desktop rendering waits on the GPU, independently of Vulkan submission capacity. Ready desktops refresh matching cursor images from the latest coordinates immediately before submission. If the image or visibility changed, the ready desktop disables its cursor plane and requests a fresh scene, preserving desktop progress. For two refresh intervals after the last desktop presentation, a position-only hardware cursor commit leaves the slot available for client damage until 2.75 milliseconds before the next refresh, capped at half the refresh interval. After that activity window, cursor updates submit promptly. Cursor-only presentations do not extend desktop activity. An overdue cursor deadline stays due even when the event loop wakes after its target refresh. This keeps high polling rate motion from taking a flip slot ahead of an application frame. Driver presentation timing determines when a nonblocking atomic update becomes visible. Floaters has no physical input-to-photon measurement or measured comparison with GNOME or Windows.
 
 ```mermaid
 flowchart TD
@@ -14,11 +14,13 @@ flowchart TD
     F --> L[Available presentation slot]
     L --> G[Hardware cursor submits promptly when desktop is idle]
     G --> H[Cursor-only atomic position commit]
-    L --> I[Desktop damage, image change, output crossing or software fallback]
+    C --> I[Desktop damage, image change, output crossing or software fallback]
     I --> J[Start scene and Vulkan composition promptly]
-    K[Window and client damage] --> L
+    K[Window and client damage] --> I
     H --> M[KMS presentation and completion]
-    J --> M
+    J --> N[Asynchronous GPU readiness]
+    N --> L
+    L --> M
 ```
 
 ## Cursor presentation
@@ -48,6 +50,10 @@ Clients bind `zwp_relative_pointer_manager_v1` for relative mouse input. Native 
 The nested backend requests a parent pointer lock while a child constraint is active. Winit supplies the parent's unaccelerated relative deltas without its accelerated values or original timestamps. Floaters uses those deltas for both relative-pointer delta fields and timestamps receipt with its monotonic clock. A parent without pointer-lock support cannot provide nested capture. Native input remains the reference for device timestamps and distinct accelerated and unaccelerated values.
 
 SHM imports reuse one texture per surface and renderer when dimensions and format match. They copy the bounding rectangle of clipped buffer damage into retained CPU pixels and upload only that rectangle. New textures receive the full buffer. Texture and staging owners retain resources through GPU completion. GPU submission capacity stays at two; exhausted slots defer desktop work until completion readiness while preserving damage and cursor requests.
+
+Each output retains at most one prepared desktop alongside its pending KMS frame. An observed render wait of at least half its refresh interval permits preparation during the next presentation. A quick completion restores shallow admission. A flip outstanding for a full refresh also permits one preparation. Damage arriving during preparation stays dirty for the next admission rather than accumulating scene snapshots. The two shared Vulkan submission slots stay bounded. Oldest output admission wins available capacity, with deadlines breaking ties, so a continuously damaged output cannot repeatedly take capacity ahead of an older requester. Hardware cursor admission does not consume these slots.
+
+Session suspension discards prepared desktops and their feedback while retaining GPU-read buffers through completion. Pending KMS flips retain completion ownership. Disconnected outputs transfer GPU-read buffer guards to backend retirement storage until their fences signal.
 
 ## X11 rendering
 
