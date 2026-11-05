@@ -153,7 +153,7 @@ Window moves use the grabbing cursor, including title-bar drags. Super+right-dra
 selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is
 released; releasing Super or another mouse button keeps the drag active.
 
-Alt+Tab shows a centered Windows 10-style grid of windows on the current workspace, including
+Alt+Tab shows a centered grid in a rounded dark panel for windows on the current workspace, including
 minimized windows and windows on other outputs. Each card has a live preview, title, application
 icon and close button. Icons come from desktop entries and installed PNG/SVG icon themes, with a
 built-in fallback. The switcher works with or without `--shell` and appears on the focused window's

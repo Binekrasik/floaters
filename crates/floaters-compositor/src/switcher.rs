@@ -1,7 +1,9 @@
 //! Immediate, compositor-owned Alt+Tab selection. The event loop owns the session and its render cache.
 //! Selection never changes desktop focus until acceptance; the order stays fixed while Alt is held.
+mod canvas;
 mod icons;
 mod layout;
+mod text;
 mod visuals;
 
 use crate::protocol::State;

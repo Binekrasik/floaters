@@ -3,10 +3,16 @@ use super::Hit;
 use floaters_core::{Rect, WindowId};
 use smithay::utils::{Logical, Point};
 
-pub(super) const PADDING: i32 = 16;
+pub(super) const PADDING: i32 = 10;
 pub(super) const PAGE_HEIGHT: i32 = 32;
-pub(super) const TITLE_PADDING: i32 = 2;
-const GAP: i32 = 8;
+pub(super) const CARD_PADDING: i32 = 10;
+pub(super) const TITLE_HEIGHT: i32 = 32;
+pub(super) const ICON_SIZE: u32 = 26;
+pub(super) const CLOSE_SIZE: u32 = 32;
+const GAP: i32 = 10;
+const PREVIEW_GAP: i32 = 7;
+const CARD_WIDTH: i32 = 385;
+const CARD_HEIGHT: i32 = CARD_PADDING * 2 + TITLE_HEIGHT + PREVIEW_GAP + 200;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Card {
@@ -16,10 +22,64 @@ pub(super) struct Card {
     pub close: Rect,
 }
 
+impl Card {
+    fn new(id: WindowId, rect: Rect) -> Self {
+        let inset = u32::try_from(CARD_PADDING).expect("fixed padding");
+        let preview_top =
+            u32::try_from(CARD_PADDING + TITLE_HEIGHT + PREVIEW_GAP).expect("fixed title height");
+        let close_width = CLOSE_SIZE.min(rect.width());
+        let close_height = CLOSE_SIZE.min(rect.height());
+        let preview_width = rect.width().saturating_sub(inset * 2).max(1);
+        let preview_height = rect.height().saturating_sub(preview_top + inset).max(1);
+        Self {
+            id,
+            rect,
+            close: Rect::new(
+                rect.x().saturating_add(
+                    i32::try_from(rect.width().saturating_sub(inset + CLOSE_SIZE))
+                        .expect("bounded card width"),
+                ),
+                rect.y()
+                    + i32::try_from(inset.min(rect.height() - close_height))
+                        .expect("bounded title inset"),
+                close_width,
+                close_height,
+            )
+            .expect("bounded close button")
+            .constrained_to(rect),
+            preview: Rect::new(
+                rect.x()
+                    + i32::try_from(inset.min(rect.width() - preview_width))
+                        .expect("bounded preview inset"),
+                rect.y()
+                    + i32::try_from(preview_top.min(rect.height() - preview_height))
+                        .expect("bounded title inset"),
+                preview_width,
+                preview_height,
+            )
+            .expect("bounded preview")
+            .constrained_to(rect),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use floaters_core::{OutputId, WindowManager, WorkspaceId};
+
+    #[test]
+    fn switcher_card_controls_fit_tiny_bounds_at_the_coordinate_limit() {
+        let mut policy = WindowManager::new(1);
+        let area = Rect::new(i32::MAX - 1, i32::MAX - 1, 1, 1).unwrap();
+        policy.add_output(OutputId(1), area).unwrap();
+        let id = policy
+            .create_window(OutputId(1), WorkspaceId(0), area)
+            .unwrap();
+        let card = Card::new(id, area);
+        assert_eq!(card.close, area);
+        assert_eq!(card.preview, area);
+    }
 
     #[test]
     fn switcher_layout_keeps_selection_and_controls_inside_the_output() {
@@ -76,11 +136,16 @@ impl Layout {
         let available_h = (height - 80).max(1);
         let columns = order
             .len()
-            .min(usize::try_from((available_w / (260 + GAP)).max(1)).expect("positive columns"))
+            .min(
+                usize::try_from(((available_w - PADDING * 2 + GAP) / (CARD_WIDTH + GAP)).max(1))
+                    .expect("positive columns"),
+            )
             .max(1);
         let rows = order.len().div_ceil(columns).max(1);
-        let visible_rows =
-            rows.min(usize::try_from((available_h / 152).max(1)).expect("positive rows"));
+        let visible_rows = rows.min(
+            usize::try_from(((available_h - PADDING * 2 + GAP) / (CARD_HEIGHT + GAP)).max(1))
+                .expect("positive rows"),
+        );
         let footer_height = if rows > visible_rows {
             GAP + PAGE_HEIGHT
         } else {
@@ -89,11 +154,11 @@ impl Layout {
         let card_w = ((available_w - PADDING * 2 + GAP)
             / i32::try_from(columns).expect("bounded columns")
             - GAP)
-            .clamp(1, 260);
+            .clamp(1, CARD_WIDTH);
         let card_h = ((available_h - PADDING * 2 + GAP - footer_height)
             / i32::try_from(visible_rows).expect("bounded rows")
             - GAP)
-            .clamp(1, 196 + TITLE_PADDING * 2);
+            .clamp(1, CARD_HEIGHT);
         let panel_w =
             ((card_w + GAP) * i32::try_from(columns).expect("bounded columns") + PADDING * 2 - GAP)
                 .min(width);
@@ -137,27 +202,7 @@ impl Layout {
                 )
                 .ok()?
                 .constrained_to(panel);
-                let (x, y) = (rect.x(), rect.y());
-                Some(Card {
-                    id: *id,
-                    rect,
-                    close: Rect::new(
-                        x.saturating_add((card_w - 32 - TITLE_PADDING).max(0)),
-                        y.saturating_add(2 + TITLE_PADDING),
-                        30u32.min(rect.width()),
-                        30u32.min(rect.height()),
-                    )
-                    .ok()?
-                    .constrained_to(rect),
-                    preview: Rect::new(
-                        x.saturating_add(8),
-                        y.saturating_add(36 + TITLE_PADDING * 2),
-                        u32::try_from((card_w - 16).max(1)).ok()?,
-                        u32::try_from((card_h - 44 - TITLE_PADDING * 2).max(1)).ok()?,
-                    )
-                    .ok()?
-                    .constrained_to(rect),
-                })
+                Some(Card::new(*id, rect))
             })
             .collect();
         Self {

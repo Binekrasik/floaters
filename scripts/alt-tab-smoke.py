@@ -56,10 +56,10 @@ def capture(session, name):
 
 def cards(session, count):
     _, _, width, height = session.snapshot()["outputs"][0]["geometry"]
-    panel_width = count * 268 + 24
-    left = (width - panel_width) // 2 + 16
-    top = (height - 232) // 2 + 16
-    return [(left + index * 268, top) for index in range(count)]
+    panel_width = count * 395 + 10
+    left = (width - panel_width) // 2 + 10
+    top = (height - 279) // 2 + 10
+    return [(left + index * 395, top) for index in range(count)]
 
 
 def main():
@@ -108,12 +108,13 @@ def main():
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 1, "other workspace client")
         session.request(dict(type="workspace", index=0))
         session.launch("vulkan", [str(repository / "target" / profile / "examples/window")])
-        session.launch("native", [sys.executable, str(client), "switcher-native", "Native preview"])
+        native_title = "Native preview with a title that is too long for the switcher card"
+        session.launch("native", [sys.executable, str(client), "switcher-native", native_title])
         session.launch("x11", [sys.executable, str(client), "SwitcherX11", "X11 preview"],
                        dict(GDK_BACKEND="x11", DISPLAY=display))
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 4, "Wayland and X11 clients")
         windows = session.snapshot()["windows"]
-        native = next(window for window in windows if window["title"] == "Native preview")
+        native = next(window for window in windows if window["title"] == native_title)
         x11 = next(window for window in windows if window["title"] == "X11 preview")
         vulkan = next(window for window in windows if window["title"] == "Floaters Vulkan client")
         window_action(session, vulkan, "minimize")
@@ -121,24 +122,36 @@ def main():
         window_action(session, x11, "activate")
         session.wait_for_animations()
         session.motion(5, 5)
+        background = capture(session, "before-switcher")
         key(session, 56, True)
         tab(session)
         assert session.snapshot()["focused"] == x11["id"]
         assert not session.snapshot()["animating"]
-        image = capture(session, "switcher")
         positions = cards(session, 3)
+        panel_x, panel_y = positions[0][0] - 10, positions[0][1] - 10
+        def presented_switcher():
+            image = capture(session, "switcher")
+            return image if image.getpixel((panel_x + 100, panel_y)) == (80, 80, 80) else None
+        image = session.wait_for(presented_switcher, "switcher presentation")
+        assert image.getpixel((panel_x, panel_y)) == background.getpixel((panel_x, panel_y)), "panel corner is not rounded"
+        assert image.getpixel((panel_x + 100, panel_y)) == (80, 80, 80), "missing panel border"
         for index, (x, y) in enumerate(positions):
-            assert image.getpixel((x, y)) == ((244,) * 3 if index == 1 else (100,) * 3)
-            assert image.getpixel((x + 22, y + 18)) == [(30, 220, 100), (240, 80, 30), (230, 230, 230)][index]
-            title = image.crop((x + 40, y + 6, x + 218, y + 32))
+            assert image.getpixel((x + 5, y + 5)) == ((43,) * 3 if index == 1 else (32,) * 3)
+            assert image.getpixel((x + 26, y + 26)) == [(30, 220, 100), (240, 80, 30), (230, 230, 230)][index]
+            title = image.crop((x + 49, y + 10, x + 289, y + 42))
             assert any(min(title.getpixel((px, py))) > 150 for py in range(title.height)
                        for px in range(title.width)), "missing title text"
-            preview = image.crop((x + 8, y + 40, x + 252, y + 192))
+            preview = image.crop((x + 10, y + 49, x + 375, y + 249))
             assert len(preview.getcolors(100_000)) > 3, "missing live preview"
+            _, _, source_width, source_height = [x11, native, vulkan][index]["geometry"]
+            scale = min(365 / source_width, 200 / source_height)
+            preview_x = int(x + 10 + (365 - source_width * scale) / 2 + 0.5)
+            preview_y = int(y + 49 + (200 - source_height * scale) / 2 + 0.5)
+            assert image.getpixel((preview_x, preview_y)) == ((43,) * 3 if index == 1 else (32,) * 3), "preview corner is not rounded"
         later = capture(session, "switcher-stable")
         for x, y in positions:
-            assert ImageChops.difference(image.crop((x, y, x + 260, y + 38)),
-                                         later.crop((x, y, x + 260, y + 38))).getbbox() is None
+            assert ImageChops.difference(image.crop((x, y, x + 385, y + 49)),
+                                         later.crop((x, y, x + 385, y + 49))).getbbox() is None
         tab(session)
         assert session.snapshot()["focused"] == x11["id"]
         key(session, 56, False)
@@ -169,12 +182,16 @@ def main():
         key(session, 56, True)
         tab(session)
         x, y = cards(session, 3)[2]
-        session.motion(x + 244, y + 16)
-        session.wait_for(lambda: capture(session, "close-hover").getpixel((x + 230, y + 6)) == (232, 35, 35),
+        session.motion(x + 359, y + 26)
+        session.wait_for(lambda: capture(session, "close-hover").getpixel((x + 349, y + 16)) == (255, 0, 0),
                          "close hover presentation")
         session.button(True)
         session.button(False)
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 3, "close from switcher")
+        x, y = cards(session, 2)[1]
+        session.motion(x + 359, y + 26)
+        session.wait_for(lambda: capture(session, "switcher-two-windows").getpixel((x + 349, y + 16)) == (255, 0, 0),
+                         "two-window switcher presentation")
         key(session, 1, True)
         key(session, 1, False)
         key(session, 56, False)

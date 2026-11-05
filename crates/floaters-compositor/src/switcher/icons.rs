@@ -1,11 +1,11 @@
-//! Desktop-entry aliases and cached 24-pixel PNG/SVG application icons, with a built-in fallback.
+//! Desktop-entry aliases and cached PNG/SVG application icons, with a built-in fallback.
+use super::layout::ICON_SIZE as SIZE;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Read,
     path::{Path, PathBuf},
 };
 
-const SIZE: u32 = 24;
 const FILE_LIMIT: u64 = 1_048_576;
 
 #[derive(Default)]
@@ -29,7 +29,7 @@ impl Icons {
             } else if !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
             {
                 freedesktop_icons::lookup(name)
-                    .with_size(24)
+                    .with_size(u16::try_from(SIZE).expect("fixed icon size"))
                     .with_theme("Adwaita")
                     .find()
             } else {
@@ -147,7 +147,7 @@ fn add_entry(aliases: &mut HashMap<String, String>, id: &str, text: &str) {
 
 fn load(path: &Path) -> Option<Vec<u8>> {
     let bytes = read_bounded(path, FILE_LIMIT)?;
-    let mut pixels = if path.extension().is_some_and(|ext| ext == "svg") {
+    if path.extension().is_some_and(|ext| ext == "svg") {
         let options = resvg::usvg::Options {
             image_href_resolver: resvg::usvg::ImageHrefResolver {
                 resolve_data: Box::new(|_, _, _| None),
@@ -157,20 +157,17 @@ fn load(path: &Path) -> Option<Vec<u8>> {
         };
         let tree = resvg::usvg::Tree::from_data(&bytes, &options).ok()?;
         let mut pixmap = resvg::tiny_skia::Pixmap::new(SIZE, SIZE)?;
-        let scale = (24.0 / tree.size().width()).min(24.0 / tree.size().height());
+        let size = f32::from(u16::try_from(SIZE).expect("fixed icon size"));
+        let scale = (size / tree.size().width()).min(size / tree.size().height());
         let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(
-            (24.0 - tree.size().width() * scale) / 2.0,
-            (24.0 - tree.size().height() * scale) / 2.0,
+            (size - tree.size().width() * scale) / 2.0,
+            (size - tree.size().height() * scale) / 2.0,
         );
         resvg::render(&tree, transform, &mut pixmap.as_mut());
-        pixmap.take()
+        Some(pixmap.take())
     } else {
-        png_pixels(&bytes)?
-    };
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+        png_pixels(&bytes)
     }
-    Some(pixels)
 }
 
 fn png_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -189,7 +186,7 @@ fn png_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut raster = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut raster).ok()?;
     let channels = info.color_type.samples();
-    let mut pixels = vec![0; 24 * 24 * 4];
+    let mut pixels = vec![0; usize::try_from(SIZE * SIZE * 4).expect("fixed icon size")];
     let target_w = (SIZE * width / width.max(height)).max(1);
     let target_h = (SIZE * height / width.max(height)).max(1);
     for y in 0..target_h {
@@ -220,15 +217,16 @@ fn png_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn fallback() -> Vec<u8> {
-    let mut pixels = vec![0; 24 * 24 * 4];
+    let size = usize::try_from(SIZE).expect("fixed icon size");
+    let mut pixels = vec![0; size * size * 4];
     for y in 3..21 {
         for x in 2..22 {
             let color = if y < 8 {
-                [215, 140, 45, 255]
+                [45, 140, 215, 255]
             } else {
                 [230, 230, 230, 255]
             };
-            pixels[(y * 24 + x) * 4..(y * 24 + x + 1) * 4].copy_from_slice(&color);
+            pixels[(y * size + x) * 4..(y * size + x + 1) * 4].copy_from_slice(&color);
         }
     }
     pixels
@@ -275,9 +273,10 @@ mod tests {
         }
         let pixels = png_pixels(&bytes).unwrap();
         assert_eq!(&pixels[..4], &[0; 4]);
-        assert_eq!(&pixels[6 * 24 * 4..6 * 24 * 4 + 4], &[100, 50, 25, 128]);
+        let size = usize::try_from(SIZE).unwrap();
+        assert_eq!(&pixels[6 * size * 4..6 * size * 4 + 4], &[100, 50, 25, 128]);
         assert_eq!(
-            &pixels[(6 * 24 + 23) * 4..(6 * 24 + 24) * 4],
+            &pixels[(6 * size + size - 1) * 4..(6 * size + size) * 4],
             &[0, 0, 255, 255]
         );
         assert!(png_pixels(b"invalid image").is_none());

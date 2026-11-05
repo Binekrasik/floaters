@@ -589,14 +589,10 @@ impl Scene<'_> {
         }
         let (window_elements, window_surfaces, window_guards) =
             scene.window_elements(renderer, output_id, origin);
-        let (switcher_elements, switcher_surfaces, switcher_buffers) = scene.switcher.elements(
-            renderer,
-            scene.policy,
-            scene.windows,
-            scene.title_font,
-            output_id,
-            origin,
-        );
+        let (switcher_elements, switcher_surfaces, switcher_buffers) =
+            scene
+                .switcher
+                .elements(renderer, scene.policy, scene.windows, output_id, origin);
         elements.extend(switcher_elements);
         surfaces.extend(switcher_surfaces);
         guards.extend(switcher_buffers);
