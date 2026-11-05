@@ -1,8 +1,10 @@
 # Window animation reference
 
-All desktop window transitions in
+Desktop window transitions in
 [`animations.rs`](../crates/floaters-compositor/src/animations.rs) use
-`cubic-bezier(0.143, 0.737, 0.397, 1)` for geometry and opacity. The compositor solves the
+`cubic-bezier(0.143, 0.737, 0.397, 1)` for geometry and opacity by default.
+[Animation preferences](configuration-usage.md) control enablement, duration scale and easing.
+The durations in this reference use the default scale of 1. The compositor solves the
 curve's x coordinate for elapsed time, then samples its y coordinate for progress.
 Sampling runs against `Instant`, independently of the compositor's frame rate.
 Settled maximize and restore-from-maximized windows stay opaque. Interrupted animations
