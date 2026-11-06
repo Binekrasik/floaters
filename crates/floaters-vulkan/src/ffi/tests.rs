@@ -131,6 +131,8 @@ fn device() -> Rc<Device> {
         queue: vk::Queue::null(),
         family: 0,
         composition: Composition::Graphics,
+        blur: false,
+        window_readable: true,
         storage_alignment: 16,
         external: Some(ash::khr::external_semaphore_fd::Device::new(
             &instance.raw,
@@ -169,7 +171,7 @@ fn flight(device: &Rc<Device>) -> Flight {
         semaphores: Vec::new(),
         images: Vec::new(),
         buffers: Vec::new(),
-        blur_images: Vec::new(),
+        blur: blur::Scratch::default(),
         submitted: false,
         staging_used: 0,
         staging_bytes: 0,
@@ -191,6 +193,7 @@ fn engine(device: &Rc<Device>) -> Engine {
             compose: vk::Pipeline::null(),
             compose_layout: vk::PipelineLayout::null(),
             compose_descriptor: vk::DescriptorSetLayout::null(),
+            blur: None,
         },
         device: Rc::clone(device),
         images: Vec::new(),
@@ -217,6 +220,7 @@ fn image(device: &Rc<Device>) -> Rc<Image> {
         dma_identity: None,
         age: Cell::new(0),
         renderable: true,
+        readable: true,
         pixels: RefCell::new(None),
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
@@ -470,6 +474,7 @@ fn texture_and_target_capabilities_are_independent() {
                 },
                 sampled,
                 renderable,
+                readable: renderable,
             };
             assert_eq!(format.supports(false), sampled);
             assert_eq!(format.supports(true), renderable);

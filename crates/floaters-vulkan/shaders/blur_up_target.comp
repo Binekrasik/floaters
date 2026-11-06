@@ -1,0 +1,20 @@
+#version 450
+// Writes the blurred region straight into a compute composition target, blending by the
+// rounded mask's coverage and leaving pixels outside the shape untouched.
+#extension GL_EXT_shader_image_load_formatted : require
+
+layout(set = 0, binding = 1) uniform image2D target;
+
+#include "blur_up.glsl"
+
+void write(ivec2 pixel, vec3 rgb, float coverage) {
+    if (coverage <= 0.0) {
+        return;
+    }
+    ivec2 at = pixel - p.offset;
+    vec4 color = vec4(rgb, 1.0);
+    if (coverage < 1.0) {
+        color = color * coverage + imageLoad(target, at) * (1.0 - coverage);
+    }
+    imageStore(target, at, color);
+}

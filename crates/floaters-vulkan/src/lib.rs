@@ -299,6 +299,17 @@ impl VulkanRenderer {
     pub fn composition(&self) -> Composition {
         self.engine.composition()
     }
+    /// Whether a frame with a backdrop blur must repaint its whole target.
+    ///
+    /// True only for graphics composition when some render target this renderer accepts
+    /// cannot be a transfer source: a DMA-BUF format and modifier that allow rendering but
+    /// not transfer reads, or a window surface whose swapchain images allow no transfer
+    /// reads. Frames that blur such a target render into a full-size scene image cleared
+    /// to opaque black and copy it over the whole target. Otherwise the blur works in place
+    /// and frames may repaint only their damage; see [`VulkanFrame::blur_backdrop`].
+    pub fn backdrop_needs_full_damage(&self) -> bool {
+        self.engine.backdrop_needs_full_damage()
+    }
 }
 
 impl RendererSuper for VulkanRenderer {
@@ -354,6 +365,7 @@ impl Renderer for VulkanRenderer {
             transform,
             commands: Vec::new(),
             command_count: 0,
+            blur_count: 0,
             waits: Vec::new(),
         })
     }
@@ -501,6 +513,7 @@ pub struct VulkanFrame<'a, 'b> {
     transform: Transform,
     commands: Vec<ffi::Draw>,
     command_count: usize,
+    blur_count: usize,
     waits: Vec<SyncPoint>,
 }
 impl Frame for VulkanFrame<'_, '_> {
@@ -631,12 +644,22 @@ impl VulkanFrame<'_, '_> {
     }
     /// Blurs the already drawn backdrop inside `region`, in frame coordinates.
     ///
-    /// The caller must repaint the full target and retain content beneath and around
-    /// the region; damage and occlusion tracking cannot discard the filter's inputs.
+    /// The blur reads the target as it stands at this point in the frame's commands,
+    /// inside `region` expanded by [`BlurSettings::reach`] and clipped to the target, and
+    /// writes only inside `region`. The caller must make sure every pixel of that sample
+    /// area holds its final pre-blur content here, normally by redrawing the whole sample
+    /// area in this frame. Pixels the frame never draws keep their previous contents, so
+    /// the rest of the target needs repainting only where it is damaged, unless
+    /// [`VulkanRenderer::backdrop_needs_full_damage`] is true.
+    ///
+    /// The filter downsamples onto a grid aligned to target pixels, so a pixel's result
+    /// depends only on the target around it, not on where `region` lies. The renderer
+    /// keeps scratch images for each submission slot, grown to the largest sample area
+    /// it has filtered.
     /// At most 64 backdrop regions are accepted per frame.
     ///
     /// # Errors
-    /// Returns [`Error::CommandCapacity`] when the frame's effect or command budget is exhausted.
+    /// Returns [`Error::CommandCapacity`] when the frame's backdrop or command budget is exhausted.
     pub fn blur_backdrop(
         &mut self,
         region: Rectangle<i32, Physical>,
@@ -649,6 +672,9 @@ impl VulkanFrame<'_, '_> {
     /// Pixels outside the rounded shape keep the unfiltered backdrop; edge pixels blend by
     /// their coverage. The radius is clamped to half the shorter side of `region`, and the
     /// corners follow `region` even where it extends beyond the frame.
+    ///
+    /// The frame contract of [`Self::blur_backdrop`] applies: the sample area is `region`
+    /// expanded by [`BlurSettings::reach`], and writes stay inside `region`.
     ///
     /// # Errors
     /// Returns [`Error::Invalid`] for a negative or nonfinite radius, and
@@ -684,16 +710,11 @@ impl VulkanFrame<'_, '_> {
         let Some(scissor) = self.scissor(region) else {
             return Ok(());
         };
-        if self
-            .commands
-            .iter()
-            .filter(|draw| matches!(draw, ffi::Draw::Blur { .. }))
-            .count()
-            >= 64
-        {
+        if self.blur_count >= blur::MAX_BLURS {
             return Err(Error::CommandCapacity);
         }
         self.reserve(1)?;
+        self.blur_count += 1;
         self.commands.push(ffi::Draw::Blur {
             scissor,
             settings,
@@ -808,7 +829,6 @@ impl VulkanFrame<'_, '_> {
                 scissors,
                 opaque,
                 filter,
-                effect: None,
             });
         }
         Ok(())

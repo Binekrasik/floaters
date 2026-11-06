@@ -50,48 +50,8 @@ fn opaque_format(format: Fourcc) -> bool {
     matches!(format, Fourcc::Xrgb8888 | Fourcc::Xbgr8888)
 }
 
-/// A per-pixel operation applied to a textured quad's sample.
-#[derive(Clone, Copy)]
-pub(super) enum FilterEffect {
-    /// Five-tap filter along `parameters.xy` in texture coordinates, then saturation
-    /// `parameters.z`, contrast `parameters.w` and additive RGB `bias`.
-    Blur {
-        parameters: [f32; 4],
-        bias: [f32; 4],
-    },
-    /// Multiplies the premultiplied sample by its pixel's coverage of a rounded rectangle.
-    RoundedMask(RoundedMask),
-}
-impl FilterEffect {
-    /// The shader mode: 2 selects the filter and 3 the rounded mask; 0 and 1 are plain draws.
-    fn mode(self) -> u32 {
-        match self {
-            Self::Blur { .. } => 2,
-            Self::RoundedMask(_) => 3,
-        }
-    }
-    /// The eight shader words that follow the color: `effect` then `bias`.
-    fn words(self) -> [f32; 8] {
-        match self {
-            Self::Blur { parameters, bias } => [
-                parameters[0],
-                parameters[1],
-                parameters[2],
-                parameters[3],
-                bias[0],
-                bias[1],
-                bias[2],
-                bias[3],
-            ],
-            Self::RoundedMask(RoundedMask { bounds, radius }) => [
-                bounds[0], bounds[1], bounds[2], bounds[3], radius, 0.0, 0.0, 0.0,
-            ],
-        }
-    }
-}
-
 /// A rectangle `[x0, y0, x1, y1)` in target pixels with circular corners of `radius`
-/// pixels, which the shaders clamp to half the shorter side.
+/// pixels, which the blur shaders clamp to half the shorter side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RoundedMask {
     pub(super) bounds: [f32; 4],
@@ -117,7 +77,6 @@ pub(super) enum Draw {
         /// `[x, y, w, h]` target rectangles where the source is opaque before `color` applies.
         opaque: Vec<[u32; 4]>,
         filter: TextureFilter,
-        effect: Option<FilterEffect>,
     },
 }
 
@@ -139,6 +98,11 @@ struct Device {
     family: u32,
     /// Compute devices record composition with `compose.comp` on a compute-only queue.
     composition: Composition,
+    /// Whether the queue family runs compute shaders, which the backdrop blur needs.
+    blur: bool,
+    /// Whether swapchain images of the window surface can be transfer sources, which
+    /// graphics composition needs to blur them in place.
+    window_readable: bool,
     /// Storage-buffer offset alignment for compute command segments, a power of two.
     storage_alignment: usize,
     external: Option<ash::khr::external_semaphore_fd::Device>,
@@ -179,6 +143,9 @@ pub(super) struct Image {
     dma_identity: Option<(u64, u64)>,
     age: Cell<usize>,
     renderable: bool,
+    /// A render target the backdrop blur can read in place: a storage image under compute
+    /// composition, a transfer source under graphics composition.
+    readable: bool,
     pixels: RefCell<Option<Vec<u8>>>,
     dirty: Cell<Option<Rectangle<i32, Buffer>>>,
     attachment: vk::ImageView,
@@ -257,7 +224,7 @@ struct Flight {
     semaphores: Vec<vk::Semaphore>,
     images: Vec<Rc<Image>>,
     buffers: Vec<Rc<HostBuffer>>,
-    blur_images: Vec<Rc<Image>>,
+    blur: blur::Scratch,
     submitted: bool,
     staging_used: usize,
     staging_bytes: usize,
@@ -278,7 +245,7 @@ impl Flight {
             semaphores: Vec::new(),
             images: Vec::new(),
             buffers: Vec::new(),
-            blur_images: Vec::new(),
+            blur: blur::Scratch::default(),
             submitted: false,
             staging_used: 0,
             staging_bytes: 0,
@@ -327,31 +294,7 @@ impl Flight {
                 )
             }?;
         }
-        let max_sets = match flight.device.composition {
-            Composition::Graphics => super::MAX_COMMANDS_U32 + 64 * 19,
-            Composition::Compute => compose::max_batches() + 64 * 19,
-        };
-        let sampler_count = match flight.device.composition {
-            Composition::Graphics => max_sets,
-            // Partially bound arrays still reserve every sampler declared by their layout.
-            Composition::Compute => {
-                max_sets * u32::try_from(compose::BATCH_TEXTURES).expect("bounded sampler array")
-            }
-        };
-        let mut sizes = vec![vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: sampler_count,
-        }];
-        if flight.device.composition == Composition::Compute {
-            sizes.push(vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: max_sets * 2,
-            });
-            sizes.push(vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: max_sets,
-            });
-        }
+        let (max_sets, sizes) = descriptor_budget(flight.device.composition);
         // SAFETY: The bounded descriptor pool is owned by this flight.
         flight.descriptors = unsafe {
             flight.device.raw.create_descriptor_pool(
@@ -582,6 +525,8 @@ struct Pipelines {
     compose: vk::Pipeline,
     compose_layout: vk::PipelineLayout,
     compose_descriptor: vk::DescriptorSetLayout,
+    /// Absent when the queue family cannot run compute shaders.
+    blur: Option<blur::Pipelines>,
 }
 impl Drop for Pipelines {
     fn drop(&mut self) {
@@ -674,6 +619,8 @@ struct DmaFormat {
     format: Format,
     sampled: bool,
     renderable: bool,
+    /// Render targets with this modifier can be read in place by the backdrop blur.
+    readable: bool,
 }
 impl DmaFormat {
     fn supports(&self, target: bool) -> bool {
@@ -754,6 +701,17 @@ impl Engine {
     }
     pub(super) fn composition(&self) -> Composition {
         self.device.composition
+    }
+    /// Whether some accepted render target is unreadable for the blur, which then takes a
+    /// round trip through a full-size scene image.
+    pub(super) fn backdrop_needs_full_damage(&self) -> bool {
+        self.device.composition == Composition::Graphics
+            && self.pipelines.blur.is_some()
+            && (self
+                .formats
+                .iter()
+                .any(|format| format.renderable && !format.readable)
+                || (self.device.surface.is_some() && !self.device.window_readable))
     }
     pub(super) fn check_image(&self, image: &Image) -> Result<(), Error> {
         if Rc::ptr_eq(&self.device, &image.device) {
@@ -850,16 +808,19 @@ impl Engine {
         format: Fourcc,
         size: Size<i32, Buffer>,
     ) -> Result<Rc<Image>, Error> {
-        create_image(&self.device, format, size, None, true)
+        create_image(&self.device, format, size, None, Role::Target)
     }
     pub(super) fn import_dma(&mut self, dma: &Dmabuf, target: bool) -> Result<Rc<Image>, Error> {
-        if !self
+        let role = match self
             .formats
             .iter()
-            .any(|format| format.format == dma.format() && format.supports(target))
+            .find(|format| format.format == dma.format() && format.supports(target))
         {
-            return Err(Error::Unsupported("DMA-BUF format/modifier or usage"));
-        }
+            None => return Err(Error::Unsupported("DMA-BUF format/modifier or usage")),
+            Some(_) if !target => Role::Texture,
+            Some(format) if format.readable => Role::Target,
+            Some(_) => Role::UnreadableTarget,
+        };
         if dma.num_planes() != 1 {
             return Err(Error::Unsupported(
                 "only single-plane RGB DMA-BUF imports are supported",
@@ -876,13 +837,7 @@ impl Engine {
                 return Err(Error::Invalid("too many live DMA-BUF images"));
             }
         }
-        let image = create_image(
-            &self.device,
-            dma.format().code,
-            dma.size(),
-            Some(dma),
-            target,
-        )?;
+        let image = create_image(&self.device, dma.format().code, dma.size(), Some(dma), role)?;
         self.images.push(Rc::downgrade(&image));
         Ok(image)
     }
@@ -1132,10 +1087,12 @@ impl Engine {
                 false,
             );
         }
-        if draws.iter().any(|draw| matches!(draw, Draw::Blur { .. })) {
+        if self.pipelines.blur.is_some()
+            && draws.iter().any(|draw| matches!(draw, Draw::Blur { .. }))
+        {
             self.record_blurred_scene(flight, target, draws)?;
         } else {
-            self.record_scene(flight, target, draws)?;
+            self.record_scene(flight, target, &[], draws)?;
         }
         for image in &flight.images {
             let is_target = Rc::ptr_eq(image, target);
@@ -1200,11 +1157,13 @@ impl Engine {
         }
         publication
     }
-    /// Records `draws` with dynamic rendering into a target in `COLOR_ATTACHMENT_OPTIMAL`.
+    /// Records `prefix`, then `draws`, with dynamic rendering into a target in
+    /// `COLOR_ATTACHMENT_OPTIMAL`.
     fn record_rendering(
         &self,
         flight: &Flight,
         target: &Image,
+        prefix: &[Draw],
         draws: &[Draw],
     ) -> Result<(), Error> {
         let attachment = [vk::RenderingAttachmentInfo::default()
@@ -1244,7 +1203,7 @@ impl Engine {
                 .raw
                 .cmd_set_viewport(flight.command, 0, &viewport);
         };
-        for draw in draws {
+        for draw in prefix.iter().chain(draws) {
             self.record_draw(flight, target.format, draw)?;
         }
         // SAFETY: Dynamic rendering was begun above and no nested rendering exists.
@@ -1442,7 +1401,6 @@ impl Engine {
             filter,
             color,
             scissors,
-            effect,
             ..
         } = draw
         else {
@@ -1477,7 +1435,7 @@ impl Engine {
                 );
             };
         }
-        let mut push = [0u8; 116];
+        let mut push = [0u8; 84];
         for (output, value) in push
             .as_chunks_mut::<4>()
             .0
@@ -1486,19 +1444,8 @@ impl Engine {
         {
             output.copy_from_slice(&value.to_ne_bytes());
         }
-        if let Some(effect) = effect {
-            for (output, value) in push[80..112]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(effect.words())
-            {
-                output.copy_from_slice(&value.to_ne_bytes());
-            }
-        }
-        let mode = effect.map_or(u32::from(image.is_some()), FilterEffect::mode);
-        push[112..].copy_from_slice(&mode.to_ne_bytes());
-        // SAFETY: The initialized payload matches the shaders' 116-byte push-constant declaration.
+        push[80..].copy_from_slice(&u32::from(image.is_some()).to_ne_bytes());
+        // SAFETY: The initialized 84-byte payload exactly matches both shaders' push-constant declaration.
         unsafe {
             self.device.raw.cmd_push_constants(
                 flight.command,
@@ -1761,6 +1708,49 @@ impl Engine {
     }
 }
 
+/// Descriptor sets and descriptors one flight can allocate for a frame at the command and
+/// backdrop limits.
+///
+/// Graphics composition allocates one sampler set per quad command, plus one per backdrop
+/// for drawing its result and one for a round trip through a scene image. Compute
+/// composition allocates one set per batch, and each backdrop boundary can close one more
+/// partial batch. Every backdrop adds [`blur::SETS_PER_BLUR`] sets of two storage images.
+fn descriptor_budget(composition: Composition) -> (u32, Vec<vk::DescriptorPoolSize>) {
+    let blurs = u32::try_from(crate::blur::MAX_BLURS).expect("backdrop limit fits u32");
+    let blur_sets = blurs * blur::SETS_PER_BLUR;
+    let size = |ty, descriptor_count| vk::DescriptorPoolSize {
+        ty,
+        descriptor_count,
+    };
+    match composition {
+        Composition::Graphics => {
+            let samplers = super::MAX_COMMANDS_U32 + blurs + 1;
+            (
+                samplers + blur_sets,
+                vec![
+                    size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, samplers),
+                    size(vk::DescriptorType::STORAGE_IMAGE, blur_sets * 2),
+                ],
+            )
+        }
+        Composition::Compute => {
+            let batches = compose::max_batches() + blurs;
+            let textures = u32::try_from(compose::BATCH_TEXTURES).expect("bounded sampler array");
+            (
+                batches + blur_sets,
+                vec![
+                    // Partially bound arrays still reserve every sampler their layout declares.
+                    size(
+                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                        batches * textures,
+                    ),
+                    size(vk::DescriptorType::STORAGE_BUFFER, batches * 2),
+                    size(vk::DescriptorType::STORAGE_IMAGE, batches + blur_sets * 2),
+                ],
+            )
+        }
+    }
+}
 fn scissor_rect(scissor: [u32; 4]) -> Result<vk::Rect2D, Error> {
     Ok(vk::Rect2D {
         offset: vk::Offset2D {
@@ -2096,22 +2086,34 @@ fn create_device(
         } else {
             None
         };
-        let graphics_family = families
-            .iter()
-            .enumerate()
-            .position(|(index, f)| {
-                f.queue_count > 0
-                    && f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                    && surface.as_ref().is_none_or(|s| {
-                        u32::try_from(index).is_ok_and(|index| s.supports(physical, index))
-                    })
-            })
-            .and_then(|i| u32::try_from(i).ok());
+        // The backdrop blur runs compute shaders, so prefer a family that also has them.
+        let graphics = |flags: vk::QueueFlags| {
+            families
+                .iter()
+                .enumerate()
+                .position(|(index, f)| {
+                    f.queue_count > 0
+                        && f.queue_flags.contains(flags)
+                        && surface.as_ref().is_none_or(|s| {
+                            u32::try_from(index).is_ok_and(|index| s.supports(physical, index))
+                        })
+                })
+                .and_then(|i| u32::try_from(i).ok())
+        };
+        let graphics_family = graphics(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            .or_else(|| graphics(vk::QueueFlags::GRAPHICS));
         let (family, selected) = match (compute_family, graphics_family) {
             (Some(family), _) => (family, Composition::Compute),
             (None, Some(family)) => (family, Composition::Graphics),
             (None, None) => continue,
         };
+        let blur = usize::try_from(family)
+            .ok()
+            .and_then(|family| families.get(family))
+            .is_some_and(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE));
+        let window_readable = surface.as_ref().is_none_or(|surface| {
+            surface.supports_usage(physical, vk::ImageUsageFlags::TRANSFER_SRC)
+        });
         if surface.is_none() {
             tracing::info!(
                 composition = ?selected,
@@ -2182,6 +2184,8 @@ fn create_device(
             queue,
             family,
             composition: selected,
+            blur,
+            window_readable,
             storage_alignment: usize::try_from(
                 properties.limits.min_storage_buffer_offset_alignment,
             )
@@ -2267,9 +2271,10 @@ fn create_image(
     format: Fourcc,
     size: Size<i32, Buffer>,
     dma: Option<&Dmabuf>,
-    renderable: bool,
+    role: Role,
 ) -> Result<Rc<Image>, Error> {
     let (width, height) = dimensions(device, size)?;
+    let renderable = role != Role::Texture;
     let native = vk_format(format)?;
     let dma_identity = dma
         .map(|dma| {
@@ -2298,6 +2303,7 @@ fn create_image(
         dma_identity,
         age: Cell::new(0),
         renderable,
+        readable: false,
         pixels: RefCell::new(None),
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
@@ -2305,10 +2311,12 @@ fn create_image(
     };
     let target_usage = target_usage(device.composition);
     let usage = if dma.is_some() {
-        if renderable {
-            target_usage
-        } else {
-            vk::ImageUsageFlags::SAMPLED
+        match role {
+            Role::Texture => vk::ImageUsageFlags::SAMPLED,
+            Role::Target if device.composition == Composition::Graphics => {
+                target_usage | vk::ImageUsageFlags::TRANSFER_SRC
+            }
+            Role::Target | Role::UnreadableTarget => target_usage,
         }
     } else {
         target_usage
@@ -2316,6 +2324,11 @@ fn create_image(
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
     };
+    image.readable = renderable
+        && match device.composition {
+            Composition::Compute => true,
+            Composition::Graphics => usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
+        };
     let mut info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(native)
@@ -2445,6 +2458,17 @@ fn create_image(
         }?;
     }
     Ok(Rc::new(image))
+}
+/// How composition uses an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// A client DMA-BUF that composition only samples.
+    Texture,
+    /// Drawn into; the backdrop blur can read it in place.
+    Target,
+    /// Drawn into by graphics composition from a DMA-BUF whose modifier allows no transfer
+    /// reads, so frames that blur it take a round trip through a scene image.
+    UnreadableTarget,
 }
 /// Usage a render target needs: color attachment for the graphics pipeline, storage for `compose.comp`.
 fn target_usage(composition: Composition) -> vk::ImageUsageFlags {
@@ -2618,6 +2642,23 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                     modifier.drm_format_modifier,
                     target_usage(device.composition),
                 );
+            // Graphics composition copies a blurred backdrop's sample area out of the target.
+            let readable = render
+                && match device.composition {
+                    Composition::Compute => true,
+                    Composition::Graphics => {
+                        modifier
+                            .drm_format_modifier_tiling_features
+                            .contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+                            && supports_dma_usage(
+                                device,
+                                native,
+                                modifier.drm_format_modifier,
+                                target_usage(device.composition)
+                                    | vk::ImageUsageFlags::TRANSFER_SRC,
+                            )
+                    }
+                };
             if sampled || render {
                 formats.push(DmaFormat {
                     format: Format {
@@ -2626,6 +2667,7 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                     },
                     sampled,
                     renderable: render,
+                    readable,
                 });
             }
         }
@@ -2704,6 +2746,7 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
         compose: vk::Pipeline::null(),
         compose_layout: vk::PipelineLayout::null(),
         compose_descriptor: vk::DescriptorSetLayout::null(),
+        blur: None,
     };
     let binding = [vk::DescriptorSetLayoutBinding::default()
         .binding(0)
@@ -2720,7 +2763,7 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
     let layouts = [pipelines.descriptor];
     let constants = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-        .size(116)];
+        .size(84)];
     // SAFETY: Descriptor layout is live and the guaranteed push constant limit is at least 128 bytes.
     pipelines.layout = unsafe {
         device.raw.create_pipeline_layout(
@@ -2835,6 +2878,11 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
     }
     if device.composition == Composition::Compute {
         create_compose_pipeline(device, &mut pipelines)?;
+    }
+    if device.blur {
+        pipelines.blur = Some(blur::Pipelines::new(device)?);
+    } else {
+        tracing::warn!("the Vulkan queue family has no compute support; backdrop blur is disabled");
     }
     Ok(pipelines)
 }

@@ -47,6 +47,19 @@ impl Surface {
             window,
         }))
     }
+    /// Whether swapchain images for this surface accept `usage`; false if the query fails.
+    pub(super) fn supports_usage(
+        &self,
+        physical: vk::PhysicalDevice,
+        usage: vk::ImageUsageFlags,
+    ) -> bool {
+        // SAFETY: The surface and physical device belong to the retained instance.
+        unsafe {
+            self.loader
+                .get_physical_device_surface_capabilities(physical, self.raw)
+        }
+        .is_ok_and(|capabilities| capabilities.supported_usage_flags.contains(usage))
+    }
     pub(super) fn supports(&self, physical: vk::PhysicalDevice, family: u32) -> bool {
         // SAFETY: Physical device and queue family belong to the retained instance.
         unsafe {
@@ -264,6 +277,16 @@ impl WindowState {
             .into_iter()
             .find(|alpha| capabilities.supported_composite_alpha.contains(*alpha))
             .ok_or(Error::Unsupported("swapchain composite alpha"))?;
+        // Graphics composition copies a blurred backdrop's sample area out of the image.
+        let readable = device.window_readable
+            && capabilities
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let usage = if readable {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        };
         let loader = ash::khr::swapchain::Device::new(&device.instance.raw, &device.raw);
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface.raw)
@@ -272,7 +295,7 @@ impl WindowState {
             .image_color_space(format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(capabilities.current_transform)
             .composite_alpha(alpha)
@@ -327,6 +350,7 @@ impl WindowState {
                 dma_identity: None,
                 age: Cell::new(0),
                 renderable: true,
+                readable,
                 pixels: RefCell::new(None),
                 dirty: Cell::new(None),
                 attachment: vk::ImageView::null(),

@@ -1,0 +1,49 @@
+#version 450
+// One axis of a separable Gaussian over a low-resolution backdrop, clamping at its edges.
+// A workgroup filters 64 consecutive texels of one line along the axis: it loads them and
+// `radius` texels beyond each end into shared memory once, then sums the taps from there.
+// Tap k has weight exp(-k * k * falloff) * scale; `scale` normalizes the taps to sum to one.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D source;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D destination;
+
+layout(push_constant) uniform Push {
+    ivec2 size;   // Texels in both images.
+    ivec2 axis;   // (1, 0) or (0, 1).
+    int radius;   // Taps on each side of the center, at most 12.
+    float falloff;
+    float scale;
+} p;
+
+const int LINE = 64;
+const int MAX_RADIUS = 12;
+
+shared vec3 line[LINE + 2 * MAX_RADIUS];
+shared float weights[MAX_RADIUS + 1];
+
+void main() {
+    int lane = int(gl_LocalInvocationID.x);
+    int start = int(gl_WorkGroupID.x) * LINE;
+    ivec2 across = (ivec2(1) - p.axis) * int(gl_WorkGroupID.y);
+    int last = p.size.x * p.axis.x + p.size.y * p.axis.y - 1;
+    for (int i = lane; i < LINE + 2 * p.radius; i += LINE) {
+        int along = clamp(start - p.radius + i, 0, last);
+        line[i] = imageLoad(source, across + p.axis * along).rgb;
+    }
+    if (lane <= p.radius) {
+        weights[lane] = exp(-float(lane * lane) * p.falloff);
+    }
+    barrier();
+    int along = start + lane;
+    if (along > last) {
+        return;
+    }
+    int center = lane + p.radius;
+    vec3 sum = line[center];
+    for (int k = 1; k <= p.radius; k++) {
+        sum += (line[center - k] + line[center + k]) * weights[k];
+    }
+    imageStore(destination, across + p.axis * along, vec4(sum * p.scale, 1.0));
+}

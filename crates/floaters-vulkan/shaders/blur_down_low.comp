@@ -1,0 +1,6 @@
+#version 450
+// Downsamples one low-resolution level into the next.
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D source;
+
+#include "blur_down.glsl"

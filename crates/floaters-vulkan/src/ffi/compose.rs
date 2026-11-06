@@ -23,7 +23,7 @@ pub(super) fn max_batches() -> u32 {
     u32::try_from(crate::MAX_COMMANDS.div_ceil(BATCH_TEXTURES)).expect("batch bound fits u32")
 }
 /// Size of one std430 `Command` record in `compose.comp`.
-const COMMAND_BYTES: usize = 144;
+const COMMAND_BYTES: usize = 112;
 /// Words in one tile record: packed tile coordinate, first list word, list length.
 const RECORD_WORDS: usize = 3;
 
@@ -77,7 +77,6 @@ enum Shape {
 struct Command<'a> {
     shape: Shape,
     color: [f32; 4],
-    effect: Option<super::FilterEffect>,
     rect: [u32; 4],
     texture: Option<(&'a Rc<Image>, TextureFilter)>,
     /// Range of `[x0, y0, x1, y1)` rectangles in the encoder's replacement list where this
@@ -215,13 +214,13 @@ fn expand<'a>(
     replacing: &mut Vec<[u32; 4]>,
 ) {
     match draw {
-        Draw::Blur { .. } => unreachable!("backdrop boundaries are split before encoding"),
+        // The engine runs backdrop filters between encoded segments; they draw nothing here.
+        Draw::Blur { .. } => {}
         Draw::Clear { color, scissor } => {
             if let Some(rect) = clip(*scissor, [0, 0, width, height]) {
                 replacing.push(rect);
                 commands.push(Command {
                     shape: Shape::Clear,
-                    effect: None,
                     color: *color,
                     rect,
                     texture: None,
@@ -236,7 +235,6 @@ fn expand<'a>(
             scissors,
             opaque,
             filter,
-            effect,
         } => {
             if vertices.iter().flatten().any(|value| !value.is_finite()) {
                 return;
@@ -256,7 +254,7 @@ fn expand<'a>(
                 let uvs = uvs.map(|uv| uv.map(narrow));
                 (Shape::Triangles { positions, uvs }, bounds)
             };
-            let coverage = Coverage::of(shape, *color, image.as_deref(), effect.as_ref());
+            let coverage = Coverage::of(shape, *color, image.as_deref());
             for rect in scissors.iter().filter_map(|scissor| clip(*scissor, bounds)) {
                 let start = replacing.len();
                 match coverage {
@@ -268,7 +266,6 @@ fn expand<'a>(
                 }
                 commands.push(Command {
                     shape,
-                    effect: *effect,
                     color: *color,
                     rect,
                     texture: image.as_ref().map(|image| (image, *filter)),
@@ -292,22 +289,13 @@ enum Coverage {
 impl Coverage {
     /// Premultiplied blending replaces the target exactly when the source alpha is one:
     /// an untextured color with alpha one, or a texture without alpha (or inside the
-    /// client's opaque region) multiplied by an all-ones color. A rounded mask makes the
-    /// source translucent at its corners.
+    /// client's opaque region) multiplied by an all-ones color.
     #[expect(
         clippy::float_cmp,
         reason = "only an exact alpha of one makes the blend ignore the target"
     )]
-    fn of(
-        shape: Shape,
-        color: [f32; 4],
-        image: Option<&Image>,
-        effect: Option<&super::FilterEffect>,
-    ) -> Self {
-        if !matches!(shape, Shape::Rectangle { .. })
-            || color[3] != 1.0
-            || matches!(effect, Some(super::FilterEffect::RoundedMask(_)))
-        {
+    fn of(shape: Shape, color: [f32; 4], image: Option<&Image>) -> Self {
+        if !matches!(shape, Shape::Rectangle { .. }) || color[3] != 1.0 {
             return Self::Blended;
         }
         match image {
@@ -463,15 +451,7 @@ fn write_command(
     let slot = slot
         .map_or(Ok(0), u32::try_from)
         .map_err(|_| Error::Invalid("texture slot"))?;
-    // `meta.w` is 0 for a plain sample, 1 for the filter and 2 for the rounded mask.
-    let effect_mode = command
-        .effect
-        .map_or(0, |effect| effect.mode().saturating_sub(1));
-    for value in [kind, slot, coverage, effect_mode] {
-        bytes.extend_from_slice(&value.to_ne_bytes());
-    }
-    let words = command.effect.map_or([0.0; 8], super::FilterEffect::words);
-    for value in words {
+    for value in [kind, slot, coverage, 0] {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }
     debug_assert_eq!(bytes.len() - start, COMMAND_BYTES);
@@ -634,7 +614,6 @@ mod tests {
             scissors,
             opaque: Vec::new(),
             filter: TextureFilter::Linear,
-            effect: None,
         }
     }
 

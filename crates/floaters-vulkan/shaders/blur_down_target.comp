@@ -1,0 +1,7 @@
+#version 450
+// Downsamples straight from a compute composition target, a storage image in GENERAL layout.
+#extension GL_EXT_shader_image_load_formatted : require
+
+layout(set = 0, binding = 0) uniform readonly image2D source;
+
+#include "blur_down.glsl"

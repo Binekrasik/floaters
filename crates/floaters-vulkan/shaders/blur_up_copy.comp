@@ -1,0 +1,11 @@
+#version 450
+// Writes the blurred region premultiplied by the rounded mask's coverage into an image
+// that a premultiplied-alpha quad then draws over a graphics composition target.
+
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D result;
+
+#include "blur_up.glsl"
+
+void write(ivec2 pixel, vec3 rgb, float coverage) {
+    imageStore(result, pixel - p.offset, vec4(rgb, 1.0) * coverage);
+}
