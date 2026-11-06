@@ -483,7 +483,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
 use blur::{BackdropKey, BackdropMode, Backdrops};
 use smithay::{backend::renderer::damage::OutputDamageTracker, utils::Physical};
 
-/// Blur with a reach of 8 physical pixels.
+/// Blur whose reach, 9 physical pixels, keeps the sample area inside [`BlurScene`]'s output.
 fn blur_settings() -> floaters_vulkan::BlurSettings {
     floaters_vulkan::BlurSettings::new(4.0, 2, 1.0, 1.0, [0.0; 3]).unwrap()
 }
@@ -510,9 +510,10 @@ fn backdrop_in(elements: &[SceneElement]) -> &blur::BackdropElement {
         .expect("frame has a backdrop")
 }
 
-/// The sample area of [`BlurScene`]'s panel: its region expanded by the 8 px reach.
+/// The sample area of [`BlurScene`]'s panel: its region expanded by the filter's reach.
 fn sample() -> Rectangle<i32, Physical> {
-    rect(52, 2, 56, 36)
+    let reach = i32::try_from(blur_settings().reach()).unwrap();
+    rect(60 - reach, 10 - reach, 40 + 2 * reach, 20 + 2 * reach)
 }
 
 /// A 200x100 output where a translucent panel blurs (60, 10, 40, 20). Front to back: extra
@@ -640,13 +641,15 @@ fn opaque_element_in_front_occludes_only_outside_the_sample_area() {
         panic!("an element in front that intersects the sample area is scoped");
     };
     let opaque = wrapped.opaque_regions(1.0.into());
-    let sample = rect(52 - 90, 2, 56, 36);
-    assert!(opaque.iter().all(|region| !region.overlaps(sample)));
+    let overlap = rect(90, 0, 60, 40).intersection(sample()).unwrap();
+    let mut local = sample();
+    local.loc.x -= 90;
+    assert!(opaque.iter().all(|region| !region.overlaps(local)));
     let area: i32 = opaque
         .iter()
         .map(|region| region.size.w * region.size.h)
         .sum();
-    assert_eq!(area, 60 * 40 - 18 * 36);
+    assert_eq!(area, 60 * 40 - overlap.size.w * overlap.size.h);
     assert!(matches!(elements[1], SceneElement::Solid(_)));
     assert_eq!(
         elements[1].opaque_regions(1.0.into()).to_vec(),
@@ -758,7 +761,7 @@ fn nested_frame(
     background: &SolidColorBuffer,
 ) -> Vec<SceneElement> {
     let mut elements: Vec<SceneElement> = Vec::new();
-    // Sample areas (52, 2, 56, 36) in front and (32, 22, 96, 36) beneath; the window touches
+    // Sample areas (51, 1, 58, 38) in front and (31, 21, 98, 38) beneath; the window touches
     // only the one beneath.
     elements.extend(
         backdrops
@@ -1017,7 +1020,7 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
                 2 => window.update((16, 16), [0.0, 1.0, 1.0, 1.0]),
                 _ => {}
             }
-            // The region (20, 4, 24, 12) samples (12, 0, 40, 28): the window at (36, 16)
+            // The region (20, 4, 24, 12) samples (11, 0, 42, 25): the window at (36, 16)
             // intersects it and the element at (52, 36) does not.
             let mut elements = vec![solid(&panel, (20, 4), Kind::Unspecified)];
             elements.extend(
