@@ -725,6 +725,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "floaters-latency"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix 1.1.6",
+ "serde_json",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "floaters-render"
 version = "0.1.0"
 dependencies = [
