@@ -65,6 +65,8 @@ pub(crate) struct NativeOutput {
         Vec<smithay::backend::renderer::utils::Buffer>,
     )>,
     pub(crate) displayed_buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+    /// Backdrop blur state that outlives frames on this output.
+    pub(crate) backdrops: crate::scene::blur::Backdrops,
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -275,6 +277,7 @@ impl NativeBackend {
                 global,
                 pending_buffers: Vec::new(),
                 displayed_buffers: Vec::new(),
+                backdrops: crate::scene::blur::Backdrops::default(),
                 rendering_buffers: Vec::new(),
             });
             if let Some(output) = self.outputs.last_mut() {

@@ -480,15 +480,375 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
     Ok(())
 }
 
+use blur::{BackdropKey, BackdropMode, Backdrops};
+use smithay::{backend::renderer::damage::OutputDamageTracker, utils::Physical};
+
+/// Blur with a reach of 8 physical pixels.
+fn blur_settings() -> floaters_vulkan::BlurSettings {
+    floaters_vulkan::BlurSettings::new(4.0, 2, 1.0, 1.0, [0.0; 3]).unwrap()
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+    Rectangle::new((x, y).into(), (w, h).into())
+}
+
+fn solid(buffer: &SolidColorBuffer, location: (i32, i32), kind: Kind) -> SceneElement {
+    SolidColorRenderElement::from_buffer(buffer, location, 1.0, 1.0, kind).into()
+}
+
+fn covered(damage: &[Rectangle<i32, Physical>], area: Rectangle<i32, Physical>) -> bool {
+    Rectangle::subtract_rects_many([area], damage.iter().copied()).is_empty()
+}
+
+fn backdrop_in(elements: &[SceneElement]) -> &blur::BackdropElement {
+    elements
+        .iter()
+        .find_map(|element| match element {
+            SceneElement::Backdrop(backdrop) => Some(backdrop),
+            _ => None,
+        })
+        .expect("frame has a backdrop")
+}
+
+/// The sample area of [`BlurScene`]'s panel: its region expanded by the 8 px reach.
+fn sample() -> Rectangle<i32, Physical> {
+    rect(52, 2, 56, 36)
+}
+
+/// A 200x100 output where a translucent panel blurs (60, 10, 40, 20). Front to back: extra
+/// front elements, the panel, its backdrop, an optional opaque 30x30 window, an opaque 20x20
+/// element at (160, 70) outside the sample area, and an opaque background.
+struct BlurScene {
+    backdrops: Backdrops,
+    tracker: OutputDamageTracker,
+    panel: SolidColorBuffer,
+    window: SolidColorBuffer,
+    far: SolidColorBuffer,
+    background: SolidColorBuffer,
+}
+impl BlurScene {
+    fn new() -> Self {
+        Self {
+            backdrops: Backdrops::default(),
+            tracker: OutputDamageTracker::new((200, 100), 1.0, Transform::Normal),
+            panel: SolidColorBuffer::new((40, 20), [0.0, 0.0, 0.0, 0.25]),
+            window: SolidColorBuffer::new((30, 30), [0.0, 0.0, 1.0, 1.0]),
+            far: SolidColorBuffer::new((20, 20), [0.0, 1.0, 0.0, 1.0]),
+            background: SolidColorBuffer::new((200, 100), [1.0, 0.0, 0.0, 1.0]),
+        }
+    }
+    fn frame(
+        &mut self,
+        mode: BackdropMode,
+        front: Vec<SceneElement>,
+        window: Option<(i32, i32)>,
+    ) -> Vec<SceneElement> {
+        let mut elements = front;
+        elements.push(solid(&self.panel, (60, 10), Kind::Unspecified));
+        elements.extend(
+            self.backdrops
+                .element(
+                    BackdropKey::TilingPreview,
+                    rect(60, 10, 40, 20),
+                    0.0,
+                    blur_settings(),
+                )
+                .map(SceneElement::from),
+        );
+        elements.extend(window.map(|at| solid(&self.window, at, Kind::Unspecified)));
+        elements.push(solid(&self.far, (160, 70), Kind::Unspecified));
+        elements.push(solid(&self.background, (0, 0), Kind::Unspecified));
+        self.backdrops
+            .finish(elements, mode, Some(rect(0, 0, 200, 100)))
+    }
+    /// Damage for a buffer that holds the previous frame.
+    fn damage(&mut self, elements: &[SceneElement]) -> Vec<Rectangle<i32, Physical>> {
+        let (damage, _) = self.tracker.damage_output(1, elements).unwrap();
+        damage.cloned().unwrap_or_default()
+    }
+}
+
+#[test]
+fn scoped_backdrop_keeps_its_id_and_skips_idle_frames() {
+    let mut scene = BlurScene::new();
+    let first = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+    assert!(covered(&scene.damage(&first), rect(0, 0, 200, 100)));
+    let backdrop = backdrop_in(&first);
+    assert_eq!(backdrop.geometry(1.0.into()), sample());
+    let (id, commit) = (backdrop.id().clone(), backdrop.current_commit());
+    for _ in 0..2 {
+        let idle = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+        assert_eq!(scene.damage(&idle), Vec::<Rectangle<i32, Physical>>::new());
+        assert_eq!(backdrop_in(&idle).id(), &id);
+        assert_eq!(backdrop_in(&idle).current_commit(), commit);
+    }
+}
+
+#[test]
+fn damage_outside_the_sample_area_does_not_reach_the_blur() {
+    let mut scene = BlurScene::new();
+    let first = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+    scene.damage(&first);
+    let commit = backdrop_in(&first).current_commit();
+    scene.far.update((20, 20), [1.0; 4]);
+    let second = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+    assert_eq!(scene.damage(&second), vec![rect(160, 70, 20, 20)]);
+    assert_eq!(backdrop_in(&second).current_commit(), commit);
+}
+
+#[test]
+fn changes_beneath_or_in_front_damage_the_whole_sample_area() {
+    for in_front in [false, true] {
+        let mut scene = BlurScene::new();
+        let first = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+        scene.damage(&first);
+        let commit = backdrop_in(&first).current_commit();
+        if in_front {
+            scene.panel.update((40, 20), [0.0, 0.0, 0.0, 0.5]);
+        } else {
+            scene.window.update((30, 30), [1.0; 4]);
+        }
+        let second = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+        let damage = scene.damage(&second);
+        assert!(
+            covered(&damage, sample()),
+            "in front {in_front}: {damage:?}"
+        );
+        assert!(
+            damage
+                .iter()
+                .all(|damaged| !damaged.overlaps(rect(160, 70, 20, 20))),
+            "in front {in_front}: {damage:?}"
+        );
+        assert_ne!(backdrop_in(&second).current_commit(), commit);
+    }
+}
+
+#[test]
+fn opaque_element_in_front_occludes_only_outside_the_sample_area() {
+    let mut scene = BlurScene::new();
+    let cover = SolidColorBuffer::new((60, 40), [1.0; 4]);
+    let elsewhere = SolidColorBuffer::new((20, 20), [1.0; 4]);
+    let hidden = SolidColorBuffer::new((20, 30), [0.5, 0.5, 0.5, 1.0]);
+    let front = vec![
+        solid(&cover, (90, 0), Kind::Unspecified),
+        solid(&elsewhere, (10, 70), Kind::Unspecified),
+        solid(&hidden, (115, 5), Kind::Unspecified),
+    ];
+    let elements = scene.frame(BackdropMode::Scoped, front, Some((90, 30)));
+    let SceneElement::Scoped(wrapped) = &elements[0] else {
+        panic!("an element in front that intersects the sample area is scoped");
+    };
+    let opaque = wrapped.opaque_regions(1.0.into());
+    let sample = rect(52 - 90, 2, 56, 36);
+    assert!(opaque.iter().all(|region| !region.overlaps(sample)));
+    let area: i32 = opaque
+        .iter()
+        .map(|region| region.size.w * region.size.h)
+        .sum();
+    assert_eq!(area, 60 * 40 - 18 * 36);
+    assert!(matches!(elements[1], SceneElement::Solid(_)));
+    assert_eq!(
+        elements[1].opaque_regions(1.0.into()).to_vec(),
+        vec![rect(0, 0, 20, 20)]
+    );
+    let hidden = elements[2].id().clone();
+    let background = elements[7].id().clone();
+    let (_, states) = scene.tracker.damage_output(1, &elements).unwrap();
+    assert!(!states.element_was_presented(hidden));
+    assert!(states.element_was_presented(background));
+}
+
+#[test]
+fn elements_leaving_or_disappearing_from_the_sample_area_mark_it_dirty() {
+    for later in [Some((130, 50)), None] {
+        let mut scene = BlurScene::new();
+        let first = scene.frame(BackdropMode::Scoped, Vec::new(), Some((90, 30)));
+        scene.damage(&first);
+        let commit = backdrop_in(&first).current_commit();
+        let second = scene.frame(BackdropMode::Scoped, Vec::new(), later);
+        assert_ne!(backdrop_in(&second).current_commit(), commit, "{later:?}");
+        assert!(covered(&scene.damage(&second), sample()), "{later:?}");
+        let third = scene.frame(BackdropMode::Scoped, Vec::new(), later);
+        assert_eq!(
+            scene.damage(&third),
+            Vec::<Rectangle<i32, Physical>>::new(),
+            "{later:?}"
+        );
+    }
+}
+
+#[test]
+fn self_damaging_elements_keep_the_sample_area_dirty() {
+    let mut scene = BlurScene::new();
+    let content = Rc::new(solid(
+        &SolidColorBuffer::new((10, 10), [1.0; 4]),
+        (0, 0),
+        Kind::Unspecified,
+    ));
+    let resized = || -> SceneElement {
+        MotionElement::new(
+            Rc::clone(&content),
+            Rect::new(0, 0, 10, 10).unwrap(),
+            VisualRect {
+                x: 70.0,
+                y: 12.0,
+                w: 20.0,
+                h: 20.0,
+                opacity: 1.0,
+            },
+            (0, 0),
+        )
+        .into()
+    };
+    let first = scene.frame(BackdropMode::Scoped, vec![resized()], None);
+    scene.damage(&first);
+    let commit = backdrop_in(&first).current_commit();
+    let second = scene.frame(BackdropMode::Scoped, vec![resized()], None);
+    assert_ne!(backdrop_in(&second).current_commit(), commit);
+    assert!(covered(&scene.damage(&second), sample()));
+}
+
+#[test]
+fn only_cursors_in_a_sample_area_keep_scanout() {
+    let mut scene = BlurScene::new();
+    let cursor = SolidColorBuffer::new((4, 8), [1.0; 4]);
+    let front = vec![solid(&cursor, (70, 15), Kind::Cursor)];
+    let elements = scene.frame(BackdropMode::Scoped, front, Some((90, 30)));
+    let scanout = |element: &SceneElement| match element {
+        SceneElement::Scoped(scoped) => Some(scoped.keeps_scanout()),
+        _ => None,
+    };
+    // Cursor, panel, backdrop, window, far element, background.
+    assert_eq!(scanout(&elements[0]), Some(true));
+    assert_eq!(scanout(&elements[1]), Some(false));
+    assert!(matches!(elements[2], SceneElement::Backdrop(_)));
+    assert_eq!(scanout(&elements[3]), Some(false));
+    assert!(matches!(elements[4], SceneElement::Solid(_)));
+    assert_eq!(scanout(&elements[5]), Some(false));
+}
+
+#[test]
+fn full_damage_mode_repaints_the_whole_output_without_occlusion() {
+    let mut scene = BlurScene::new();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let elements = scene.frame(BackdropMode::FullDamage, Vec::new(), Some((90, 30)));
+        assert_eq!(elements.len(), 6);
+        assert!(
+            elements
+                .iter()
+                .all(|element| matches!(element, SceneElement::Unoccluded(_)))
+        );
+        assert!(
+            elements
+                .iter()
+                .all(|element| element.opaque_regions(1.0.into()).is_empty())
+        );
+        assert_eq!(elements[1].geometry(1.0.into()), rect(60, 10, 40, 20));
+        ids.push(elements[1].id().clone());
+        assert!(covered(&scene.damage(&elements), rect(0, 0, 200, 100)));
+    }
+    assert_eq!(ids[0], ids[1]);
+}
+
+fn nested_frame(
+    backdrops: &mut Backdrops,
+    window: &SolidColorBuffer,
+    background: &SolidColorBuffer,
+) -> Vec<SceneElement> {
+    let mut elements: Vec<SceneElement> = Vec::new();
+    // Sample areas (52, 2, 56, 36) in front and (32, 22, 96, 36) beneath; the window touches
+    // only the one beneath.
+    elements.extend(
+        backdrops
+            .element(
+                BackdropKey::TilingPreview,
+                rect(60, 10, 40, 20),
+                0.0,
+                blur_settings(),
+            )
+            .map(SceneElement::from),
+    );
+    elements.extend(
+        backdrops
+            .element(
+                BackdropKey::Layer(smithay::reexports::wayland_server::backend::ObjectId::null()),
+                rect(40, 30, 80, 20),
+                0.0,
+                blur_settings(),
+            )
+            .map(SceneElement::from),
+    );
+    elements.push(solid(window, (20, 50), Kind::Unspecified));
+    elements.push(solid(background, (0, 0), Kind::Unspecified));
+    backdrops.finish(elements, BackdropMode::Scoped, Some(rect(0, 0, 200, 100)))
+}
+
+#[test]
+fn a_backdrop_in_front_reblurs_when_the_one_beneath_changes() {
+    let mut backdrops = Backdrops::default();
+    let mut window = SolidColorBuffer::new((30, 30), [0.0, 0.0, 1.0, 1.0]);
+    let background = SolidColorBuffer::new((200, 100), [1.0, 0.0, 0.0, 1.0]);
+    let commits =
+        |elements: &[SceneElement]| (elements[0].current_commit(), elements[1].current_commit());
+    let first = commits(&nested_frame(&mut backdrops, &window, &background));
+    let idle = commits(&nested_frame(&mut backdrops, &window, &background));
+    assert_eq!(first, idle);
+    window.update((30, 30), [1.0; 4]);
+    let changed = commits(&nested_frame(&mut backdrops, &window, &background));
+    assert_ne!(changed.0, idle.0);
+    assert_ne!(changed.1, idle.1);
+}
+
+#[test]
+fn backdrop_keys_are_dropped_with_the_frames_that_stop_drawing_them() {
+    let mut backdrops = Backdrops::default();
+    let request = |backdrops: &mut Backdrops| {
+        backdrops.element(
+            BackdropKey::TilingPreview,
+            rect(60, 10, 40, 20),
+            0.0,
+            blur_settings(),
+        )
+    };
+    let output = Some(rect(0, 0, 200, 100));
+    let first = request(&mut backdrops).unwrap();
+    let id = first.id().clone();
+    assert!(
+        request(&mut backdrops).is_none(),
+        "one backdrop per key and frame"
+    );
+    let _ = backdrops.finish(vec![first.into()], BackdropMode::Scoped, output);
+    let again = request(&mut backdrops).unwrap();
+    assert_eq!(again.id(), &id);
+    let _ = backdrops.finish(vec![again.into()], BackdropMode::Scoped, output);
+    assert_eq!(backdrops.tracked(), 1);
+    let _ = backdrops.finish(Vec::new(), BackdropMode::Scoped, output);
+    assert_eq!(backdrops.tracked(), 0);
+    assert_ne!(request(&mut backdrops).unwrap().id(), &id);
+}
+
+#[test]
+fn partial_damage_check_requires_the_whole_area() {
+    let size = (10, 6).into();
+    assert!(blur::covers(size, &[rect(0, 0, 10, 6)]));
+    assert!(blur::covers(size, &[rect(-2, -2, 20, 20)]));
+    assert!(blur::covers(size, &[rect(0, 0, 10, 3), rect(0, 3, 10, 3)]));
+    assert!(!blur::covers(size, &[rect(0, 0, 10, 3)]));
+    assert!(!blur::covers(size, &[]));
+}
+
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
 fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes() {
-    use smithay::backend::renderer::damage::OutputDamageTracker;
     for composition in [
         floaters_vulkan::Composition::Compute,
         floaters_vulkan::Composition::Graphics,
     ] {
         let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mode = BackdropMode::of(&renderer);
+        let mut backdrops = Backdrops::default();
         let mut target: OffscreenBuffer = renderer
             .create_buffer(Fourcc::Argb8888, (32, 24).into())
             .unwrap();
@@ -501,24 +861,19 @@ fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes(
             if green {
                 background.update((16, 24), [0.0, 1.0, 0.0, 1.0]);
             }
-            let elements = vec![
-                SolidColorRenderElement::from_buffer(&panel, (8, 4), 1.0, 1.0, Kind::Unspecified)
-                    .into(),
-                blur::BackdropElement::new(
-                    Rectangle::new((8, 4).into(), (16, 16).into()),
-                    settings,
-                )
-                .into(),
-                SolidColorRenderElement::from_buffer(
-                    &background,
-                    (0, 0),
-                    1.0,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into(),
-            ];
-            let elements = blur::preserve_backdrop(elements, Rect::new(0, 0, 32, 24).unwrap());
+            let mut elements = vec![solid(&panel, (8, 4), Kind::Unspecified)];
+            elements.extend(
+                backdrops
+                    .element(
+                        BackdropKey::TilingPreview,
+                        rect(8, 4, 16, 16),
+                        0.0,
+                        settings,
+                    )
+                    .map(SceneElement::from),
+            );
+            elements.push(solid(&background, (0, 0), Kind::Unspecified));
+            let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 32, 24)));
             let mut framebuffer = renderer.bind(&mut target).unwrap();
             let result = tracker
                 .render_output(
@@ -530,6 +885,7 @@ fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes(
                 )
                 .unwrap();
             assert!(result.damage.is_some());
+            assert!(!backdrops.take_partial());
             let pixels = renderer.readback(&target).unwrap();
             samples.push(pixels[(12 * 32 + 17) * 4..(12 * 32 + 17) * 4 + 4].to_vec());
         }
@@ -549,12 +905,13 @@ fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes(
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
 fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
-    use smithay::backend::renderer::damage::OutputDamageTracker;
     for composition in [
         floaters_vulkan::Composition::Compute,
         floaters_vulkan::Composition::Graphics,
     ] {
         let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mode = BackdropMode::of(&renderer);
+        let mut backdrops = Backdrops::default();
         let mut target: OffscreenBuffer = renderer
             .create_buffer(Fourcc::Argb8888, (32, 24).into())
             .unwrap();
@@ -566,29 +923,21 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
         for with_cursor in [false, true] {
             let mut elements: Vec<SceneElement> = Vec::new();
             if with_cursor {
-                elements.push(
-                    SolidColorRenderElement::from_buffer(&cursor, (5, 8), 1.0, 1.0, Kind::Cursor)
-                        .into(),
-                );
+                elements.push(solid(&cursor, (5, 8), Kind::Cursor));
             }
-            elements.extend([
-                SolidColorRenderElement::from_buffer(&panel, (9, 4), 1.0, 1.0, Kind::Unspecified)
-                    .into(),
-                blur::BackdropElement::new(
-                    Rectangle::new((9, 4).into(), (16, 16).into()),
-                    settings,
-                )
-                .into(),
-                SolidColorRenderElement::from_buffer(
-                    &background,
-                    (0, 0),
-                    1.0,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into(),
-            ]);
-            let elements = blur::preserve_backdrop(elements, Rect::new(0, 0, 32, 24).unwrap());
+            elements.push(solid(&panel, (9, 4), Kind::Unspecified));
+            elements.extend(
+                backdrops
+                    .element(
+                        BackdropKey::TilingPreview,
+                        rect(9, 4, 16, 16),
+                        0.0,
+                        settings,
+                    )
+                    .map(SceneElement::from),
+            );
+            elements.push(solid(&background, (0, 0), Kind::Unspecified));
+            let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 32, 24)));
             if with_cursor {
                 assert_eq!(elements[0].kind(), Kind::Cursor);
                 assert!(elements[0].opaque_regions(1.0.into()).is_empty());
@@ -603,6 +952,7 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
                     [0.0, 0.0, 0.0, 1.0],
                 )
                 .unwrap();
+            assert!(!backdrops.take_partial());
             let pixels = renderer.readback(&target).unwrap();
             assert_eq!(
                 &pixels[(12 * 32 + 10) * 4..(12 * 32 + 10) * 4 + 4],
@@ -610,18 +960,170 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
                 "{composition:?}, cursor={with_cursor}"
             );
         }
-        let mut theme = crate::cursor::ThemedCursor::default();
-        let cursor: SceneElement = theme
-            .element(&mut renderer, (10.0, 10.0).into())
-            .unwrap()
-            .into();
-        let id = cursor.id().clone();
-        let elements = blur::preserve_backdrop(vec![cursor], Rect::new(0, 0, 32, 24).unwrap());
-        assert_eq!(elements[0].id(), &id);
-        assert_eq!(elements[0].kind(), Kind::Cursor);
-        assert!(matches!(
-            elements[0].underlying_storage(&mut renderer),
-            Some(smithay::backend::renderer::element::UnderlyingStorage::Memory(_))
-        ));
+        for mode in [BackdropMode::Scoped, BackdropMode::FullDamage] {
+            let mut backdrops = Backdrops::default();
+            let mut theme = crate::cursor::ThemedCursor::default();
+            let cursor: SceneElement = theme
+                .element(&mut renderer, (10.0, 10.0).into())
+                .unwrap()
+                .into();
+            let id = cursor.id().clone();
+            let mut elements = vec![cursor];
+            elements.extend(
+                backdrops
+                    .element(BackdropKey::TilingPreview, rect(8, 8, 8, 8), 0.0, settings)
+                    .map(SceneElement::from),
+            );
+            let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 32, 24)));
+            assert_eq!(elements[0].id(), &id, "{mode:?}");
+            assert_eq!(elements[0].kind(), Kind::Cursor, "{mode:?}");
+            assert!(
+                matches!(
+                    elements[0].underlying_storage(&mut renderer),
+                    Some(smithay::backend::renderer::element::UnderlyingStorage::Memory(_))
+                ),
+                "{mode:?}"
+            );
+        }
     }
+}
+
+/// Renders frames that change outside the sample area, beneath it, and nothing, each onto
+/// the previous frame, and compares every result with a full repaint of the same elements.
+/// With a renderer that needs full damage the frames repaint in full.
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn incremental_backdrop_frames_match_a_full_repaint() {
+    for composition in [
+        floaters_vulkan::Composition::Compute,
+        floaters_vulkan::Composition::Graphics,
+    ] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mode = BackdropMode::of(&renderer);
+        let size = (64, 48);
+        let mut target: OffscreenBuffer = renderer
+            .create_buffer(Fourcc::Argb8888, size.into())
+            .unwrap();
+        let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+        let mut backdrops = Backdrops::default();
+        let panel = SolidColorBuffer::new((24, 12), [0.0, 0.0, 0.0, 0.25]);
+        let mut window = SolidColorBuffer::new((16, 16), [0.0, 0.0, 1.0, 1.0]);
+        let mut far = SolidColorBuffer::new((8, 8), [0.0, 1.0, 0.0, 1.0]);
+        let left = SolidColorBuffer::new((32, 48), [1.0, 0.0, 0.0, 1.0]);
+        let right = SolidColorBuffer::new((32, 48), [1.0, 1.0, 1.0, 1.0]);
+        for step in 0..4 {
+            match step {
+                1 => far.update((8, 8), [1.0, 1.0, 0.0, 1.0]),
+                2 => window.update((16, 16), [0.0, 1.0, 1.0, 1.0]),
+                _ => {}
+            }
+            // The region (20, 4, 24, 12) samples (12, 0, 40, 28): the window at (36, 16)
+            // intersects it and the element at (52, 36) does not.
+            let mut elements = vec![solid(&panel, (20, 4), Kind::Unspecified)];
+            elements.extend(
+                backdrops
+                    .element(
+                        BackdropKey::TilingPreview,
+                        rect(20, 4, 24, 12),
+                        0.0,
+                        blur_settings(),
+                    )
+                    .map(SceneElement::from),
+            );
+            elements.extend([
+                solid(&window, (36, 16), Kind::Unspecified),
+                solid(&far, (52, 36), Kind::Unspecified),
+                solid(&left, (0, 0), Kind::Unspecified),
+                solid(&right, (32, 0), Kind::Unspecified),
+            ]);
+            let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 64, 48)));
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            let result = tracker
+                .render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    usize::from(step > 0),
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            if mode == BackdropMode::Scoped && step == 3 {
+                assert!(result.damage.is_none(), "{composition:?}: idle frame");
+            }
+            drop(result);
+            drop(framebuffer);
+            assert!(!backdrops.take_partial(), "{composition:?} step {step}");
+            let incremental = renderer.readback(&target).unwrap();
+            let mut reference: OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, size.into())
+                .unwrap();
+            let mut framebuffer = renderer.bind(&mut reference).unwrap();
+            OutputDamageTracker::new(size, 1.0, Transform::Normal)
+                .render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    0,
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            drop(framebuffer);
+            assert!(
+                incremental == renderer.readback(&reference).unwrap(),
+                "{composition:?} step {step}: incremental pixels differ from a full repaint"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn scoped_backdrop_reports_partial_damage_instead_of_blurring() {
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let mut backdrops = Backdrops::default();
+    let elements: Vec<SceneElement> = backdrops
+        .element(
+            BackdropKey::TilingPreview,
+            rect(8, 4, 16, 16),
+            0.0,
+            blur_settings(),
+        )
+        .into_iter()
+        .map(SceneElement::from)
+        .collect();
+    let elements = backdrops.finish(elements, BackdropMode::Scoped, Some(rect(0, 0, 32, 24)));
+    let backdrop = backdrop_in(&elements);
+    let geometry = backdrop.geometry(1.0.into());
+    assert_eq!(geometry, rect(0, 0, 32, 24));
+    let mut target: OffscreenBuffer = renderer
+        .create_buffer(Fourcc::Argb8888, (32, 24).into())
+        .unwrap();
+    let mut framebuffer = renderer.bind(&mut target).unwrap();
+    let mut frame = renderer
+        .render(&mut framebuffer, (32, 24).into(), Transform::Normal)
+        .unwrap();
+    frame
+        .clear([0.0, 0.0, 0.0, 1.0].into(), &[rect(0, 0, 32, 24)])
+        .unwrap();
+    backdrop
+        .draw(
+            &mut frame,
+            backdrop.src(),
+            geometry,
+            &[rect(0, 0, 4, 4)],
+            &[],
+        )
+        .unwrap();
+    assert!(backdrops.take_partial());
+    backdrop
+        .draw(
+            &mut frame,
+            backdrop.src(),
+            geometry,
+            &[Rectangle::from_size(geometry.size)],
+            &[],
+        )
+        .unwrap();
+    assert!(!backdrops.take_partial());
+    let _sync = frame.finish().unwrap();
 }

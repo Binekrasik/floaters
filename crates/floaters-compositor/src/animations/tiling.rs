@@ -5,7 +5,10 @@
 //! panel. Edges and the interior are solid rectangles, and each corner is a small cached
 //! texture, so a resize every animation frame uploads nothing.
 use super::{Transition, TransitionKind, VisualRect};
-use crate::scene::{SceneElement, blur::BackdropElement};
+use crate::scene::{
+    SceneElement,
+    blur::{BackdropKey, Backdrops},
+};
 use floaters_core::{OutputId, Rect, WindowId};
 use floaters_vulkan::{BlurSettings, VulkanRenderer, VulkanTexture};
 use smithay::{
@@ -113,8 +116,9 @@ impl TilingPreview {
         self.zone.is_none()
     }
 
-    /// Elements from front to back: corners, outline, interior, then the backdrop blur when
-    /// `blur` is set. A preview smaller than its two corners draws only a square tint.
+    /// Elements from front to back: corners, outline, interior, then the backdrop blur from
+    /// `backdrops` when `blur` is set. A preview smaller than its two corners draws only a
+    /// square tint.
     pub(crate) fn elements(
         &self,
         renderer: &mut VulkanRenderer,
@@ -122,6 +126,7 @@ impl TilingPreview {
         origin: (i32, i32),
         now: Instant,
         blur: Option<BlurSettings>,
+        backdrops: &mut Backdrops,
     ) -> Vec<SceneElement> {
         if self.output != output {
             return Vec::new();
@@ -164,7 +169,16 @@ impl TilingPreview {
             elements.push(solid(&self.element_ids[4], bounds, tint));
         }
         if let Some(settings) = blur {
-            elements.push(BackdropElement::rounded(bounds, radius_f32(radius), settings).into());
+            elements.extend(
+                backdrops
+                    .element(
+                        BackdropKey::TilingPreview,
+                        bounds,
+                        radius_f32(radius),
+                        settings,
+                    )
+                    .map(SceneElement::from),
+            );
         }
         elements
     }

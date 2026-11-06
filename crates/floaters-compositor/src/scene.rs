@@ -60,6 +60,7 @@ render_elements! {
     Crop=CropRenderElement<crate::animations::MotionElement>,
     Edge=edges::EdgeStretchElement,
     Backdrop=blur::BackdropElement,
+    Scoped=blur::ScopedElement,
     Unoccluded=blur::UnoccludedElement,
 }
 pub(crate) const TITLE_HEIGHT: i32 = 32;
@@ -544,7 +545,7 @@ pub(crate) struct Scene<'a> {
     pub(crate) title_font: Option<&'a ab_glyph::FontArc>,
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
-    pub(crate) layer_blur: crate::config::schema::LayerBlur,
+    pub(crate) layer_blur: &'a crate::config::schema::LayerBlur,
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
     pub(crate) x11_popups: &'a [crate::xwayland::X11Popup],
     pub(crate) cursor: &'a smithay::input::pointer::CursorImageStatus,
@@ -553,11 +554,14 @@ pub(crate) struct Scene<'a> {
     pub(crate) pointer_location: Point<f64, Logical>,
 }
 impl Scene<'_> {
+    /// Front-to-back elements of `output_id`, with backdrop damage and occlusion applied
+    /// through the output's `backdrops`.
     pub(crate) fn elements(
         self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
+        backdrops: &mut blur::Backdrops,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
         let mut scene = self;
         let mut elements = Vec::<SceneElement>::new();
@@ -592,7 +596,7 @@ impl Scene<'_> {
             surfaces.push(icon.surface.clone());
         }
         let (window_elements, window_surfaces, window_guards) =
-            scene.window_elements(renderer, output_id, origin);
+            scene.window_elements(renderer, output_id, origin, backdrops);
         let (switcher_elements, switcher_surfaces, switcher_buffers) =
             scene
                 .switcher
@@ -610,7 +614,7 @@ impl Scene<'_> {
             elements.push(element);
         }
         let (layer_elements, layer_surfaces, layer_guards) =
-            scene.layer_elements(renderer, output_id, origin, true);
+            scene.layer_elements(renderer, output_id, origin, true, backdrops);
         elements.extend(layer_elements);
         surfaces.extend(layer_surfaces);
         guards.extend(layer_guards);
@@ -635,17 +639,20 @@ impl Scene<'_> {
         surfaces.extend(window_surfaces);
         guards.extend(window_guards);
         let (layer_elements, layer_surfaces, layer_guards) =
-            scene.layer_elements(renderer, output_id, origin, false);
+            scene.layer_elements(renderer, output_id, origin, false, backdrops);
         elements.extend(layer_elements);
         surfaces.extend(layer_surfaces);
         guards.extend(layer_guards);
-        if elements
-            .iter()
-            .any(|element| matches!(element, SceneElement::Backdrop(_)))
-            && let Some(bounds) = scene.policy.output_bounds(output_id)
-        {
-            elements = blur::preserve_backdrop(elements, bounds);
-        }
+        let output = scene.policy.output_bounds(output_id).and_then(|bounds| {
+            Some(Rectangle::from_size(
+                (
+                    i32::try_from(bounds.width()).ok()?,
+                    i32::try_from(bounds.height()).ok()?,
+                )
+                    .into(),
+            ))
+        });
+        let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
 
@@ -654,6 +661,7 @@ impl Scene<'_> {
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
+        backdrops: &mut blur::Backdrops,
     ) -> (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>) {
         let mut elements = Vec::new();
         let mut surfaces = Vec::new();
@@ -726,6 +734,7 @@ impl Scene<'_> {
                     origin,
                     now,
                     self.layer_blur.settings(),
+                    backdrops,
                 ));
             }
         }
@@ -738,10 +747,12 @@ impl Scene<'_> {
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
         foreground: bool,
+        backdrops: &mut blur::Backdrops,
     ) -> (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>) {
         let mut elements = Vec::new();
         let mut surfaces = Vec::new();
         let mut guards = Vec::new();
+        let settings = self.layer_blur.settings();
         for kind in crate::layers::layer_kinds(foreground) {
             for entry in self.layers.iter().rev().filter(|entry| {
                 entry.output == output_id
@@ -755,12 +766,12 @@ impl Scene<'_> {
                     (1.0, 1.0),
                     Kind::Unspecified,
                 ));
-                if self
-                    .layer_blur
-                    .namespaces
-                    .iter()
-                    .any(|namespace| namespace == entry.surface.namespace())
-                    && let Some(settings) = self.layer_blur.settings()
+                if let Some(settings) = settings
+                    && self
+                        .layer_blur
+                        .namespaces
+                        .iter()
+                        .any(|namespace| namespace == entry.surface.namespace())
                 {
                     let bbox = entry.surface.bbox();
                     let location = entry.location + bbox.loc - Point::from(origin);
@@ -768,7 +779,15 @@ impl Scene<'_> {
                         (location.x, location.y).into(),
                         (bbox.size.w, bbox.size.h).into(),
                     );
-                    elements.push(blur::BackdropElement::new(region, settings).into());
+                    let key =
+                        blur::BackdropKey::Layer(smithay::reexports::wayland_server::Resource::id(
+                            entry.surface.wl_surface(),
+                        ));
+                    elements.extend(
+                        backdrops
+                            .element(key, region, 0.0, settings)
+                            .map(SceneElement::from),
+                    );
                 }
                 retain_buffers(entry.surface.wl_surface(), &mut guards);
                 surfaces.push(entry.surface.wl_surface().clone());
@@ -889,8 +908,9 @@ impl State {
                     layer_blur: self
                         .config
                         .as_ref()
-                        .map(|config| config.active().layer_blur.clone())
-                        .unwrap_or_default(),
+                        .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+                            &config.active().layer_blur
+                        }),
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,
                     cursor: &self.cursor,
@@ -1254,7 +1274,8 @@ impl NativeOutput {
     ) -> Result<()> {
         let render_started = std::time::Instant::now();
         let shown_cursor = self.shown_cursor(scene.pointer_location);
-        let (elements, surfaces, guards) = scene.elements(renderer, self.id, self.origin)?;
+        let (elements, surfaces, guards) =
+            scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
         self.latency
             .record(crate::latency::Metric::SceneCpu, scene_cpu);
@@ -1265,17 +1286,27 @@ impl NativeOutput {
             FrameFlags::DEFAULT
         };
         let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
-        let result = self.scanout.render_frame(renderer, &elements, clear, flags);
-        let result = match result {
-            Err(smithay::backend::drm::compositor::RenderFrameError::RenderFrame(
-                smithay::backend::renderer::damage::Error::Rendering(
-                    floaters_vulkan::Error::CommandCapacity,
-                ),
-            )) => {
-                self.scanout.reset_buffer_ages();
-                self.scanout.render_frame(renderer, &elements, clear, flags)
+        let mut retried = false;
+        let result = loop {
+            let result = self.scanout.render_frame(renderer, &elements, clear, flags);
+            // An exhausted command budget and a backdrop drawn over partial damage both
+            // render correctly when every buffer is repainted in full.
+            let retry = match &result {
+                Err(smithay::backend::drm::compositor::RenderFrameError::RenderFrame(
+                    smithay::backend::renderer::damage::Error::Rendering(
+                        floaters_vulkan::Error::CommandCapacity,
+                    ),
+                )) => true,
+                Ok(_) => self.backdrops.take_partial(),
+                Err(_) => false,
+            };
+            if !retry || retried {
+                break result;
             }
-            result => result,
+            tracing::debug!(output = %self.output.name(), "repainting frame in full");
+            retried = true;
+            self.backdrops.take_partial();
+            self.scanout.reset_buffer_ages();
         }
         .context("render output")?;
         let empty = result.is_empty;

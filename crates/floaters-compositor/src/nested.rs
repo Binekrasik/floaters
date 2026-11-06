@@ -44,6 +44,7 @@ pub(crate) struct NestedBackend {
     pub(crate) dirty: bool,
     pointer_grabbed: bool,
     damage: OutputDamageTracker,
+    backdrops: crate::scene::blur::Backdrops,
     pending: Vec<(SyncPoint, Vec<Buffer>)>,
     callback_deadline: Duration,
 }
@@ -288,6 +289,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         dirty: true,
         pointer_grabbed: false,
         damage,
+        backdrops: crate::scene::blur::Backdrops::default(),
         pending: Vec::with_capacity(2),
         callback_deadline: Duration::ZERO,
     });
@@ -472,8 +474,9 @@ impl State {
             layer_blur: self
                 .config
                 .as_ref()
-                .map(|config| config.active().layer_blur.clone())
-                .unwrap_or_default(),
+                .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+                    &config.active().layer_blur
+                }),
             windows: &mut self.windows,
             x11_popups: &self.xwayland.popups,
             cursor: &self.cursor,
@@ -481,28 +484,39 @@ impl State {
             drag_icon: self.drag_icon.as_ref(),
             pointer_location: self.pointer_location,
         };
-        let (elements, surfaces, guards) =
-            scene.elements(&mut nested.renderer, nested.id, (0, 0))?;
-        let age = target.age();
-        let mut framebuffer = nested.renderer.bind(&mut target)?;
-        let attempted = nested.damage.render_output(
+        let (elements, surfaces, guards) = scene.elements(
             &mut nested.renderer,
-            &mut framebuffer,
-            age,
-            &elements,
-            [0.035, 0.045, 0.065, 1.0],
-        );
-        let result = match attempted {
-            Err(smithay::backend::renderer::damage::Error::Rendering(
-                floaters_vulkan::Error::CommandCapacity,
-            )) => nested.damage.render_output(
+            nested.id,
+            (0, 0),
+            &mut nested.backdrops,
+        )?;
+        let mut age = target.age();
+        let mut retried = false;
+        let mut framebuffer = nested.renderer.bind(&mut target)?;
+        let result = loop {
+            let result = nested.damage.render_output(
                 &mut nested.renderer,
                 &mut framebuffer,
-                0,
+                age,
                 &elements,
                 [0.035, 0.045, 0.065, 1.0],
-            ),
-            result => result,
+            );
+            // An exhausted command budget and a backdrop drawn over partial damage both
+            // render correctly when the buffer is repainted in full.
+            let retry = match &result {
+                Err(smithay::backend::renderer::damage::Error::Rendering(
+                    floaters_vulkan::Error::CommandCapacity,
+                )) => true,
+                Ok(_) => nested.backdrops.take_partial(),
+                Err(_) => false,
+            };
+            if !retry || retried {
+                break result;
+            }
+            tracing::debug!("repainting nested frame in full");
+            retried = true;
+            nested.backdrops.take_partial();
+            age = 0;
         }?;
         crate::runtime::watch_sync(&self.handle, &result.sync)?;
         let guards = guards
