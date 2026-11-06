@@ -256,7 +256,7 @@ fn expand<'a>(
                 let uvs = uvs.map(|uv| uv.map(narrow));
                 (Shape::Triangles { positions, uvs }, bounds)
             };
-            let coverage = Coverage::of(shape, *color, image.as_deref());
+            let coverage = Coverage::of(shape, *color, image.as_deref(), effect.as_ref());
             for rect in scissors.iter().filter_map(|scissor| clip(*scissor, bounds)) {
                 let start = replacing.len();
                 match coverage {
@@ -292,13 +292,22 @@ enum Coverage {
 impl Coverage {
     /// Premultiplied blending replaces the target exactly when the source alpha is one:
     /// an untextured color with alpha one, or a texture without alpha (or inside the
-    /// client's opaque region) multiplied by an all-ones color.
+    /// client's opaque region) multiplied by an all-ones color. A rounded mask makes the
+    /// source translucent at its corners.
     #[expect(
         clippy::float_cmp,
         reason = "only an exact alpha of one makes the blend ignore the target"
     )]
-    fn of(shape: Shape, color: [f32; 4], image: Option<&Image>) -> Self {
-        if !matches!(shape, Shape::Rectangle { .. }) || color[3] != 1.0 {
+    fn of(
+        shape: Shape,
+        color: [f32; 4],
+        image: Option<&Image>,
+        effect: Option<&super::FilterEffect>,
+    ) -> Self {
+        if !matches!(shape, Shape::Rectangle { .. })
+            || color[3] != 1.0
+            || matches!(effect, Some(super::FilterEffect::RoundedMask(_)))
+        {
             return Self::Blended;
         }
         match image {
@@ -454,14 +463,15 @@ fn write_command(
     let slot = slot
         .map_or(Ok(0), u32::try_from)
         .map_err(|_| Error::Invalid("texture slot"))?;
-    for value in [kind, slot, coverage, u32::from(command.effect.is_some())] {
+    // `meta.w` is 0 for a plain sample, 1 for the filter and 2 for the rounded mask.
+    let effect_mode = command
+        .effect
+        .map_or(0, |effect| effect.mode().saturating_sub(1));
+    for value in [kind, slot, coverage, effect_mode] {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }
-    let effect = command.effect.unwrap_or(super::FilterEffect {
-        parameters: [0.0; 4],
-        bias: [0.0; 4],
-    });
-    for value in effect.parameters.into_iter().chain(effect.bias) {
+    let words = command.effect.map_or([0.0; 8], super::FilterEffect::words);
+    for value in words {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }
     debug_assert_eq!(bytes.len() - start, COMMAND_BYTES);

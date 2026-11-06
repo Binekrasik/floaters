@@ -12,16 +12,27 @@ use smithay::{
 use std::rc::Rc;
 
 #[derive(Debug)]
-pub(super) struct BackdropElement {
+pub(crate) struct BackdropElement {
     id: Id,
     region: Rectangle<i32, Physical>,
+    /// Corner radius in physical pixels; zero blurs the whole rectangle.
+    radius: f32,
     settings: BlurSettings,
 }
 impl BackdropElement {
-    pub(super) fn new(region: Rectangle<i32, Physical>, settings: BlurSettings) -> Self {
+    pub(crate) fn new(region: Rectangle<i32, Physical>, settings: BlurSettings) -> Self {
+        Self::rounded(region, 0.0, settings)
+    }
+    /// Blurs `region` with circular corners of `radius` physical pixels.
+    pub(crate) fn rounded(
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+        settings: BlurSettings,
+    ) -> Self {
         Self {
             id: Id::new(),
             region,
+            radius,
             settings,
         }
     }
@@ -49,7 +60,11 @@ impl RenderElement<VulkanRenderer> for BackdropElement {
         _damage: &[Rectangle<i32, Physical>],
         _opaque: &[Rectangle<i32, Physical>],
     ) -> Result<(), Error> {
-        frame.blur_backdrop(dst, self.settings)
+        if self.radius > 0.0 {
+            frame.blur_rounded_backdrop(dst, self.radius, self.settings)
+        } else {
+            frame.blur_backdrop(dst, self.settings)
+        }
     }
 }
 

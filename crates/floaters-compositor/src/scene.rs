@@ -46,7 +46,7 @@ use smithay::{
 };
 use std::time::Duration;
 
-mod blur;
+pub(crate) mod blur;
 mod edges;
 
 render_elements! {
@@ -720,7 +720,13 @@ impl Scene<'_> {
             if let Some(preview) = &self.animations.tiling_preview
                 && preview.id == id
             {
-                elements.extend(preview.elements(output_id, origin, now));
+                elements.extend(preview.elements(
+                    renderer,
+                    output_id,
+                    origin,
+                    now,
+                    self.layer_blur.settings(),
+                ));
             }
         }
         (elements, surfaces, guards)

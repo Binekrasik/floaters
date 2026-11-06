@@ -642,6 +642,45 @@ impl VulkanFrame<'_, '_> {
         region: Rectangle<i32, Physical>,
         settings: BlurSettings,
     ) -> Result<(), Error> {
+        self.push_blur(region, settings, None)
+    }
+    /// Blurs the already drawn backdrop inside `region` like [`Self::blur_backdrop`], and
+    /// limits the filtered result to `region` with circular corners of `radius` pixels.
+    /// Pixels outside the rounded shape keep the unfiltered backdrop; edge pixels blend by
+    /// their coverage. The radius is clamped to half the shorter side of `region`, and the
+    /// corners follow `region` even where it extends beyond the frame.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a negative or nonfinite radius, and
+    /// [`Error::CommandCapacity`] like [`Self::blur_backdrop`].
+    pub fn blur_rounded_backdrop(
+        &mut self,
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+        settings: BlurSettings,
+    ) -> Result<(), Error> {
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(Error::Invalid("backdrop corner radius"));
+        }
+        let shape = self.transform.transform_rect_in(region, &self.size);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "frame coordinates are far below f32's exact integer range"
+        )]
+        let bounds = [
+            shape.loc.x as f32,
+            shape.loc.y as f32,
+            shape.loc.x.saturating_add(shape.size.w) as f32,
+            shape.loc.y.saturating_add(shape.size.h) as f32,
+        ];
+        self.push_blur(region, settings, Some(ffi::RoundedMask { bounds, radius }))
+    }
+    fn push_blur(
+        &mut self,
+        region: Rectangle<i32, Physical>,
+        settings: BlurSettings,
+        mask: Option<ffi::RoundedMask>,
+    ) -> Result<(), Error> {
         let Some(scissor) = self.scissor(region) else {
             return Ok(());
         };
@@ -655,7 +694,11 @@ impl VulkanFrame<'_, '_> {
             return Err(Error::CommandCapacity);
         }
         self.reserve(1)?;
-        self.commands.push(ffi::Draw::Blur { scissor, settings });
+        self.commands.push(ffi::Draw::Blur {
+            scissor,
+            settings,
+            mask,
+        });
         Ok(())
     }
 

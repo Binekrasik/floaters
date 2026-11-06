@@ -465,6 +465,104 @@ fn backdrop_blur_matches_separable_reference_and_preserves_foreground() -> TestR
     })
 }
 
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn rounded_backdrop_blur_keeps_the_scene_outside_its_corners() -> TestResult {
+    each_composition(|renderer| {
+        let size = (40, 28);
+        let full = Rectangle::from_size(size.into());
+        let region = [6, 4, 28, 20];
+        let radius = 8.0;
+        let settings = floaters_vulkan::BlurSettings::new(4.0, 2, 1.0, 1.0, [0.0; 3])?;
+        let mut input = Vec::new();
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                input.extend_from_slice(if (x / 2 + y / 2) % 2 == 0 {
+                    &[20, 70, 230, 255]
+                } else {
+                    &[220, 160, 30, 255]
+                });
+            }
+        }
+        let texture = renderer.import_memory(&input, Fourcc::Argb8888, size.into(), false)?;
+        let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+        let mut framebuffer = renderer.bind(&mut target)?;
+        let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+        frame.clear([0.0, 0.0, 0.0, 1.0].into(), &[full])?;
+        frame.render_texture_from_to(
+            &texture,
+            Rectangle::from_size(texture_size(size)),
+            full,
+            &[full],
+            &[],
+            Transform::Normal,
+            1.0,
+        )?;
+        assert!(matches!(
+            frame.blur_rounded_backdrop(full, -1.0, settings),
+            Err(floaters_vulkan::Error::Invalid(_))
+        ));
+        frame.blur_rounded_backdrop(
+            Rectangle::new((region[0], region[1]).into(), (region[2], region[3]).into()),
+            radius,
+            settings,
+        )?;
+        let _sync = frame.finish()?;
+        let actual = renderer.readback(&target)?;
+        let mut blurred = input.clone();
+        reference_blur(
+            &mut blurred,
+            size,
+            [0, 0, size.0, size.1],
+            2,
+            2,
+            [1.0, 1.0],
+            [0.0; 3],
+        );
+        let mut partial = 0;
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let coverage = rounded_coverage(x, y, region, radius);
+                if coverage > 0.0 && coverage < 1.0 {
+                    partial += 1;
+                }
+                let i = usize::try_from((y * size.0 + x) * 4)?;
+                for channel in i..i + 3 {
+                    let expected = f32::from(input[channel])
+                        + (f32::from(blurred[channel]) - f32::from(input[channel])) * coverage;
+                    assert!(
+                        (f32::from(actual[channel]) - expected).abs() <= 3.0,
+                        "pixel ({x}, {y}) channel {}: got {}, expected {expected}",
+                        channel - i,
+                        actual[channel]
+                    );
+                }
+            }
+        }
+        assert!(partial > 0, "the corners are antialiased");
+        let corner = usize::try_from((region[1] * size.0 + region[0]) * 4)?;
+        assert_eq!(actual[corner..corner + 4], input[corner..corner + 4]);
+        Ok(())
+    })
+}
+
+/// The shaders' coverage of pixel (`x`, `y`) by `region` `[x, y, w, h]` with rounded corners.
+fn rounded_coverage(x: i32, y: i32, region: [i32; 4], radius: f32) -> f32 {
+    let [rx, ry, rw, rh] = region.map(|value| f32::from(i16::try_from(value).expect("small")));
+    let point = [
+        f32::from(i16::try_from(x).expect("small")) + 0.5,
+        f32::from(i16::try_from(y).expect("small")) + 0.5,
+    ];
+    let half = [rw / 2.0, rh / 2.0];
+    let r = radius.min(half[0]).min(half[1]);
+    let q = [
+        (point[0] - rx - half[0]).abs() - half[0] + r,
+        (point[1] - ry - half[1]).abs() - half[1] + r,
+    ];
+    let distance = q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) - r;
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
 fn texture_size(size: (i32, i32)) -> smithay::utils::Size<f64, smithay::utils::Buffer> {
     (f64::from(size.0), f64::from(size.1)).into()
 }

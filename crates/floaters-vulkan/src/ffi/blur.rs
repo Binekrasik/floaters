@@ -1,8 +1,10 @@
 //! Backdrop boundaries split scene drawing within one submission. Each flight owns three
 //! reusable scratch images; no pass reads from its own attachment or storage target.
+//! A rounded mask applies only to the final copy back into the scene, so the filter still
+//! samples the backdrop around the shape and pixels outside it keep the unfiltered scene.
 use super::{
-    Composition, Draw, Engine, Error, FilterEffect, Flight, Image, barrier, create_image,
-    target_layout,
+    Composition, Draw, Engine, Error, FilterEffect, Flight, Image, RoundedMask, barrier,
+    create_image, target_layout,
 };
 use ash::vk;
 use smithay::backend::{allocator::Fourcc, renderer::TextureFilter};
@@ -70,12 +72,23 @@ impl Engine {
         )?;
         let mut start = 0;
         for (index, draw) in draws.iter().enumerate() {
-            let Draw::Blur { scissor, settings } = draw else {
+            let Draw::Blur {
+                scissor,
+                settings,
+                mask,
+            } = draw
+            else {
                 continue;
             };
             self.record_scene(flight, scene, &draws[start..index])?;
             barrier(flight, scene, writable, sampled, false, false);
-            self.filter_backdrop(flight, [scene, horizontal, vertical], *scissor, *settings)?;
+            self.filter_backdrop(
+                flight,
+                [scene, horizontal, vertical],
+                *scissor,
+                *settings,
+                *mask,
+            )?;
             barrier(flight, scene, sampled, writable, false, false);
             start = index + 1;
         }
@@ -96,6 +109,7 @@ impl Engine {
         [scene, horizontal, vertical]: [&Rc<Image>; 3],
         scissor: [u32; 4],
         settings: crate::BlurSettings,
+        mask: Option<RoundedMask>,
     ) -> Result<(), Error> {
         let mut source = scene;
         for pass in 0..settings.passes {
@@ -117,12 +131,12 @@ impl Engine {
                 u16::try_from(scene.height)
                     .map_err(|_| Error::Invalid("blur height exceeds 65535"))?,
             );
-            let h = FilterEffect {
+            let h = FilterEffect::Blur {
                 parameters: [settings.size / (2.0 * width), 0.0, 1.0, 1.0],
                 bias: [0.0; 4],
             };
             let last = remaining == 0;
-            let v = FilterEffect {
+            let v = FilterEffect::Blur {
                 parameters: [
                     0.0,
                     settings.size / (2.0 * height),
@@ -144,7 +158,13 @@ impl Engine {
             self.filter_pass(flight, horizontal, vertical, vertical_region, Some(v))?;
             source = vertical;
         }
-        self.filter_pass(flight, vertical, scene, scissor, None)?;
+        self.filter_pass(
+            flight,
+            vertical,
+            scene,
+            scissor,
+            mask.map(FilterEffect::RoundedMask),
+        )?;
         Ok(())
     }
 
@@ -166,6 +186,11 @@ impl Engine {
 }
 
 fn quad(image: &Rc<Image>, scissor: [u32; 4], effect: Option<FilterEffect>) -> Draw {
+    let opaque = if matches!(effect, Some(FilterEffect::RoundedMask(_))) {
+        Vec::new()
+    } else {
+        vec![scissor]
+    };
     Draw::Quad {
         image: Some(Rc::clone(image)),
         vertices: [
@@ -176,7 +201,7 @@ fn quad(image: &Rc<Image>, scissor: [u32; 4], effect: Option<FilterEffect>) -> D
         ],
         color: [1.0; 4],
         scissors: vec![scissor],
-        opaque: vec![scissor],
+        opaque,
         filter: TextureFilter::Linear,
         effect,
     }

@@ -93,6 +93,15 @@ vec4 filtered(sampler2D image, vec2 uv, vec4 effect, vec3 bias) {
     return vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 
+// Coverage of the pixel centered at `point` by `rect` [x0, y0, x1, y1) with circular corners.
+float rounded_coverage(vec2 point, vec4 rect, float radius) {
+    vec2 half_size = max((rect.zw - rect.xy) * 0.5, vec2(0.0));
+    float r = min(radius, min(half_size.x, half_size.y));
+    vec2 q = abs(point - (rect.xy + rect.zw) * 0.5) - half_size + r;
+    float distance = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    return clamp(0.5 - distance, 0.0, 1.0);
+}
+
 void main() {
     uint record = gl_WorkGroupID.x * 3u;
     uint packed = tiles[record];
@@ -146,9 +155,14 @@ void main() {
         vec4 source = commands[i].color;
         if (kind == TEXTURED) {
             // The slot comes from the same command for every invocation, so it is dynamically uniform.
-            source *= commands[i].meta.w != 0u
+            // meta.w selects a plain sample, the backdrop filter or the rounded mask.
+            uint mode = commands[i].meta.w;
+            source *= mode == 1u
                 ? filtered(textures[commands[i].meta.y], uv, commands[i].effect, commands[i].bias.rgb)
                 : textureLod(textures[commands[i].meta.y], uv, 0.0);
+            if (mode == 2u) {
+                source *= rounded_coverage(point, commands[i].effect, commands[i].bias.x);
+            }
         }
         if (!loaded) {
             // An opaque source ignores the target: source + color * 0 equals source.

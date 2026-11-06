@@ -50,16 +50,60 @@ fn opaque_format(format: Fourcc) -> bool {
     matches!(format, Fourcc::Xrgb8888 | Fourcc::Xbgr8888)
 }
 
+/// A per-pixel operation applied to a textured quad's sample.
 #[derive(Clone, Copy)]
-pub(super) struct FilterEffect {
-    parameters: [f32; 4],
-    bias: [f32; 4],
+pub(super) enum FilterEffect {
+    /// Five-tap filter along `parameters.xy` in texture coordinates, then saturation
+    /// `parameters.z`, contrast `parameters.w` and additive RGB `bias`.
+    Blur {
+        parameters: [f32; 4],
+        bias: [f32; 4],
+    },
+    /// Multiplies the premultiplied sample by its pixel's coverage of a rounded rectangle.
+    RoundedMask(RoundedMask),
+}
+impl FilterEffect {
+    /// The shader mode: 2 selects the filter and 3 the rounded mask; 0 and 1 are plain draws.
+    fn mode(self) -> u32 {
+        match self {
+            Self::Blur { .. } => 2,
+            Self::RoundedMask(_) => 3,
+        }
+    }
+    /// The eight shader words that follow the color: `effect` then `bias`.
+    fn words(self) -> [f32; 8] {
+        match self {
+            Self::Blur { parameters, bias } => [
+                parameters[0],
+                parameters[1],
+                parameters[2],
+                parameters[3],
+                bias[0],
+                bias[1],
+                bias[2],
+                bias[3],
+            ],
+            Self::RoundedMask(RoundedMask { bounds, radius }) => [
+                bounds[0], bounds[1], bounds[2], bounds[3], radius, 0.0, 0.0, 0.0,
+            ],
+        }
+    }
+}
+
+/// A rectangle `[x0, y0, x1, y1)` in target pixels with circular corners of `radius`
+/// pixels, which the shaders clamp to half the shorter side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RoundedMask {
+    pub(super) bounds: [f32; 4],
+    pub(super) radius: f32,
 }
 
 pub(super) enum Draw {
     Blur {
         scissor: [u32; 4],
         settings: crate::BlurSettings,
+        /// Clips the filtered contribution inside `scissor` to a rounded shape.
+        mask: Option<RoundedMask>,
     },
     Clear {
         color: [f32; 4],
@@ -1447,16 +1491,12 @@ impl Engine {
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(effect.parameters.iter().chain(&effect.bias))
+                .zip(effect.words())
             {
                 output.copy_from_slice(&value.to_ne_bytes());
             }
         }
-        let mode = if effect.is_some() {
-            2u32
-        } else {
-            u32::from(image.is_some())
-        };
+        let mode = effect.map_or(u32::from(image.is_some()), FilterEffect::mode);
         push[112..].copy_from_slice(&mode.to_ne_bytes());
         // SAFETY: The initialized payload matches the shaders' 116-byte push-constant declaration.
         unsafe {
