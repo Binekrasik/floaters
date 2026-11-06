@@ -2003,3 +2003,67 @@ proptest::proptest! {
         proptest::prop_assert!(text.starts_with("# property test\n"));
     }
 }
+
+#[test]
+fn layer_blur_validates_controls_and_roundtrips_persistent_edits() {
+    let before = schema::parse("schema_version = 1\n").unwrap();
+    let after = schema::edit(
+        &before,
+        &Edit::Patch {
+            fields: BTreeMap::from([
+                ("layer_blur.size".into(), json!(12)),
+                ("layer_blur.passes".into(), json!(4)),
+                ("layer_blur.saturation".into(), json!(0.7)),
+                ("layer_blur.contrast".into(), json!(1.1)),
+                ("layer_blur.color_bias".into(), json!([0.15, -0.03, 0.0])),
+                ("layer_blur.namespaces".into(), json!(["floaters-launcher"])),
+            ]),
+        },
+    )
+    .unwrap();
+    let text = schema::render("schema_version = 1\n", &before, &after).unwrap();
+    assert_eq!(schema::parse(&text).unwrap(), after);
+    assert!(after.layer_blur.settings().is_some());
+    for (field, value) in [
+        ("size", "0"),
+        ("size", "33"),
+        ("size", "nan"),
+        ("passes", "0"),
+        ("passes", "9"),
+        ("passes", "1.5"),
+        ("saturation", "-0.1"),
+        ("contrast", "inf"),
+        ("color_bias", "[0.0, 0.0]"),
+        ("color_bias", "[0.0, 1.1, 0.0]"),
+        ("namespaces", "[\"\"]"),
+    ] {
+        assert!(
+            schema::parse(&format!(
+                "schema_version = 1\n[layer_blur]\n{field} = {value}\n"
+            ))
+            .is_err(),
+            "{field}={value}"
+        );
+    }
+}
+
+#[test]
+fn layer_blur_applies_live_and_rejects_invalid_edits_atomically() {
+    let mut f = Fixture::new(None);
+    let (id, _) = f.apply(
+        patch("layer_blur.color_bias", json!([0.2, 0.0, -0.1])),
+        false,
+    );
+    f.settle();
+    assert_eq!(state(&mut f, &id)["state"], "committed");
+    let before = f.c().active.clone();
+    let invalid = Edit::Patch {
+        fields: BTreeMap::from([
+            ("layer_blur.enabled".into(), json!(false)),
+            ("layer_blur.passes".into(), json!(100)),
+        ]),
+    };
+    assert!(schema::edit(&before, &invalid).is_err());
+    assert_eq!(f.c().active, before);
+    assert!(policy::live_field("layer_blur.color_bias"));
+}

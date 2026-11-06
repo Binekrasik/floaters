@@ -10,6 +10,15 @@ enabled = true
 duration_scale = 1.0
 curve = [0.143, 0.737, 0.397, 1.0]
 
+[layer_blur]
+enabled = true
+namespaces = ["floaters-taskbar", "floaters-launcher"]
+size = 8.0
+passes = 3
+saturation = 1.0
+contrast = 1.0
+color_bias = [0.0, 0.0, 0.0]
+
 [decorations]
 title_active = [0.16, 0.21, 0.30, 1.0]
 title_inactive = [0.14, 0.16, 0.20, 1.0]
@@ -19,7 +28,13 @@ border_inactive = [0.22, 0.25, 0.31, 1.0]
 
 Each document declares `schema_version = 1`. Missing preference fields use defaults. Unknown or duplicate fields, unsupported schema versions, invalid types, non-finite numbers and out-of-range values reject the whole document. Sources are limited to 64 KiB, expanded preferences to 256 KiB, and nesting to 16 levels. There are no includes, substitutions or executable settings.
 
-The live fields are the seven animation and color fields in the example. Colors use four components between 0 and 1 and require opaque alpha 1. Duration scale is between 0 and 2. A scale of zero disables transitions. Curve control points are between 0 and 1, and evaluation uses a fixed iteration limit. Window transitions last at most 600 ms at the maximum scale. Changing animation settings ends existing transitions and redraws the resulting geometry.
+All animation, decoration color, and layer blur fields in the example apply live. Colors use four components between 0 and 1 and require opaque alpha 1. Duration scale is between 0 and 2. A scale of zero disables transitions. Curve control points are between 0 and 1, and evaluation uses a fixed iteration limit. Window transitions last at most 600 ms at the maximum scale. Changing animation settings ends existing transitions and redraws the resulting geometry.
+
+Layer blur filters the content behind mapped layer-shell surfaces whose namespace exactly matches an entry in `namespaces`. The defaults select the shell taskbar and launcher, which use translucent backgrounds. Other clients opt in by using a listed namespace and painting translucent pixels. Text, icons, and other foreground content remain sharp. The blur covers the layer's rectangular surface-tree bounds, including fully transparent pixels; it does not infer rounded corners or a per-pixel mask. Opaque client pixels conceal the effect. An empty namespace list or `enabled = false` disables it.
+
+`size` is the filter radius per pass in physical output pixels, from 1 to 32. Each of the 1 through 8 `passes` applies a horizontal and vertical five-tap Gaussian filter. More passes spread the blur further. Saturation and contrast range from 0 to 2, with 1 neutral. Saturation 0 produces grayscale. After the last pass, the renderer adjusts saturation, applies contrast around 0.5, adds `color_bias` in RGB order, then clamps to [0, 1]. Each bias component ranges from -1 to 1; `[0.15, 0.0, 0.0]` adds red. Color operations use the compositor's encoded RGB values. At most 64 namespace entries are accepted, each with 1 through 128 bytes and no control characters.
+
+Both graphics and compute composition support blur. Filtering uses the panel bounds plus the required surrounding pixels and reuses three scratch images per in-flight frame. Outputs with visible selected layers repaint their full scene on each admitted frame and keep underlying content available for sampling. Those scene elements cannot use direct scanout or overlay planes. Disabling blur restores ordinary damage tracking and scanout eligibility. Blur does not schedule frames on its own.
 
 The parser also validates pointer preferences, cursor preferences, decoration dimensions, closed-action bindings and output rules from the design contract. A transaction that would change any of these effective settings rejects with `unsupported`. Output scaling and transforms are unknown fields. Native modesetting is synchronous in the current backend, so configuration never invokes its setters. Nested outputs belong to the parent. `config.capabilities` is authoritative for enabled fields, limits and backend gates.
 

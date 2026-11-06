@@ -46,6 +46,7 @@ use smithay::{
 };
 use std::time::Duration;
 
+mod blur;
 mod edges;
 
 render_elements! {
@@ -58,6 +59,8 @@ render_elements! {
     Motion=crate::animations::MotionElement,
     Crop=CropRenderElement<crate::animations::MotionElement>,
     Edge=edges::EdgeStretchElement,
+    Backdrop=blur::BackdropElement,
+    Unoccluded=blur::UnoccludedElement,
 }
 pub(crate) const TITLE_HEIGHT: i32 = 32;
 pub(crate) struct Decoration {
@@ -541,6 +544,7 @@ pub(crate) struct Scene<'a> {
     pub(crate) title_font: Option<&'a ab_glyph::FontArc>,
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
+    pub(crate) layer_blur: crate::config::schema::LayerBlur,
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
     pub(crate) x11_popups: &'a [crate::xwayland::X11Popup],
     pub(crate) cursor: &'a smithay::input::pointer::CursorImageStatus,
@@ -635,6 +639,13 @@ impl Scene<'_> {
         elements.extend(layer_elements);
         surfaces.extend(layer_surfaces);
         guards.extend(layer_guards);
+        if elements
+            .iter()
+            .any(|element| matches!(element, SceneElement::Backdrop(_)))
+            && let Some(bounds) = scene.policy.output_bounds(output_id)
+        {
+            elements = blur::preserve_backdrop(elements, bounds);
+        }
         Ok((elements, surfaces, guards))
     }
 
@@ -738,6 +749,21 @@ impl Scene<'_> {
                     (1.0, 1.0),
                     Kind::Unspecified,
                 ));
+                if self
+                    .layer_blur
+                    .namespaces
+                    .iter()
+                    .any(|namespace| namespace == entry.surface.namespace())
+                    && let Some(settings) = self.layer_blur.settings()
+                {
+                    let bbox = entry.surface.bbox();
+                    let location = entry.location + bbox.loc - Point::from(origin);
+                    let region = Rectangle::new(
+                        (location.x, location.y).into(),
+                        (bbox.size.w, bbox.size.h).into(),
+                    );
+                    elements.push(blur::BackdropElement::new(region, settings).into());
+                }
                 retain_buffers(entry.surface.wl_surface(), &mut guards);
                 surfaces.push(entry.surface.wl_surface().clone());
             }
@@ -854,6 +880,11 @@ impl State {
                     title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
+                    layer_blur: self
+                        .config
+                        .as_ref()
+                        .map(|config| config.active().layer_blur.clone())
+                        .unwrap_or_default(),
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,
                     cursor: &self.cursor,

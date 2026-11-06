@@ -251,14 +251,19 @@ impl WindowState {
         if count > 16 {
             return Err(Error::Unsupported("swapchain image count exceeds 16"));
         }
-        let alpha = [
-            vk::CompositeAlphaFlagsKHR::OPAQUE,
-            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-            vk::CompositeAlphaFlagsKHR::INHERIT,
-        ]
-        .into_iter()
-        .find(|alpha| capabilities.supported_composite_alpha.contains(*alpha))
-        .ok_or(Error::Unsupported("swapchain composite alpha"))?;
+        let alpha_modes = if surface.window.transparent() {
+            [vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED; 3]
+        } else {
+            [
+                vk::CompositeAlphaFlagsKHR::OPAQUE,
+                vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+                vk::CompositeAlphaFlagsKHR::INHERIT,
+            ]
+        };
+        let alpha = alpha_modes
+            .into_iter()
+            .find(|alpha| capabilities.supported_composite_alpha.contains(*alpha))
+            .ok_or(Error::Unsupported("swapchain composite alpha"))?;
         let loader = ash::khr::swapchain::Device::new(&device.instance.raw, &device.raw);
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface.raw)

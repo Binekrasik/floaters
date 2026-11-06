@@ -23,6 +23,7 @@ pub(crate) struct Document {
     pub(crate) cursor: Cursor,
     pub(crate) decorations: Decorations,
     pub(crate) animations: Animations,
+    pub(crate) layer_blur: LayerBlur,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) outputs: Outputs,
 }
@@ -34,6 +35,7 @@ impl Default for Document {
             cursor: Cursor::default(),
             decorations: Decorations::default(),
             animations: Animations::default(),
+            layer_blur: LayerBlur::default(),
             bindings: Vec::new(),
             outputs: Outputs::default(),
         }
@@ -79,6 +81,44 @@ impl Default for Decorations {
             title_height: 32,
             shadow_radius: 20,
         }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct LayerBlur {
+    pub(crate) enabled: bool,
+    pub(crate) namespaces: Vec<String>,
+    pub(crate) size: f32,
+    pub(crate) passes: u32,
+    pub(crate) saturation: f32,
+    pub(crate) contrast: f32,
+    pub(crate) color_bias: [f32; 3],
+}
+impl Default for LayerBlur {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            namespaces: vec!["floaters-taskbar".into(), "floaters-launcher".into()],
+            size: 8.0,
+            passes: 3,
+            saturation: 1.0,
+            contrast: 1.0,
+            color_bias: [0.0; 3],
+        }
+    }
+}
+impl LayerBlur {
+    pub(crate) fn settings(&self) -> Option<floaters_vulkan::BlurSettings> {
+        self.enabled.then(|| {
+            floaters_vulkan::BlurSettings::new(
+                self.size,
+                self.passes,
+                self.saturation,
+                self.contrast,
+                self.color_bias,
+            )
+            .expect("configuration validates blur settings")
+        })
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,7 +232,11 @@ pub(super) fn parse(text: &str) -> Result<Document, Diagnostic> {
             message: diagnostic_text(e.message(), MAX_DIAGNOSTIC_MESSAGE_BYTES),
         })?;
     bound_item(syntax.as_item(), 0)?;
-    for (path, limit) in [("bindings", 256), ("outputs.rules", 32)] {
+    for (path, limit) in [
+        ("bindings", 256),
+        ("outputs.rules", 32),
+        ("layer_blur.namespaces", 64),
+    ] {
         if let Some(item) = path
             .split('.')
             .try_fold(syntax.as_item(), |item, key| item.get(key))
@@ -317,6 +361,7 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
         ));
     }
     validate_visuals(document)?;
+    validate_layer_blur(&document.layer_blur)?;
     validate_bindings(document)?;
     if document.outputs.rules.len() > 32 {
         return Err(error(
@@ -364,6 +409,51 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
             "",
             "Resolved document exceeds 256 KiB",
         ));
+    }
+    Ok(())
+}
+
+fn validate_layer_blur(blur: &LayerBlur) -> Result<(), Diagnostic> {
+    for (field, value, min, max) in [
+        ("size", blur.size, 1.0, 32.0),
+        ("saturation", blur.saturation, 0.0, 2.0),
+        ("contrast", blur.contrast, 0.0, 2.0),
+    ] {
+        if !value.is_finite() || !(min..=max).contains(&value) {
+            return Err(error(
+                "out_of_range",
+                &format!("layer_blur.{field}"),
+                format!("Value must be finite and between {min} and {max}"),
+            ));
+        }
+    }
+    if !(1..=8).contains(&blur.passes) {
+        return Err(error(
+            "out_of_range",
+            "layer_blur.passes",
+            "Passes must be 1 through 8",
+        ));
+    }
+    if blur
+        .color_bias
+        .into_iter()
+        .any(|v| !v.is_finite() || !(-1.0..=1.0).contains(&v))
+    {
+        return Err(error(
+            "out_of_range",
+            "layer_blur.color_bias",
+            "RGB bias must contain three finite components between -1 and 1",
+        ));
+    }
+    if blur.namespaces.len() > 64 {
+        return Err(error(
+            "resource_limit",
+            "layer_blur.namespaces",
+            "At most 64 layer namespaces are permitted",
+        ));
+    }
+    for namespace in &blur.namespaces {
+        bounded_name(namespace, "layer_blur.namespaces", 128)?;
     }
     Ok(())
 }
@@ -519,6 +609,13 @@ pub(super) const FIELDS: &[&str] = &[
     "decorations.border_width",
     "decorations.title_height",
     "decorations.shadow_radius",
+    "layer_blur.enabled",
+    "layer_blur.namespaces",
+    "layer_blur.size",
+    "layer_blur.passes",
+    "layer_blur.saturation",
+    "layer_blur.contrast",
+    "layer_blur.color_bias",
     "animations.enabled",
     "animations.duration_scale",
     "animations.curve",

@@ -103,7 +103,11 @@ impl Canvas {
             && y < self.height
             && let Some(pixel) = self.pixels.get_mut(offset..offset + 4)
         {
-            pixel.copy_from_slice(&color);
+            for (destination, component) in pixel.iter_mut().take(3).zip(color) {
+                *destination = u8::try_from(u16::from(component) * u16::from(color[3]) / 255)
+                    .expect("premultiplied byte");
+            }
+            pixel[3] = color[3];
         }
     }
     #[expect(
@@ -143,7 +147,7 @@ impl Canvas {
                         )
                         .expect("bounded glyph offset");
                         if let Some(pixel) = self.pixels.get_mut(offset..offset + 4) {
-                            for (destination, source) in pixel.iter_mut().take(3).zip(color) {
+                            for (destination, source) in pixel.iter_mut().zip(color) {
                                 *destination = (f32::from(*destination) * (1.0 - coverage)
                                     + f32::from(source) * coverage)
                                     .round() as u8;
@@ -172,7 +176,7 @@ pub(crate) fn taskbar(
             width: size.0,
             height: size.1,
         },
-        [30, 28, 27, 255],
+        [30, 28, 27, 190],
     );
     let start = Rect {
         x: 0,
@@ -271,7 +275,7 @@ pub(crate) fn launcher(
             width: size.0,
             height: size.1,
         },
-        [43, 40, 37, 255],
+        [43, 40, 37, 210],
     );
     canvas.text(
         font,

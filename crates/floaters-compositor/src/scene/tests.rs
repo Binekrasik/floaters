@@ -479,3 +479,149 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
     assert!(guards.is_empty());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes() {
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    for composition in [
+        floaters_vulkan::Composition::Compute,
+        floaters_vulkan::Composition::Graphics,
+    ] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mut target: OffscreenBuffer = renderer
+            .create_buffer(Fourcc::Argb8888, (32, 24).into())
+            .unwrap();
+        let mut tracker = OutputDamageTracker::new((32, 24), 1.0, Transform::Normal);
+        let mut background = SolidColorBuffer::new((16, 24), [1.0, 0.0, 0.0, 1.0]);
+        let panel = SolidColorBuffer::new((16, 16), [0.0, 0.0, 0.0, 0.25]);
+        let settings = floaters_vulkan::BlurSettings::new(4.0, 2, 1.0, 1.0, [0.0; 3]).unwrap();
+        let mut samples = Vec::new();
+        for green in [false, true] {
+            if green {
+                background.update((16, 24), [0.0, 1.0, 0.0, 1.0]);
+            }
+            let elements = vec![
+                SolidColorRenderElement::from_buffer(&panel, (8, 4), 1.0, 1.0, Kind::Unspecified)
+                    .into(),
+                blur::BackdropElement::new(
+                    Rectangle::new((8, 4).into(), (16, 16).into()),
+                    settings,
+                )
+                .into(),
+                SolidColorRenderElement::from_buffer(
+                    &background,
+                    (0, 0),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into(),
+            ];
+            let elements = blur::preserve_backdrop(elements, Rect::new(0, 0, 32, 24).unwrap());
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            let result = tracker
+                .render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    usize::from(green),
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            assert!(result.damage.is_some());
+            let pixels = renderer.readback(&target).unwrap();
+            samples.push(pixels[(12 * 32 + 17) * 4..(12 * 32 + 17) * 4 + 4].to_vec());
+        }
+        assert!(
+            samples[0][2] > 10 && samples[0][1] == 0,
+            "red spreads beyond the background edge: {:?}",
+            samples[0]
+        );
+        assert!(
+            samples[1][1] > 10 && samples[1][2] == 0,
+            "green replaces red under an unchanged panel: {:?}",
+            samples[1]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    for composition in [
+        floaters_vulkan::Composition::Compute,
+        floaters_vulkan::Composition::Graphics,
+    ] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mut target: OffscreenBuffer = renderer
+            .create_buffer(Fourcc::Argb8888, (32, 24).into())
+            .unwrap();
+        let mut tracker = OutputDamageTracker::new((32, 24), 1.0, Transform::Normal);
+        let background = SolidColorBuffer::new((32, 24), [1.0, 0.0, 0.0, 1.0]);
+        let panel = SolidColorBuffer::new((16, 16), [0.0, 0.0, 0.0, 0.25]);
+        let cursor = SolidColorBuffer::new((4, 8), [1.0; 4]);
+        let settings = floaters_vulkan::BlurSettings::new(4.0, 2, 1.0, 1.0, [0.0; 3]).unwrap();
+        for with_cursor in [false, true] {
+            let mut elements: Vec<SceneElement> = Vec::new();
+            if with_cursor {
+                elements.push(
+                    SolidColorRenderElement::from_buffer(&cursor, (5, 8), 1.0, 1.0, Kind::Cursor)
+                        .into(),
+                );
+            }
+            elements.extend([
+                SolidColorRenderElement::from_buffer(&panel, (9, 4), 1.0, 1.0, Kind::Unspecified)
+                    .into(),
+                blur::BackdropElement::new(
+                    Rectangle::new((9, 4).into(), (16, 16).into()),
+                    settings,
+                )
+                .into(),
+                SolidColorRenderElement::from_buffer(
+                    &background,
+                    (0, 0),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into(),
+            ]);
+            let elements = blur::preserve_backdrop(elements, Rect::new(0, 0, 32, 24).unwrap());
+            if with_cursor {
+                assert_eq!(elements[0].kind(), Kind::Cursor);
+                assert!(elements[0].opaque_regions(1.0.into()).is_empty());
+            }
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            tracker
+                .render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    0,
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            let pixels = renderer.readback(&target).unwrap();
+            assert_eq!(
+                &pixels[(12 * 32 + 10) * 4..(12 * 32 + 10) * 4 + 4],
+                &[0, 0, 191, 255],
+                "{composition:?}, cursor={with_cursor}"
+            );
+        }
+        let mut theme = crate::cursor::ThemedCursor::default();
+        let cursor: SceneElement = theme
+            .element(&mut renderer, (10.0, 10.0).into())
+            .unwrap()
+            .into();
+        let id = cursor.id().clone();
+        let elements = blur::preserve_backdrop(vec![cursor], Rect::new(0, 0, 32, 24).unwrap());
+        assert_eq!(elements[0].id(), &id);
+        assert_eq!(elements[0].kind(), Kind::Cursor);
+        assert!(matches!(
+            elements[0].underlying_storage(&mut renderer),
+            Some(smithay::backend::renderer::element::UnderlyingStorage::Memory(_))
+        ));
+    }
+}

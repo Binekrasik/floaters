@@ -469,6 +469,11 @@ impl State {
             title_font: self.title_font.as_ref(),
             caption_hover,
             layers: &self.layers,
+            layer_blur: self
+                .config
+                .as_ref()
+                .map(|config| config.active().layer_blur.clone())
+                .unwrap_or_default(),
             windows: &mut self.windows,
             x11_popups: &self.xwayland.popups,
             cursor: &self.cursor,

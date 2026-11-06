@@ -15,6 +15,10 @@ pub unsafe trait PresentationWindow:
 {
     /// Current physical dimensions in pixels.
     fn physical_size(&self) -> (u32, u32);
+    /// Whether presentation must preserve premultiplied alpha for translucent UI.
+    fn transparent(&self) -> bool {
+        false
+    }
     /// Runs immediately before presentation, allowing window systems to request frame callbacks.
     fn pre_present_notify(&self) {}
 }

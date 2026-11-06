@@ -8,6 +8,7 @@
     reason = "Vulkan and DMA-BUF FFI are isolated behind owned, validated resources"
 )]
 
+mod blur;
 mod compose;
 mod priority;
 mod wsi;
@@ -49,7 +50,17 @@ fn opaque_format(format: Fourcc) -> bool {
     matches!(format, Fourcc::Xrgb8888 | Fourcc::Xbgr8888)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FilterEffect {
+    parameters: [f32; 4],
+    bias: [f32; 4],
+}
+
 pub(super) enum Draw {
+    Blur {
+        scissor: [u32; 4],
+        settings: crate::BlurSettings,
+    },
     Clear {
         color: [f32; 4],
         scissor: [u32; 4],
@@ -62,6 +73,7 @@ pub(super) enum Draw {
         /// `[x, y, w, h]` target rectangles where the source is opaque before `color` applies.
         opaque: Vec<[u32; 4]>,
         filter: TextureFilter,
+        effect: Option<FilterEffect>,
     },
 }
 
@@ -201,6 +213,7 @@ struct Flight {
     semaphores: Vec<vk::Semaphore>,
     images: Vec<Rc<Image>>,
     buffers: Vec<Rc<HostBuffer>>,
+    blur_images: Vec<Rc<Image>>,
     submitted: bool,
     staging_used: usize,
     staging_bytes: usize,
@@ -221,6 +234,7 @@ impl Flight {
             semaphores: Vec::new(),
             images: Vec::new(),
             buffers: Vec::new(),
+            blur_images: Vec::new(),
             submitted: false,
             staging_used: 0,
             staging_bytes: 0,
@@ -269,27 +283,36 @@ impl Flight {
                 )
             }?;
         }
+        let max_sets = match flight.device.composition {
+            Composition::Graphics => super::MAX_COMMANDS_U32 + 64 * 19,
+            Composition::Compute => compose::max_batches() + 64 * 19,
+        };
+        let sampler_count = match flight.device.composition {
+            Composition::Graphics => max_sets,
+            // Partially bound arrays still reserve every sampler declared by their layout.
+            Composition::Compute => {
+                max_sets * u32::try_from(compose::BATCH_TEXTURES).expect("bounded sampler array")
+            }
+        };
         let mut sizes = vec![vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: super::MAX_COMMANDS_U32,
+            descriptor_count: sampler_count,
         }];
         if flight.device.composition == Composition::Compute {
-            // Each compute batch binds two buffer segments and the target.
-            let batches = compose::max_batches();
             sizes.push(vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: batches * 2,
+                descriptor_count: max_sets * 2,
             });
             sizes.push(vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: batches,
+                descriptor_count: max_sets,
             });
         }
         // SAFETY: The bounded descriptor pool is owned by this flight.
         flight.descriptors = unsafe {
             flight.device.raw.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(super::MAX_COMMANDS_U32)
+                    .max_sets(max_sets)
                     .pool_sizes(&sizes),
                 None,
             )
@@ -1065,9 +1088,10 @@ impl Engine {
                 false,
             );
         }
-        match composition {
-            Composition::Graphics => self.record_rendering(flight, target, draws)?,
-            Composition::Compute => self.record_composition(flight, target, draws)?,
+        if draws.iter().any(|draw| matches!(draw, Draw::Blur { .. })) {
+            self.record_blurred_scene(flight, target, draws)?;
+        } else {
+            self.record_scene(flight, target, draws)?;
         }
         for image in &flight.images {
             let is_target = Rc::ptr_eq(image, target);
@@ -1142,11 +1166,7 @@ impl Engine {
         let attachment = [vk::RenderingAttachmentInfo::default()
             .image_view(target.attachment)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(if target.layout.get() == vk::ImageLayout::UNDEFINED {
-                vk::AttachmentLoadOp::DONT_CARE
-            } else {
-                vk::AttachmentLoadOp::LOAD
-            })
+            .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE)];
         let render = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
@@ -1378,6 +1398,7 @@ impl Engine {
             filter,
             color,
             scissors,
+            effect,
             ..
         } = draw
         else {
@@ -1412,7 +1433,7 @@ impl Engine {
                 );
             };
         }
-        let mut push = [0u8; 84];
+        let mut push = [0u8; 116];
         for (output, value) in push
             .as_chunks_mut::<4>()
             .0
@@ -1421,8 +1442,23 @@ impl Engine {
         {
             output.copy_from_slice(&value.to_ne_bytes());
         }
-        push[80..].copy_from_slice(&u32::from(image.is_some()).to_ne_bytes());
-        // SAFETY: The initialized 84-byte payload exactly matches both shaders' push-constant declaration.
+        if let Some(effect) = effect {
+            for (output, value) in push[80..112]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(effect.parameters.iter().chain(&effect.bias))
+            {
+                output.copy_from_slice(&value.to_ne_bytes());
+            }
+        }
+        let mode = if effect.is_some() {
+            2u32
+        } else {
+            u32::from(image.is_some())
+        };
+        push[112..].copy_from_slice(&mode.to_ne_bytes());
+        // SAFETY: The initialized payload matches the shaders' 116-byte push-constant declaration.
         unsafe {
             self.device.raw.cmd_push_constants(
                 flight.command,
@@ -2644,7 +2680,7 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
     let layouts = [pipelines.descriptor];
     let constants = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-        .size(84)];
+        .size(116)];
     // SAFETY: Descriptor layout is live and the guaranteed push constant limit is at least 128 bytes.
     pipelines.layout = unsafe {
         device.raw.create_pipeline_layout(

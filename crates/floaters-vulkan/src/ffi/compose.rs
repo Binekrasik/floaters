@@ -23,7 +23,7 @@ pub(super) fn max_batches() -> u32 {
     u32::try_from(crate::MAX_COMMANDS.div_ceil(BATCH_TEXTURES)).expect("batch bound fits u32")
 }
 /// Size of one std430 `Command` record in `compose.comp`.
-const COMMAND_BYTES: usize = 112;
+const COMMAND_BYTES: usize = 144;
 /// Words in one tile record: packed tile coordinate, first list word, list length.
 const RECORD_WORDS: usize = 3;
 
@@ -77,6 +77,7 @@ enum Shape {
 struct Command<'a> {
     shape: Shape,
     color: [f32; 4],
+    effect: Option<super::FilterEffect>,
     rect: [u32; 4],
     texture: Option<(&'a Rc<Image>, TextureFilter)>,
     /// Range of `[x0, y0, x1, y1)` rectangles in the encoder's replacement list where this
@@ -214,11 +215,13 @@ fn expand<'a>(
     replacing: &mut Vec<[u32; 4]>,
 ) {
     match draw {
+        Draw::Blur { .. } => unreachable!("backdrop boundaries are split before encoding"),
         Draw::Clear { color, scissor } => {
             if let Some(rect) = clip(*scissor, [0, 0, width, height]) {
                 replacing.push(rect);
                 commands.push(Command {
                     shape: Shape::Clear,
+                    effect: None,
                     color: *color,
                     rect,
                     texture: None,
@@ -233,6 +236,7 @@ fn expand<'a>(
             scissors,
             opaque,
             filter,
+            effect,
         } => {
             if vertices.iter().flatten().any(|value| !value.is_finite()) {
                 return;
@@ -264,6 +268,7 @@ fn expand<'a>(
                 }
                 commands.push(Command {
                     shape,
+                    effect: *effect,
                     color: *color,
                     rect,
                     texture: image.as_ref().map(|image| (image, *filter)),
@@ -449,7 +454,14 @@ fn write_command(
     let slot = slot
         .map_or(Ok(0), u32::try_from)
         .map_err(|_| Error::Invalid("texture slot"))?;
-    for value in [kind, slot, coverage, 0] {
+    for value in [kind, slot, coverage, u32::from(command.effect.is_some())] {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    let effect = command.effect.unwrap_or(super::FilterEffect {
+        parameters: [0.0; 4],
+        bias: [0.0; 4],
+    });
+    for value in effect.parameters.into_iter().chain(effect.bias) {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }
     debug_assert_eq!(bytes.len() - start, COMMAND_BYTES);
@@ -612,6 +624,7 @@ mod tests {
             scissors,
             opaque: Vec::new(),
             filter: TextureFilter::Linear,
+            effect: None,
         }
     }
 

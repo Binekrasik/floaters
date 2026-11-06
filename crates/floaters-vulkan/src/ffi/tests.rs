@@ -169,6 +169,7 @@ fn flight(device: &Rc<Device>) -> Flight {
         semaphores: Vec::new(),
         images: Vec::new(),
         buffers: Vec::new(),
+        blur_images: Vec::new(),
         submitted: false,
         staging_used: 0,
         staging_bytes: 0,

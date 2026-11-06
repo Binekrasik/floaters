@@ -382,3 +382,187 @@ fn compute_composition_matches_the_graphics_pipeline() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn backdrop_blur_matches_separable_reference_and_preserves_foreground() -> TestResult {
+    each_composition(|renderer| {
+        let size = (40, 28);
+        let full = Rectangle::from_size(size.into());
+        let region = Rectangle::new((9, 4).into(), (22, 20).into());
+        let settings = floaters_vulkan::BlurSettings::new(4.0, 2, 0.6, 1.2, [0.12, -0.04, 0.08])?;
+        let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+        for iteration in 0..4 {
+            let mut input = Vec::new();
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    input.extend_from_slice(if (x / 3 + y / 3 + iteration) % 2 == 0 {
+                        &[20, 70, 230, 255]
+                    } else {
+                        &[220, 160, 30, 255]
+                    });
+                }
+            }
+            let texture = renderer.import_memory(&input, Fourcc::Argb8888, size.into(), false)?;
+            let mut framebuffer = renderer.bind(&mut target)?;
+            let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+            frame.clear([0.0, 0.0, 0.0, 1.0].into(), &[full])?;
+            frame.render_texture_from_to(
+                &texture,
+                Rectangle::from_size(texture_size(size)),
+                full,
+                &[full],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.blur_backdrop(region, settings)?;
+            let foreground = Rectangle::new((19, 12).into(), (2, 2).into());
+            frame.draw_solid(
+                foreground,
+                &[Rectangle::from_size(foreground.size)],
+                [0.0, 1.0, 0.0, 1.0].into(),
+            )?;
+            frame.blur_backdrop(
+                Rectangle::new((-3, -2).into(), (8, 8).into()),
+                floaters_vulkan::BlurSettings::new(2.0, 1, 1.0, 1.0, [0.0; 3])?,
+            )?;
+            let _sync = frame.finish()?;
+            let actual = renderer.readback(&target)?;
+            let mut expected = input.clone();
+            reference_blur(
+                &mut expected,
+                size,
+                [9, 4, 22, 20],
+                2,
+                2,
+                [0.6, 1.2],
+                [0.12, -0.04, 0.08],
+            );
+            for y in 12..14 {
+                for x in 19..21 {
+                    let i = usize::try_from((y * size.0 + x) * 4)?;
+                    expected[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
+                }
+            }
+            reference_blur(
+                &mut expected,
+                size,
+                [0, 0, 5, 6],
+                1,
+                1,
+                [1.0, 1.0],
+                [0.0; 3],
+            );
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    actual.abs_diff(*expected) <= 3,
+                    "frame {iteration}, byte {index}: got {actual}, expected {expected}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+fn texture_size(size: (i32, i32)) -> smithay::utils::Size<f64, smithay::utils::Buffer> {
+    (f64::from(size.0), f64::from(size.1)).into()
+}
+
+fn reference_blur(
+    pixels: &mut [u8],
+    size: (i32, i32),
+    region: [i32; 4],
+    step: i32,
+    passes: u32,
+    adjustment: [f32; 2],
+    bias: [f32; 3],
+) {
+    let mut source = pixels.to_vec();
+    for pass in 0..passes {
+        for axis in 0..2 {
+            let mut next = source.clone();
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let mut rgb = [0.0; 3];
+                    for (offset, weight) in
+                        [(-2, 0.0625), (-1, 0.25), (0, 0.375), (1, 0.25), (2, 0.0625)]
+                    {
+                        let sx =
+                            (x + if axis == 0 { offset * step } else { 0 }).clamp(0, size.0 - 1);
+                        let sy =
+                            (y + if axis == 1 { offset * step } else { 0 }).clamp(0, size.1 - 1);
+                        let i = usize::try_from((sy * size.0 + sx) * 4)
+                            .expect("bounded reference pixel index");
+                        for (channel, byte) in
+                            rgb.iter_mut()
+                                .zip([source[i + 2], source[i + 1], source[i]])
+                        {
+                            *channel += f32::from(byte) / 255.0 * weight;
+                        }
+                    }
+                    if pass + 1 == passes && axis == 1 {
+                        let luminance = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+                        for (channel, bias) in rgb.iter_mut().zip(bias) {
+                            *channel = ((luminance + (*channel - luminance) * adjustment[0] - 0.5)
+                                * adjustment[1]
+                                + 0.5
+                                + bias)
+                                .clamp(0.0, 1.0);
+                        }
+                    }
+                    let i = usize::try_from((y * size.0 + x) * 4)
+                        .expect("bounded reference pixel index");
+                    for (out, channel) in next[i..i + 3].iter_mut().zip(rgb.into_iter().rev()) {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "reference result is clamped to a color byte"
+                        )]
+                        {
+                            *out = (channel * 255.0).round() as u8;
+                        }
+                    }
+                }
+            }
+            source = next;
+        }
+    }
+    for y in region[1]..region[1] + region[3] {
+        for x in region[0]..region[0] + region[2] {
+            let i = usize::try_from((y * size.0 + x) * 4).expect("bounded reference pixel index");
+            pixels[i..i + 4].copy_from_slice(&source[i..i + 4]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn maximum_blur_region_and_pass_budget_fits_descriptor_pool() -> TestResult {
+    each_composition(|renderer| {
+        let mut target: OffscreenBuffer =
+            renderer.create_buffer(Fourcc::Argb8888, (8, 8).into())?;
+        let full = Rectangle::from_size((8, 8).into());
+        let settings = floaters_vulkan::BlurSettings::new(32.0, 8, 1.0, 1.0, [0.0; 3])?;
+        let mut framebuffer = renderer.bind(&mut target)?;
+        let mut frame = renderer.render(&mut framebuffer, (8, 8).into(), Transform::Normal)?;
+        frame.clear([1.0, 0.0, 0.0, 1.0].into(), &[full])?;
+        for _ in 0..64 {
+            frame.blur_backdrop(full, settings)?;
+        }
+        assert!(matches!(
+            frame.blur_backdrop(full, settings),
+            Err(floaters_vulkan::Error::CommandCapacity)
+        ));
+        let _sync = frame.finish()?;
+        assert!(
+            renderer
+                .readback(&target)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [0, 0, 255, 255])
+        );
+        Ok(())
+    })
+}

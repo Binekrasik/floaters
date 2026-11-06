@@ -146,6 +146,13 @@ pub(super) fn live_field(path: &str) -> bool {
             | "decorations.title_inactive"
             | "decorations.border_active"
             | "decorations.border_inactive"
+            | "layer_blur.enabled"
+            | "layer_blur.namespaces"
+            | "layer_blur.size"
+            | "layer_blur.passes"
+            | "layer_blur.saturation"
+            | "layer_blur.contrast"
+            | "layer_blur.color_bias"
             | "animations.enabled"
             | "animations.duration_scale"
             | "animations.curve"
@@ -155,8 +162,8 @@ pub(super) fn capabilities() -> Value {
     json!({
         "schema_version": 1, "configuration_version": 2,
         "fields": FIELDS.iter().map(|path| json!({"path":path,"application":if live_field(path) {"live"} else {"unsupported"}})).collect::<Vec<_>>(),
-        "ranges": {"pointer.speed":[-1,1],"cursor.size":[16,96],"animations.duration_scale":[0,2],"animations.curve":[0,1],"decorations.border_width":[0,16],"decorations.title_height":[16,64],"decorations.shadow_radius":[0,64],"outputs.rules.position":[-32_768,32_767]},
-        "limits":{"file_bytes":65_536,"expanded_bytes":262_144,"nesting":16,"bindings":256,"output_rules":32,"subscriptions":8,"subscription_queue_bytes":65_536,"request_records":256,"client_epochs":32},
+        "ranges": {"layer_blur.size":[1,32],"layer_blur.passes":[1,8],"layer_blur.saturation":[0,2],"layer_blur.contrast":[0,2],"layer_blur.color_bias":[-1,1],"pointer.speed":[-1,1],"cursor.size":[16,96],"animations.duration_scale":[0,2],"animations.curve":[0,1],"decorations.border_width":[0,16],"decorations.title_height":[16,64],"decorations.shadow_radius":[0,64],"outputs.rules.position":[-32_768,32_767]},
+        "limits":{"file_bytes":65_536,"expanded_bytes":262_144,"nesting":16,"bindings":256,"output_rules":32,"layer_blur_namespaces":64,"subscriptions":8,"subscription_queue_bytes":65_536,"request_records":256,"client_epochs":32},
         "preview_lease_ms":5000,"preview_max_hz":60,"epoch_lifetime_ms":600_000,
         "risky_live_changes":false,"native_output_changes":"unsupported","nested_outputs":"parent_controlled",
         "recovery_overlay":false,"output_scale":"unsupported","output_transform":"unsupported",

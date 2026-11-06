@@ -5,7 +5,9 @@
 //! frame cannot leave Vulkan command buffers recording. Native DMA-BUF access uses GPU
 //! semaphore waits and publishes sync-file fences into reservation objects.
 
+mod blur;
 mod ffi;
+pub use blur::BlurSettings;
 mod presentation;
 
 pub use presentation::PresentationWindow;
@@ -627,6 +629,36 @@ impl VulkanFrame<'_, '_> {
         }
         Ok(())
     }
+    /// Blurs the already drawn backdrop inside `region`, in frame coordinates.
+    ///
+    /// The caller must repaint the full target and retain content beneath and around
+    /// the region; damage and occlusion tracking cannot discard the filter's inputs.
+    /// At most 64 backdrop regions are accepted per frame.
+    ///
+    /// # Errors
+    /// Returns [`Error::CommandCapacity`] when the frame's effect or command budget is exhausted.
+    pub fn blur_backdrop(
+        &mut self,
+        region: Rectangle<i32, Physical>,
+        settings: BlurSettings,
+    ) -> Result<(), Error> {
+        let Some(scissor) = self.scissor(region) else {
+            return Ok(());
+        };
+        if self
+            .commands
+            .iter()
+            .filter(|draw| matches!(draw, ffi::Draw::Blur { .. }))
+            .count()
+            >= 64
+        {
+            return Err(Error::CommandCapacity);
+        }
+        self.reserve(1)?;
+        self.commands.push(ffi::Draw::Blur { scissor, settings });
+        Ok(())
+    }
+
     fn reserve(&mut self, count: usize) -> Result<(), Error> {
         if self.command_count.saturating_add(count) > MAX_COMMANDS {
             Err(Error::CommandCapacity)
@@ -733,6 +765,7 @@ impl VulkanFrame<'_, '_> {
                 scissors,
                 opaque,
                 filter,
+                effect: None,
             });
         }
         Ok(())

@@ -51,6 +51,9 @@ impl HasWindowHandle for LayerWindow {
 
 // SAFETY: The private target owns its connection and layer; all aliases only configure or commit the live surface.
 unsafe impl PresentationWindow for LayerWindow {
+    fn transparent(&self) -> bool {
+        true
+    }
     fn physical_size(&self) -> (u32, u32) {
         self.size.get()
     }
@@ -132,6 +135,7 @@ impl Surface {
         let mut framebuffer = renderer.bind(&mut target)?;
         let size = (size.w, size.h).into();
         let mut frame = renderer.render(&mut framebuffer, size, Transform::Normal)?;
+        frame.clear([0.0; 4].into(), &[Rectangle::from_size(size)])?;
         frame.render_texture_from_to(
             texture,
             Rectangle::from_size(texture.size().to_f64()),
