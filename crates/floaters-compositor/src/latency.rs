@@ -154,9 +154,13 @@ impl Diagnostics {
                     .map(|ready| timing.rendered.saturating_add(ready))
             ),
             commit_us = offset(timing.committed.map(|at| at.saturating_sub(timing.sampled))),
+            commit_cpu_us = offset(timing.commit_cpu),
             flip_us = micros(flip.saturating_sub(timing.sampled)),
             target_us = offset(timing.target.map(|at| at.saturating_sub(timing.sampled))),
             missed,
+            fenced = timing.fenced,
+            overlap = timing.overlap,
+            scanout = timing.scanout.map(crate::scene::scanout::Scanout::name),
             cursor_moved = moved.is_some(),
             cursor_interval_us = offset(interval),
             "frame"
@@ -198,12 +202,21 @@ pub(crate) struct FrameTiming {
     pub(crate) sync: Option<smithay::backend::renderer::sync::SyncPoint>,
     pub(crate) submission_id: u64,
     pub(crate) cursor_only: bool,
-    /// Offset from `sampled` to the end of scene building and Vulkan submission.
+    /// Offset from `sampled` to the return of the render call, which ends with the Vulkan
+    /// submission.
     pub(crate) rendered: Duration,
     /// Submission-to-observed fence readiness, once observed.
     pub(crate) readiness: Option<Duration>,
     /// Monotonic time of the KMS commit.
     pub(crate) committed: Option<Duration>,
+    /// CPU time of the KMS commit call that started at `committed`.
+    pub(crate) commit_cpu: Option<Duration>,
+    /// Whether the commit carried a render fence that had not signaled yet.
+    pub(crate) fenced: bool,
+    /// Whether the frame was rendered while the previous flip was still pending.
+    pub(crate) overlap: bool,
+    /// Direct scanout outcome of a desktop frame.
+    pub(crate) scanout: Option<crate::scene::scanout::Scanout>,
     /// GPU timestamp execution time of the submission.
     pub(crate) gpu: Option<Duration>,
     /// Logical cursor position the commit shows, when it shows a cursor.
@@ -228,6 +241,10 @@ impl FrameTiming {
             rendered: Duration::ZERO,
             readiness: None,
             committed: None,
+            commit_cpu: None,
+            fenced: false,
+            overlap: false,
+            scanout: None,
             gpu: None,
             cursor: None,
         }

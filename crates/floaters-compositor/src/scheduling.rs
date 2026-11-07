@@ -104,6 +104,10 @@ impl Schedule {
             u32::try_from(elapsed.as_nanos() / self.interval.as_nanos()).unwrap_or(u32::MAX);
         Some(previous.saturating_add(self.interval.saturating_mul(intervals.saturating_add(1))))
     }
+    /// The output's refresh interval, from its latest completion or a 60 Hz default.
+    pub(crate) fn interval(&self) -> Duration {
+        self.interval
+    }
     pub(crate) fn request(&mut self) {
         self.scheduler.damage();
     }

@@ -193,20 +193,11 @@ fn run_native_loop(
             .filter(|backend| backend.active)
             .into_iter()
             .flat_map(|backend| &backend.outputs)
-            .filter_map(|output| {
-                if !output.schedule.pending()
-                    && output.prepared.as_ref().is_some_and(|frame| {
-                        frame
-                            .timing
-                            .sync
-                            .as_ref()
-                            .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached)
-                    })
-                {
-                    Some(now)
-                } else {
-                    output.schedule.deadline(now)
-                }
+            .flat_map(|output| {
+                output
+                    .prepared_commit_at(now)
+                    .into_iter()
+                    .chain(output.schedule.deadline(now))
             })
             .min();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));

@@ -38,6 +38,53 @@ pub(crate) type Scanout = DrmCompositor<
     OutputPresentationFeedback,
     DrmDeviceFd,
 >;
+/// DMA-BUF feedback for surfaces whose primary scanout output is a native output: `scanout`
+/// adds a preferred tranche of the formats its KMS planes can show for clients whose buffer
+/// is, or was tried as, a plane's content.
+pub(crate) struct OutputFeedback {
+    pub(crate) render: smithay::wayland::dmabuf::DmabufFeedback,
+    pub(crate) scanout: smithay::wayland::dmabuf::DmabufFeedback,
+}
+impl OutputFeedback {
+    fn new(renderer: &VulkanRenderer, drm_device: u64, scanout: &Scanout) -> Result<Self> {
+        use smithay::{
+            backend::renderer::ImportDma,
+            reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
+            wayland::dmabuf::DmabufFeedbackBuilder,
+        };
+        let render_device = renderer
+            .render_device()
+            .context("Vulkan device has no DRM render node")?;
+        let render_formats = renderer.dmabuf_formats();
+        let surface = scanout.surface();
+        // Only formats the renderer also imports, so composition stays available as a fallback.
+        let plane_formats: Vec<_> = surface
+            .plane_info()
+            .formats
+            .iter()
+            .chain(
+                surface
+                    .planes()
+                    .overlay
+                    .iter()
+                    .flat_map(|plane| plane.formats.iter()),
+            )
+            .filter(|format| render_formats.contains(format))
+            .copied()
+            .collect();
+        let builder = DmabufFeedbackBuilder::new(render_device, render_formats.iter().copied());
+        Ok(Self {
+            render: builder
+                .clone()
+                .build()
+                .context("build render DMA-BUF feedback")?,
+            scanout: builder
+                .add_preference_tranche(drm_device, Some(TrancheFlags::Scanout), plane_formats)
+                .build()
+                .context("build scanout DMA-BUF feedback")?,
+        })
+    }
+}
 pub(crate) struct PreparedDesktop {
     pub(crate) feedback: OutputPresentationFeedback,
     pub(crate) buffers: Vec<smithay::backend::renderer::utils::Buffer>,
@@ -67,6 +114,12 @@ pub(crate) struct NativeOutput {
     pub(crate) displayed_buffers: Vec<smithay::backend::renderer::utils::Buffer>,
     /// Backdrop blur state that outlives frames on this output.
     pub(crate) backdrops: crate::scene::blur::Backdrops,
+    /// Per-surface DMA-BUF feedback; `None` when it could not be built.
+    pub(crate) dmabuf_feedback: Option<OutputFeedback>,
+    /// Direct scanout outcome of the latest non-empty desktop frame.
+    pub(crate) scanout_status: crate::scene::scanout::Scanout,
+    /// Optional effects suspended while composition is slow.
+    pub(crate) effects: crate::scene::effects::Effects,
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -246,6 +299,15 @@ impl NativeBackend {
                 GbmAllocator::new(self.gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
                 GbmFramebufferExporter::new(self.gbm.clone(), None),
                 [Fourcc::Argb8888, Fourcc::Abgr8888], <VulkanRenderer as Bind<smithay::backend::allocator::dmabuf::Dmabuf>>::supported_formats(&self.renderer).context("renderer exposes no DMA-BUF render targets")?.iter().copied(), self.device.cursor_size(), Some(self.gbm.clone())).context("create Vulkan-compatible KMS swapchain")?;
+            let dmabuf_feedback =
+                OutputFeedback::new(&self.renderer, self.device.device_id(), &scanout)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            ?error,
+                            "no scanout DMA-BUF feedback; clients get render feedback"
+                        );
+                    })
+                    .ok();
             let global = output.create_global::<State>(display);
             let id = OutputId(u32::from(crtc));
             tracing::info!(
@@ -278,6 +340,9 @@ impl NativeBackend {
                 pending_buffers: Vec::new(),
                 displayed_buffers: Vec::new(),
                 backdrops: crate::scene::blur::Backdrops::default(),
+                dmabuf_feedback,
+                scanout_status: crate::scene::scanout::Scanout::NoCandidate,
+                effects: crate::scene::effects::Effects::default(),
                 rendering_buffers: Vec::new(),
             });
             if let Some(output) = self.outputs.last_mut() {

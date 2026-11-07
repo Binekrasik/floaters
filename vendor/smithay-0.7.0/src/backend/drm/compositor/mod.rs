@@ -2885,6 +2885,12 @@ where
         &self.surface
     }
 
+    /// Whether commits pass render fences to KMS as `IN_FENCE_FD`, so a frame may be queued
+    /// before its rendering completes without the commit waiting for it
+    pub fn supports_fencing(&self) -> bool {
+        self.supports_fencing
+    }
+
     /// Get the format of the underlying swapchain
     pub fn format(&self) -> DrmFourcc {
         self.swapchain.format()

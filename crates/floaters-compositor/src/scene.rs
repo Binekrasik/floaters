@@ -30,10 +30,10 @@ use smithay::{
     desktop::{
         PopupManager,
         utils::{
-            OutputPresentationFeedback, send_frames_surface_tree,
-            surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
-            take_presentation_feedback_surface_tree, update_surface_primary_scanout_output,
-            with_surfaces_surface_tree,
+            OutputPresentationFeedback, send_dmabuf_feedback_surface_tree,
+            send_frames_surface_tree, surface_presentation_feedback_flags_from_states,
+            surface_primary_scanout_output, take_presentation_feedback_surface_tree,
+            update_surface_primary_scanout_output, with_surfaces_surface_tree,
         },
     },
     reexports::{
@@ -48,6 +48,8 @@ use std::time::Duration;
 
 pub(crate) mod blur;
 mod edges;
+pub(crate) mod effects;
+pub(crate) mod scanout;
 
 render_elements! {
     #[derive(Debug)]
@@ -915,12 +917,15 @@ impl State {
                     title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
-                    layer_blur: self
-                        .config
-                        .as_ref()
-                        .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
-                            &config.active().layer_blur
-                        }),
+                    layer_blur: if output.effects.suspended() {
+                        &crate::config::schema::SUSPENDED_LAYER_BLUR
+                    } else {
+                        self.config
+                            .as_ref()
+                            .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+                                &config.active().layer_blur
+                            })
+                    },
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,
                     cursor: &self.cursor,
@@ -958,28 +963,35 @@ impl State {
         if !output.schedule.pending() {
             return;
         }
-        if let Some(timing) = &mut output.timing {
-            if let Some(readiness) = timing.ready() {
-                output
-                    .latency
-                    .record(crate::latency::Metric::FenceReady, readiness);
+        let readiness = output
+            .timing
+            .as_mut()
+            .and_then(|timing| Some((timing.ready()?, timing.fenced)));
+        if let Some((readiness, fenced)) = readiness {
+            if fenced {
+                output.observe_render_wait(readiness);
             }
-            if let Some(timestamp) = timestamp {
-                output.latency.record(
-                    crate::latency::Metric::Presentation,
-                    timestamp.saturating_sub(timing.sampled),
-                );
-                let missed = !output.cursor_only
-                    && timing.target.is_some_and(|target| {
-                        timestamp > target.saturating_add(Duration::from_millis(1))
-                    });
-                if missed {
-                    output.latency.missed();
-                }
-                output
-                    .latency
-                    .frame(&output.output.name(), timing, timestamp, missed);
+            output
+                .latency
+                .record(crate::latency::Metric::FenceReady, readiness);
+        }
+        if let Some(timing) = &mut output.timing
+            && let Some(timestamp) = timestamp
+        {
+            output.latency.record(
+                crate::latency::Metric::Presentation,
+                timestamp.saturating_sub(timing.sampled),
+            );
+            let missed = !output.cursor_only
+                && timing.target.is_some_and(|target| {
+                    timestamp > target.saturating_add(Duration::from_millis(1))
+                });
+            if missed {
+                output.latency.missed();
             }
+            output
+                .latency
+                .frame(&output.output.name(), timing, timestamp, missed);
         }
         match output.scanout.frame_submitted() {
             Ok(Some(mut feedback)) => {
@@ -1029,6 +1041,14 @@ impl State {
     }
 }
 
+/// When a frame still rendering for `target` is committed with its fence: [`FENCE_COMMIT_LEAD`]
+/// before the target, at most a quarter of the refresh `interval`, and at once without a target.
+fn fence_commit_at(target: Option<Duration>, interval: Duration, now: Duration) -> Duration {
+    target.map_or(now, |target| {
+        target.saturating_sub(FENCE_COMMIT_LEAD.min(interval / 4))
+    })
+}
+
 impl crate::backend::NativeBackend {
     fn retire_submissions(&mut self) -> Result<()> {
         self.renderer.reap().context("retire Vulkan submissions")?;
@@ -1065,7 +1085,53 @@ impl crate::backend::NativeBackend {
     }
 }
 
+/// How long before its target refresh a prepared frame whose rendering is still running is
+/// handed to KMS with its render fence. Until then the frame waits in userspace, so its
+/// hardware cursor can still be refreshed and cursor-only commits can still flip; after it, a
+/// userspace wakeup and commit could miss the refresh that the GPU itself would make.
+const FENCE_COMMIT_LEAD: Duration = Duration::from_micros(1500);
+
 impl NativeOutput {
+    /// When to queue the prepared frame: as soon as its rendering is complete or, when KMS
+    /// accepts render fences, [`FENCE_COMMIT_LEAD`] before its target refresh even if it is not.
+    /// `None` while a flip is pending or no frame is prepared.
+    pub(crate) fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
+        let frame = self.prepared.as_ref()?;
+        if self.schedule.pending() {
+            return None;
+        }
+        if frame
+            .timing
+            .sync
+            .as_ref()
+            .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached)
+        {
+            return Some(now);
+        }
+        if !self.scanout.supports_fencing() {
+            return None;
+        }
+        Some(fence_commit_at(
+            frame.timing.target,
+            self.schedule.interval(),
+            now,
+        ))
+    }
+
+    /// Feeds one frame's render wait to the overlap policy and to effect suspension.
+    fn observe_render_wait(&mut self, wait: Duration) {
+        self.schedule.observe_render_wait(wait);
+        if let Some(suspended) = self.effects.observe(wait, self.schedule.interval()) {
+            tracing::info!(
+                output = %self.output.name(),
+                suspended,
+                wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX),
+                "backdrop blur suspension changed with composition speed"
+            );
+            self.schedule.request_damage();
+        }
+    }
+
     /// The pointer position as `(x, y)` when it lies on this output, for cursor cadence tracking.
     fn shown_cursor(&self, pointer: Point<f64, Logical>) -> Option<(f64, f64)> {
         let mode = self.output.current_mode()?;
@@ -1082,16 +1148,23 @@ impl NativeOutput {
     fn retire_buffers_and_timing(&mut self) {
         self.rendering_buffers
             .retain(|(sync, _)| !sync.is_reached());
-        if let Some(timing) = &mut self.timing
-            && let Some(readiness) = timing.ready()
-        {
+        let committed = self
+            .timing
+            .as_mut()
+            .and_then(|timing| Some((timing.ready()?, timing.fenced)));
+        if let Some((readiness, fenced)) = committed {
+            if fenced {
+                self.observe_render_wait(readiness);
+            }
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);
         }
-        if let Some(frame) = &mut self.prepared
-            && let Some(readiness) = frame.timing.ready()
-        {
-            self.schedule.observe_render_wait(readiness);
+        let prepared = self
+            .prepared
+            .as_mut()
+            .and_then(|frame| frame.timing.ready());
+        if let Some(readiness) = prepared {
+            self.observe_render_wait(readiness);
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);
         }
@@ -1106,13 +1179,9 @@ impl NativeOutput {
         drag_icon: bool,
         now: Duration,
     ) -> Result<()> {
-        if self.prepared.as_ref().is_some_and(|frame| {
-            frame
-                .timing
-                .sync
-                .as_ref()
-                .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached)
-        }) && !self.schedule.pending()
+        if self
+            .prepared_commit_at(now)
+            .is_some_and(|commit_at| commit_at <= now)
         {
             let valid = if self
                 .prepared
@@ -1166,6 +1235,12 @@ impl NativeOutput {
         let Some(frame) = self.prepared.take() else {
             return Ok(());
         };
+        let fenced = frame
+            .timing
+            .sync
+            .as_ref()
+            .is_some_and(|sync| !sync.is_reached());
+        let commit_started = std::time::Instant::now();
         if let Err(error) = self.scanout.queue_frame(frame.feedback) {
             self.scanout.discard_prepared_frame();
             self.schedule.cancel_render();
@@ -1174,6 +1249,8 @@ impl NativeOutput {
         self.pending_buffers = frame.buffers;
         let mut timing = frame.timing;
         timing.committed = Some(now);
+        timing.commit_cpu = Some(commit_started.elapsed());
+        timing.fenced = fenced;
         self.timing = Some(timing);
         self.cursor_only = false;
         self.schedule.set_cursor_plane(frame.hardware_cursor);
@@ -1290,11 +1367,15 @@ impl NativeOutput {
         self.latency
             .record(crate::latency::Metric::SceneCpu, scene_cpu);
         let submission_before = renderer.submission_id();
+        // Fullscreen clients commonly present XRGB buffers while the swapchain is ARGB; KMS
+        // test commits decide whether the primary plane accepts a buffer's format.
+        let flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
         let flags = if self.cursor_plane_disabled {
-            FrameFlags::DEFAULT.difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
+            flags.difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
         } else {
-            FrameFlags::DEFAULT
+            flags
         };
+        let overlap = self.schedule.pending();
         let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
         let mut retried = false;
         let result = loop {
@@ -1319,18 +1400,51 @@ impl NativeOutput {
             self.scanout.reset_buffer_ages();
         }
         .context("render output")?;
+        let submitted = std::time::Instant::now();
         let empty = result.is_empty;
         let hardware_cursor = result.cursor_element.is_some();
         let sync = match &result.primary_element {
             PrimaryPlaneElement::Swapchain(element) if !empty => Some(element.sync.clone()),
             _ => None,
         };
-        if sync.is_none() {
-            self.schedule.observe_render_wait(Duration::ZERO);
-        }
+        let scanout = (!empty).then(|| {
+            let output = self
+                .output
+                .current_mode()
+                .map_or_else(Rectangle::default, |mode| Rectangle::from_size(mode.size));
+            scanout::Scanout::classify(
+                &elements,
+                output,
+                &result.states,
+                matches!(result.primary_element, PrimaryPlaneElement::Element(_)),
+                |element| {
+                    smithay::backend::renderer::element::RenderElement::underlying_storage(
+                        element, renderer,
+                    )
+                    .is_some()
+                },
+            )
+        });
         tracing::debug!(output = %self.output.name(), hardware_cursor = result.cursor_element.is_some(),
                 "cursor plane assignment; fallback covers unsupported storage, size, transform or driver rejection");
         update_surface_outputs(&surfaces, &self.output, &result.states);
+        if let Some(feedback) = &self.dmabuf_feedback {
+            for surface in &surfaces {
+                send_dmabuf_feedback_surface_tree(
+                    surface,
+                    &self.output,
+                    surface_primary_scanout_output,
+                    |surface, _| {
+                        smithay::backend::renderer::element::utils::select_dmabuf_feedback(
+                            surface,
+                            &result.states,
+                            &feedback.render,
+                            &feedback.scanout,
+                        )
+                    },
+                );
+            }
+        }
         let mut feedback = OutputPresentationFeedback::new(&self.output);
         for surface in &surfaces {
             take_presentation_feedback_surface_tree(
@@ -1351,15 +1465,30 @@ impl NativeOutput {
             scanout_guards.extend(rendering_guards);
         }
         drop(result);
+        if sync.is_none() {
+            self.observe_render_wait(Duration::ZERO);
+        }
+        if let Some(scanout) = scanout
+            && scanout != self.scanout_status
+        {
+            tracing::info!(
+                output = %self.output.name(),
+                scanout = scanout.name(),
+                previous = self.scanout_status.name(),
+                "direct scanout status changed"
+            );
+            self.scanout_status = scanout;
+        }
         if empty {
             self.schedule.empty(now);
             feedback.discarded();
         } else {
             self.schedule.render_started();
-            let submitted = std::time::Instant::now();
             self.latency.record(
                 crate::latency::Metric::SubmitCpu,
-                render_started.elapsed().saturating_sub(scene_cpu),
+                submitted
+                    .saturating_duration_since(render_started)
+                    .saturating_sub(scene_cpu),
             );
             if let Some(sample) = pointer_sample {
                 self.latency.record(
@@ -1378,8 +1507,10 @@ impl NativeOutput {
                     renderer.submission_id()
                 },
             );
-            timing.rendered = render_started.elapsed();
+            timing.rendered = submitted.saturating_duration_since(render_started);
             timing.cursor = shown_cursor;
+            timing.overlap = overlap;
+            timing.scanout = scanout;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(crate::backend::PreparedDesktop {
                 feedback,
