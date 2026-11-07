@@ -58,6 +58,7 @@ render_elements! {
     Cursor=crate::cursor::MemoryCursorElement,
     Motion=crate::animations::MotionElement,
     Crop=CropRenderElement<crate::animations::MotionElement>,
+    Preview=crate::switcher::thumbnail::RoundedPreview,
     Edge=edges::EdgeStretchElement,
     Backdrop=blur::BackdropElement,
     Scoped=blur::ScopedElement,
@@ -602,6 +603,15 @@ impl Scene<'_> {
                 .switcher
                 .elements(renderer, scene.policy, scene.windows, output_id, origin);
         elements.extend(switcher_elements);
+        if let Some(settings) = scene.layer_blur.settings()
+            && let Some((bounds, radius)) = scene.switcher.backdrop(scene.policy, output_id, origin)
+        {
+            elements.extend(
+                backdrops
+                    .element(blur::BackdropKey::Switcher, bounds, radius, settings)
+                    .map(SceneElement::from),
+            );
+        }
         surfaces.extend(switcher_surfaces);
         guards.extend(switcher_buffers);
         if let Some(prompt) = scene.recovery_prompt.as_mut()

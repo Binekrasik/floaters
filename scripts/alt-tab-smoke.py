@@ -56,10 +56,24 @@ def capture(session, name):
 
 def cards(session, count):
     _, _, width, height = session.snapshot()["outputs"][0]["geometry"]
-    panel_width = count * 395 + 10
-    left = (width - panel_width) // 2 + 10
-    top = (height - 279) // 2 + 10
-    return [(left + index * 395, top) for index in range(count)]
+    panel_width = count * 284 + (count - 1) * 5 + 10
+    left = (width - panel_width) // 2 + 5
+    top = (height - (47 + preview_height(session) + 10)) // 2 + 5
+    return [(left + index * 289, top) for index in range(count)]
+
+
+def preview_height(session):
+    _, _, width, height = session.snapshot()["outputs"][0]["geometry"]
+    return (274 * height + width // 2) // width
+
+
+def composite(background, foreground, alpha):
+    return tuple(round(front * alpha / 255 + back * (1 - alpha / 255))
+                 for back, front in zip(background, foreground))
+
+
+def matches(actual, expected):
+    return max(abs(a - b) for a, b in zip(actual, expected)) <= 1
 
 
 def main():
@@ -78,6 +92,27 @@ def main():
     artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fat-"))
     artifacts.mkdir(parents=True, exist_ok=True)
     session = smoke.Session(repository, artifacts)
+    session.env.update(NO_COLOR="1", XDG_CONFIG_HOME=str(artifacts / "config"),
+                       XDG_STATE_HOME=str(artifacts / "state"))
+    config = artifacts / "config.toml"
+
+    def configure_blur(enabled, bias):
+        temporary = config.with_suffix(".tmp")
+        temporary.write_text(f'''schema_version = 1
+[layer_blur]
+enabled = {str(enabled).lower()}
+size = 13.0
+passes = 4
+color_bias = {bias!r}
+''')
+        temporary.replace(config)
+        if session.processes:
+            def reloaded():
+                effective = session.request(dict(type="config.get"), version=2)["result"]["effective"]["layer_blur"]
+                return effective["enabled"] == enabled and effective["color_bias"] == bias
+            session.wait_for(reloaded, "switcher blur config reload")
+
+    configure_blur(False, [0.0, 0.0, 0.0])
     profile = "release" if args.release else "debug"
     client = artifacts / "client.py"
     client.write_text(CLIENT)
@@ -99,6 +134,7 @@ def main():
             native_env["WLR_RENDER_DRM_DEVICE"] = str(render_nodes[0])
         session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
                        "--wayland", "--socket", "wayland-floaters-test", "--test-input",
+                       "--config", str(config),
                        *(["--shell"] if args.shell else [])], native_env)
         session.wait_for(lambda: session.snapshot(), "compositor IPC")
         session.wait_for(lambda: "Xwayland ready display=" in (artifacts / "compositor.log").read_text(), "Xwayland")
@@ -123,35 +159,97 @@ def main():
         session.wait_for_animations()
         session.motion(5, 5)
         background = capture(session, "before-switcher")
+
+        def card_pixel(point, selected):
+            color = composite(background.getpixel(point), (32,) * 3, 64)
+            return composite(color, (255,) * 3, 38) if selected else color
+
         key(session, 56, True)
         tab(session)
         assert session.snapshot()["focused"] == x11["id"]
         assert not session.snapshot()["animating"]
         positions = cards(session, 3)
-        panel_x, panel_y = positions[0][0] - 10, positions[0][1] - 10
+        container_height = preview_height(session)
+        panel_x, panel_y = positions[0][0] - 5, positions[0][1] - 5
+        # Sample over the desktop so GTK focus styling cannot change the corner comparison.
+        panel_corner = (positions[-1][0] + 284 + 5 - 1, panel_y)
+
+        def selected_card(index, name):
+            image = capture(session, name)
+            return image if all(
+                matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), candidate == index))
+                for candidate, (x, y) in enumerate(positions)
+            ) else None
+
         def presented_switcher():
-            image = capture(session, "switcher")
-            return image if image.getpixel((panel_x + 100, panel_y)) == (80, 80, 80) else None
+            return selected_card(1, "switcher")
         image = session.wait_for(presented_switcher, "switcher presentation")
-        assert image.getpixel((panel_x, panel_y)) == background.getpixel((panel_x, panel_y)), "panel corner is not rounded"
-        assert image.getpixel((panel_x + 100, panel_y)) == (80, 80, 80), "missing panel border"
+        assert all(back * 0.75 - 1 <= actual <= back + 1 for actual, back in
+                   zip(image.getpixel(panel_corner), background.getpixel(panel_corner))), "panel corner is not rounded"
+        border_point = (panel_x + 100, panel_y)
+        assert matches(image.getpixel(border_point), composite(card_pixel(border_point, False), (96,) * 3, 128)), "missing translucent panel border"
+        shadow_point = (panel_x + 100, panel_y - 8)
+        assert image.getpixel(shadow_point)[0] < background.getpixel(shadow_point)[0] - 5, "missing panel shadow"
         for index, (x, y) in enumerate(positions):
-            assert image.getpixel((x + 5, y + 5)) == ((43,) * 3 if index == 1 else (32,) * 3)
-            assert image.getpixel((x + 26, y + 26)) == [(30, 220, 100), (240, 80, 30), (230, 230, 230)][index]
-            title = image.crop((x + 49, y + 10, x + 289, y + 42))
+            assert matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), index == 1))
+            assert image.getpixel((x + 21, y + 21)) == [(30, 220, 100), (240, 80, 30), (230, 230, 230)][index]
+            title = image.crop((x + 44, y + 5, x + 239, y + 37))
             assert any(min(title.getpixel((px, py))) > 150 for py in range(title.height)
                        for px in range(title.width)), "missing title text"
-            preview = image.crop((x + 10, y + 49, x + 375, y + 249))
+            preview = image.crop((x + 5, y + 42, x + 279, y + 42 + container_height))
             assert len(preview.getcolors(100_000)) > 3, "missing live preview"
             _, _, source_width, source_height = [x11, native, vulkan][index]["geometry"]
-            scale = min(365 / source_width, 200 / source_height)
-            preview_x = int(x + 10 + (365 - source_width * scale) / 2 + 0.5)
-            preview_y = int(y + 49 + (200 - source_height * scale) / 2 + 0.5)
-            assert image.getpixel((preview_x, preview_y)) == ((43,) * 3 if index == 1 else (32,) * 3), "preview corner is not rounded"
+            scale = min(274 / source_width, container_height / source_height)
+            preview_x = int(x + 5 + (274 - source_width * scale) / 2 + 0.5)
+            preview_y = int(y + 42 + (container_height - source_height * scale) / 2 + 0.5)
+            corner = (preview_x, preview_y)
+            base = card_pixel(corner, index == 1)
+            assert all(expected * 0.75 - 1 <= actual <= expected + 1 for actual, expected in
+                       zip(image.getpixel(corner), base)), "preview corner is not rounded"
+            if preview_x > x + 15:
+                gutter = [(x + 7, y + offset) for offset in range(55, 79)]
+                assert all(matches(image.getpixel(point), card_pixel(point, index == 1))
+                           for point in gutter), "preview gutter should have no pattern"
+                if index < 2:
+                    shadow_point = (preview_x - 1, y + 42 + container_height // 2)
+                    assert image.getpixel(shadow_point)[0] < card_pixel(shadow_point, index == 1)[0] - 2, "missing preview shadow"
         later = capture(session, "switcher-stable")
         for x, y in positions:
-            assert ImageChops.difference(image.crop((x, y, x + 385, y + 49)),
-                                         later.crop((x, y, x + 385, y + 49))).getbbox() is None
+            assert ImageChops.difference(image.crop((x, y, x + 284, y + 37)),
+                                         later.crop((x, y, x + 284, y + 37))).getbbox() is None
+
+        configure_blur(True, [0.5, 0.0, 0.0])
+        point = (positions[2][0] + 240, positions[2][1] + 5)
+
+        def presented_blur():
+            blurred = capture(session, "switcher-blurred")
+            return blurred if blurred.getpixel(point)[0] > image.getpixel(point)[0] + 25 else None
+
+        blurred = session.wait_for(presented_blur, "native switcher blur")
+        for x, y in positions[:2]:
+            assert blurred.getpixel((x + 21, y + 21)) == image.getpixel((x + 21, y + 21)), "background blur changed an icon"
+            assert blurred.getpixel((x + 147, y + 100)) == image.getpixel((x + 147, y + 100)), "background blur changed a live thumbnail"
+        assert blurred.getpixel(panel_corner) == image.getpixel(panel_corner), "blur escaped the rounded panel"
+        configure_blur(False, [0.0, 0.0, 0.0])
+        session.wait_for(lambda: selected_card(1, "switcher-blur-disabled"), "switcher blur disabled live")
+
+        x, y = positions[0]
+        session.motion(x + 60, y + 60)
+        session.wait_for(lambda: selected_card(0, "hover-selection"), "single mouse selection")
+        tab(session)
+        session.wait_for(lambda: selected_card(1, "tab-after-hover"), "single keyboard selection after hover")
+        x, y = positions[2]
+        session.motion(x + 263, y + 21)
+        image = session.wait_for(lambda: selected_card(2, "close-selection"), "single close-button selection")
+        for point in [(246, 11), (279, 11), (263, 4), (253, 37)]:
+            position = (x + point[0], y + point[1])
+            assert matches(image.getpixel(position), card_pixel(position, True)), "close button exceeds its inset"
+        for point in [(247, 11), (278, 11), (263, 5), (253, 36)]:
+            assert image.getpixel((x + point[0], y + point[1])) == (255, 0, 0), "missing 32 px close button"
+        tab(session, backwards=True)
+        session.wait_for(lambda: selected_card(1, "shift-tab-after-hover"), "single reverse keyboard selection")
+        session.motion(5, 5)
+        session.wait_for(lambda: selected_card(1, "pointer-outside"), "selection retained outside switcher")
         tab(session)
         assert session.snapshot()["focused"] == x11["id"]
         key(session, 56, False)
@@ -182,15 +280,15 @@ def main():
         key(session, 56, True)
         tab(session)
         x, y = cards(session, 3)[2]
-        session.motion(x + 359, y + 26)
-        session.wait_for(lambda: capture(session, "close-hover").getpixel((x + 349, y + 16)) == (255, 0, 0),
+        session.motion(x + 263, y + 21)
+        session.wait_for(lambda: capture(session, "close-hover").getpixel((x + 253, y + 11)) == (255, 0, 0),
                          "close hover presentation")
         session.button(True)
         session.button(False)
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 3, "close from switcher")
         x, y = cards(session, 2)[1]
-        session.motion(x + 359, y + 26)
-        session.wait_for(lambda: capture(session, "switcher-two-windows").getpixel((x + 349, y + 16)) == (255, 0, 0),
+        session.motion(x + 263, y + 21)
+        session.wait_for(lambda: capture(session, "switcher-two-windows").getpixel((x + 253, y + 11)) == (255, 0, 0),
                          "two-window switcher presentation")
         key(session, 1, True)
         key(session, 1, False)
@@ -202,7 +300,7 @@ def main():
             text = log.read_text(errors="replace")
             assert not re.search(r"Validation Error|VUID-|panicked at", text), log
         session.request(dict(type="exit"))
-        print(f"PASS Alt+Tab titles, PNG/SVG icons, Wayland/X11/minimized previews, workspace filtering, keyboard, mouse, close and immediate activation. Artifacts: {artifacts}")
+        print(f"PASS Alt+Tab transparency, native blur reload, rounded sharp previews, titles, icons, workspace filtering, keyboard, mouse, close and immediate activation. Artifacts: {artifacts}")
     finally:
         session.close()
 

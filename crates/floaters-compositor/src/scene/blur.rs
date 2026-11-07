@@ -72,6 +72,8 @@ pub(crate) enum BackdropKey {
     Layer(ObjectId),
     /// The window tiling preview shown during a drag.
     TilingPreview,
+    /// The Alt+Tab switcher's translucent panel.
+    Switcher,
 }
 
 /// Per-output backdrop state that outlives frames.

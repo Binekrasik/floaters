@@ -56,7 +56,7 @@ pub(super) fn pixels(text: &str, width: u32) -> Vec<u8> {
     let mut pixels = vec![0; usize::try_from(width * 32 * 4).expect("bounded title raster")];
     let font = font();
     let scale = font
-        .pt_to_px_scale(14.0 * 72.0 / 96.0)
+        .pt_to_px_scale(13.0 * 72.0 / 96.0)
         .expect("font units per em");
     let scaled = font.as_scaled(scale);
     let cap_height = font
@@ -99,8 +99,8 @@ mod tests {
     #[test]
     fn switcher_titles_only_ellipsize_when_the_text_exceeds_its_slot() {
         let font = font();
-        let scaled = font.as_scaled(font.pt_to_px_scale(10.5).unwrap());
-        let full = title_glyphs(&scaled, "A short title", 240.0);
+        let scaled = font.as_scaled(font.pt_to_px_scale(13.0 * 72.0 / 96.0).unwrap());
+        let full = title_glyphs(&scaled, "A short title", 195.0);
         let (last, x) = full.last().copied().unwrap();
         let exact_width = x + scaled.h_advance(last);
         assert_eq!(title_glyphs(&scaled, "A short title", exact_width), full);

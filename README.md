@@ -157,16 +157,21 @@ Window moves use the grabbing cursor, including title-bar drags. Super+right-dra
 selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is
 released; releasing Super or another mouse button keeps the drag active.
 
-Alt+Tab shows a centered grid in a rounded dark panel for windows on the current workspace, including
-minimized windows and windows on other outputs. Each card has a live preview, title, application
+Alt+Tab shows a centered grid in a rounded translucent dark panel for windows on the current workspace,
+including minimized windows and windows on other outputs. Each card has a live preview, title, application
 icon and close button. Icons come from desktop entries and installed PNG/SVG icon themes, with a
 built-in fallback. The switcher works with or without `--shell` and appears on the focused window's
-output. Large window lists keep the selected row visible and show a row counter.
+output. Preview containers match that output's aspect ratio and fit each window's content inside.
+Large window lists keep the selected row visible and show a row counter.
+The panel uses the compositor's `[layer_blur]` filter settings and enable switch, including live reload.
+Titles, controls and live thumbnails remain sharp above the blurred background.
+The panel and live previews cast soft shadows.
 
-Hold Alt and press Tab, Shift+Tab or the arrow keys to change the selection. Release Alt, press
-Enter or click a card to activate it. Escape or a click outside cancels. Click a card's close button,
-or press Delete or Alt+F4, to request close. Opening, dismissing and changing the selection are
-immediate. Activating a minimized window through the switcher restores it without an animation.
+Hold Alt and press Tab, Shift+Tab or the arrow keys, or move the pointer over a card, to change the
+selection. Release Alt, press Enter or click a card to activate it. Escape or a click outside cancels.
+Click a card's close button, or press Delete or Alt+F4, to request close. Opening, dismissing and
+changing the selection are immediate. Activating a minimized window through the switcher restores
+it without an animation.
 
 ## Private IPC
 
@@ -197,8 +202,9 @@ python3 scripts/visual-smoke.py
 python3 scripts/visual-smoke.py --release --shell
 ```
 
-The Alt+Tab test checks Wayland, X11 and minimized Vulkan previews, title and icon pixels,
-workspace filtering, keyboard and mouse selection, close buttons and immediate activation.
+The Alt+Tab test checks translucent chrome, live blur reload, rounded Wayland, X11 and minimized
+Vulkan previews, title and icon pixels, workspace filtering, keyboard and mouse selection,
+close buttons and immediate activation.
 It requires Cage, grim, Xwayland, Python Pillow and GTK 3 PyGObject:
 
 ```sh

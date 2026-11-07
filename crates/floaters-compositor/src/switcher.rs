@@ -4,6 +4,7 @@ mod canvas;
 mod icons;
 mod layout;
 mod text;
+pub(crate) mod thumbnail;
 mod visuals;
 
 use crate::protocol::State;
@@ -234,6 +235,9 @@ impl State {
             && session.hover != hit
         {
             session.hover = hit;
+            if let Some(Hit::Window(id) | Hit::Close(id)) = hit {
+                session.selected = id;
+            }
             self.request_redraw();
         }
     }
