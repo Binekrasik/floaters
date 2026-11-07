@@ -67,9 +67,13 @@ def preview_height(session):
     return (274 * height + width // 2) // width
 
 
-def composite(background, foreground, alpha):
-    return tuple(round(front * alpha / 255 + back * (1 - alpha / 255))
+def blend(background, foreground, alpha):
+    return tuple(front * alpha / 255 + back * (1 - alpha / 255)
                  for back, front in zip(background, foreground))
+
+
+def composite(background, foreground, alpha):
+    return tuple(round(value) for value in blend(background, foreground, alpha))
 
 
 def matches(actual, expected):
@@ -161,8 +165,10 @@ color_bias = {bias!r}
         background = capture(session, "before-switcher")
 
         def card_pixel(point, selected):
-            color = composite(background.getpixel(point), (32,) * 3, 64)
-            return composite(color, (255,) * 3, 38) if selected else color
+            # Round once: rounding the panel tint before the selection tint can move the
+            # expected value a full step from the compositor's output.
+            color = blend(background.getpixel(point), (32,) * 3, 64)
+            return composite(color, (255,) * 3, 38) if selected else tuple(map(round, color))
 
         key(session, 56, True)
         tab(session)
