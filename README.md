@@ -36,7 +36,7 @@ cargo test --workspace --locked
 
 ## Scheduling under load
 
-The native backend composites with a compute shader on an asynchronous compute queue. On GPUs that run compute queues alongside the graphics queue, such as AMD RDNA, desktop frames don't wait for other processes' graphics work to finish. Devices without a compute-only queue, format-less storage image access for every composited format, or partially bound descriptors fall back to the graphics pipeline. `--composition graphics` selects the graphics pipeline explicitly for comparison. `--check` and the startup log report the selected queue as `Vulkan composition queue composition=Compute` or `Graphics`. The nested backend and the shell present through Vulkan swapchains and always use the graphics queue.
+The native backend composites with a compute shader on an asynchronous compute queue. On GPUs that run compute queues alongside the graphics queue, such as AMD RDNA, desktop frames don't wait for other processes' graphics work to finish. Devices without a compute-only queue, format-less storage image access for every composited format, or partially bound descriptors fall back to the graphics pipeline. `--composition graphics` selects the graphics pipeline explicitly for comparison. `--check` and the startup log report the selected queue as `Vulkan composition queue composition=Compute` or `Graphics`. The nested backend presents through a Vulkan swapchain and always uses the graphics queue. The shell paints on the CPU and presents shared memory, so it submits no GPU work of its own.
 
 Both compositor backends request high system-wide GPU queue priority through `VK_KHR_global_priority` or `VK_EXT_global_priority`. The event-loop thread requests CPU nice level -10 after starting workers and the shell. Application renderers retain normal GPU priority, and shell-launched applications retain the shell's CPU priority. Unfinished client commits wait on event sources while their current surface state remains available for composition. Startup logs report the granted GPU and CPU priorities and warn when permissions or driver support prevent elevation.
 
@@ -106,7 +106,7 @@ Native touchpads enable tap-to-click automatically: one-finger taps left-click, 
 
 ## Taskbar and launcher
 
-`--shell` starts the separate `floaters-shell` process with a Vulkan taskbar on each output and a searchable application launcher:
+`--shell` starts the separate `floaters-shell` process with a taskbar on each output and a searchable application launcher:
 
 ```sh
 ./target/release/floaters --shell --max-refresh-rate --socket wayland-floaters
@@ -124,7 +124,7 @@ Taskbar buttons show windows on the current workspace, ordered by their session 
 
 The taskbar and launcher use translucent backgrounds with compositor layer blur. `[layer_blur]` in the compositor's TOML config controls namespace selection, saturation, size, pass count, contrast, and additive RGB color bias. These settings reload live. See [Configuration](docs/configuration-usage.md) for defaults, ranges, and rendering costs. `scripts/layer-blur-smoke.py --release` checks live reload and shell transparency in isolated Cage with Vulkan validation.
 
-The shell keeps its last desktop snapshot when an IPC request times out during a VT switch or another compositor stall. Snapshot polling and taskbar layout updates resume when the compositor responds. Window actions are not replayed after a timeout because the compositor may already have applied them.
+The shell subscribes to desktop snapshots over IPC, so the taskbar redraws within one compositor IPC turn, about 4 ms, of a window or focus change. It paints on the CPU and commits shared-memory buffers damaged only where pixels changed, at most one commit per frame callback. The shell keeps its last desktop snapshot when an IPC request times out during a VT switch or another compositor stall, and polls snapshots every 250 ms while it is not subscribed. The subscription and taskbar layout updates resume when the compositor responds. Window actions are not replayed after a timeout because the compositor may already have applied them.
 
 Application discovery reads XDG desktop entries at shell startup, respects hidden entries and desktop visibility, and launches desktop files through `gio launch`. Install GIO and DejaVu Sans or Noto Sans for desktop application launching and shell text. The compositor starts the shell with the Floaters Wayland display, `XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP=Floaters`; applications inherit these settings even when Floaters starts from a virtual terminal. Applications with an existing instance on the session bus can reuse that instance; **Floaters demo** always opens a new test window.
 

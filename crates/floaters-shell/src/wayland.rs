@@ -4,7 +4,7 @@ use floaters_ipc::WindowAction;
 use smithay_client_toolkit::{
     compositor::CompositorHandler,
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat,
+    delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -17,6 +17,7 @@ use smithay_client_toolkit::{
         WaylandSurface,
         wlr_layer::{LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
     },
+    shm::{Shm, ShmHandler},
 };
 use wayland_client::{
     Connection, QueueHandle,
@@ -40,7 +41,27 @@ impl CompositorHandler for Shell {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if let Some(panel) = self
+            .panels
+            .iter_mut()
+            .find(|panel| panel.window.layer.wl_surface() == surface)
+        {
+            panel.frame_done();
+        } else if let Some(launcher) = self
+            .launcher
+            .as_mut()
+            .filter(|launcher| launcher.surface.window.layer.wl_surface() == surface)
+        {
+            launcher.surface.frame_done();
+        }
+    }
     fn surface_enter(
         &mut self,
         _: &Connection,
@@ -376,6 +397,12 @@ delegate_keyboard!(Shell);
 delegate_pointer!(Shell);
 delegate_layer!(Shell);
 delegate_registry!(Shell);
+delegate_shm!(Shell);
+impl ShmHandler for Shell {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
 impl ProvidesRegistryState for Shell {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state

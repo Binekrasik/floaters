@@ -750,12 +750,8 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "floaters-ipc",
- "floaters-vulkan",
- "raw-window-handle",
  "serde_json",
- "smithay",
  "smithay-client-toolkit 0.20.0",
- "wayland-backend",
  "wayland-client",
 ]
 
@@ -2715,7 +2711,6 @@ version = "0.3.17"
 dependencies = [
  "cc",
  "downcast-rs",
- "raw-window-handle",
  "rustix 1.1.6",
  "scoped-tls",
  "smallvec",

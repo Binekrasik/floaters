@@ -1,5 +1,8 @@
-//! A Vulkan layer-shell taskbar and searchable launcher. All UI and IPC run on one calloop thread.
-//! Application discovery runs before input dispatch. GIO launches apps, which outlive shell shutdown.
+//! A layer-shell taskbar and searchable launcher, painted on the CPU and presented through
+//! `wl_shm`. All UI and IPC run on one calloop thread. A snapshot subscription redraws the
+//! taskbar when the desktop changes; against a compositor without one, the shell polls
+//! snapshots every 250 ms. Application discovery runs before input dispatch. GIO launches
+//! apps, which outlive shell shutdown.
 mod catalog;
 mod ipc;
 mod surface;
@@ -13,7 +16,8 @@ use smithay_client_toolkit::{
     output::OutputState,
     reexports::{
         calloop::{
-            EventLoop,
+            EventLoop, Interest, LoopHandle, Mode, PostAction,
+            generic::Generic,
             timer::{TimeoutAction, Timer},
         },
         calloop_wayland_source::WaylandSource,
@@ -24,6 +28,7 @@ use smithay_client_toolkit::{
         WaylandSurface,
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell},
     },
+    shm::Shm,
 };
 use std::{path::PathBuf, process::Child, time::Duration};
 use surface::Surface;
@@ -48,14 +53,27 @@ struct Launch {
     name: String,
 }
 
+/// The snapshot subscription's state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watching {
+    /// Not subscribed; the next tick polls a snapshot and subscribes again.
+    No,
+    Yes,
+    /// The compositor rejected the subscription; poll snapshots for this session.
+    Unsupported,
+}
+
 struct Shell {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
     compositor: CompositorState,
     layers: LayerShell,
+    shm: Shm,
     connection: Connection,
     queue: QueueHandle<Self>,
+    handle: LoopHandle<'static, Self>,
+    watching: Watching,
     panels: Vec<Surface>,
     launcher: Option<Launcher>,
     keyboard: Option<WlKeyboard>,
@@ -88,8 +106,7 @@ impl Shell {
         layer.set_exclusive_zone(i32::try_from(ui::BAR_HEIGHT).expect("bar height fits i32"));
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
-        self.panels
-            .push(Surface::new(self.connection.clone(), layer, output));
+        self.panels.push(Surface::new(layer, output));
     }
 
     fn toggle_launcher(&mut self, output: WlOutput) {
@@ -110,7 +127,7 @@ impl Shell {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
         self.launcher = Some(Launcher {
-            surface: Surface::new(self.connection.clone(), layer, output),
+            surface: Surface::new(layer, output),
             query: String::new(),
             selected: 0,
             first: 0,
@@ -130,12 +147,56 @@ impl Shell {
         }
     }
 
-    fn tick(&mut self) -> Result<()> {
-        if let Some(snapshot) = ipc::snapshot(&self.ipc)?
-            && snapshot != self.snapshot
-        {
+    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        if snapshot != self.snapshot {
             self.snapshot = snapshot;
             self.dirty_panels();
+        }
+    }
+
+    /// Subscribes to snapshot changes. The compositor answers with the current snapshot,
+    /// which also resynchronizes state missed while unsubscribed.
+    fn watch(&mut self) {
+        let (mut watch, stream) = match ipc::Watch::connect(&self.ipc) {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("floaters-shell: snapshot subscription failed: {error:#}");
+                return;
+            }
+        };
+        let source = Generic::new(stream, Interest::READ, Mode::Level);
+        let inserted = self.handle.insert_source(source, move |_, stream, shell| {
+            Ok(match watch.read(stream) {
+                ipc::WatchEvent::Snapshots(snapshot) => {
+                    if let Some(snapshot) = snapshot {
+                        shell.apply_snapshot(snapshot);
+                    }
+                    PostAction::Continue
+                }
+                ipc::WatchEvent::Unsupported => {
+                    shell.watching = Watching::Unsupported;
+                    PostAction::Remove
+                }
+                ipc::WatchEvent::Closed => {
+                    shell.watching = Watching::No;
+                    PostAction::Remove
+                }
+            })
+        });
+        match inserted {
+            Ok(_) => self.watching = Watching::Yes,
+            Err(error) => eprintln!("floaters-shell: register snapshot subscription: {error}"),
+        }
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        if self.watching != Watching::Yes
+            && let Some(snapshot) = ipc::snapshot(&self.ipc)?
+        {
+            self.apply_snapshot(snapshot);
+        }
+        if self.watching == Watching::No {
+            self.watch();
         }
         let mut index = 0;
         while index < self.launches.len() {
@@ -245,7 +306,7 @@ impl Shell {
             if size.0 == 0 || size.1 == 0 {
                 continue;
             }
-            if panel.dirty {
+            if panel.dirty && panel.can_draw() {
                 let hover = self
                     .hover
                     .as_ref()
@@ -258,7 +319,7 @@ impl Shell {
                     self.launcher.is_some(),
                     hover,
                 );
-                retry |= !panel.draw(&canvas.pixels)?;
+                retry |= !panel.draw(&canvas.pixels, &self.shm, &self.queue)?;
             }
             if panel.dirty {
                 continue;
@@ -302,7 +363,7 @@ impl Shell {
         let matches = self.matching_apps();
         if let Some(launcher) = &mut self.launcher {
             let size = launcher.surface.window.size.get();
-            if launcher.surface.dirty && size.0 > 0 && size.1 > 0 {
+            if launcher.surface.dirty && launcher.surface.can_draw() && size.0 > 0 && size.1 > 0 {
                 let apps: Vec<_> = matches
                     .iter()
                     .filter_map(|index| self.applications.get(*index))
@@ -316,7 +377,9 @@ impl Shell {
                     launcher.first,
                     launcher.status.as_deref(),
                 );
-                retry |= !launcher.surface.draw(&canvas.pixels)?;
+                retry |= !launcher
+                    .surface
+                    .draw(&canvas.pixels, &self.shm, &self.queue)?;
             }
         }
         Ok(retry)
@@ -356,8 +419,11 @@ fn main() -> Result<()> {
         output_state: OutputState::new(&globals, &queue),
         compositor: CompositorState::bind(&globals, &queue)?,
         layers: LayerShell::bind(&globals, &queue)?,
+        shm: Shm::bind(&globals, &queue)?,
         connection: connection.clone(),
         queue,
+        handle: event_loop.handle(),
+        watching: Watching::No,
         panels: Vec::new(),
         launcher: None,
         keyboard: None,
@@ -375,6 +441,7 @@ fn main() -> Result<()> {
     WaylandSource::new(connection, event_queue)
         .insert(event_loop.handle())
         .map_err(|error| error.error)?;
+    shell.watch();
     event_loop
         .handle()
         .insert_source(

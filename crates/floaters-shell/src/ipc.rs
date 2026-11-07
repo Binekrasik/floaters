@@ -1,8 +1,11 @@
 //! Shell requests have bounded replies and half-second I/O timeouts; callers can retry idempotent commands.
+//!
+//! A [`Watch`] connection stays open and receives one snapshot line whenever the desktop
+//! changes, so the taskbar follows the compositor without polling.
 use anyhow::{Context, Result, bail};
 use floaters_ipc::{Command, MAX_REQUEST, MAX_RESPONSE, Request, Response, Snapshot, VERSION};
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Duration,
@@ -41,7 +44,7 @@ pub(crate) fn request(path: &Path, command: Command) -> Result<Option<Response>>
     }
 }
 
-fn exchange(path: &Path, command: Command) -> Result<Response> {
+fn send(path: &Path, command: Command) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(path).context("connect to Floaters IPC")?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -54,14 +57,11 @@ fn exchange(path: &Path, command: Command) -> Result<Response> {
         bail!("Floaters IPC request exceeds its size limit");
     }
     stream.write_all(&bytes)?;
-    let mut bytes = Vec::new();
-    stream
-        .take(u64::try_from(MAX_RESPONSE)? + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_RESPONSE {
-        bail!("Floaters IPC reply exceeds its size limit");
-    }
-    let response: Response = serde_json::from_slice(&bytes)?;
+    Ok(stream)
+}
+
+fn parse(bytes: &[u8]) -> Result<Response> {
+    let response: Response = serde_json::from_slice(bytes)?;
     if response.version != VERSION {
         bail!("unsupported Floaters IPC version");
     }
@@ -69,6 +69,99 @@ fn exchange(path: &Path, command: Command) -> Result<Response> {
         bail!("Floaters: {error}");
     }
     Ok(response)
+}
+
+fn exchange(path: &Path, command: Command) -> Result<Response> {
+    let stream = send(path, command)?;
+    let mut bytes = Vec::new();
+    stream
+        .take(u64::try_from(MAX_RESPONSE)? + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RESPONSE {
+        bail!("Floaters IPC reply exceeds its size limit");
+    }
+    parse(&bytes)
+}
+
+/// An open snapshot subscription; read it when its stream is readable.
+pub(crate) struct Watch {
+    received: Vec<u8>,
+    /// Whether the compositor has accepted the subscription with its first snapshot.
+    accepted: bool,
+}
+
+/// How a readable [`Watch`] stream ended its turn.
+pub(crate) enum WatchEvent {
+    /// The newest snapshot received, if any; the subscription continues.
+    Snapshots(Option<Snapshot>),
+    /// The compositor rejected the subscription before accepting it, so it lacks the command.
+    Unsupported,
+    /// The connection closed or broke; resubscribe and resynchronize.
+    Closed,
+}
+
+impl Watch {
+    /// Subscribes to snapshot changes and returns the nonblocking stream to poll for reads.
+    pub(crate) fn connect(path: &Path) -> Result<(Self, UnixStream)> {
+        let stream = send(path, Command::Watch)?;
+        stream.set_nonblocking(true)?;
+        Ok((
+            Self {
+                received: Vec::new(),
+                accepted: false,
+            },
+            stream,
+        ))
+    }
+
+    /// Reads every complete line available without blocking.
+    pub(crate) fn read(&mut self, mut stream: &UnixStream) -> WatchEvent {
+        let mut buffer = [0; 16_384];
+        let mut closed = false;
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(count) => self.received.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+            if self.received.len() > MAX_RESPONSE.saturating_mul(4) {
+                break;
+            }
+        }
+        let mut latest = None;
+        loop {
+            let line: Vec<u8> = match self.received.iter().position(|byte| *byte == b'\n') {
+                Some(end) => self.received.drain(..=end).collect(),
+                // A rejection is the connection's only reply, unterminated before it closes.
+                None if closed && !self.received.is_empty() => std::mem::take(&mut self.received),
+                None => break,
+            };
+            match parse(&line).ok().and_then(|response| response.snapshot) {
+                Some(snapshot) => {
+                    self.accepted = true;
+                    latest = Some(snapshot);
+                }
+                None if !self.accepted => return WatchEvent::Unsupported,
+                None => return WatchEvent::Closed,
+            }
+        }
+        if self.received.len() > MAX_RESPONSE {
+            return WatchEvent::Closed;
+        }
+        // A final snapshot is applied first; the next read reports the closed stream.
+        if closed && latest.is_none() {
+            return WatchEvent::Closed;
+        }
+        WatchEvent::Snapshots(latest)
+    }
 }
 
 pub(crate) fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
@@ -193,6 +286,93 @@ mod tests {
                 assert!(error.to_string().contains(expected), "{error:#}");
             }
             server.join().expect("IPC server must not panic")?;
+            Ok(())
+        });
+        std::fs::remove_file(path)?;
+        result
+    }
+    fn wait_for(watch: &mut Watch, stream: &UnixStream) -> WatchEvent {
+        let started = Instant::now();
+        loop {
+            match watch.read(stream) {
+                WatchEvent::Snapshots(None) if started.elapsed() < Duration::from_secs(2) => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                event => return event,
+            }
+        }
+    }
+
+    #[test]
+    fn watch_delivers_the_newest_snapshot_and_reports_closure() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("floaters-shell-watch-{}", std::process::id()));
+        let listener = UnixListener::bind(&path)?;
+        let result = thread::scope(|scope| -> Result<()> {
+            let (next, proceed) = mpsc::channel();
+            let server = scope.spawn(move || -> Result<()> {
+                let mut stream = accept(&listener)?;
+                assert!(matches!(read_request(&stream)?.command, Command::Watch));
+                let line = |workspace: u8| {
+                    format!(
+                        "{{\"version\":1,\"error\":null,\"snapshot\":{{\"workspace\":{workspace},\"focused\":null,\"windows\":[],\"outputs\":[]}}}}\n"
+                    )
+                };
+                stream.write_all(line(1).as_bytes())?;
+                proceed.recv_timeout(Duration::from_secs(2))?;
+                // Two changes in one read collapse to the newest; a split line waits for its end.
+                let both = line(2) + &line(3);
+                let (whole, split) = both.split_at(both.len() - 5);
+                stream.write_all(whole.as_bytes())?;
+                proceed.recv_timeout(Duration::from_secs(2))?;
+                stream.write_all(split.as_bytes())?;
+                proceed.recv_timeout(Duration::from_secs(2))?;
+                Ok(())
+            });
+            let (mut watch, stream) = Watch::connect(&path)?;
+            let WatchEvent::Snapshots(Some(first)) = wait_for(&mut watch, &stream) else {
+                panic!("first snapshot");
+            };
+            assert_eq!(first.workspace, 1);
+            next.send(())?;
+            let WatchEvent::Snapshots(Some(second)) = wait_for(&mut watch, &stream) else {
+                panic!("complete line");
+            };
+            assert_eq!(second.workspace, 2);
+            next.send(())?;
+            let WatchEvent::Snapshots(Some(third)) = wait_for(&mut watch, &stream) else {
+                panic!("rest of the split line");
+            };
+            assert_eq!(third.workspace, 3);
+            next.send(())?;
+            server.join().expect("IPC server must not panic")?;
+            assert!(matches!(wait_for(&mut watch, &stream), WatchEvent::Closed));
+            Ok(())
+        });
+        std::fs::remove_file(path)?;
+        result
+    }
+
+    #[test]
+    fn watch_rejection_means_the_compositor_lacks_subscriptions() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("floaters-shell-unwatched-{}", std::process::id()));
+        let listener = UnixListener::bind(&path)?;
+        let result = thread::scope(|scope| -> Result<()> {
+            let server = scope.spawn(move || -> Result<()> {
+                let mut stream = accept(&listener)?;
+                read_request(&stream)?;
+                stream.write_all(
+                    br#"{"version":1,"error":"invalid request JSON","snapshot":null}"#,
+                )?;
+                Ok(())
+            });
+            let (mut watch, stream) = Watch::connect(&path)?;
+            server.join().expect("IPC server must not panic")?;
+            assert!(matches!(
+                wait_for(&mut watch, &stream),
+                WatchEvent::Unsupported
+            ));
             Ok(())
         });
         std::fs::remove_file(path)?;

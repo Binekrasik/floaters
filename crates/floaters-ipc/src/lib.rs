@@ -26,6 +26,10 @@ pub struct Request {
 pub enum Command {
     /// Obtain current windows, outputs and focus after connection or shell restart.
     Snapshot,
+    /// Keep the connection open and receive the current snapshot, then one more each time it
+    /// changes. Each snapshot is a [`Response`] on its own newline-terminated line. Changes
+    /// within one compositor IPC turn (about 4 ms) arrive as one snapshot.
+    Watch,
     /// Apply an action to a window, or to the focused window when omitted.
     Action {
         /// Requested operation.
@@ -144,7 +148,7 @@ pub struct Response {
     pub snapshot: Option<Snapshot>,
 }
 /// Current desktop state, sufficient to rebuild shell state after a restart.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Active workspace.
     pub workspace: u8,
@@ -162,7 +166,7 @@ pub struct Snapshot {
     pub layers: Vec<Layer>,
 }
 /// Window metadata without buffer contents or compositor internals.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     /// Session-scoped opaque identity.
     pub id: u64,
@@ -182,7 +186,7 @@ pub struct Window {
     pub placement: String,
 }
 /// An output and its current logical area.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     /// Output identity.
     pub id: u32,
@@ -193,7 +197,7 @@ pub struct Output {
 }
 
 /// Mapped layer metadata without surface handles or pixel contents.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layer {
     /// Client-supplied layer namespace, bounded to 128 characters.
     pub namespace: String,

@@ -1,4 +1,6 @@
 //! Nonblocking private IPC. Connections have bounded buffers, a two-second lifetime and one request.
+//! Configuration subscriptions and snapshot watches stay open; a watch receives a snapshot line
+//! whenever the desktop snapshot differs from the last one it was sent.
 use crate::{actions::Action, protocol::State};
 use anyhow::{Context, Result};
 use floaters_core::{Placement, Snap, WorkspaceId};
@@ -75,6 +77,7 @@ fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socke
                         outgoing: Vec::new(),
                         written: 0,
                         owner: None,
+                        watch: None,
                         event_sequence: 0,
                         expires: Instant::now() + Duration::from_secs(2),
                         responded: false,
@@ -108,16 +111,26 @@ struct Connection {
     outgoing: Vec<u8>,
     written: usize,
     owner: Option<String>,
+    /// The last snapshot sent to a snapshot watch.
+    watch: Option<Snapshot>,
     event_sequence: u64,
     expires: Instant,
     responded: bool,
 }
+/// Snapshot watches accepted at once; each costs one snapshot comparison per IPC turn.
+const MAX_WATCHES: usize = 8;
+
 fn pump_connections(state: &mut State) {
     let mut connections = std::mem::take(&mut state.ipc_connections.0);
     let started = Instant::now();
+    let mut current = None;
     for _ in 0..connections.len().min(8) {
         let mut connection = connections.pop_front().expect("bounded connection count");
-        if connection.pump(state) {
+        let watches = connections
+            .iter()
+            .filter(|connection| connection.watch.is_some())
+            .count();
+        if connection.pump(state, &mut current, watches) {
             connections.push_back(connection);
         } else {
             if let (Some(owner), Some(config)) = (&connection.owner, &mut state.config) {
@@ -132,11 +145,12 @@ fn pump_connections(state: &mut State) {
     state.ipc_connections.0 = connections;
 }
 impl Connection {
-    fn pump(&mut self, state: &mut State) -> bool {
+    /// `current` caches this turn's snapshot for watches; `watches` counts the other open ones.
+    fn pump(&mut self, state: &mut State, current: &mut Option<Snapshot>, watches: usize) -> bool {
         if Instant::now() >= self.expires {
             return false;
         }
-        if !self.responded || self.owner.is_some() {
+        if !self.responded || self.owner.is_some() || self.watch.is_some() {
             let mut buffer = [0u8; 4096];
             for _ in 0..17 {
                 match self.stream.read(&mut buffer) {
@@ -152,7 +166,7 @@ impl Connection {
                             break;
                         }
                         if self.received.contains(&b'\n') {
-                            self.outgoing = self.execute(state);
+                            self.outgoing = self.execute(state, watches);
                             self.responded = true;
                             break;
                         }
@@ -185,6 +199,23 @@ impl Connection {
             self.outgoing.extend(bytes);
             self.event_sequence = config.event_sequence();
         }
+        if let Some(sent) = &self.watch {
+            let snapshot = current.get_or_insert_with(|| snapshot(state));
+            if sent != snapshot {
+                let mut bytes = snapshot_line(snapshot.clone());
+                if self.outgoing.len().saturating_sub(self.written) + bytes.len()
+                    > floaters_ipc::MAX_RESPONSE
+                {
+                    return false;
+                }
+                if self.written > 0 {
+                    self.outgoing.drain(..self.written);
+                    self.written = 0;
+                }
+                self.outgoing.append(&mut bytes);
+                self.watch = Some(snapshot.clone());
+            }
+        }
         let limit = self.written.saturating_add(65_536).min(self.outgoing.len());
         while self.written < limit {
             match self.stream.write(&self.outgoing[self.written..limit]) {
@@ -198,7 +229,7 @@ impl Connection {
             }
         }
         if self.written == self.outgoing.len() && self.responded {
-            if self.owner.is_none() {
+            if self.owner.is_none() && self.watch.is_none() {
                 return false;
             }
             self.outgoing.clear();
@@ -206,11 +237,27 @@ impl Connection {
         }
         true
     }
-    fn execute(&mut self, state: &mut State) -> Vec<u8> {
+    fn execute(&mut self, state: &mut State, watches: usize) -> Vec<u8> {
         let configuration = serde_json::from_slice::<serde_json::Value>(&self.received)
             .is_ok_and(|value| value.get("version").and_then(serde_json::Value::as_u64) == Some(2));
         if !configuration {
-            return process_request(state, &self.received);
+            let watch = serde_json::from_slice::<Request>(&self.received).is_ok_and(|request| {
+                request.version == VERSION && matches!(request.command, Command::Watch)
+            });
+            if !watch {
+                return process_request(state, &self.received);
+            }
+            if watches >= MAX_WATCHES {
+                return error_response("too many snapshot watches");
+            }
+            let snapshot = snapshot(state);
+            self.watch = Some(snapshot.clone());
+            // Watches end when either side closes the connection.
+            let now = Instant::now();
+            self.expires = now
+                .checked_add(Duration::from_hours(10 * 365 * 24))
+                .unwrap_or(self.expires);
+            return snapshot_line(snapshot);
         }
         let Some(config) = &mut state.config else {
             return error_response("configuration is unavailable");
@@ -264,6 +311,17 @@ impl Connection {
         bytes
     }
 }
+/// One newline-terminated snapshot response, the unit a snapshot watch receives.
+fn snapshot_line(snapshot: Snapshot) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&Response {
+        version: VERSION,
+        error: None,
+        snapshot: Some(snapshot),
+    })
+    .expect("bounded snapshot serializes");
+    bytes.push(b'\n');
+    bytes
+}
 fn error_response(error: &str) -> Vec<u8> {
     serde_json::to_vec(&Response {
         version: VERSION,
@@ -287,6 +345,7 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
     };
     match request.command {
         Command::Snapshot => response.snapshot = Some(snapshot(state)),
+        Command::Watch => return error_response("snapshot watches need their own connection"),
         Command::Exit => state.running = false,
         Command::Workspace { index } => {
             state.policy.switch_workspace(WorkspaceId(index));
@@ -529,5 +588,72 @@ mod tests {
         std::fs::remove_dir(directory)?;
         assert!(released, "IPC timeout must release seat and device sources");
         Ok(())
+    }
+    /// Dispatches `event_loop` until `client` yields a complete line or two seconds pass.
+    fn next_line(
+        event_loop: &mut EventLoop<'_, State>,
+        state: &mut State,
+        mut client: &UnixStream,
+        received: &mut Vec<u8>,
+        wait: Duration,
+    ) -> Result<Option<Snapshot>> {
+        let started = Instant::now();
+        loop {
+            if let Some(end) = received.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = received.drain(..=end).collect();
+                let response: Response = serde_json::from_slice(&line)?;
+                assert_eq!(response.error, None);
+                return Ok(response.snapshot);
+            }
+            if started.elapsed() >= wait {
+                return Ok(None);
+            }
+            event_loop.dispatch(Some(Duration::from_millis(2)), state)?;
+            let mut buffer = [0; 16_384];
+            match client.read(&mut buffer) {
+                Ok(0) => anyhow::bail!("watch closed"),
+                Ok(count) => received.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_watch_sends_the_current_snapshot_and_then_only_changes() -> Result<()> {
+        let mut event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let directory =
+            std::env::temp_dir().join(format!("floaters-ipc-watch-{}", std::process::id()));
+        std::fs::create_dir(&directory)?;
+        let socket = listen_at(&event_loop.handle(), directory.join("ipc"))?;
+        let result = (|| -> Result<()> {
+            let mut client = UnixStream::connect(&socket.path)?;
+            client.write_all(b"{\"version\":1,\"command\":{\"type\":\"watch\"}}\n")?;
+            client.set_nonblocking(true)?;
+            let mut received = Vec::new();
+            let wait = Duration::from_secs(2);
+            let first = next_line(&mut event_loop, &mut state, &client, &mut received, wait)?
+                .expect("initial snapshot");
+            assert_eq!(first.workspace, 0);
+            let quiet = Duration::from_millis(30);
+            assert!(
+                next_line(&mut event_loop, &mut state, &client, &mut received, quiet)?.is_none(),
+                "an unchanged desktop sends nothing"
+            );
+            state.policy.switch_workspace(WorkspaceId(3));
+            state.configure_windows();
+            let changed = next_line(&mut event_loop, &mut state, &client, &mut received, wait)?
+                .expect("changed snapshot");
+            assert_eq!(changed.workspace, 3);
+            assert!(
+                next_line(&mut event_loop, &mut state, &client, &mut received, quiet)?.is_none()
+            );
+            Ok(())
+        })();
+        drop(socket);
+        std::fs::remove_dir(directory)?;
+        result
     }
 }
