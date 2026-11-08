@@ -300,7 +300,7 @@ impl Watcher<'_> {
                 Subscription::Connected(mut watch, stream) => match watch.read(&stream) {
                     WatchEvent::Snapshots(snapshot) => {
                         if let Some(snapshot) = snapshot {
-                            self.publish(snapshot);
+                            self.publish(*snapshot);
                         }
                         Subscription::Connected(watch, stream)
                     }

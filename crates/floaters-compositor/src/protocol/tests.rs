@@ -19,6 +19,7 @@ mod pointer_constraints;
 mod resizing;
 mod responsiveness;
 mod switcher;
+mod switcher_content;
 mod toplevel_drag;
 mod viewporter;
 mod window_actions;

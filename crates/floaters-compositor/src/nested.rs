@@ -311,12 +311,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .context("bind nested Wayland socket")?;
     let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
     let x11_display = state.start_xwayland(options.xwayland)?;
-    let _shell = crate::companion::Companion::start(
+    state.companion = Some(crate::companion::Companion::start(
         options.shell,
         listener.socket_name(),
         x11_display.as_deref(),
         &state.cursor_theme.settings,
-    )?;
+    )?);
     tracing::info!(socket = ?listener.socket_name(), device = state.nested.as_ref().map(|nested| nested.renderer.device_name()), "nested compositor ready; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {
@@ -364,6 +364,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         state.poll_configuration();
         display.flush_clients().context("flush nested input")?;
         state.render_nested()?;
+        state.follow_switcher_chrome();
         display
             .flush_clients()
             .context("flush nested frame events")?;

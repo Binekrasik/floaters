@@ -1,4 +1,4 @@
-//! Shell state: the desktop snapshot, per-output panels and the launcher.
+//! Shell state: the desktop snapshot, per-output panels, Alt+Tab overlays and the launcher.
 //!
 //! Lives on the GPUI main thread as one entity. Views read it during render and call its methods
 //! from input handlers. Blocking work goes through [`service`](crate::service) workers, whose
@@ -8,21 +8,24 @@ use crate::{
     launcher::Launcher,
     layout::{self, ListPosition},
     service::{Event, LaunchId, Request, Requests, ServiceChannels},
+    switcher::{self, Forecasts, OverlaySlot, SwitcherOverlay, icons},
     taskbar::Taskbar,
 };
 use floaters_ipc::{Snapshot, TaskbarLayout, WindowAction};
 use gpui::{
     App, AppContext as _, Bounds, Context, DisplayId, Entity, Global, LinuxWindowBackground,
-    Subscription, Task, TitlebarOptions, WindowBounds, WindowHandle, WindowId, WindowKind,
-    WindowOptions,
+    RenderImage, Subscription, Task, TitlebarOptions, WindowBounds, WindowHandle, WindowId,
+    WindowKind, WindowOptions,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, size,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// Keeps the shell alive when no panel window holds it, such as with no outputs connected.
@@ -33,8 +36,21 @@ impl Global for ShellRoot {}
 
 const MAX_PANELS: usize = 16;
 const MAX_QUERY_CHARS: usize = 128;
+/// Application icons kept in memory before the oldest are forgotten.
+const MAX_ICONS: usize = 512;
 /// Retry cadence for taskbar layouts the compositor has not applied.
 const PUBLISH_RETRY: Duration = Duration::from_millis(250);
+/// Shortest time between redraws of the overlay for the next Alt+Tab session.
+const PRERENDER_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Which parts of the shell this process runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Taskbar, launcher and Alt+Tab overlay.
+    Full,
+    /// Only the Alt+Tab overlay, for a compositor started without `--shell`.
+    SwitcherOnly,
+}
 
 struct Panel {
     window: WindowHandle<Taskbar>,
@@ -73,11 +89,25 @@ pub(crate) struct Shell {
     applications: Option<Vec<Application>>,
     pub(crate) launcher: Option<LauncherState>,
     panels: HashMap<DisplayId, Panel>,
-    /// Displays that already got a panel. A compositor-closed panel is not reopened.
+    /// One overlay surface per display and prepared opening direction.
+    switcher_overlays: HashMap<(DisplayId, OverlaySlot), WindowHandle<SwitcherOverlay>>,
+    /// Displays that already got their windows. A compositor-closed window is not reopened.
     served_displays: HashSet<DisplayId>,
+    mode: Mode,
     requests: Requests,
     next_launcher_id: u64,
     failure: Rc<RefCell<Option<anyhow::Error>>>,
+    switcher_icons: HashMap<String, Arc<RenderImage>>,
+    fallback_icon: Arc<RenderImage>,
+    close_buttons: switcher::CloseButtons,
+    /// Application IDs waiting for the running icon loader, or the next one.
+    icons_to_load: HashMap<String, String>,
+    icon_loader: Option<Task<()>>,
+    icon_generation: u64,
+    /// The drawn contents for the sessions the next Alt+Tab and Alt+Shift+Tab would open.
+    forecasts: Forecasts,
+    prerender_refresh: Option<Task<()>>,
+    last_prerender: Option<Instant>,
     _tasks: [Task<()>; 4],
     _subscriptions: [Subscription; 2],
 }
@@ -89,9 +119,21 @@ impl Shell {
         snapshot: Snapshot,
         channels: ServiceChannels,
         failure: Rc<RefCell<Option<anyhow::Error>>>,
+        mode: Mode,
     ) {
-        let shell = cx.new(|cx| Self::new(snapshot, channels, failure, cx));
-        shell.update(cx, Self::reconcile_displays);
+        if let Err(error) = cx
+            .text_system()
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../assets/switcher/InstrumentSans.ttf"
+            ))])
+        {
+            eprintln!("floaters-shell: register the Alt+Tab font: {error:#}");
+        }
+        let shell = cx.new(|cx| Self::new(snapshot, channels, failure, mode, cx));
+        shell.update(cx, |shell, cx| {
+            shell.queue_switcher_icons(cx);
+            shell.reconcile_displays(cx);
+        });
         cx.set_global(ShellRoot { _shell: shell });
     }
 
@@ -99,6 +141,7 @@ impl Shell {
         snapshot: Snapshot,
         channels: ServiceChannels,
         failure: Rc<RefCell<Option<anyhow::Error>>>,
+        mode: Mode,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let ServiceChannels {
@@ -120,12 +163,23 @@ impl Shell {
             applications: None,
             launcher: None,
             panels: HashMap::new(),
+            switcher_overlays: HashMap::new(),
             served_displays: HashSet::new(),
+            mode,
             requests,
             next_launcher_id: 0,
             failure,
+            switcher_icons: HashMap::new(),
+            fallback_icon: icons::fallback(),
+            close_buttons: switcher::CloseButtons::load(),
+            icons_to_load: HashMap::new(),
+            icon_loader: None,
+            icon_generation: 0,
+            forecasts: Forecasts::default(),
+            prerender_refresh: None,
+            last_prerender: None,
             _tasks: [
-                Self::discover_applications(cx),
+                Self::discover_applications(cx, mode),
                 Self::receive_snapshots(snapshots, cx),
                 Self::receive_events(events, cx),
                 Self::retry_publishes(cx),
@@ -134,8 +188,14 @@ impl Shell {
         }
     }
 
-    fn discover_applications(cx: &Context<'_, Self>) -> Task<()> {
-        let discovery = cx.background_spawn(async { catalog::discover() });
+    fn discover_applications(cx: &Context<'_, Self>, mode: Mode) -> Task<()> {
+        // The switcher-only shell has no launcher to fill.
+        let discovery = cx.background_spawn(async move {
+            match mode {
+                Mode::Full => catalog::discover(),
+                Mode::SwitcherOnly => Vec::new(),
+            }
+        });
         cx.spawn(async move |shell, cx| {
             let applications = discovery.await;
             let _ = shell.update(cx, |shell, cx| {
@@ -189,8 +249,157 @@ impl Shell {
         if snapshot != self.snapshot {
             self.snapshot = snapshot;
             cx.notify();
+            self.schedule_prerender(cx);
+            self.queue_switcher_icons(cx);
             self.publish_taskbars(cx);
         }
+    }
+
+    /// Refreshes the drawn next-session contents, at most once per [`PRERENDER_INTERVAL`].
+    fn schedule_prerender(&mut self, cx: &mut Context<'_, Self>) {
+        if self.prerender_refresh.is_some() {
+            return;
+        }
+        let delay = self.last_prerender.map_or(Duration::ZERO, |last| {
+            PRERENDER_INTERVAL.saturating_sub(last.elapsed())
+        });
+        self.prerender_refresh = Some(cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(delay).await;
+            // An error means the shell closed before the timer fired.
+            let _ = shell.update(cx, |shell, cx| {
+                shell.prerender_refresh = None;
+                shell.refresh_prerender(cx);
+            });
+        }));
+    }
+
+    fn refresh_prerender(&mut self, cx: &mut Context<'_, Self>) {
+        self.last_prerender = Some(Instant::now());
+        // Without a forecast, such as during animations, the last drawn sessions stay usable.
+        let Some(forward) = &self.snapshot.next_switcher else {
+            return;
+        };
+        let forecasts = Forecasts::new(
+            switcher::model(&self.snapshot, forward),
+            self.snapshot
+                .next_switcher_reverse
+                .as_ref()
+                .map(|reverse| switcher::model(&self.snapshot, reverse)),
+        );
+        if forecasts != self.forecasts {
+            self.forecasts = forecasts;
+            cx.notify();
+        }
+    }
+
+    /// Queues the current windows' icons, so Alt+Tab finds them already loaded.
+    fn queue_switcher_icons(&mut self, cx: &mut Context<'_, Self>) {
+        for window in &self.snapshot.windows {
+            let key = icons::key(&window.app_id);
+            if !self.switcher_icons.contains_key(&key) {
+                self.icons_to_load
+                    .entry(key)
+                    .or_insert_with(|| window.app_id.clone());
+            }
+        }
+        self.load_queued_icons(cx);
+    }
+
+    /// Runs one loader at a time; a completion starts the next batch.
+    fn load_queued_icons(&mut self, cx: &mut Context<'_, Self>) {
+        if self.icon_loader.is_some() || self.icons_to_load.is_empty() {
+            return;
+        }
+        let batch: Vec<_> = std::mem::take(&mut self.icons_to_load)
+            .into_iter()
+            .collect();
+        let loading = cx.background_spawn(async move {
+            batch
+                .into_iter()
+                .map(|(key, app_id)| {
+                    let icon = icons::load(&app_id);
+                    (key, icon)
+                })
+                .collect::<Vec<_>>()
+        });
+        self.icon_loader = Some(cx.spawn(async move |shell, cx| {
+            let loaded = loading.await;
+            // An error means the shell closed while the icons were loading.
+            let _ = shell.update(cx, |shell, cx| {
+                shell.icon_loader = None;
+                shell.store_switcher_icons(loaded, cx);
+                shell.load_queued_icons(cx);
+            });
+        }));
+    }
+
+    fn store_switcher_icons(
+        &mut self,
+        loaded: Vec<(String, Arc<RenderImage>)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if loaded.is_empty() {
+            return;
+        }
+        for (key, icon) in loaded {
+            if self.switcher_icons.len() >= MAX_ICONS {
+                for (_, old) in self.switcher_icons.drain() {
+                    cx.drop_image(old, None);
+                }
+            }
+            self.switcher_icons.insert(key, icon);
+        }
+        self.icon_generation = self.icon_generation.saturating_add(1);
+        cx.notify();
+    }
+
+    /// The contents of the display's `slot` overlay surface.
+    pub(crate) fn switcher_model(
+        &self,
+        display: DisplayId,
+        slot: OverlaySlot,
+        cx: &App,
+    ) -> Option<switcher::Model> {
+        let output = Self::find_display_output(&self.snapshot, display, cx)?;
+        let mut model =
+            switcher::overlay_contents(&self.snapshot, &self.forecasts, output.id, slot)?;
+        model.icon_generation = self.icon_generation;
+        Some(model)
+    }
+
+    /// Whether the compositor currently has an Alt+Tab session open.
+    pub(crate) fn session_open(&self) -> bool {
+        self.snapshot.switcher.is_some()
+    }
+
+    /// The icon for `app_id`, or the fallback until it has loaded.
+    pub(crate) fn switcher_icon(&self, app_id: &str) -> Arc<RenderImage> {
+        Arc::clone(
+            self.switcher_icons
+                .get(&icons::key(app_id))
+                .unwrap_or(&self.fallback_icon),
+        )
+    }
+
+    pub(crate) fn switcher_close_button(&self, hovered: bool) -> Arc<RenderImage> {
+        self.close_buttons.image(hovered)
+    }
+
+    /// The snapshot output at this display's position, the mapping panels and overlays share.
+    fn find_display_output<'a>(
+        snapshot: &'a Snapshot,
+        display: DisplayId,
+        cx: &App,
+    ) -> Option<&'a floaters_ipc::Output> {
+        let origin = cx.find_display(display)?.bounds().origin;
+        let (x, y) = (
+            layout::origin_coordinate(origin.x),
+            layout::origin_coordinate(origin.y),
+        );
+        snapshot
+            .outputs
+            .iter()
+            .find(|output| output.geometry[0] == x && output.geometry[1] == y)
     }
 
     fn handle_event(&mut self, event: Event, cx: &mut Context<'_, Self>) {
@@ -262,6 +471,16 @@ impl Shell {
                 });
             }
         }
+        self.switcher_overlays.retain(|(display, _), overlay| {
+            let keep = connected.contains(display);
+            if !keep {
+                let overlay = *overlay;
+                cx.defer(move |cx| {
+                    let _ = overlay.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+            keep
+        });
         if self
             .launcher
             .as_ref()
@@ -274,7 +493,11 @@ impl Shell {
         for display in displays {
             let id = display.id();
             if self.served_displays.len() < MAX_PANELS && self.served_displays.insert(id) {
-                Self::open_panel(id, cx);
+                if self.mode == Mode::Full {
+                    Self::open_panel(id, cx);
+                }
+                Self::open_switcher_overlay(id, OverlaySlot::Primary, cx);
+                Self::open_switcher_overlay(id, OverlaySlot::ReverseForecast, cx);
             }
         }
     }
@@ -321,6 +544,45 @@ impl Shell {
         });
     }
 
+    /// Opens one of the display's transparent Alt+Tab overlays, deferred for the same reason as
+    /// panels.
+    ///
+    /// An overlay stays mapped while the compositor keeps it out of the scene, so a session only
+    /// repaints an existing surface.
+    fn open_switcher_overlay(display: DisplayId, slot: OverlaySlot, cx: &mut Context<'_, Self>) {
+        let shell = cx.entity();
+        cx.defer(move |cx| {
+            if cx.find_display(display).is_none() {
+                return;
+            }
+            let options = WindowOptions {
+                kind: WindowKind::LayerShell(LayerShellOptions {
+                    namespace: switcher::NAMESPACE.to_owned(),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                    // -1 ignores other surfaces' reservations and covers the whole output.
+                    exclusive_zone: Some(px(-1.0)),
+                    exclusive_edge: None,
+                    margin: None,
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                }),
+                // A zero size makes the compositor stretch the surface between its anchors.
+                window_bounds: Some(layer_window_bounds(0, 0)),
+                ..shell_window_options(display)
+            };
+            let view_shell = shell.clone();
+            let opened = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| SwitcherOverlay::new(view_shell, display, slot, window, cx))
+            });
+            shell.update(cx, |shell, cx| match opened {
+                Ok(window) => {
+                    shell.switcher_overlays.insert((display, slot), window);
+                }
+                Err(error) => shell.fail(error.context("open an Alt+Tab overlay"), cx),
+            });
+        });
+    }
+
     /// Records a panel's configured width and republishes its minimize targets.
     pub(crate) fn panel_resized(
         &mut self,
@@ -342,22 +604,7 @@ impl Shell {
             if panel.width == 0 {
                 continue;
             }
-            let Some(origin) = cx
-                .find_display(*display)
-                .map(|screen| screen.bounds().origin)
-            else {
-                continue;
-            };
-            let (x, y) = (
-                layout::origin_coordinate(origin.x),
-                layout::origin_coordinate(origin.y),
-            );
-            let Some(output) = self
-                .snapshot
-                .outputs
-                .iter()
-                .find(|output| output.geometry[0] == x && output.geometry[1] == y)
-            else {
+            let Some(output) = Self::find_display_output(&self.snapshot, *display, cx) else {
                 continue;
             };
             let layout = layout::taskbar_layout(&self.snapshot, panel.width);
@@ -379,6 +626,8 @@ impl Shell {
     fn window_closed(&mut self, window: WindowId, cx: &mut Context<'_, Self>) {
         self.panels
             .retain(|_, panel| panel.window.window_id() != window);
+        self.switcher_overlays
+            .retain(|_, overlay| overlay.window_id() != window);
         if self
             .launcher
             .as_ref()

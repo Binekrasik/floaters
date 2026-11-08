@@ -1457,11 +1457,10 @@ dependencies = [
  "drm-ffi",
  "floaters-core",
  "floaters-ipc",
+ "floaters-protocols",
  "floaters-render",
  "floaters-vulkan",
- "freedesktop-icons",
  "notify",
- "png 0.18.1",
  "proptest",
  "resvg 0.45.1",
  "rustix 1.1.6",
@@ -1506,6 +1505,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "floaters-protocols"
+version = "0.1.0"
+dependencies = [
+ "wayland-backend",
+ "wayland-client",
+ "wayland-scanner",
+ "wayland-server",
+]
+
+[[package]]
 name = "floaters-render"
 version = "0.1.0"
 dependencies = [
@@ -1520,9 +1529,17 @@ dependencies = [
  "async-channel",
  "env_logger",
  "floaters-ipc",
+ "floaters-protocols",
+ "freedesktop-icons",
  "gpui-ce",
  "gpui_ce_linux",
+ "image",
+ "png 0.18.1",
+ "raw-window-handle",
+ "resvg 0.45.1",
  "serde_json",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]

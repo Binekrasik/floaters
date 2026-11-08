@@ -517,6 +517,17 @@ fn snapshot(state: &State) -> Snapshot {
         windows,
         outputs,
         layers: layer_snapshot(state),
+        switcher: state.switcher.snapshot(&state.policy, &state.windows),
+        next_switcher: state.switcher.upcoming(
+            &state.policy,
+            &state.windows,
+            state.animation_timer.is_some(),
+        ),
+        next_switcher_reverse: state.switcher.upcoming_reverse(
+            &state.policy,
+            &state.windows,
+            state.animation_timer.is_some(),
+        ),
     }
 }
 

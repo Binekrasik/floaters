@@ -122,15 +122,19 @@ Click **Start**, type an application name or keyword, and press Enter or click a
 
 Taskbar buttons show windows on the current workspace, ordered by their session IDs. Click to activate or restore a window; click its active button to minimize it. Right-click a button to request close. **Desktop** toggles show desktop. Maximized and snapped windows leave space for the 44-pixel taskbar; fullscreen windows cover it. Panels stay outside Alt-Tab and normal window actions.
 
+The shell draws the Alt+Tab panel on two transparent `floaters-switcher` layer surfaces per output. These surfaces receive no input. The compositor shows one between the blurred backdrop and the live previews while a switcher session is open. The shell prepares both opening directions on hidden surfaces, so warm Alt+Tab and Alt+Shift+Tab sessions show the panel and previews together on their first frame. During a session, the primary surface updates and the second keeps its prepared contents.
+
+Each buffer names its panel contents through a private Wayland protocol on the connection that commits it. The compositor matches live previews and pointer targets to that buffer's layout while the shell catches up. Selection and activation stay in the compositor; the highlight repaints through the shell. A stalled shell falls back to live previews and a plain selection tint.
+
 The taskbar and launcher use translucent backgrounds with compositor layer blur. `[layer_blur]` in the compositor's TOML config controls namespace selection, saturation, size, pass count, contrast, and additive RGB color bias. These settings reload live. See [Configuration](docs/configuration-usage.md) for defaults, ranges, and rendering costs. `scripts/layer-blur-smoke.py --release` checks live reload and shell transparency in isolated Cage with Vulkan validation.
 
-The shell subscribes to desktop snapshots over IPC and requests a redraw when a window or focus changes. GPUI draws the taskbar and launcher on demand through wgpu, Vulkan first with an OpenGL fallback, and presents them on the layer surfaces with alpha for compositor blur. The shell keeps its last desktop snapshot when an IPC request times out during a VT switch or another compositor stall, and polls snapshots every 250 ms while it is not subscribed. The subscription and taskbar layout updates resume when the compositor responds. Window actions are not replayed after a timeout because the compositor may already have applied them.
+The shell subscribes to desktop snapshots over IPC and requests a redraw when a window, focus or the Alt+Tab session changes. GPUI draws the taskbar, launcher and Alt+Tab panel on demand through wgpu, Vulkan first with an OpenGL fallback, and presents them on the layer surfaces with alpha for compositor blur. The shell keeps its last desktop snapshot when an IPC request times out during a VT switch or another compositor stall, and polls snapshots every 250 ms while it is not subscribed. The subscription and taskbar layout updates resume when the compositor responds. Window actions are not replayed after a timeout because the compositor may already have applied them.
 
 Application discovery reads XDG desktop entries at shell startup, respects hidden entries and desktop visibility, and launches desktop files through `gio launch`. Install GIO for desktop application launching. GPUI selects a system font for shell text and needs a Vulkan or OpenGL driver. The compositor starts the shell with the Floaters Wayland display, `XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP=Floaters`; applications inherit these settings even when Floaters starts from a virtual terminal. Applications with an existing instance on the session bus can reuse that instance; **Floaters demo** always opens a new test window.
 
-GPUI-ce 0.3.0 uses wgpu 29. Its Naga shader compiler emits explicit layout decorations on function-local types that Vulkan validation rejects with `VUID-StandaloneSpirv-None-10684`. This is tracked in [wgpu issue #7696](https://github.com/gfx-rs/wgpu/issues/7696). Shell interaction checks pass on RADV, but the strict validation scans in the blur and Alt+Tab smoke tests fail on this message.
+GPUI-ce 0.3.0 uses wgpu 29. Its Naga shader compiler emits explicit layout decorations on function-local types that Vulkan validation rejects with `VUID-StandaloneSpirv-None-10684`. This is tracked in [wgpu issue #7696](https://github.com/gfx-rs/wgpu/issues/7696). Shell interaction checks pass on RADV, but the strict validation scans in the blur and Alt+Tab smoke tests fail on this message, with or without `--shell`, because the panel is drawn by `floaters-shell`.
 
-The shell redraws when its content or pointer hover changes. It can restart independently; closing it releases panel reservations and leaves application windows functional. To start it manually against a running compositor:
+The shell redraws when its content or pointer hover changes. It can restart independently; closing it releases panel reservations and leaves application windows functional. Without `--shell`, the compositor starts `floaters-shell --switcher-only` at startup, which draws only the Alt+Tab panel and maps no taskbar and reserves no screen space; a missing `floaters-shell` binary only logs a warning. If the shell has exited when Alt+Tab next opens, the compositor starts a switcher-only shell in its place, at most once every two seconds. To start it manually against a running compositor:
 
 ```sh
 WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
@@ -169,6 +173,13 @@ The panel uses the compositor's `[layer_blur]` filter settings and enable switch
 Titles, controls and live thumbnails remain sharp above the blurred background.
 The panel and live previews cast soft shadows.
 
+Selection and input stay in the compositor, so switching, activating and canceling never wait on the
+shell. The compositor publishes each session through the snapshot IPC and draws the live previews and
+blur itself; `floaters-shell` paints the panel, titles, icons and close buttons on its overlay surface.
+A shell that exits, or that stops presenting for 150 ms while its chrome is out of date, leaves the switcher
+working with the blurred backdrop and live previews and a plain tint marking the selection until a shell
+presents again.
+
 Hold Alt and press Tab, Shift+Tab or the arrow keys, or move the pointer over a card, to change the
 selection. Release Alt, press Enter or click a card to activate it. Escape or a click outside cancels.
 Click a card's close button, or press Delete or Alt+F4, to request close. Opening, dismissing and
@@ -184,7 +195,7 @@ The compositor creates an owner-only Unix socket next to its Wayland socket, nam
 ./target/debug/floatersctl --socket "$XDG_RUNTIME_DIR/wayland-floaters.floaters-ipc" maximize 1
 ```
 
-The versioned JSON contract lives in `floaters-ipc`. Window IDs are opaque and session-scoped. Snapshots include output work areas, visible layer metadata and an `animating` flag for window transitions. Connections have bounded buffers and a two-second timeout. Shell event subscriptions and preview requests are unfinished.
+The versioned JSON contract lives in `floaters-ipc`. Window IDs are opaque and session-scoped. Snapshots include output work areas, visible layer metadata, an `animating` flag for window transitions and the open Alt+Tab session. Connections have bounded buffers and a two-second timeout. Preview requests are unfinished.
 
 ## Visual verification
 
@@ -206,7 +217,12 @@ python3 scripts/visual-smoke.py --release --shell
 
 The Alt+Tab test checks translucent chrome, live blur reload, rounded Wayland, X11 and minimized
 Vulkan previews, title and icon pixels, workspace filtering, keyboard and mouse selection,
-close buttons and immediate activation.
+close buttons, immediate activation, a stopped shell falling back to the plain tint without losing
+Tab or Escape, switching after the shell dies mid-session and the panel's return with a replacement
+shell. With or without `--shell` the panel comes from `floaters-shell`; without `--shell` the check also
+confirms a switcher-only shell starts at compositor startup and reserves no screen space. Each run writes
+`timing.json` with per-session frame decisions and selection-to-highlight lag from the compositor's
+`floaters::switcher_chrome` trace, and asserts that warm sessions show chrome on their first frame.
 It requires Cage, grim, Xwayland, Python Pillow and GTK 3 PyGObject:
 
 ```sh

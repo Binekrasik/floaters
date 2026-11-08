@@ -163,6 +163,8 @@ pub(crate) struct State {
     pub(crate) running: bool,
     pub(crate) desktop_windows: Vec<WindowId>,
     pub(crate) switcher: crate::switcher::WindowSwitcher,
+    /// The shell child, absent only in unit tests.
+    pub(crate) companion: Option<crate::companion::Companion>,
     pub(crate) test_input: bool,
     pub(crate) ipc_clients: usize,
     pub(crate) ipc_connections: crate::ipc::Connections,
@@ -199,6 +201,7 @@ impl State {
         PointerConstraintsState::new::<Self>(&display);
         CursorShapeManagerState::new::<Self>(&display);
         crate::toplevel_drag::init(&display);
+        crate::switcher::content::init(&display);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -259,6 +262,7 @@ impl State {
             running: true,
             desktop_windows: Vec::new(),
             switcher: crate::switcher::WindowSwitcher::default(),
+            companion: None,
             test_input: false,
             ipc_clients: 0,
             ipc_connections: crate::ipc::Connections::default(),
@@ -958,6 +962,8 @@ impl CompositorHandler for State {
         }
     }
     fn commit(&mut self, surface: &WlSurface) {
+        // Names the overlay's content while the buffer assignment is still visible.
+        crate::switcher::content::surface_committed(surface);
         // Smithay consumes buffer assignments; callback-only commits keep no-op pacing.
         let buffer_changed = compositor::with_states(surface, |states| {
             states

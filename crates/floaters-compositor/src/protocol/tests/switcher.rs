@@ -98,3 +98,143 @@ fn switcher_escape_and_keyboard_focus_loss_cancel_selection() -> anyhow::Result<
     }
     Ok(())
 }
+
+#[test]
+fn switcher_publishes_output_local_cards_and_close_hover_for_the_shell() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, second) = window_client(&mut display, &mut state, true)?;
+    assert!(
+        state
+            .switcher
+            .snapshot(&state.policy, &state.windows)
+            .is_none(),
+        "no session means nothing for the shell to draw"
+    );
+    key(&mut state, 56, true);
+    tab(&mut state);
+    let model = state
+        .switcher
+        .snapshot(&state.policy, &state.windows)
+        .expect("open session is published");
+    let (first_id, second_id) = (
+        state.windows[&first].external_id,
+        state.windows[&second].external_id,
+    );
+    assert_eq!(model.selected, first_id);
+    assert_eq!(model.close_hover, None);
+    assert_eq!(
+        model
+            .cards
+            .iter()
+            .map(|card| card.window)
+            .collect::<Vec<_>>(),
+        [second_id, first_id]
+    );
+    let area = state
+        .policy
+        .output_bounds(state.switcher.output().expect("open session"))
+        .expect("session output exists");
+    let [panel_x, panel_y, panel_w, panel_h] = model.panel;
+    assert!(panel_x + panel_w <= area.width() && panel_y + panel_h <= area.height());
+    let card = model
+        .cards
+        .iter()
+        .find(|card| card.window == first_id)
+        .expect("selected card is visible");
+    let contains = |outer: [u32; 4], inner: [u32; 4]| {
+        inner[0] >= outer[0]
+            && inner[1] >= outer[1]
+            && inner[0] + inner[2] <= outer[0] + outer[2]
+            && inner[1] + inner[3] <= outer[1] + outer[3]
+    };
+    assert!(contains(model.panel, card.geometry));
+    assert!(contains(card.geometry, card.close));
+    assert!(contains(card.geometry, card.preview));
+
+    state.pointer_location = (
+        f64::from(area.x()) + f64::from(card.close[0]) + 1.0,
+        f64::from(area.y()) + f64::from(card.close[1]) + 1.0,
+    )
+        .into();
+    state.switcher_motion();
+    let hovered = state
+        .switcher
+        .snapshot(&state.policy, &state.windows)
+        .expect("session stays open");
+    assert_eq!(hovered.close_hover, Some(first_id));
+    assert_eq!(hovered.selected, first_id);
+    key(&mut state, 1, true);
+    key(&mut state, 1, false);
+    key(&mut state, 56, false);
+    assert!(
+        state
+            .switcher
+            .snapshot(&state.policy, &state.windows)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn switcher_publishes_the_next_session_and_chrome_identity_ignores_only_the_selection()
+-> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, _first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, _second) = window_client(&mut display, &mut state, true)?;
+    let (_c, _, _third) = window_client(&mut display, &mut state, true)?;
+    for (external_id, window) in (100..).zip(state.windows.values_mut()) {
+        window.external_id = external_id;
+    }
+    let forecast = state
+        .switcher
+        .upcoming(&state.policy, &state.windows, false)
+        .expect("windows exist");
+    assert!(
+        state
+            .switcher
+            .upcoming(&state.policy, &state.windows, true)
+            .is_none(),
+        "animations move previews every frame, so no forecast is published"
+    );
+    key(&mut state, 56, true);
+    tab(&mut state);
+    let session = state
+        .switcher
+        .snapshot(&state.policy, &state.windows)
+        .expect("open session is published");
+    assert_eq!(
+        session, forecast,
+        "the shell can show the forecast on the first frame"
+    );
+    assert!(
+        state
+            .switcher
+            .upcoming(&state.policy, &state.windows, false)
+            .is_none(),
+        "an open session is published instead of a forecast"
+    );
+    tab(&mut state);
+    let moved = state
+        .switcher
+        .snapshot(&state.policy, &state.windows)
+        .expect("open session is published");
+    assert_ne!(moved.selected, session.selected);
+    assert_eq!(
+        moved.chrome, session.chrome,
+        "selection alone keeps the chrome"
+    );
+    let (_d, _, _fourth) = window_client(&mut display, &mut state, true)?;
+    state.refresh_switcher();
+    let grown = state
+        .switcher
+        .snapshot(&state.policy, &state.windows)
+        .expect("open session is published");
+    assert_ne!(grown.chrome, moved.chrome, "a new card changes the chrome");
+    key(&mut state, 56, false);
+    Ok(())
+}

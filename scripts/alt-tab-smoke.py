@@ -2,12 +2,16 @@
 """Check Alt+Tab pixels, modal input, minimized previews and close on Wayland and X11 in Cage."""
 import argparse
 import importlib.util
+import json
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from PIL import Image, ImageChops
 
@@ -67,6 +71,20 @@ def preview_height(session):
     return (274 * height + width // 2) // width
 
 
+def process_stopped(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "T"
+    except FileNotFoundError:
+        return False
+
+
+def process_gone(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except FileNotFoundError:
+        return True
+
+
 def blend(background, foreground, alpha):
     return tuple(front * alpha / 255 + back * (1 - alpha / 255)
                  for back, front in zip(background, foreground))
@@ -76,8 +94,80 @@ def composite(background, foreground, alpha):
     return tuple(round(value) for value in blend(background, foreground, alpha))
 
 
-def matches(actual, expected):
-    return max(abs(a - b) for a, b in zip(actual, expected)) <= 1
+def matches(actual, expected, tolerance=1):
+    return max(abs(a - b) for a, b in zip(actual, expected)) <= tolerance
+
+
+def chrome_surface(selected):
+    """Premultiplied (rgb, alpha) of the shell's 8-bit card surface, each blend rounded to a whole value."""
+    rgb, alpha = round(32 * 64 / 255), 64
+    if selected:
+        rgb, alpha = round(38 + rgb * (255 - 38) / 255), round(38 + alpha * (255 - 38) / 255)
+    return rgb, alpha
+
+
+def ellipsis_gap(title):
+    """Blank columns between a title's last glyph and its ellipsis dots, from the bright ink in `title`."""
+    columns = [any(min(title.getpixel((column, row))) > 225 for row in range(title.height)) for column in range(title.width)]
+    runs = []
+    for column, inked in enumerate(columns):
+        if inked:
+            if runs and runs[-1][1] == column - 1:
+                runs[-1][1] = column
+            else:
+                runs.append([column, column])
+    dots = runs[-3:]
+    assert len(runs) >= 4 and all(end - start < 3 for start, end in dots), runs
+    assert all(following[0] - preceding[1] == 2 for preceding, following in zip(dots, dots[1:])), dots
+    return dots[0][0] - runs[-4][1] - 1
+
+
+def percentile(values, ratio):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(ratio * len(ordered)))]
+
+
+def chrome_frames(artifacts):
+    """Parse the compositor's per-frame Alt+Tab trace: one dict per drawn session frame, in order."""
+    pattern = re.compile(r"floaters::switcher_chrome: decision=(\w+) overlay_mapped=(\w+) "
+                         r"chrome_current=(\w+) selection_current=(\w+) since_open_us=(\d+) since_selection_us=(\d+)")
+    frames = []
+    for match in pattern.finditer((artifacts / "compositor.log").read_text(errors="replace")):
+        decision, mapped, chrome, selection, since_open, since_selection = match.groups()
+        frames.append(dict(decision=decision, mapped=mapped == "true", chrome_current=chrome == "true",
+                           selection_current=selection == "true", since_open_us=int(since_open),
+                           since_selection_us=int(since_selection)))
+    return frames
+
+
+def frame_sessions(artifacts, start):
+    """Group frames logged since `start` into sessions, oldest first."""
+    sessions = []
+    for frame in chrome_frames(artifacts)[start:]:
+        if not sessions or frame["since_open_us"] < sessions[-1][-1]["since_open_us"]:
+            sessions.append([])
+        sessions[-1].append(frame)
+    return sessions
+
+
+def timing_summary(artifacts, start):
+    """Summarize frames logged since `start`: first frame of each session, and selection presentation lag."""
+    sessions = frame_sessions(artifacts, start)
+    first = [session[0] for session in sessions]
+    selection_lags, held_frames = [], 0
+    for session in sessions:
+        held_frames += sum(frame["decision"] == "Held" for frame in session)
+        for index, (previous, frame) in enumerate(zip(session, session[1:])):
+            if frame["since_selection_us"] < previous["since_selection_us"]:
+                presented = next((later for later in session[index + 1:] if later["selection_current"]), None)
+                selection_lags.append(presented["since_selection_us"] / 1000 if presented else None)
+    return dict(sessions=len(sessions), first_frame_shown=sum(frame["decision"] == "Shown" for frame in first),
+                first_frame_chrome_current=sum(frame["chrome_current"] for frame in first),
+                first_frame_selection_current=sum(frame["selection_current"] for frame in first),
+                first_frame_decisions=sorted(set(frame["decision"] for frame in first)),
+                first_frame_since_open_ms=[round(frame["since_open_us"] / 1000, 2) for frame in first],
+                held_frames=held_frames, selection_lag_ms=[round(lag, 2) for lag in selection_lags if lag is not None],
+                selection_lag_unpresented=sum(lag is None for lag in selection_lags))
 
 
 def main():
@@ -85,6 +175,7 @@ def main():
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--shell", action="store_true")
+    parser.add_argument("--bin-dir", type=Path, help="directory holding floaters, floaters-shell and examples/window")
     args = parser.parse_args()
     for tool in ["cage", "grim", "Xwayland"]:
         if not shutil.which(tool):
@@ -97,7 +188,8 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=True)
     session = smoke.Session(repository, artifacts)
     session.env.update(NO_COLOR="1", XDG_CONFIG_HOME=str(artifacts / "config"),
-                       XDG_STATE_HOME=str(artifacts / "state"))
+                       XDG_STATE_HOME=str(artifacts / "state"),
+                       RUST_LOG="info,floaters::switcher_chrome=debug")
     config = artifacts / "config.toml"
 
     def configure_blur(enabled, bias):
@@ -117,7 +209,7 @@ color_bias = {bias!r}
             session.wait_for(reloaded, "switcher blur config reload")
 
     configure_blur(False, [0.0, 0.0, 0.0])
-    profile = "release" if args.release else "debug"
+    binaries = args.bin_dir or repository / "target" / ("release" if args.release else "debug")
     client = artifacts / "client.py"
     client.write_text(CLIENT)
     applications = artifacts / "data/applications"
@@ -136,18 +228,26 @@ color_bias = {bias!r}
         render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
         if render_nodes:
             native_env["WLR_RENDER_DRM_DEVICE"] = str(render_nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
+        session.launch("compositor", ["cage", "--", str(binaries / "floaters"),
                        "--wayland", "--socket", "wayland-floaters-test", "--test-input",
                        "--config", str(config),
                        *(["--shell"] if args.shell else [])], native_env)
         session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.wait_for(lambda: session.child_pid("floaters-shell"), "shell at compositor startup")
         session.wait_for(lambda: "Xwayland ready display=" in (artifacts / "compositor.log").read_text(), "Xwayland")
+        arguments = Path(f"/proc/{session.child_pid('floaters-shell')}/cmdline").read_text().split("\0")
+        assert args.shell != ("--switcher-only" in arguments), arguments
+        if not args.shell:
+            status = session.snapshot()
+            assert not status["layers"], "a switcher-only shell maps no panels"
+            for output in status["outputs"]:
+                assert output["work_area"] == output["geometry"], "a switcher-only shell reserves no space"
         display = re.search(r"Xwayland ready display=(:\d+)", (artifacts / "compositor.log").read_text())[1]
         session.request(dict(type="workspace", index=1))
         session.launch("other-workspace", [sys.executable, str(client), "switcher-other", "Other workspace"])
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 1, "other workspace client")
         session.request(dict(type="workspace", index=0))
-        session.launch("vulkan", [str(repository / "target" / profile / "examples/window")])
+        session.launch("vulkan", [str(binaries / "examples/window")])
         native_title = "Native preview with a title that is too long for the switcher card"
         session.launch("native", [sys.executable, str(client), "switcher-native", native_title])
         session.launch("x11", [sys.executable, str(client), "SwitcherX11", "X11 preview"],
@@ -163,12 +263,12 @@ color_bias = {bias!r}
         session.wait_for_animations()
         session.motion(5, 5)
         background = capture(session, "before-switcher")
+        # Later phases compare chrome against their own desktop capture.
+        backdrop = [background]
 
         def card_pixel(point, selected):
-            # Round once: rounding the panel tint before the selection tint can move the
-            # expected value a full step from the compositor's output.
-            color = blend(background.getpixel(point), (32,) * 3, 64)
-            return composite(color, (255,) * 3, 38) if selected else tuple(map(round, color))
+            rgb, alpha = chrome_surface(selected)
+            return tuple(round(rgb + back * (255 - alpha) / 255) for back in backdrop[0].getpixel(point))
 
         key(session, 56, True)
         tab(session)
@@ -180,12 +280,18 @@ color_bias = {bias!r}
         # Sample over the desktop so GTK focus styling cannot change the corner comparison.
         panel_corner = (positions[-1][0] + 284 + 5 - 1, panel_y)
 
-        def selected_card(index, name):
+        def selected_card(index, name, close_hover=False):
             image = capture(session, name)
-            return image if all(
+            if not all(
                 matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), candidate == index))
                 for candidate, (x, y) in enumerate(positions)
-            ) else None
+            ):
+                return None
+            if close_hover:
+                x, y = positions[index]
+                if image.getpixel((x + 253, y + 11)) != (255, 0, 0):
+                    return None
+            return image
 
         def presented_switcher():
             return selected_card(1, "switcher")
@@ -202,6 +308,8 @@ color_bias = {bias!r}
             title = image.crop((x + 44, y + 5, x + 239, y + 37))
             assert any(min(title.getpixel((px, py))) > 150 for py in range(title.height)
                        for px in range(title.width)), "missing title text"
+            if index == 1:
+                assert ellipsis_gap(title) >= 3, "the space before the ellipsis must stay"
             preview = image.crop((x + 5, y + 42, x + 279, y + 42 + container_height))
             assert len(preview.getcolors(100_000)) > 3, "missing live preview"
             _, _, source_width, source_height = [x11, native, vulkan][index]["geometry"]
@@ -246,7 +354,8 @@ color_bias = {bias!r}
         session.wait_for(lambda: selected_card(1, "tab-after-hover"), "single keyboard selection after hover")
         x, y = positions[2]
         session.motion(x + 263, y + 21)
-        image = session.wait_for(lambda: selected_card(2, "close-selection"), "single close-button selection")
+        image = session.wait_for(lambda: selected_card(2, "close-selection", close_hover=True),
+                                 "single close-button selection and hover")
         for point in [(246, 11), (279, 11), (263, 4), (253, 37)]:
             position = (x + point[0], y + point[1])
             assert matches(image.getpixel(position), card_pixel(position, True)), "close button exceeds its inset"
@@ -300,6 +409,260 @@ color_bias = {bias!r}
         key(session, 1, False)
         key(session, 56, False)
         capture(session, "closed")
+
+        def bare_card(index, name):
+            image = capture(session, name)
+            return image if all(
+                matches(image.getpixel((x + 5, y + 5)),
+                        composite(backdrop[0].getpixel((x + 5, y + 5)), (255,) * 3, 38) if candidate == index
+                        else backdrop[0].getpixel((x + 5, y + 5)))
+                for candidate, (x, y) in enumerate(positions)
+            ) else None
+
+        # A stopped shell loses the chrome after the stall limit while Tab and Escape keep working.
+        session.motion(5, 5)
+        backdrop[0] = capture(session, "before-shell-stall")
+        key(session, 56, True)
+        tab(session)
+        positions = cards(session, 2)
+        session.wait_for(lambda: selected_card(1, "stall-before"), "chrome before the shell stalls")
+        stall_focus = session.snapshot()["focused"]
+        stalled_pid = session.child_pid("floaters-shell")
+        os.kill(stalled_pid, signal.SIGSTOP)
+        try:
+            session.wait_for(lambda: process_stopped(stalled_pid), "shell stop")
+            tab(session)
+            session.wait_for(lambda: bare_card(0, "stalled-selection"), "plain tint for a stalled shell")
+            tab(session)
+            # The frozen overlay is current again when the selection returns to what it last presented.
+            session.wait_for(lambda: selected_card(1, "stalled-selection-returned"), "selection tracked while stopped")
+            key(session, 1, True)
+            key(session, 1, False)
+            key(session, 56, False)
+            assert session.snapshot()["focused"] == stall_focus, "escape cancels while the shell is stopped"
+        finally:
+            os.kill(stalled_pid, signal.SIGCONT)
+        key(session, 56, True)
+        tab(session)
+        session.wait_for(lambda: selected_card(1, "resumed-chrome"), "chrome after the shell resumes")
+        key(session, 1, True)
+        key(session, 1, False)
+        key(session, 56, False)
+        session.wait_for_animations()
+
+        # Warm sessions must show chrome and live previews together on their first frame, in either direction.
+        cycles = 20
+        cycle_stats = len(chrome_frames(artifacts))
+        for cycle in range(cycles):
+            time.sleep(0.25)
+            key(session, 56, True)
+            tab(session, backwards=cycle % 2 == 1)
+            time.sleep(0.1)
+            tab(session, backwards=cycle % 2 == 0)
+            time.sleep(0.1)
+            key(session, 1, True)
+            key(session, 1, False)
+            key(session, 56, False)
+        time.sleep(0.1)
+        timing = timing_summary(artifacts, cycle_stats)
+        (artifacts / "timing.json").write_text(json.dumps(timing, indent=2) + "\n")
+        print("timing", json.dumps(timing))
+        assert timing["sessions"] == cycles, timing["sessions"]
+        assert timing["first_frame_shown"] == cycles, timing["first_frame_decisions"]
+        assert timing["first_frame_chrome_current"] == cycles
+        assert timing["first_frame_selection_current"] == cycles
+        assert timing["selection_lag_unpresented"] == 0, "every selection reached the shell"
+        assert percentile(timing["selection_lag_ms"], 0.95) < 100, timing["selection_lag_ms"]
+        first_session = chrome_frames(artifacts)[0]
+        assert first_session["chrome_current"], "the first Alt+Tab of the session found its chrome ready"
+        assert first_session["selection_current"], "the first Alt+Tab of the session found its highlight ready"
+
+        # Switching keeps working when the shell dies mid-session, and the next session gets a shell back.
+        survivor_focus = session.snapshot()["focused"]
+        backdrop[0] = capture(session, "before-shell-death")
+        key(session, 56, True)
+        tab(session)
+        shell_pid = session.child_pid("floaters-shell")
+        os.kill(shell_pid, signal.SIGKILL)
+        session.wait_for(lambda: process_gone(shell_pid), "shell death")
+        key(session, 56, False)
+        session.wait_for(lambda: session.snapshot()["focused"] != survivor_focus,
+                         "switch after shell death")
+        # The compositor starts at most one replacement shell every two seconds.
+        time.sleep(2.1)
+        backdrop[0] = capture(session, "before-restored-chrome")
+        key(session, 56, True)
+        tab(session)
+        restored = cards(session, 2)
+        positions = restored
+        session.wait_for(lambda: selected_card(1, "restored-chrome"), "switcher chrome after shell restart")
+        key(session, 1, True)
+        key(session, 1, False)
+        key(session, 56, False)
+        def workspace_windows():
+            snapshot = session.snapshot()
+            return [window for window in snapshot["windows"] if window["workspace"] == snapshot["workspace"]]
+
+        # Seventeen windows include a middle page distinct from both prepared opening pages.
+        for index in range(17 - len(workspace_windows())):
+            session.launch(f"paged-{index}", [sys.executable, str(client), f"paged-{index}", f"Paged window {index}"])
+        session.wait_for(lambda: len(workspace_windows()) == 17, "paged clients")
+        session.wait_for_animations()
+        session.motion(5, 5)
+        time.sleep(0.4)
+        backdrop[0] = capture(session, "before-paged")
+
+        def open_switcher(backwards=False):
+            key(session, 56, True)
+            tab(session, backwards=backwards)
+
+        def close_switcher():
+            key(session, 1, True)
+            key(session, 1, False)
+            key(session, 56, False)
+
+        def active_session():
+            return session.snapshot()["switcher"]
+
+        def geometry_cards(switcher, name):
+            """The capture, once every card's highlight matches the session's selection."""
+            image = capture(session, name)
+            return image if all(
+                matches(image.getpixel((card["geometry"][0] + 5, card["geometry"][1] + 5)),
+                        card_pixel((card["geometry"][0] + 5, card["geometry"][1] + 5),
+                                   card["window"] == switcher["selected"]))
+                for card in switcher["cards"]
+            ) else None
+
+        def card_center(card):
+            x, y, width, height = card["geometry"]
+            return x + width // 2, y + height // 2
+
+        def with_stopped_shell(action):
+            pid = session.child_pid("floaters-shell")
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                session.wait_for(lambda: process_stopped(pid), "shell stop")
+                return action()
+            finally:
+                os.kill(pid, signal.SIGCONT)
+
+        # A forward first open finds the page the shell drew ahead of time.
+        forward_mark = len(chrome_frames(artifacts))
+        open_switcher()
+        forward = active_session()
+        assert forward["page"], "17 windows must page the grid"
+        session.wait_for(lambda: geometry_cards(forward, "paged-forward"), "paged forward chrome")
+        close_switcher()
+        first_forward = frame_sessions(artifacts, forward_mark)[0][0]
+        assert first_forward["decision"] == "Shown", first_forward
+        assert first_forward["chrome_current"] and first_forward["selection_current"], first_forward
+
+        # A backward first open lands on the last page, which the shell also drew ahead of time.
+        time.sleep(0.4)
+        backward_mark = len(chrome_frames(artifacts))
+        open_switcher(backwards=True)
+        backward = active_session()
+        assert backward["chrome"] != forward["chrome"]
+        assert {card["window"] for card in backward["cards"]} != {card["window"] for card in forward["cards"]}
+        image = session.wait_for(lambda: geometry_cards(backward, "paged-backward"), "paged backward chrome")
+        for card in backward["cards"]:
+            x, y, width, height = card["preview"]
+            preview = image.crop((x, y, x + width, y + height))
+            assert len(preview.getcolors(100_000)) > 3, "the backward page's previews must be live"
+        close_switcher()
+        first_backward = frame_sessions(artifacts, backward_mark)[0][0]
+        assert first_backward["decision"] == "Shown", first_backward
+        assert first_backward["chrome_current"] and first_backward["selection_current"], first_backward
+
+        def page_flip_while_stopped():
+            """Opens on the first page, tabs to its last card, then stops the shell and tabs to the next page."""
+            time.sleep(0.4)
+            open_switcher()
+            first = active_session()
+            while first["selected"] != first["cards"][-1]["window"]:
+                tab(session)
+                first = active_session()
+            session.wait_for(lambda: geometry_cards(first, "paged-before-flip"), "chrome before the page flip")
+            turned = {}
+
+            def flip():
+                tab(session)
+                turned["switcher"] = active_session()
+
+            return first, turned, flip
+
+        # A click during the held window activates the card on screen, not the card the session moved to.
+        first, turned, flip = page_flip_while_stopped()
+        target = first["cards"][0]
+
+        def click_held():
+            flip()
+            x, y = card_center(target)
+            session.motion(x, y)
+            session.button(True)
+            session.button(False)
+
+        with_stopped_shell(click_held)
+        key(session, 56, False)
+        moved = turned["switcher"]
+        assert moved["cards"][0]["window"] != target["window"], "the Tab must reach another page"
+        assert session.snapshot()["focused"] == target["window"], "a held click activates the visible card"
+        session.wait_for_animations()
+
+        # Past the stall limit the frame shows the session's current page, so the same point hits that page.
+        first, turned, flip = page_flip_while_stopped()
+        point_card = first["cards"][0]
+
+        def click_stalled():
+            flip()
+            time.sleep(0.35)
+            x, y = card_center(point_card)
+            session.motion(x, y)
+            session.button(True)
+            session.button(False)
+
+        with_stopped_shell(click_stalled)
+        key(session, 56, False)
+        moved = turned["switcher"]
+        assert session.snapshot()["focused"] == moved["cards"][0]["window"], "a stalled click follows the bare page"
+        session.wait_for_animations()
+
+        # Closing a card during the held window closes the card on screen.
+        first, turned, flip = page_flip_while_stopped()
+        doomed = first["cards"][1]
+
+        def close_held():
+            flip()
+            x, y, _, _ = doomed["close"]
+            session.motion(x + 12, y + 12)
+            session.button(True)
+            session.button(False)
+
+        with_stopped_shell(close_held)
+        close_switcher()
+        session.wait_for(lambda: all(window["id"] != doomed["window"] for window in session.snapshot()["windows"]),
+                         "held close reaches the visible card")
+        assert len(workspace_windows()) == 16
+        while len(workspace_windows()) > 12:
+            count = len(workspace_windows())
+            window_action(session, workspace_windows()[-1], "close")
+            session.wait_for(lambda: len(workspace_windows()) < count, "close to a single page")
+        session.wait_for_animations()
+
+        # On one page both directions share a layout and differ only in the highlight.
+        for backwards in (False, True):
+            time.sleep(0.4)
+            mark = len(chrome_frames(artifacts))
+            open_switcher(backwards=backwards)
+            close_switcher()
+            first_frame = frame_sessions(artifacts, mark)[0][0]
+            assert first_frame["decision"] == "Shown", (backwards, first_frame)
+            assert first_frame["chrome_current"] and first_frame["selection_current"], (backwards, first_frame)
+
+        held_frames = [frame for sessions in frame_sessions(artifacts, 0) for frame in sessions if frame["decision"] == "Held"]
+        assert held_frames, "a page flip behind a stopped shell must hold the visible layout"
+
         assert "clicked" not in (artifacts / "native.log").read_text()
         assert "clicked" not in (artifacts / "x11.log").read_text()
         for log in artifacts.glob("*.log"):

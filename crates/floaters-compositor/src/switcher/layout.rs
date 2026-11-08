@@ -3,20 +3,18 @@ use super::Hit;
 use floaters_core::{Rect, WindowId};
 use smithay::utils::{Logical, Point};
 
-pub(super) const PADDING: i32 = 5;
+const PADDING: i32 = 5;
 pub(super) const PANEL_RADIUS: f32 = 10.0;
-pub(super) const PAGE_HEIGHT: i32 = 32;
-pub(super) const CARD_PADDING: i32 = 5;
-pub(super) const TITLE_HEIGHT: i32 = 32;
-pub(super) const ICON_SIZE: u32 = 26;
-pub(super) const CLOSE_SIZE: u32 = 32;
+const PAGE_HEIGHT: i32 = 32;
+const CARD_PADDING: i32 = 5;
+const TITLE_HEIGHT: i32 = 32;
+const CLOSE_SIZE: u32 = 32;
 const GAP: i32 = 5;
-pub(super) const TITLE_WIDTH: u32 = 195;
 const PREVIEW_GAP: i32 = 5;
 const CARD_WIDTH: i32 = CARD_PADDING * 2 + 274;
 const CARD_CHROME_HEIGHT: i32 = CARD_PADDING * 2 + TITLE_HEIGHT + PREVIEW_GAP;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Card {
     pub id: WindowId,
     pub rect: Rect,
@@ -187,7 +185,7 @@ mod tests {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     pub panel: Rect,
     pub cards: Vec<Card>,

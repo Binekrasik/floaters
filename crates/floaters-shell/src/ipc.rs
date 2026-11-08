@@ -97,7 +97,7 @@ pub(crate) struct Watch {
 /// How one [`Watch::read`] ended.
 pub(crate) enum WatchEvent {
     /// The newest snapshot received, or `None` after waiting without one; the subscription continues.
-    Snapshots(Option<Snapshot>),
+    Snapshots(Option<Box<Snapshot>>),
     /// The compositor rejected the subscription before accepting it, so it lacks the command.
     Unsupported,
     /// The connection closed or broke; resubscribe and resynchronize.
@@ -157,7 +157,7 @@ impl Watch {
         if closed && latest.is_none() {
             return WatchEvent::Closed;
         }
-        WatchEvent::Snapshots(latest)
+        WatchEvent::Snapshots(latest.map(Box::new))
     }
 }
 

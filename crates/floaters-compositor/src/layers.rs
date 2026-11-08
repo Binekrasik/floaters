@@ -1,11 +1,14 @@
 //! Layer surfaces stay outside window policy. Mapped exclusive zones reserve normal work areas.
 //! The event-loop thread owns layout and focus; rendering retains each surface's buffer guards.
 use crate::protocol::State;
+use crate::switcher::{chrome::CommittedContent, content};
 use floaters_core::{OutputId, Placement, Rect, WindowId};
 use floaters_ipc::TaskbarLayout;
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
-    desktop::{LayerSurface, WindowSurfaceType, layer_map_for_output},
+    desktop::{
+        LayerSurface, WindowSurfaceType, layer_map_for_output, utils::send_frames_surface_tree,
+    },
     output::Output,
     reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
     utils::{Logical, Point},
@@ -27,6 +30,21 @@ pub(crate) struct Layer {
     configured: bool,
     closing: bool,
     taskbar: Option<TaskbarLayout>,
+}
+
+/// Namespace of the shell's Alt+Tab overlays: one surface per output and prepared opening direction.
+const SWITCHER_NAMESPACE: &str = "floaters-switcher";
+
+impl Layer {
+    /// A mapped shell surface carrying the Alt+Tab chrome.
+    pub(crate) fn is_switcher_overlay(&self) -> bool {
+        self.mapped && !self.closing && self.surface.namespace() == SWITCHER_NAMESPACE
+    }
+
+    /// What the buffer this surface currently holds shows.
+    pub(crate) fn content(&self) -> Option<CommittedContent> {
+        content::committed(self.surface.wl_surface())
+    }
 }
 
 impl State {
@@ -214,7 +232,38 @@ impl State {
         }
         self.sync_animations();
         self.request_output_redraw(id);
+        self.release_hidden_switcher_frames();
         true
+    }
+
+    /// Answers frame callbacks on switcher overlays the last frame did not draw.
+    ///
+    /// GPUI waits for the callback of its last presentation before drawing again, and the renderer
+    /// only sends callbacks for surfaces in the scene. Without this, a hidden, fallback or
+    /// unchosen overlay could never draw its next contents.
+    pub(crate) fn release_hidden_switcher_frames(&self) {
+        let drawn = self.switcher.drawn_overlay();
+        let now = self.clock.now();
+        for (id, _, output) in self.layer_outputs() {
+            for entry in self.layers.iter().filter(|entry| {
+                entry.output == id
+                    && entry.is_switcher_overlay()
+                    && drawn != Some(entry.surface.wl_surface())
+            }) {
+                send_frames_surface_tree(entry.surface.wl_surface(), &output, now, None, |_, _| {
+                    Some(output.clone())
+                });
+            }
+        }
+    }
+
+    /// Asks the companion to provide a switcher overlay when no shell has mapped one.
+    pub(crate) fn ensure_switcher_shell(&mut self) {
+        if !self.layers.iter().any(Layer::is_switcher_overlay)
+            && let Some(companion) = &mut self.companion
+        {
+            companion.ensure_switcher();
+        }
     }
 
     pub(crate) fn exclusive_layer_focus(&self) -> Option<WlSurface> {
@@ -330,6 +379,7 @@ pub(crate) fn layer_kinds(foreground: bool) -> [LayerKind; 2] {
 pub(crate) fn layer_visible(entry: &Layer, policy: &floaters_core::WindowManager) -> bool {
     entry.mapped
         && !entry.closing
+        && !entry.is_switcher_overlay()
         && (entry.surface.layer() != LayerKind::Top
             || !fullscreen_covers_output(policy, entry.output))
 }

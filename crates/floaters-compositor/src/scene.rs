@@ -358,7 +358,7 @@ pub(crate) fn window_content_viewport(
     })
 }
 
-fn surface_elements(
+pub(crate) fn surface_elements(
     renderer: &mut VulkanRenderer,
     surface: &WlSurface,
     position: Point<i32, Logical>,
@@ -467,7 +467,7 @@ fn partition_buffers(
     }
     (scanout, rendering)
 }
-fn retain_buffers(surface: &WlSurface, buffers: &mut Vec<SurfaceBuffer>) {
+pub(crate) fn retain_buffers(surface: &WlSurface, buffers: &mut Vec<SurfaceBuffer>) {
     with_surfaces_surface_tree(surface, |surface, states| {
         if let Some(renderer_state) = states.data_map.get::<RendererSurfaceStateUserData>()
             && let Ok(renderer_state) = renderer_state.lock()
@@ -600,22 +600,15 @@ impl Scene<'_> {
         }
         let (window_elements, window_surfaces, window_guards) =
             scene.window_elements(renderer, output_id, origin, backdrops);
-        let (switcher_elements, switcher_surfaces, switcher_buffers) =
-            scene
-                .switcher
-                .elements(renderer, scene.policy, scene.windows, output_id, origin);
-        elements.extend(switcher_elements);
-        if let Some(settings) = scene.layer_blur.settings()
-            && let Some((bounds, radius)) = scene.switcher.backdrop(scene.policy, output_id, origin)
-        {
-            elements.extend(
-                backdrops
-                    .element(blur::BackdropKey::Switcher, bounds, radius, settings)
-                    .map(SceneElement::from),
-            );
-        }
-        surfaces.extend(switcher_surfaces);
-        guards.extend(switcher_buffers);
+        scene.switcher_elements(
+            renderer,
+            output_id,
+            origin,
+            backdrops,
+            &mut elements,
+            &mut surfaces,
+            &mut guards,
+        );
         if let Some(prompt) = scene.recovery_prompt.as_mut()
             && scene
                 .policy
@@ -666,6 +659,43 @@ impl Scene<'_> {
         });
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
+    }
+
+    /// Appends the Alt+Tab previews and shell overlay, then the blurred backdrop beneath them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "appends to the three parallel scene lists built by the caller"
+    )]
+    fn switcher_elements(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+        backdrops: &mut blur::Backdrops,
+        elements: &mut Vec<SceneElement>,
+        surfaces: &mut Vec<WlSurface>,
+        guards: &mut Vec<SurfaceBuffer>,
+    ) {
+        let (switcher_elements, switcher_surfaces, switcher_buffers) = self.switcher.elements(
+            renderer,
+            self.policy,
+            self.windows,
+            self.layers,
+            output_id,
+            origin,
+        );
+        elements.extend(switcher_elements);
+        if let Some(settings) = self.layer_blur.settings()
+            && let Some((bounds, radius)) = self.switcher.backdrop(output_id, origin)
+        {
+            elements.extend(
+                backdrops
+                    .element(blur::BackdropKey::Switcher, bounds, radius, settings)
+                    .map(SceneElement::from),
+            );
+        }
+        surfaces.extend(switcher_surfaces);
+        guards.extend(switcher_buffers);
     }
 
     fn window_elements(

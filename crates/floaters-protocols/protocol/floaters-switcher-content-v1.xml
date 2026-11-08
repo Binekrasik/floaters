@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="floaters_switcher_content_v1">
+  <copyright>
+    Copyright (c) Floaters contributors. Licensed under the MIT license.
+  </copyright>
+  <description summary="say which Alt+Tab session a surface buffer shows">
+    A private protocol between the Floaters compositor and its shell. The shell draws the Alt+Tab
+    panel on an overlay surface and names, through this protocol, the session each buffer shows.
+    Requests here travel on the Wayland connection that commits the buffers, and the compositor
+    applies them with the surface's other double-buffered state, so the name stays with its
+    buffer.
+  </description>
+
+  <interface name="floaters_switcher_content_manager_v1" version="1">
+    <description summary="creates per-surface Alt+Tab session objects"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager; existing objects keep working"/>
+    </request>
+
+    <request name="get_surface_content">
+      <description summary="start naming the session of a surface's buffers"/>
+      <arg name="id" type="new_id" interface="floaters_switcher_surface_content_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="floaters_switcher_surface_content_v1" version="1">
+    <description summary="names the Alt+Tab session shown by a surface">
+      Names apply when a wl_surface.commit carries a new buffer. A commit that attaches no new
+      buffer does not apply the name and leaves it waiting for the next buffer, so a failed
+      presentation or a commit that only requests a frame callback cannot claim new contents.
+      The most recent name stays in effect for later buffers until another request replaces it.
+      Attaching a null buffer forgets what the surface shows. A surface can have several of these
+      objects; the latest request from any of them wins.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop naming; the name in effect stays"/>
+    </request>
+
+    <request name="set_session">
+      <description summary="the next buffer shows this session"/>
+      <arg name="chrome_hi" type="uint" summary="upper 32 bits of the chrome identity"/>
+      <arg name="chrome_lo" type="uint" summary="lower 32 bits of the chrome identity"/>
+      <arg name="selected_hi" type="uint" summary="upper 32 bits of the selected window ID"/>
+      <arg name="selected_lo" type="uint" summary="lower 32 bits of the selected window ID"/>
+    </request>
+
+    <request name="clear_session">
+      <description summary="the next buffer shows no session"/>
+    </request>
+  </interface>
+</protocol>
