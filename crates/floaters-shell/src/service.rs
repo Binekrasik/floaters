@@ -1,0 +1,444 @@
+//! Owned worker threads for the blocking work behind the UI: compositor IPC and process spawns.
+//!
+//! Threading: [`Service::start`] runs one request worker and one snapshot watcher. Neither touches
+//! GPUI; results reach the UI through bounded channels. Snapshot updates replace older snapshots; action
+//! and launch completions wait for queue space without blocking the UI. Dropping [`Service`] stops
+//! both threads and joins them. Channel waits check for shutdown, and IPC exchanges have timeouts.
+//!
+//! Requests: window actions run once and are never replayed after a timeout, because the
+//! compositor may already have applied them. Taskbar layouts report whether they applied, and the
+//! UI re-sends a layout that did not.
+use crate::ipc::{self, Watch, WatchEvent};
+use anyhow::Error;
+use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender};
+use floaters_ipc::{Command, Snapshot, TaskbarLayout, WindowAction};
+use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Child,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const REQUEST_CAPACITY: usize = 64;
+const EVENT_CAPACITY: usize = 32;
+const MAX_LAUNCHES: usize = 64;
+const DELIVERY_RETRY: Duration = Duration::from_millis(10);
+
+/// Identifies the launcher session that requested an application launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchId(pub(crate) u64);
+
+/// Completion delivery waits for queue space but never prevents worker shutdown.
+#[derive(Clone)]
+struct Events {
+    sender: AsyncSender<Event>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Events {
+    fn send(&self, mut event: Event) {
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.sender.try_send(event) {
+                Ok(()) | Err(async_channel::TrySendError::Closed(_)) => return,
+                Err(async_channel::TrySendError::Full(pending)) => event = pending,
+            }
+            thread::sleep(DELIVERY_RETRY);
+        }
+    }
+}
+
+pub(crate) enum Request {
+    Action {
+        action: WindowAction,
+        window: Option<u64>,
+    },
+    Taskbar {
+        /// Returned in [`Event::TaskbarResult`] to identify the panel.
+        panel: u64,
+        output: u32,
+        layout: TaskbarLayout,
+    },
+    Launch {
+        id: LaunchId,
+        name: String,
+        command: std::process::Command,
+    },
+}
+
+pub(crate) enum Event {
+    /// A problem to show the user; nothing else changes in response.
+    Notice(String),
+    Launched(LaunchId),
+    LaunchFailed {
+        id: LaunchId,
+        message: String,
+    },
+    TaskbarResult {
+        panel: u64,
+        layout: TaskbarLayout,
+        applied: bool,
+    },
+    /// The compositor IPC failed in a way the shell cannot recover from.
+    Fatal(Error),
+}
+
+/// Handle the UI uses to enqueue work without blocking.
+pub(crate) struct Requests(SyncSender<Request>);
+
+impl Requests {
+    /// Queues `request`. Returns it when the worker's bounded queue is full or the worker stopped.
+    pub(crate) fn submit(&self, request: Request) -> Result<(), Box<Request>> {
+        self.0.try_send(request).map_err(|error| match error {
+            TrySendError::Full(request) | TrySendError::Disconnected(request) => Box::new(request),
+        })
+    }
+}
+
+/// Worker results for the UI to drain.
+pub(crate) struct ServiceChannels {
+    pub(crate) requests: Requests,
+    /// Holds only the newest undelivered snapshot.
+    pub(crate) snapshots: AsyncReceiver<Snapshot>,
+    pub(crate) events: AsyncReceiver<Event>,
+}
+
+/// The running workers. Dropping this stops and joins them.
+pub(crate) struct Service {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Service {
+    /// # Errors
+    /// Returns an error when the OS refuses to create a worker thread.
+    pub(crate) fn start(socket: PathBuf) -> anyhow::Result<(Self, ServiceChannels)> {
+        let (request_sender, request_receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
+        let (snapshot_sender, snapshots) = async_channel::bounded(1);
+        let (event_sender, events) = async_channel::bounded(EVENT_CAPACITY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let event_sender = Events {
+            sender: event_sender,
+            stop: Arc::clone(&stop),
+        };
+        let mut service = Self {
+            stop: Arc::clone(&stop),
+            threads: Vec::with_capacity(2),
+        };
+        service.threads.push({
+            let socket = socket.clone();
+            let stop = Arc::clone(&stop);
+            let events = event_sender.clone();
+            thread::Builder::new()
+                .name("shell-requests".into())
+                .spawn(move || run_requests(&socket, &request_receiver, &stop, &events))?
+        });
+        service
+            .threads
+            .push(
+                thread::Builder::new()
+                    .name("shell-watch".into())
+                    .spawn(move || {
+                        let watcher = Watcher {
+                            socket: &socket,
+                            stop: &stop,
+                            snapshots: &snapshot_sender,
+                            events: &event_sender,
+                        };
+                        watcher.run();
+                    })?,
+            );
+        Ok((
+            service,
+            ServiceChannels {
+                requests: Requests(request_sender),
+                snapshots,
+                events,
+            },
+        ))
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            if thread.join().is_err() {
+                eprintln!("floaters-shell: a service thread panicked");
+            }
+        }
+    }
+}
+
+struct Launch {
+    child: Child,
+    name: String,
+}
+
+fn run_requests(socket: &Path, requests: &Receiver<Request>, stop: &AtomicBool, events: &Events) {
+    let mut launches = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        match requests.recv_timeout(POLL_INTERVAL) {
+            Ok(request) => handle_request(socket, request, &mut launches, events),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        reap_launches(&mut launches, events);
+    }
+}
+
+fn handle_request(socket: &Path, request: Request, launches: &mut Vec<Launch>, events: &Events) {
+    match request {
+        Request::Action { action, window } => {
+            match ipc::request(socket, Command::Action { action, window }) {
+                Ok(Some(_)) => {}
+                Ok(None) => events.send(Event::Notice(
+                    "Floaters did not reply; the action may already have been applied.".into(),
+                )),
+                Err(error) => events.send(Event::Notice(format!("{error:#}"))),
+            }
+        }
+        Request::Taskbar {
+            panel,
+            output,
+            layout,
+        } => {
+            let command = Command::Taskbar {
+                output,
+                layout: layout.clone(),
+            };
+            let applied = match ipc::request(socket, command) {
+                Ok(reply) => reply.is_some(),
+                // The compositor can reject a layout until the new panel's surface is mapped.
+                Err(error) => {
+                    eprintln!("floaters-shell: publish taskbar layout: {error:#}");
+                    false
+                }
+            };
+            events.send(Event::TaskbarResult {
+                panel,
+                layout,
+                applied,
+            });
+        }
+        Request::Launch { id, name, command } => launch(id, name, command, launches, events),
+    }
+}
+
+fn launch(
+    id: LaunchId,
+    name: String,
+    mut command: std::process::Command,
+    launches: &mut Vec<Launch>,
+    events: &Events,
+) {
+    if launches.len() >= MAX_LAUNCHES {
+        events.send(Event::LaunchFailed {
+            id,
+            message: "Too many application launches in progress".into(),
+        });
+        return;
+    }
+    match command.env_remove("WAYLAND_SOCKET").spawn() {
+        Ok(child) => {
+            launches.push(Launch { child, name });
+            events.send(Event::Launched(id));
+        }
+        Err(error) => events.send(Event::LaunchFailed {
+            id,
+            message: format!("Could not launch {name}: {error}. Install gio."),
+        }),
+    }
+}
+
+/// Collects exited launchers. Applications started through GIO keep running after it exits.
+fn reap_launches(launches: &mut Vec<Launch>, events: &Events) {
+    launches.retain_mut(|launch| match launch.child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(status)) => {
+            if !status.success() {
+                events.send(Event::Notice(format!("Could not open {}", launch.name)));
+            }
+            false
+        }
+        Err(error) => {
+            events.send(Event::Notice(format!(
+                "Could not track {}: {error}",
+                launch.name
+            )));
+            false
+        }
+    });
+}
+
+enum Subscription {
+    /// Not subscribed; the next turn resynchronizes through a snapshot and subscribes again.
+    Disconnected,
+    Connected(Watch, UnixStream),
+    /// The compositor rejected the subscription; poll snapshots for this session.
+    Unsupported,
+}
+
+struct Watcher<'a> {
+    socket: &'a Path,
+    stop: &'a AtomicBool,
+    snapshots: &'a AsyncSender<Snapshot>,
+    events: &'a Events,
+}
+
+impl Watcher<'_> {
+    fn run(&self) {
+        let mut subscription = self.connect();
+        while !self.stop.load(Ordering::Relaxed) {
+            subscription = match subscription {
+                Subscription::Connected(mut watch, stream) => match watch.read(&stream) {
+                    WatchEvent::Snapshots(snapshot) => {
+                        if let Some(snapshot) = snapshot {
+                            self.publish(snapshot);
+                        }
+                        Subscription::Connected(watch, stream)
+                    }
+                    WatchEvent::Unsupported => Subscription::Unsupported,
+                    WatchEvent::Closed => Subscription::Disconnected,
+                },
+                Subscription::Disconnected => {
+                    if !self.resynchronize() {
+                        return;
+                    }
+                    let subscription = self.connect();
+                    if matches!(subscription, Subscription::Disconnected) {
+                        thread::sleep(POLL_INTERVAL);
+                    }
+                    subscription
+                }
+                Subscription::Unsupported => {
+                    if !self.resynchronize() {
+                        return;
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                    Subscription::Unsupported
+                }
+            };
+        }
+    }
+
+    /// A successful subscription replies with the current snapshot, so it also resynchronizes.
+    fn connect(&self) -> Subscription {
+        match Watch::connect(self.socket) {
+            Ok((watch, stream)) => Subscription::Connected(watch, stream),
+            Err(error) => {
+                eprintln!("floaters-shell: snapshot subscription failed: {error:#}");
+                Subscription::Disconnected
+            }
+        }
+    }
+
+    /// Polls one snapshot. Returns false after reporting a fatal IPC failure.
+    fn resynchronize(&self) -> bool {
+        match ipc::snapshot(self.socket) {
+            Ok(Some(snapshot)) => {
+                self.publish(snapshot);
+                true
+            }
+            // A timeout keeps the last snapshot; the next turn tries again.
+            Ok(None) => true,
+            Err(error) => {
+                self.events.send(Event::Fatal(error));
+                false
+            }
+        }
+    }
+
+    fn publish(&self, snapshot: Snapshot) {
+        // An error means the UI is gone; the stop flag ends this loop shortly.
+        let _ = self.snapshots.force_send(snapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_full_completion_queue_preserves_order() {
+        let (sender, receiver) = async_channel::bounded(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let events = Events {
+            sender,
+            stop: Arc::clone(&stop),
+        };
+        events.send(Event::Launched(LaunchId(1)));
+        thread::scope(|scope| {
+            let _stop_on_exit = StopOnDrop(&stop);
+            let events = &events;
+            let (finished, completion) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                events.send(Event::Launched(LaunchId(2)));
+                finished
+                    .send(())
+                    .expect("test completion receiver is alive");
+            });
+            assert!(matches!(
+                completion.recv_timeout(Duration::from_millis(20)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Event::Launched(LaunchId(1)))
+            ));
+            completion
+                .recv_timeout(Duration::from_secs(2))
+                .expect("delivery resumes after draining the queue");
+            worker.join().expect("delivery worker does not panic");
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Launched(LaunchId(2)))
+        ));
+    }
+
+    #[test]
+    fn shutdown_cancels_delivery_to_a_full_completion_queue() {
+        let (sender, receiver) = async_channel::bounded(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let events = Events {
+            sender,
+            stop: Arc::clone(&stop),
+        };
+        events.send(Event::Launched(LaunchId(1)));
+        thread::scope(|scope| {
+            let _stop_on_exit = StopOnDrop(&stop);
+            let events = &events;
+            let (finished, completion) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                events.send(Event::Launched(LaunchId(2)));
+                finished
+                    .send(())
+                    .expect("test completion receiver is alive");
+            });
+            stop.store(true, Ordering::Relaxed);
+            completion
+                .recv_timeout(Duration::from_secs(2))
+                .expect("shutdown releases a blocked delivery");
+            worker.join().expect("delivery worker does not panic");
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Launched(LaunchId(1)))
+        ));
+    }
+}
