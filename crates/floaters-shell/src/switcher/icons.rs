@@ -2,37 +2,35 @@
 //!
 //! Loading reads files and rasterizes, so it runs on GPUI's background executor. Files are bounded
 //! in size and SVG references to other files are ignored.
-use super::{ICON_SIZE as SIZE, bgra_image, premultiplied_rgba_image};
+use floaters_ui::images::{fallback_icon as fallback, load_icon, read_bounded};
 use gpui::RenderImage;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-
-const FILE_LIMIT: u64 = 1_048_576;
 
 /// The cache key for `app_id`; lookups ignore case like the desktop-entry aliases.
 pub(crate) fn key(app_id: &str) -> String {
     app_id.to_lowercase()
 }
 
-/// Finds and decodes the icon for `app_id`, or the fallback. Blocks on file I/O.
-pub(crate) fn load(app_id: &str) -> Arc<RenderImage> {
-    icon_path(app_id)
-        .and_then(|path| load_file(&path))
+/// Finds and decodes the icon named `name`, a window app ID or desktop icon name, at
+/// `physical_size`, or the fallback. Blocks on file I/O.
+pub(crate) fn load(name: &str, physical_size: u32) -> Arc<RenderImage> {
+    icon_path(name, physical_size)
+        .and_then(|path| load_icon(&path, physical_size))
         .map_or_else(fallback, Arc::new)
 }
 
-fn icon_path(app_id: &str) -> Option<PathBuf> {
-    let alias = aliases().get(&key(app_id));
-    let name = alias.map_or(app_id, String::as_str);
-    if alias.is_some() && Path::new(name).is_absolute() {
+fn icon_path(name: &str, physical_size: u32) -> Option<PathBuf> {
+    let alias = aliases().get(&key(name));
+    let name = alias.map_or(name, String::as_str);
+    if Path::new(name).is_absolute() {
         Some(PathBuf::from(name))
     } else if !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".." {
         freedesktop_icons::lookup(name)
-            .with_size(u16::try_from(SIZE).expect("fixed icon size"))
+            .with_size(u16::try_from(physical_size).unwrap_or(48))
             .with_theme("Adwaita")
             .find()
     } else {
@@ -43,16 +41,6 @@ fn icon_path(app_id: &str) -> Option<PathBuf> {
 fn aliases() -> &'static HashMap<String, String> {
     static ALIASES: OnceLock<HashMap<String, String>> = OnceLock::new();
     ALIASES.get_or_init(discover)
-}
-
-fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    (u64::try_from(bytes.len()).ok()? <= limit).then_some(bytes)
 }
 
 fn discover() -> HashMap<String, String> {
@@ -148,95 +136,6 @@ fn add_entry(aliases: &mut HashMap<String, String>, id: &str, text: &str) {
     }
 }
 
-fn load_file(path: &Path) -> Option<RenderImage> {
-    let bytes = read_bounded(path, FILE_LIMIT)?;
-    if path.extension().is_some_and(|ext| ext == "svg") {
-        svg_pixels(&bytes)
-    } else {
-        png_pixels(&bytes).map(|pixels| bgra_image(pixels, SIZE, SIZE))
-    }
-}
-
-fn svg_pixels(bytes: &[u8]) -> Option<RenderImage> {
-    let options = resvg::usvg::Options {
-        image_href_resolver: resvg::usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..Default::default()
-    };
-    let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(SIZE, SIZE)?;
-    let size = f32::from(u16::try_from(SIZE).expect("fixed icon size"));
-    let scale = (size / tree.size().width()).min(size / tree.size().height());
-    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(
-        (size - tree.size().width() * scale) / 2.0,
-        (size - tree.size().height() * scale) / 2.0,
-    );
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    Some(premultiplied_rgba_image(pixmap.take(), SIZE, SIZE))
-}
-
-fn png_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut decoder = png::Decoder::new_with_limits(
-        std::io::Cursor::new(bytes),
-        png::Limits {
-            bytes: 8 * 1024 * 1024,
-        },
-    );
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let (width, height) = (reader.info().width, reader.info().height);
-    if width == 0 || height == 0 || width > 1024 || height > 1024 {
-        return None;
-    }
-    let mut raster = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut raster).ok()?;
-    let channels = info.color_type.samples();
-    let mut pixels = vec![0; usize::try_from(SIZE * SIZE * 4).expect("fixed icon size")];
-    let target_w = (SIZE * width / width.max(height)).max(1);
-    let target_h = (SIZE * height / width.max(height)).max(1);
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let source = usize::try_from((y * height / target_h) * width + x * width / target_w)
-                .ok()?
-                * channels;
-            let color = raster.get(source..source + channels)?;
-            let rgba = match info.color_type {
-                png::ColorType::Rgba => [color[0], color[1], color[2], color[3]],
-                png::ColorType::Rgb => [color[0], color[1], color[2], 255],
-                png::ColorType::GrayscaleAlpha => [color[0], color[0], color[0], color[1]],
-                png::ColorType::Grayscale => [color[0], color[0], color[0], 255],
-                png::ColorType::Indexed => return None,
-            };
-            let target = usize::try_from(
-                ((y + (SIZE - target_h) / 2) * SIZE + x + (SIZE - target_w) / 2) * 4,
-            )
-            .ok()?;
-            pixels[target..target + 4].copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
-        }
-    }
-    Some(pixels)
-}
-
-/// The generic window icon, drawn until an application icon is available.
-pub(crate) fn fallback() -> Arc<RenderImage> {
-    let size = usize::try_from(SIZE).expect("fixed icon size");
-    let mut pixels = vec![0; size * size * 4];
-    for y in 3..21 {
-        for x in 2..22 {
-            let rgba = if y < 8 {
-                [45, 140, 215, 255]
-            } else {
-                [230, 230, 230, 255]
-            };
-            pixels[(y * size + x) * 4..(y * size + x + 1) * 4]
-                .copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
-        }
-    }
-    Arc::new(bgra_image(pixels, SIZE, SIZE))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,37 +162,5 @@ mod tests {
             "[Desktop Entry]\nHidden=true\nIcon=hidden\n",
         );
         assert!(!aliases.contains_key("hidden"));
-    }
-
-    #[test]
-    fn png_icons_preserve_aspect_and_stay_straight_alpha_bgra() {
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
-            encoder.set_color(png::ColorType::Rgba);
-            let mut writer = encoder.write_header().unwrap();
-            writer
-                .write_image_data(&[200, 100, 50, 128, 0, 0, 255, 255])
-                .unwrap();
-        }
-        let pixels = png_pixels(&bytes).unwrap();
-        assert_eq!(&pixels[..4], &[0; 4]);
-        let size = usize::try_from(SIZE).unwrap();
-        assert_eq!(
-            &pixels[6 * size * 4..6 * size * 4 + 4],
-            &[50, 100, 200, 128]
-        );
-        assert_eq!(
-            &pixels[(6 * size + size - 1) * 4..(6 * size + size) * 4],
-            &[255, 0, 0, 255]
-        );
-        assert!(png_pixels(b"invalid image").is_none());
-    }
-
-    #[test]
-    fn the_fallback_icon_is_the_expected_size() {
-        let image = fallback();
-        let size = image.size(0);
-        assert_eq!((size.width.0, size.height.0), (26, 26));
     }
 }

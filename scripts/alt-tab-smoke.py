@@ -262,6 +262,13 @@ color_bias = {bias!r}
         window_action(session, x11, "activate")
         session.wait_for_animations()
         session.motion(5, 5)
+        if args.shell:
+            # Comparing against a capture from before the wallpaper's first frame reports the
+            # wallpaper itself as a failed corner, so wait for it to reach the output.
+            width = session.snapshot()["outputs"][0]["geometry"][2]
+            session.wait_for(lambda: session.layer("floaters-wallpaper"), "wallpaper mapping")
+            session.wait_for(lambda: capture(session, "wallpaper").getpixel((width - 10, 10))[2] > 30,
+                             "wallpaper presentation")
         background = capture(session, "before-switcher")
         # Later phases compare chrome against their own desktop capture.
         backdrop = [background]
@@ -296,8 +303,9 @@ color_bias = {bias!r}
         def presented_switcher():
             return selected_card(1, "switcher")
         image = session.wait_for(presented_switcher, "switcher presentation")
-        assert all(back * 0.75 - 1 <= actual <= back + 1 for actual, back in
-                   zip(image.getpixel(panel_corner), background.getpixel(panel_corner))), "panel corner is not rounded"
+        corner_pixels = (image.getpixel(panel_corner), background.getpixel(panel_corner))
+        assert all(back * 0.75 - 1 <= actual <= back + 1 for actual, back in zip(*corner_pixels)), \
+            f"panel corner is not rounded: {corner_pixels} at {panel_corner}"
         border_point = (panel_x + 100, panel_y)
         assert matches(image.getpixel(border_point), composite(card_pixel(border_point, False), (96,) * 3, 128)), "missing translucent panel border"
         shadow_point = (panel_x + 100, panel_y - 8)

@@ -16,7 +16,61 @@ pub(crate) enum Action {
     Cycle(bool),
     Workspace(i8),
     ShowDesktop,
+    /// A shortcut handed to the shell; not taken while no taskbar is mapped.
+    Shell(floaters_ipc::ShellShortcut),
 }
+/// The shell's Super+digit shortcut for an evdev key, which stays layout-independent.
+pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Option<Action> {
+    if !modifiers.logo || modifiers.ctrl || modifiers.alt || modifiers.shift {
+        return None;
+    }
+    // KEY_1 through KEY_9 are the evdev codes 2 through 10.
+    let index = evdev_key.checked_sub(2).filter(|index| *index < 9)?;
+    Some(Action::Shell(floaters_ipc::ShellShortcut::ActivateApp {
+        index: u8::try_from(index).ok()?,
+    }))
+}
+
+/// Publishes `shortcut` for the shell, bounded to the newest
+/// [`floaters_ipc::MAX_RECENT_SHORTCUTS`] events.
+fn publish_shell_shortcut(state: &mut State, shortcut: floaters_ipc::ShellShortcut) {
+    let output = state.shortcut_output().map(|id| id.0);
+    let sequence = state.next_shortcut_sequence;
+    state.next_shortcut_sequence = state.next_shortcut_sequence.saturating_add(1);
+    state
+        .shell_shortcuts
+        .push_back(floaters_ipc::ShortcutEvent {
+            sequence,
+            output,
+            shortcut,
+        });
+    if state.shell_shortcuts.len() > floaters_ipc::MAX_RECENT_SHORTCUTS {
+        state.shell_shortcuts.pop_front();
+    }
+}
+
+impl State {
+    /// The output a keyboard shortcut applies to: the focused window's, then the pointer's.
+    fn shortcut_output(&self) -> Option<floaters_core::OutputId> {
+        self.policy
+            .focused()
+            .and_then(|id| self.policy.window(id))
+            .map(floaters_core::Window::output)
+            .or_else(|| {
+                self.output_areas()
+                    .into_iter()
+                    .find(|(_, area)| {
+                        area.contains(self.pointer_location.x, self.pointer_location.y)
+                    })
+                    .map(|(id, _)| id)
+            })
+    }
+
+    pub(crate) fn publish_super_tap(&mut self) {
+        publish_shell_shortcut(self, floaters_ipc::ShellShortcut::Start);
+    }
+}
+
 pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action> {
     if modifiers.ctrl && modifiers.alt {
         let first = match symbol {
@@ -61,6 +115,9 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
             keysyms::KEY_Up => Some(Action::Maximize),
             keysyms::KEY_Down => Some(Action::Restore),
             keysyms::KEY_d | keysyms::KEY_D => Some(Action::ShowDesktop),
+            keysyms::KEY_t | keysyms::KEY_T => {
+                Some(Action::Shell(floaters_ipc::ShellShortcut::Taskbar))
+            }
             _ => None,
         };
     }
@@ -80,6 +137,10 @@ impl State {
                 {
                     tracing::warn!(vt, ?error, "switch virtual terminal");
                 }
+                return;
+            }
+            Action::Shell(shortcut) => {
+                publish_shell_shortcut(self, shortcut);
                 return;
             }
             Action::Cycle(backwards) => {
@@ -182,7 +243,8 @@ impl State {
             | Action::SwitchVt(_)
             | Action::Cycle(_)
             | Action::Workspace(_)
-            | Action::ShowDesktop => return,
+            | Action::ShowDesktop
+            | Action::Shell(_) => return,
         };
         if let Err(error) = result {
             tracing::debug!(?error, "window action rejected");
@@ -193,6 +255,30 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn digit_shortcuts_need_super_alone_and_cover_one_through_nine() {
+        let logo = ModifiersState {
+            logo: true,
+            ..ModifiersState::default()
+        };
+        for (evdev, index) in (2u32..=10).zip(0u8..) {
+            assert_eq!(
+                digit_shortcut(&logo, evdev),
+                Some(Action::Shell(floaters_ipc::ShellShortcut::ActivateApp {
+                    index
+                }))
+            );
+        }
+        // KEY_ESC is below KEY_1 and KEY_0 is above KEY_9.
+        assert_eq!(digit_shortcut(&logo, 1), None);
+        assert_eq!(digit_shortcut(&logo, 11), None);
+        let with_shift = ModifiersState {
+            shift: true,
+            ..logo
+        };
+        assert_eq!(digit_shortcut(&with_shift, 2), None);
+        assert_eq!(digit_shortcut(&ModifiersState::default(), 2), None);
+    }
     #[test]
     fn virtual_terminal_shortcuts_accept_function_keys_and_xkb_vt_symbols() {
         for first in [keysyms::KEY_F1, keysyms::KEY_XF86Switch_VT_1] {

@@ -23,6 +23,10 @@
 //! [`Backdrops::take_partial`], and the caller renders the frame again with full damage before
 //! presenting it.
 //!
+//! A backdrop whose region opaque elements in front cover completely contributes nothing, so
+//! [`Backdrops::finish`] leaves it out of the frame. Its filter cost and its hold on scanout end
+//! with it, whatever covers it: a fullscreen window, a panel above, or the layer's own opaque fill.
+//!
 //! [`Backdrops`] is per output and outlives frames: each [`BackdropKey`] keeps one [`Id`], its
 //! commit counter and the inputs it saw in the previous frame. Keys absent from a frame are
 //! dropped when the frame finishes. Coordinates are output-local physical pixels at scale 1,
@@ -199,6 +203,7 @@ impl Backdrops {
     ) -> Vec<SceneElement> {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
+        let elements = self.drop_covered_backdrops(elements);
         self.entries.retain(|entry| entry.frame == Some(frame));
         self.partial.set(false);
         self.indices.clear();
@@ -226,6 +231,34 @@ impl Backdrops {
             }
             BackdropMode::Scoped => self.scope(elements, output),
         }
+    }
+
+    /// Removes every backdrop whose whole region is hidden behind opaque elements in front of it,
+    /// and forgets its entry, so a backdrop uncovered later starts with a full sample area.
+    fn drop_covered_backdrops(&mut self, elements: Vec<SceneElement>) -> Vec<SceneElement> {
+        let covered: Vec<usize> = elements
+            .iter()
+            .enumerate()
+            .filter(|(index, element)| {
+                matches!(element, SceneElement::Backdrop(backdrop)
+                    if region_is_covered(backdrop.region, &elements[..*index]))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if covered.is_empty() {
+            return elements;
+        }
+        for index in &covered {
+            if let SceneElement::Backdrop(backdrop) = &elements[*index] {
+                self.entries.retain(|entry| entry.key != backdrop.key);
+            }
+        }
+        elements
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !covered.contains(index))
+            .map(|(_, element)| element)
+            .collect()
     }
 
     /// Whether a backdrop was drawn with damage that missed part of its sample area since the
@@ -637,6 +670,22 @@ impl RenderElement<VulkanRenderer> for UnoccludedElement {
     ) -> Result<(), Error> {
         self.0.draw(frame, src, dst, damage, &[])
     }
+}
+
+/// Whether the opaque regions of `front`, ignoring cursors that move away, hide all of `region`.
+fn region_is_covered(region: Rectangle<i32, Physical>, front: &[SceneElement]) -> bool {
+    let opaque = front
+        .iter()
+        .filter(|element| element.kind() != Kind::Cursor)
+        .flat_map(|element| {
+            let origin = element.geometry(scale()).loc;
+            element
+                .opaque_regions(scale())
+                .iter()
+                .map(move |rectangle| Rectangle::new(rectangle.loc + origin, rectangle.size))
+                .collect::<Vec<_>>()
+        });
+    Rectangle::subtract_rects_many([region], opaque).is_empty()
 }
 
 /// Wraps every element in [`UnoccludedElement`] and appends a transparent element covering

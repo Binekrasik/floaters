@@ -1,0 +1,16 @@
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -67,0 +68,3 @@
++
++/// Accessibility actions a window holds while its foreground task is busy.
++const MAX_PENDING_A11Y_ACTIONS: usize = 256;
+@@ -2166 +2169 @@
+-                async_channel::unbounded::<accesskit::ActionRequest>();
++                async_channel::bounded::<accesskit::ActionRequest>(MAX_PENDING_A11Y_ACTIONS);
+@@ -2177,0 +2181 @@
++                // The AT-SPI thread never waits here; an overflowing client loses its newest actions.
+@@ -2179 +2183,3 @@
+-                    action_sender.send_blocking(request).log_err();
++                    if action_sender.try_send(request).is_err() {
++                        log::warn!("dropping an accessibility action: the queue is full");
++                    }

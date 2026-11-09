@@ -50,6 +50,15 @@ impl Plan {
 }
 
 impl BlurSettings {
+    /// Returns these settings at `strength`, in 0 to 1, of their radius, at least 1 pixel.
+    #[must_use]
+    pub fn at_strength(self, strength: f32) -> Self {
+        Self {
+            size: (self.size * strength.clamp(0.0, 1.0)).max(1.0),
+            ..self
+        }
+    }
+
     /// Validates a radius of 1..=32 physical pixels per pass, 1..=8 passes,
     /// saturation and contrast in 0..=2, and additive RGB bias in -1..=1.
     /// All floating-point values must be finite. Neutral color controls are 1, 1, [0; 3].

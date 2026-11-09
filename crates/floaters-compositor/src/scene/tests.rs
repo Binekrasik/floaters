@@ -663,6 +663,65 @@ fn opaque_element_in_front_occludes_only_outside_the_sample_area() {
 }
 
 #[test]
+fn a_fully_covered_backdrop_leaves_the_frame_until_it_is_uncovered() {
+    let mut scene = BlurScene::new();
+    // Covers the panel's blur region exactly, in two opaque pieces.
+    let left = SolidColorBuffer::new((20, 20), [1.0; 4]);
+    let right = SolidColorBuffer::new((20, 20), [1.0; 4]);
+    let covers = |left: &SolidColorBuffer, right: &SolidColorBuffer| {
+        vec![
+            solid(left, (60, 10), Kind::Unspecified),
+            solid(right, (80, 10), Kind::Unspecified),
+        ]
+    };
+    let shown = scene.frame(BackdropMode::Scoped, Vec::new(), None);
+    let id_before = backdrop_in(&shown).id().clone();
+
+    let hidden = scene.frame(BackdropMode::Scoped, covers(&left, &right), None);
+    assert!(
+        !hidden
+            .iter()
+            .any(|element| matches!(element, SceneElement::Backdrop(_))),
+        "a covered panel pays for no filter"
+    );
+    assert!(
+        hidden
+            .iter()
+            .all(|element| !matches!(element, SceneElement::Scoped(_))),
+        "with no backdrop left, nothing loses scanout eligibility"
+    );
+    assert_eq!(scene.backdrops.tracked(), 0, "its entry goes with it");
+
+    let uncovered = scene.frame(BackdropMode::Scoped, Vec::new(), None);
+    assert_ne!(
+        backdrop_in(&uncovered).id(),
+        &id_before,
+        "an uncovered backdrop starts over and repaints its whole sample area"
+    );
+}
+
+#[test]
+fn a_partly_covered_or_translucent_cover_keeps_the_backdrop() {
+    let mut scene = BlurScene::new();
+    let partial = SolidColorBuffer::new((20, 20), [1.0; 4]);
+    let front = vec![solid(&partial, (60, 10), Kind::Unspecified)];
+    let elements = scene.frame(BackdropMode::Scoped, front, None);
+    assert!(
+        elements
+            .iter()
+            .any(|element| matches!(element, SceneElement::Backdrop(_)))
+    );
+    let translucent = SolidColorBuffer::new((40, 20), [0.0, 0.0, 0.0, 0.5]);
+    let front = vec![solid(&translucent, (60, 10), Kind::Unspecified)];
+    let elements = scene.frame(BackdropMode::Scoped, front, None);
+    assert!(
+        elements
+            .iter()
+            .any(|element| matches!(element, SceneElement::Backdrop(_)))
+    );
+}
+
+#[test]
 fn elements_leaving_or_disappearing_from_the_sample_area_mark_it_dirty() {
     for later in [Some((130, 50)), None] {
         let mut scene = BlurScene::new();
@@ -1149,4 +1208,35 @@ fn unfinished_frames_reach_kms_with_their_fence_shortly_before_their_target() {
     // A frame without a target, or one already past it, is committed at once.
     assert_eq!(fence_commit_at(None, hz165, now), now);
     assert!(fence_commit_at(Some(now), hz165, now) <= now);
+}
+
+#[test]
+fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
+    use crate::shell_surface::Blur;
+    let location = (10, -20).into();
+    let size = (300, 200).into();
+    let region = |x, y, width, height, radius| Blur::Region {
+        x,
+        y,
+        width,
+        height,
+        radius,
+    };
+    assert_eq!(
+        super::blur_region(
+            region(290, 190, u32::MAX, u32::MAX, u32::MAX),
+            location,
+            size
+        ),
+        Some((rect(300, 170, 10, 10), 5.0))
+    );
+    for blur in [
+        Blur::Disabled,
+        region(u32::MAX, 0, 10, 10, 0),
+        region(0, u32::MAX, 10, 10, 0),
+        region(0, 0, 0, 10, 0),
+    ] {
+        assert!(super::blur_region(blur, location, size).is_none());
+    }
+    assert!(super::blur_region(Blur::Surface, (i32::MAX, 0).into(), size).is_none());
 }

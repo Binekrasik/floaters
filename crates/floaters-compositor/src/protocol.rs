@@ -174,6 +174,23 @@ pub(crate) struct State {
     pub(crate) caption_grab: Option<(WindowId, crate::actions::Action)>,
     pub(crate) title_bar_click: Option<crate::input::TitleBarClick>,
     pub(crate) shortcut_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// A Super key held since nothing else was pressed; its release opens Start.
+    pub(crate) super_tap: Option<smithay::backend::input::Keycode>,
+    /// Pressed buttons whose release belongs to the popup dismissal that consumed the press.
+    pub(crate) consumed_buttons: std::collections::HashSet<u32>,
+    /// Newest consumed shell shortcuts, oldest first, published through the snapshot.
+    pub(crate) shell_shortcuts: std::collections::VecDeque<floaters_ipc::ShortcutEvent>,
+    pub(crate) next_shortcut_sequence: u64,
+    /// A shell layer holding keyboard focus without an exclusive grab.
+    pub(crate) shell_focus: Option<WlSurface>,
+    /// Live window previews drawn over the picker surface.
+    pub(crate) preview: crate::preview::Previews,
+    /// An output for layer surfaces in tests, which have no backend.
+    #[cfg(test)]
+    pub(crate) test_layer_output: Option<(floaters_core::OutputId, Rect, smithay::output::Output)>,
+    pub(crate) layer_transition_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Workspace popups were last valid for; a change closes them.
+    pub(crate) popup_workspace: floaters_core::WorkspaceId,
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
 }
 impl State {
@@ -202,6 +219,7 @@ impl State {
         CursorShapeManagerState::new::<Self>(&display);
         crate::toplevel_drag::init(&display);
         crate::switcher::content::init(&display);
+        crate::shell_surface::init(&display);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -273,6 +291,16 @@ impl State {
             caption_grab: None,
             title_bar_click: None,
             shortcut_keys: std::collections::HashSet::new(),
+            super_tap: None,
+            consumed_buttons: std::collections::HashSet::new(),
+            shell_shortcuts: std::collections::VecDeque::new(),
+            next_shortcut_sequence: 1,
+            shell_focus: None,
+            preview: crate::preview::Previews::default(),
+            #[cfg(test)]
+            test_layer_output: None,
+            layer_transition_timer: None,
+            popup_workspace: floaters_core::WorkspaceId(0),
             input_serials: VecDeque::with_capacity(64),
         };
         state.arm_cursor_animation();
@@ -425,6 +453,7 @@ impl State {
             tracing::debug!(?error, "focus rejected");
             return;
         }
+        self.shell_focus = None;
         self.configure_windows();
     }
     pub(crate) fn reconcile_focus(&mut self) {
@@ -447,6 +476,10 @@ impl State {
         }
     }
     pub(crate) fn configure_windows(&mut self) {
+        if self.popup_workspace != self.policy.workspace() {
+            self.popup_workspace = self.policy.workspace();
+            self.close_shell_popups();
+        }
         self.refresh_switcher();
         if let Some(config) = &self.config {
             for managed in self.windows.values_mut() {
@@ -1028,6 +1061,10 @@ impl CompositorHandler for State {
             }
         } else if let Some(id) = self.committed_output(surface) {
             self.request_output_frame(id, buffer_changed);
+            // A preview on another output shows this window's content too.
+            if buffer_changed && self.previews_shown() {
+                self.request_redraw();
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
-//! Names the Alt+Tab session on each overlay buffer, over the connection that commits the buffer.
+//! The shell's private Wayland protocols, bound on the connection that commits its buffers: Alt+Tab
+//! session names and per-surface effects.
 //!
 //! GPUI owns the Wayland connection and presents from inside its window draw. Requests sent here
 //! during render reach the compositor before that draw's commit, on the same socket, so the name
@@ -25,14 +26,19 @@
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use floaters_protocols::client::{
+    floaters_shell_surface_effects_v1::{self, FloatersShellSurfaceEffectsV1},
+    floaters_shell_surface_manager_v1::FloatersShellSurfaceManagerV1,
     floaters_switcher_content_manager_v1::FloatersSwitcherContentManagerV1,
     floaters_switcher_surface_content_v1::FloatersSwitcherSurfaceContentV1,
 };
-use gpui::{App, Global, Window, WindowId};
+use floaters_ui::Rect;
+use gpui::{App, Context, Global, Render, Window, WindowHandle, WindowId};
 use raw_window_handle::{
     HasDisplayHandle as _, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
-use std::{ffi::c_void, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
+use std::{
+    cell::RefCell, ffi::c_void, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull, rc::Rc,
+};
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
     Connection, EventQueue, Proxy, delegate_noop,
@@ -45,6 +51,8 @@ struct NoEvents;
 
 delegate_noop!(NoEvents: ignore FloatersSwitcherContentManagerV1);
 delegate_noop!(NoEvents: ignore FloatersSwitcherSurfaceContentV1);
+delegate_noop!(NoEvents: ignore FloatersShellSurfaceManagerV1);
+delegate_noop!(NoEvents: ignore FloatersShellSurfaceEffectsV1);
 
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for NoEvents {
     fn event(
@@ -100,7 +108,11 @@ struct Namer {
     display: NonNull<c_void>,
     connection: Connection,
     manager: FloatersSwitcherContentManagerV1,
+    /// Absent when the compositor predates shaped effects.
+    effects_manager: Option<FloatersShellSurfaceManagerV1>,
     queue: EventQueue<NoEvents>,
+    /// Window-owned handles retire here; a later live window proves destruction can touch the display.
+    retired_effects: Rc<RefCell<Vec<FloatersShellSurfaceEffectsV1>>>,
     _main_thread: PhantomData<*mut ()>,
 }
 
@@ -124,11 +136,14 @@ impl Namer {
         let manager = globals
             .bind(&queue.handle(), 1..=1, ())
             .context("bind the session-name protocol")?;
+        let effects_manager = globals.bind(&queue.handle(), 1..=1, ()).ok();
         Ok(Self {
             display: identity.display,
             connection,
             manager,
+            effects_manager,
             queue,
+            retired_effects: Rc::default(),
             _main_thread: PhantomData,
         })
     }
@@ -157,6 +172,37 @@ impl Namer {
             window: identity,
         })
     }
+
+    /// Starts describing the effects of `window`'s surface, when the compositor offers them.
+    ///
+    /// # Errors
+    /// Same as [`Self::for_window`].
+    fn effects_for_window(&self, window: &Window) -> Result<Option<SurfaceEffects>> {
+        let Some(manager) = &self.effects_manager else {
+            return Ok(None);
+        };
+        let identity = live_identity(window)?;
+        ensure!(
+            identity.display == self.display,
+            "the window is on another Wayland connection"
+        );
+        for effects in self.retired_effects.borrow_mut().drain(..) {
+            effects.destroy();
+        }
+        // SAFETY: as in `for_window`: `identity.surface` is `window`'s live `wl_surface` proxy on
+        // this connection, and it does not outlive this call.
+        let id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), identity.surface.as_ptr().cast()) }
+                .context("wrap GPUI's wl_surface")?;
+        let surface = WlSurface::from_id(&self.connection, id).context("use GPUI's wl_surface")?;
+        Ok(Some(SurfaceEffects {
+            effects: manager.get_surface_effects(&surface, &self.queue.handle(), ()),
+            window: identity,
+            last: None,
+            previews: None,
+            retired_effects: Rc::clone(&self.retired_effects),
+        }))
+    }
 }
 
 /// What the App knows about the session-name protocol: set once, by the first overlay that asks.
@@ -172,7 +218,19 @@ impl Global for NamerBinding {}
 ///
 /// Without a name the compositor treats the overlay as unknown and draws without it, so a failure
 /// here is logged and otherwise harmless.
-pub(super) fn for_window(window: &Window, cx: &mut App) -> Option<SessionName> {
+pub(crate) fn for_window(window: &Window, cx: &mut App) -> Option<SessionName> {
+    ensure_bound(window, cx);
+    let NamerBinding::Bound(namer) = cx.global::<NamerBinding>() else {
+        return None;
+    };
+    namer
+        .for_window(window)
+        .inspect_err(|error| eprintln!("floaters-shell: name an Alt+Tab buffer: {error:#}"))
+        .ok()
+}
+
+/// Binds the protocols on `window`'s connection the first time any view asks.
+fn ensure_bound(window: &Window, cx: &mut App) {
     if !cx.has_global::<NamerBinding>() {
         let binding = Namer::bind(window).map_or_else(
             |error| {
@@ -183,13 +241,154 @@ pub(super) fn for_window(window: &Window, cx: &mut App) -> Option<SessionName> {
         );
         cx.set_global(binding);
     }
+}
+
+/// Starts describing the effects of `window`'s surface, or `None` without the protocol.
+pub(crate) fn effects_for_window(window: &Window, cx: &mut App) -> Option<SurfaceEffects> {
+    ensure_bound(window, cx);
     let NamerBinding::Bound(namer) = cx.global::<NamerBinding>() else {
         return None;
     };
     namer
-        .for_window(window)
-        .inspect_err(|error| eprintln!("floaters-shell: name an Alt+Tab buffer: {error:#}"))
+        .effects_for_window(window)
+        .inspect_err(|error| eprintln!("floaters-shell: describe surface effects: {error:#}"))
         .ok()
+        .flatten()
+}
+
+/// What a surface's next commit should apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlurRequest {
+    /// Clip filtering to this surface-local rounded rectangle.
+    Region {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        radius: u32,
+    },
+    /// Never filter behind the surface.
+    Off,
+    /// Filter the whole surface, the rectangular fallback.
+    Surface,
+}
+
+/// A live window image declared with a picker's buffer, in surface-local logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewRequest {
+    pub(crate) window: u64,
+    pub(crate) slot: Rect,
+}
+
+/// A view that describes its window's surface through [`SurfaceEffects`].
+pub(crate) trait EffectsOwner: Render + 'static {
+    fn surface_effects(&self) -> Option<&SurfaceEffects>;
+}
+
+/// Asks the compositor to give `window` keyboard focus or take it back.
+///
+/// Deferred, because a view handling its own input is already borrowed by GPUI. Requests travel on
+/// the Wayland connection, so they cannot be lost to a queue, and are ordered with the buffers.
+pub(crate) fn request_focus<V: EffectsOwner>(
+    window: WindowHandle<V>,
+    focused: bool,
+    cx: &mut Context<'_, crate::shell::Shell>,
+) {
+    cx.defer(move |cx| {
+        // An error means the window already closed, which ends its focus anyway.
+        let _ = window.update(cx, |view, window, _| {
+            if let Some(effects) = view.surface_effects() {
+                effects.set_keyboard_focus(window, focused);
+            }
+        });
+    });
+}
+
+/// One surface's effect requests, sent only on change.
+///
+/// Blur, motion and previews are double-buffered in the compositor, so sending from render attaches
+/// them to the buffer this render presents.
+pub(crate) struct SurfaceEffects {
+    effects: FloatersShellSurfaceEffectsV1,
+    window: WindowIdentity,
+    last: Option<(BlurRequest, bool)>,
+    previews: Option<Vec<PreviewRequest>>,
+    retired_effects: Rc<RefCell<Vec<FloatersShellSurfaceEffectsV1>>>,
+}
+
+impl Drop for SurfaceEffects {
+    fn drop(&mut self) {
+        // Destruction waits for a live window, since this view can outlive its Wayland connection.
+        self.retired_effects.borrow_mut().push(self.effects.clone());
+    }
+}
+
+impl SurfaceEffects {
+    /// Asks for `blur` and transition behavior on `window`'s next commit, if they changed.
+    pub(crate) fn apply(&mut self, window: &Window, blur: BlurRequest, reduced_motion: bool) {
+        if !live_identity(window).is_ok_and(|identity| identity == self.window) {
+            return;
+        }
+        if self.last == Some((blur, reduced_motion)) {
+            return;
+        }
+        self.last = Some((blur, reduced_motion));
+        self.effects.set_motion(if reduced_motion {
+            floaters_shell_surface_effects_v1::Motion::None
+        } else {
+            floaters_shell_surface_effects_v1::Motion::Default
+        });
+        match blur {
+            BlurRequest::Region {
+                x,
+                y,
+                width,
+                height,
+                radius,
+            } => self.effects.set_blur_region(x, y, width, height, radius),
+            BlurRequest::Off => self.effects.disable_blur(),
+            BlurRequest::Surface => self.effects.use_surface_blur(),
+        }
+    }
+
+    /// Declares the window previews `window`'s next commit shows, if they changed.
+    pub(crate) fn set_previews(&mut self, window: &Window, previews: &[PreviewRequest]) {
+        if !live_identity(window).is_ok_and(|identity| identity == self.window)
+            || self.previews.as_deref() == Some(previews)
+        {
+            return;
+        }
+        self.previews = Some(previews.to_vec());
+        self.effects.clear_previews();
+        for preview in previews.iter().take(floaters_ipc::MAX_PREVIEW_CARDS) {
+            let (window_hi, window_lo) = split(preview.window);
+            let slot = preview.slot;
+            self.effects.add_preview(
+                window_hi,
+                window_lo,
+                slot.x,
+                slot.y,
+                slot.width,
+                slot.height,
+            );
+        }
+    }
+
+    /// Takes or releases keyboard focus for this surface alone.
+    pub(crate) fn set_keyboard_focus(&self, window: &Window, focused: bool) {
+        if live_identity(window).is_ok_and(|identity| identity == self.window) {
+            self.effects.set_keyboard_focus(u32::from(focused));
+        }
+    }
+
+    /// Runs this surface's close transition. Returns whether the request was sent.
+    pub(crate) fn dismiss(&self, window: &Window) -> bool {
+        let live = live_identity(window).is_ok_and(|identity| identity == self.window);
+        if live {
+            self.effects.dismiss();
+        }
+        live
+    }
 }
 
 /// Names the session one overlay surface shows.
@@ -197,7 +396,7 @@ pub(super) fn for_window(window: &Window, cx: &mut App) -> Option<SessionName> {
 /// Owned by the window's view and usable only with that live window. It holds no surface pointer it
 /// dereferences and sends nothing on drop, so it can outlive the connection harmlessly; the
 /// compositor reclaims the object with the client.
-pub(super) struct SessionName {
+pub(crate) struct SessionName {
     content: FloatersSwitcherSurfaceContentV1,
     window: WindowIdentity,
 }
@@ -210,7 +409,7 @@ impl SessionName {
 
     /// Declares that `window`'s next committed buffer shows the session with these IDs. Does nothing
     /// for any other window; the compositor then keeps treating the buffer as it did.
-    pub(super) fn set(&self, window: &Window, chrome: u64, selected: u64) {
+    pub(crate) fn set(&self, window: &Window, chrome: u64, selected: u64) {
         if !self.is_live_for(window) {
             return;
         }
@@ -222,7 +421,7 @@ impl SessionName {
 
     /// Declares that `window`'s next committed buffer shows no session, with the same check as
     /// [`set`](Self::set).
-    pub(super) fn clear(&self, window: &Window) {
+    pub(crate) fn clear(&self, window: &Window) {
         if self.is_live_for(window) {
             self.content.clear_session();
         }
@@ -293,6 +492,9 @@ mod tests {
     async fn removal_and_replacement(cx: &mut AsyncApp) -> anyhow::Result<()> {
         let first = cx.update(open_blank)?;
         let second = cx.update(open_blank)?;
+        let first_effects = first
+            .update(cx, |_, window, cx| super::effects_for_window(window, cx))?
+            .expect("the compositor offers surface effects");
         let first_name = name_for(first, cx)?;
         let second_name = name_for(second, cx)?;
         set(&first_name, first, cx, 1)?;
@@ -309,6 +511,10 @@ mod tests {
         cx.background_executor()
             .timer(Duration::from_millis(50))
             .await;
+        drop(first_effects);
+        second
+            .update(cx, |_, window, cx| super::effects_for_window(window, cx))?
+            .expect("a live window retires the removed window's effects");
         let replacement = cx.update(open_blank)?;
         let replacement_name = name_for(replacement, cx)?;
         set(&replacement_name, replacement, cx, 2)?;

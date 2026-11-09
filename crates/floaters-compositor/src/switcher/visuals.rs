@@ -8,10 +8,9 @@ use super::{
     Hit, Session, WindowSwitcher,
     chrome::{ChromeSync, CommittedContent, Decision},
     layout::{self, Layout},
-    thumbnail::RoundedPreview,
 };
 use crate::{
-    animations::{MotionElement, VisualRect},
+    animations::VisualRect,
     layers::Layer,
     protocol::ManagedWindow,
     scene::{SceneElement, SurfaceBuffer, retain_buffers, surface_elements},
@@ -20,7 +19,7 @@ use floaters_core::{OutputId, Rect, WindowId, WindowManager};
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
     backend::renderer::element::{
-        Element, Id, Kind,
+        Id, Kind,
         solid::{SolidColorBuffer, SolidColorRenderElement},
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -253,45 +252,20 @@ impl WindowSwitcher {
         let layout = plan.layout;
         let mut previous_ids = std::mem::take(&mut self.visuals.preview_ids);
         for card in &layout.cards {
-            let Some(window) = policy.window(card.id) else {
-                continue;
-            };
-            let Some(managed) = windows.get_mut(&card.id) else {
-                continue;
-            };
-            let generated;
-            let snapshot = if managed.snapshot.rect.is_some() && policy.is_visible(card.id) {
-                &managed.snapshot
-            } else {
-                generated =
-                    crate::scene::window_snapshot(renderer, managed, window, None, false, None);
-                &generated
-            };
-            let source = snapshot.rect.expect("live snapshot bounds");
-            let target = fit(source, card.preview)
-                .rounded_rect()
-                .expect("preview fits inside the panel");
-            let crop = Rectangle::new(
-                (target.x() - origin.0, target.y() - origin.1).into(),
-                (
-                    i32::try_from(target.width()).expect("bounded preview width"),
-                    i32::try_from(target.height()).expect("bounded preview height"),
-                )
-                    .into(),
+            super::thumbnail::push_live_thumbnail(
+                renderer,
+                policy,
+                windows,
+                card.id,
+                card.preview,
+                origin,
+                1.0,
+                &mut previous_ids,
+                &mut self.visuals.preview_ids,
+                &mut elements,
+                &mut surfaces,
+                &mut buffers,
             );
-            for element in &snapshot.elements {
-                let key = (card.id, element.id().clone());
-                let id = previous_ids.remove(&key).unwrap_or_else(Id::new);
-                self.visuals.preview_ids.insert(key, id.clone());
-                let element =
-                    MotionElement::new(std::rc::Rc::clone(element), source, target.into(), origin)
-                        .with_id(id);
-                if let Some(element) = RoundedPreview::new(element, crop) {
-                    elements.push(element.into());
-                }
-            }
-            buffers.extend(snapshot.buffers.iter().cloned());
-            surfaces.push(managed.surface.wl_surface().clone());
         }
         if let Some(overlay) = overlay {
             self.visuals.drawn_overlay = Some(overlay.surface.wl_surface().clone());
@@ -540,7 +514,7 @@ fn describe(
     })
 }
 
-fn fit(source: Rect, target: Rect) -> VisualRect {
+pub(crate) fn fit(source: Rect, target: Rect) -> VisualRect {
     let scale = (f64::from(target.width()) / f64::from(source.width()))
         .min(f64::from(target.height()) / f64::from(source.height()));
     let w = f64::from(source.width()) * scale;

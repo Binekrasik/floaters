@@ -488,26 +488,37 @@ fn snapshot(state: &State) -> Snapshot {
             })
         })
         .collect();
+    let output_details = output_details(state);
     let outputs = state
         .output_areas()
         .into_iter()
-        .map(|(id, rect)| floaters_ipc::Output {
-            id: id.0,
-            geometry: [
-                i64::from(rect.x()),
-                i64::from(rect.y()),
-                i64::from(rect.width()),
-                i64::from(rect.height()),
-            ],
-            work_area: {
-                let area = state.policy.work_area(id).unwrap_or(rect);
-                [
-                    i64::from(area.x()),
-                    i64::from(area.y()),
-                    i64::from(area.width()),
-                    i64::from(area.height()),
-                ]
-            },
+        .map(|(id, rect)| {
+            let (name, blur_suspended) = output_details
+                .iter()
+                .find(|(output, _, _)| *output == id)
+                .map_or_else(Default::default, |(_, name, suspended)| {
+                    (name.clone(), *suspended)
+                });
+            floaters_ipc::Output {
+                name,
+                blur_suspended,
+                id: id.0,
+                geometry: [
+                    i64::from(rect.x()),
+                    i64::from(rect.y()),
+                    i64::from(rect.width()),
+                    i64::from(rect.height()),
+                ],
+                work_area: {
+                    let area = state.policy.work_area(id).unwrap_or(rect);
+                    [
+                        i64::from(area.x()),
+                        i64::from(area.y()),
+                        i64::from(area.width()),
+                        i64::from(area.height()),
+                    ]
+                },
+            }
         })
         .collect();
     Snapshot {
@@ -528,7 +539,46 @@ fn snapshot(state: &State) -> Snapshot {
             &state.windows,
             state.animation_timer.is_some(),
         ),
+        shell: shell_integration(state),
     }
+}
+
+/// The active layer blur, ignoring per-output suspension.
+fn active_layer_blur(state: &State) -> &crate::config::schema::LayerBlur {
+    state
+        .config
+        .as_ref()
+        .map_or(&*crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+            &config.active().layer_blur
+        })
+}
+
+fn shell_integration(state: &State) -> floaters_ipc::ShellIntegration {
+    let blur = active_layer_blur(state);
+    floaters_ipc::ShellIntegration {
+        contract: floaters_ipc::SHELL_CONTRACT,
+        shaped_regions: true,
+        blur_enabled: blur.enabled,
+        blur_namespaces: blur.namespaces.clone(),
+        shortcuts: state.shell_shortcuts.iter().cloned().collect(),
+    }
+}
+
+/// Connector name and blur suspension of each output, for the snapshot.
+fn output_details(state: &State) -> Vec<(floaters_core::OutputId, String, bool)> {
+    let mut details = Vec::new();
+    if let Some(backend) = &state.backend {
+        details.extend(
+            backend
+                .outputs
+                .iter()
+                .map(|output| (output.id, output.output.name(), output.effects.suspended())),
+        );
+    }
+    if let Some(nested) = &state.nested {
+        details.push((nested.id, nested.output.name(), false));
+    }
+    details
 }
 
 fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
@@ -538,6 +588,14 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
         .filter(|entry| entry.mapped && crate::layers::layer_visible(entry, &state.policy))
         .map(|entry| {
             let size = entry.surface.bbox().size;
+            let blur = active_layer_blur(state);
+            let blurred = blur.enabled
+                && blur
+                    .namespaces
+                    .iter()
+                    .any(|namespace| namespace == entry.surface.namespace())
+                && crate::shell_surface::effects(entry.surface.wl_surface()).blur
+                    != crate::shell_surface::Blur::Disabled;
             floaters_ipc::Layer {
                 namespace: entry.surface.namespace().into(),
                 output: entry.output.0,
@@ -547,6 +605,11 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
                     i64::from(size.w),
                     i64::from(size.h),
                 ],
+                blurred,
+                previews: crate::shell_surface::previews(entry.surface.wl_surface())
+                    .iter()
+                    .map(|slot| slot.window)
+                    .collect(),
             }
         })
         .collect()

@@ -4,28 +4,31 @@
 //! [`OverlaySlot`]. The compositor owns the session, input and live previews, and draws one of them
 //! between its blurred backdrop and the previews. While no session is open the surfaces hold the
 //! sessions the next Alt+Tab and Alt+Shift+Tab would open, so the compositor can show either on the
-//! first frame. Each render names the session its buffer shows through [`session_name`], so the
+//! first frame. Each render names the session its buffer shows through [`surface_protocols`], so the
 //! compositor never mixes chrome with other previews. Only the compositor's session state decides
 //! what a key or click does.
 pub(crate) mod icons;
-mod session_name;
-mod shadow;
 
-use crate::{layout, shell::Shell};
-use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
-use gpui::{
-    AnyElement, App, Context, DisplayId, Entity, FontWeight, Img, ObjectFit, Pixels, RenderImage,
-    SharedString, StyledImage as _, Subscription, TextRun, Window, div, font, img, prelude::*, px,
-    rgb, rgba,
+use crate::{
+    layout,
+    shell::Shell,
+    surface_protocols::{self, SessionName},
 };
-use session_name::SessionName;
-use shadow::Shadows;
+use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
+use floaters_ui::{
+    FONT_FAMILY,
+    images::premultiplied_rgba_image,
+    shadow::Shadows,
+    text::{fit_text, measure, single_line},
+};
+use gpui::{
+    AnyElement, App, Context, DisplayId, Entity, FontWeight, Img, ObjectFit, RenderImage,
+    SharedString, StyledImage as _, Subscription, Window, div, img, prelude::*, px, rgb, rgba,
+};
 use std::sync::Arc;
 
 /// Namespace of the overlay surface; the compositor recognizes it by this name.
 pub(crate) const NAMESPACE: &str = "floaters-switcher";
-/// Family of the bundled font registered at shell startup.
-pub(crate) const FONT_FAMILY: &str = "Instrument Sans";
 
 const PANEL_RADIUS: f32 = 10.0;
 const PANEL_FILL: u32 = 0x2020_2040;
@@ -34,7 +37,7 @@ const SELECTED_FILL: u32 = 0xffff_ff26;
 const CARD_RADIUS: f32 = 5.0;
 const CARD_PADDING: u32 = 5;
 const ICON_INSET: u32 = 3;
-const ICON_SIZE: u32 = 26;
+pub(crate) const ICON_SIZE: u32 = 26;
 const TITLE_LEFT: u32 = 39;
 const TITLE_HEIGHT: u32 = 32;
 const TITLE_WIDTH: u32 = 195;
@@ -47,9 +50,6 @@ const PADDING: u32 = 5;
 const TEXT_SIZE: f32 = 13.0;
 /// GPUI floors the baseline to whole pixels, which lands a 32 px slot's text 1 px above centered caps.
 const TITLE_BASELINE_NUDGE: u32 = 1;
-const ELLIPSIS: &str = "…";
-/// Longest window title drawn, counted before control characters are removed.
-const MAX_TITLE_CHARS: usize = 1024;
 const PANEL_SHADOW: Shadow = Shadow {
     blur: 40,
     corners: 10,
@@ -184,15 +184,6 @@ fn card_title(window: Option<&DesktopWindow>) -> SharedString {
     }
 }
 
-/// Removes control characters a client may put in a title, which GPUI would lay out as line breaks.
-fn single_line(text: &str) -> SharedString {
-    text.chars()
-        .take(MAX_TITLE_CHARS)
-        .filter(|character| !character.is_control())
-        .collect::<String>()
-        .into()
-}
-
 /// The overlay view for one output and slot.
 pub(crate) struct SwitcherOverlay {
     shell: Entity<Shell>,
@@ -215,7 +206,7 @@ impl SwitcherOverlay {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let shell_changes = cx.observe(&shell, |this, _, cx| this.refresh(cx));
-        let session_name = session_name::for_window(window, cx);
+        let session_name = surface_protocols::for_window(window, cx);
         let mut overlay = Self {
             shell,
             display,
@@ -355,8 +346,8 @@ fn card_element(card: &Card, shell: &Shell, window: &Window) -> AnyElement {
         ],
     ))
     .child(title(
-        fit_title(&card.title, layout::pixels(title_width), |text| {
-            measure_title(text, window)
+        fit_text(&card.title, layout::pixels(title_width), |text| {
+            measure(text, px(TEXT_SIZE), FontWeight::MEDIUM, window)
         }),
         [title_x, y + CARD_PADDING, title_width, TITLE_HEIGHT],
     ))
@@ -382,7 +373,7 @@ fn page_counter(panel: [u32; 4], page: SharedString) -> AnyElement {
 }
 
 /// A single line of 13 px text in `rect`, with its cap height centered in the slot. A caller with
-/// text that might not fit shortens it with [`fit_title`] first.
+/// text that might not fit shortens it with [`fit_text`] first.
 fn title(text: SharedString, [x, y, width, height]: [u32; 4]) -> impl IntoElement {
     place(
         div()
@@ -396,55 +387,6 @@ fn title(text: SharedString, [x, y, width, height]: [u32; 4]) -> impl IntoElemen
             .child(div().w_full().whitespace_nowrap().child(text)),
         [x, y + TITLE_BASELINE_NUDGE, width, height],
     )
-}
-
-/// The width GPUI gives `text` in the title style.
-fn measure_title(text: &str, window: &Window) -> Pixels {
-    let mut title_font = font(FONT_FAMILY);
-    title_font.weight = FontWeight::MEDIUM;
-    let run = TextRun {
-        len: text.len(),
-        font: title_font,
-        color: gpui::white(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-        letter_spacing: None,
-    };
-    window
-        .text_system()
-        .shape_line(SharedString::from(text.to_owned()), px(TEXT_SIZE), &[run])
-        .width()
-}
-
-/// Shortens `text` to `width` with a trailing ellipsis.
-///
-/// GPUI's own truncation drops the whitespace before its ellipsis, which pulls the ellipsis against
-/// the previous word. Whitespace stays here: the title cuts at the widest prefix that fits, whatever
-/// its last character is. Text that fits comes back whole.
-fn fit_title(text: &str, width: Pixels, measure: impl Fn(&str) -> Pixels) -> SharedString {
-    if measure(text) <= width {
-        return SharedString::from(text.to_owned());
-    }
-    let fits = |end: usize| {
-        let mut candidate = text[..end].to_owned();
-        candidate.push_str(ELLIPSIS);
-        (measure(&candidate) <= width).then_some(candidate)
-    };
-    let ends: Vec<usize> = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .skip(1)
-        .collect();
-    let widest = ends.partition_point(|end| fits(*end).is_some());
-    // Kerning can make widths non-monotonic near the limit, so confirm the prefix that gets kept.
-    ends[..widest]
-        .iter()
-        .rev()
-        .find_map(|end| fits(*end))
-        .or_else(|| fits(0))
-        .unwrap_or_default()
-        .into()
 }
 
 fn place<E: Styled>(element: E, [x, y, width, height]: [u32; 4]) -> E {
@@ -471,21 +413,6 @@ fn svg_image(bytes: &[u8], size: u32) -> Arc<RenderImage> {
         &mut pixmap.as_mut(),
     );
     Arc::new(premultiplied_rgba_image(pixmap.take(), size, size))
-}
-
-/// Converts premultiplied RGBA, which `resvg` produces, into a GPUI image.
-fn premultiplied_rgba_image(mut pixels: Vec<u8>, width: u32, height: u32) -> RenderImage {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        gpui::swap_rgba_pa_to_bgra(pixel);
-    }
-    bgra_image(pixels, width, height)
-}
-
-/// Wraps `width` × `height` straight-alpha BGRA bytes in a one-frame GPUI image.
-fn bgra_image(pixels: Vec<u8>, width: u32, height: u32) -> RenderImage {
-    let buffer = image::RgbaImage::from_raw(width, height, pixels)
-        .expect("pixel count matches the image size");
-    RenderImage::new(vec![image::Frame::new(buffer)])
 }
 
 /// The bundled close-button images.
@@ -620,24 +547,6 @@ mod tests {
     }
 
     #[test]
-    fn single_line_keeps_the_first_1024_characters_before_removing_control_characters() {
-        assert_eq!(
-            single_line("first\nsecond\t\0"),
-            SharedString::from("firstsecond")
-        );
-        let mut raw = "\n".repeat(MAX_TITLE_CHARS);
-        raw.push_str("past the limit");
-        assert_eq!(single_line(&raw), SharedString::from(""));
-        let mut raw = "x".repeat(MAX_TITLE_CHARS - 1);
-        raw.push('\u{7f}');
-        raw.push('y');
-        assert_eq!(
-            single_line(&raw),
-            SharedString::from("x".repeat(MAX_TITLE_CHARS - 1))
-        );
-    }
-
-    #[test]
     fn a_control_only_title_keeps_its_slot_instead_of_falling_back_to_the_application() {
         let window = DesktopWindow {
             id: 1,
@@ -653,31 +562,6 @@ mod tests {
         let mut untitled = window;
         untitled.title.clear();
         assert_eq!(card_title(Some(&untitled)).as_ref(), "app.one");
-    }
-
-    fn char_width(text: &str) -> Pixels {
-        px(f32::from(
-            u16::try_from(text.chars().count()).expect("short test text"),
-        ))
-    }
-
-    #[test]
-    fn a_title_that_fits_stays_whole() {
-        assert_eq!(fit_title("short", px(5.0), char_width).as_ref(), "short");
-    }
-
-    #[test]
-    fn a_cut_title_keeps_the_space_before_its_ellipsis() {
-        assert_eq!(
-            fit_title("that long", px(6.0), char_width).as_ref(),
-            "that …"
-        );
-    }
-
-    #[test]
-    fn a_title_with_no_room_for_a_character_keeps_at_most_the_ellipsis() {
-        assert_eq!(fit_title("wide", px(1.0), char_width).as_ref(), ELLIPSIS);
-        assert_eq!(fit_title("wide", px(0.5), char_width).as_ref(), "");
     }
 
     #[test]

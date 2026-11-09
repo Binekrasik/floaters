@@ -2,7 +2,8 @@
 //!
 //! GPUI's own shadow fills the interior of the box it blurs, which would tint the content above it.
 //! These images are rasterized with the same Gaussian as the panel filter and cached per size.
-use super::premultiplied_rgba_image;
+//! The cache is per window, because GPUI's sprite atlas is per window.
+use crate::images::premultiplied_rgba_image;
 use gpui::{App, RenderImage, Window};
 use resvg::tiny_skia::{self, BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use std::{collections::VecDeque, sync::Arc};
@@ -22,13 +23,17 @@ struct Shape {
 impl Shape {
     fn bytes(self) -> usize {
         let margin = u32::from(self.blur) * 2;
-        usize::try_from(u64::from(self.width + margin) * u64::from(self.height + margin) * 4)
+        (u64::from(self.width) + u64::from(margin))
+            .checked_mul(u64::from(self.height) + u64::from(margin))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .and_then(|bytes| usize::try_from(bytes).ok())
             .unwrap_or(usize::MAX)
     }
 }
 
+/// A size-keyed cache of shadow images for one window.
 #[derive(Default)]
-pub(super) struct Shadows {
+pub struct Shadows {
     entries: VecDeque<(Shape, Arc<RenderImage>)>,
     bytes: usize,
 }
@@ -36,8 +41,9 @@ pub(super) struct Shadows {
 impl Shadows {
     /// Returns the shadow image for a box of the given size, rasterizing it on a cache miss.
     ///
-    /// The result is `width + 2 × blur` pixels wide and `height + 2 × blur` tall.
-    pub(super) fn get(
+    /// The result is `width + 2 × blur` pixels wide and `height + 2 × blur` tall. Empty boxes,
+    /// sides above 65,535 pixels, or images above 16 MiB yield a transparent 1 × 1 image.
+    pub fn get(
         &mut self,
         width: u32,
         height: u32,
@@ -56,6 +62,14 @@ impl Shadows {
             return Arc::clone(image);
         }
         let bytes = shape.bytes();
+        if width == 0
+            || height == 0
+            || width > u32::from(u16::MAX)
+            || height > u32::from(u16::MAX)
+            || bytes > MAX_BYTES
+        {
+            return Arc::new(premultiplied_rgba_image(vec![0; 4], 1, 1));
+        }
         while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
             let Some((old, image)) = self.entries.pop_front() else {
                 break;

@@ -1,5 +1,10 @@
 //! Rounded thumbnail clipping through disjoint scissors and antialiased corner coverage.
-use crate::animations::MotionElement;
+use crate::{
+    animations::MotionElement,
+    protocol::ManagedWindow,
+    scene::{SceneElement, SurfaceBuffer},
+};
+use floaters_core::{Rect, WindowId, WindowManager};
 use floaters_vulkan::{Error, VulkanRenderer};
 use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform as RasterTransform};
 use smithay::{
@@ -7,25 +12,93 @@ use smithay::{
         element::{Element, Id, Kind, RenderElement, utils::CropRenderElement},
         utils::{CommitCounter, DamageSet},
     },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Buffer, Physical, Rectangle, Scale, Transform},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 type Coverage = BTreeMap<u8, Vec<Rectangle<i32, Physical>>>;
+
+/// Element IDs of a live thumbnail set, kept across frames so damage tracking follows them.
+pub(crate) type ThumbnailIds = HashMap<(WindowId, Id), Id>;
+
+/// Draws `id`'s live image, aspect-preserved inside `slot`, in output-global coordinates.
+///
+/// Moves the element IDs it reuses from `previous` to `next`, and does nothing for an unknown
+/// window. Elements append in front-to-back order with `surfaces` and `buffers` kept in step.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "appends to the three parallel scene lists built by the caller"
+)]
+pub(crate) fn push_live_thumbnail(
+    renderer: &mut VulkanRenderer,
+    policy: &WindowManager,
+    windows: &mut HashMap<WindowId, ManagedWindow>,
+    id: WindowId,
+    slot: Rect,
+    origin: (i32, i32),
+    opacity: f32,
+    previous: &mut ThumbnailIds,
+    next: &mut ThumbnailIds,
+    elements: &mut Vec<SceneElement>,
+    surfaces: &mut Vec<WlSurface>,
+    buffers: &mut Vec<SurfaceBuffer>,
+) {
+    let Some(window) = policy.window(id) else {
+        return;
+    };
+    let Some(managed) = windows.get_mut(&id) else {
+        return;
+    };
+    let generated;
+    let snapshot = if managed.snapshot.rect.is_some() && policy.is_visible(id) {
+        &managed.snapshot
+    } else {
+        generated = crate::scene::window_snapshot(renderer, managed, window, None, false, None);
+        &generated
+    };
+    let source = snapshot.rect.expect("live snapshot bounds");
+    let target = super::visuals::fit(source, slot)
+        .rounded_rect()
+        .expect("preview fits inside the panel");
+    let crop = Rectangle::new(
+        (target.x() - origin.0, target.y() - origin.1).into(),
+        (
+            i32::try_from(target.width()).expect("bounded preview width"),
+            i32::try_from(target.height()).expect("bounded preview height"),
+        )
+            .into(),
+    );
+    for element in &snapshot.elements {
+        let key = (id, element.id().clone());
+        let reused = previous.remove(&key).unwrap_or_else(Id::new);
+        next.insert(key, reused.clone());
+        let element =
+            MotionElement::new(std::rc::Rc::clone(element), source, target.into(), origin)
+                .with_id(reused);
+        if let Some(element) = RoundedPreview::new(element, crop) {
+            elements.push(element.with_opacity(opacity).into());
+        }
+    }
+    buffers.extend(snapshot.buffers.iter().cloned());
+    surfaces.push(managed.surface.wl_surface().clone());
+}
 
 #[derive(Debug)]
 pub(crate) struct RoundedPreview {
     inner: CropRenderElement<MotionElement>,
     coverage: Coverage,
+    opacity: f32,
 }
 
 impl RoundedPreview {
-    pub(super) fn new(inner: MotionElement, bounds: Rectangle<i32, Physical>) -> Option<Self> {
+    pub(crate) fn new(inner: MotionElement, bounds: Rectangle<i32, Physical>) -> Option<Self> {
         let inner = CropRenderElement::from_element(inner, 1.0, bounds)?;
         let offset = inner.geometry(1.0.into()).loc;
         Some(Self {
             inner,
             coverage: rounded_regions(Rectangle::new(bounds.loc - offset, bounds.size)),
+            opacity: 1.0,
         })
     }
 }
@@ -102,6 +175,14 @@ fn corner_coverage(radius: i32) -> Vec<u8> {
     pixmap.take()
 }
 
+impl RoundedPreview {
+    /// Draws the thumbnail at `opacity`, in 0 to 1, for a surface in transition.
+    pub(crate) fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+}
+
 impl Element for RoundedPreview {
     fn id(&self) -> &Id {
         self.inner.id()
@@ -126,7 +207,7 @@ impl Element for RoundedPreview {
         self.inner.damage_since(scale, commit)
     }
     fn alpha(&self) -> f32 {
-        self.inner.alpha()
+        self.inner.alpha() * self.opacity
     }
     fn kind(&self) -> Kind {
         self.inner.kind()
@@ -153,7 +234,7 @@ impl RenderElement<VulkanRenderer> for RoundedPreview {
                 })
                 .collect();
             if !clipped.is_empty() {
-                frame.draw_with_opacity(f32::from(*alpha) / 255.0, |frame| {
+                frame.draw_with_opacity(f32::from(*alpha) / 255.0 * self.opacity, |frame| {
                     self.inner.draw(frame, src, dst, &clipped, &[])
                 })?;
             }

@@ -104,9 +104,9 @@ Floaters watches `~/.config/floaters/config.toml` for live decoration colors and
 
 Native touchpads enable tap-to-click automatically: one-finger taps left-click, two-finger taps right-click and three-finger taps middle-click, where supported by the device. Two-finger scrolling uses natural scrolling, so content follows your fingers. These settings also apply to newly connected touchpads. Nested mode uses the parent compositor's touchpad settings.
 
-## Taskbar and launcher
+## Shell
 
-`--shell` starts the separate `floaters-shell` process with a taskbar on each output and a searchable application launcher:
+`--shell` starts the separate `floaters-shell` process, which draws a taskbar, static wallpaper, Metro-style Start, window pickers and context menus on each output:
 
 ```sh
 ./target/release/floaters --shell --max-refresh-rate --socket wayland-floaters
@@ -118,19 +118,41 @@ For an isolated window inside your current Wayland desktop:
 ./target/release/floaters --wayland --shell --socket wayland-floaters
 ```
 
-Click **Start**, type an application name or keyword, and press Enter or click a result to launch it. Arrow keys select results; Page Up, Page Down and scrolling move through the list. Escape, Start or a click outside dismisses the launcher. **Floaters demo** opens the Vulkan example when it is built with `--examples`.
+The 44-pixel taskbar holds Start, Search, application buttons, the clock and a narrow Show desktop strip at the right edge. Pinned applications keep their order, and running applications follow in first-opened order. Windows of one application group onto one button by their desktop entry; a window whose identity is ambiguous keeps its own button. A short underline marks a running group, the accent marks the focused group, and a second mark means several windows.
 
-Taskbar buttons show windows on the current workspace, ordered by their session IDs. Click to activate or restore a window; click its active button to minimize it. Right-click a button to request close. **Desktop** toggles show desktop. Maximized and snapped windows leave space for the 44-pixel taskbar; fullscreen windows cover it. Panels stay outside Alt-Tab and normal window actions.
+| Input on an application button | Result |
+| --- | --- |
+| Click, no windows | Launch, with a bounded pending mark |
+| Click, one window | Activate or restore it; click the focused window to minimize it |
+| Click, several windows | Open the window picker |
+| Hover for 350 ms | Open the preview panel |
+| Middle-click | Start a new instance when the desktop entry allows it |
+| Right-click or Shift+F10 | Open the context menu |
+| Drag a pinned button | Reorder pins after 8 pixels of travel |
+
+When buttons do not fit, the rest move behind an overflow button whose list reaches every group and its actions. Overflowed windows minimize toward that button. Maximized and snapped windows leave space for the taskbar; fullscreen windows cover it. Panels stay outside Alt+Tab and normal window actions.
+
+Click **Start** or tap Super to open Start above the taskbar. Clicking **Search** opens it with the search field active, and typing anywhere in Start searches installed applications by name and keyword. Enter launches the selected result. Escape clears a non-empty query, then closes Start. The left column lists applications alphabetically, and the right column holds named groups of static tiles. Narrow outputs show Apps and Pinned tabs instead. Tab moves between regions, arrow keys move within one, Home and End reach its ends, and Page Up and Page Down scroll it. Control with Up or Down jumps between letters.
+
+Right-click an application or tile to pin it, resize a tile, move it to another group or rename a group. Tiles also move by dragging, or from the keyboard with **Move tile**, the arrow keys, Enter to commit and Escape to cancel. A missing application stays on its tile, which offers replacement or removal. Start pins and taskbar pins are independent. Taskbar pins, tiles, appearance, clock and wallpaper persist in `shell.toml`; see [Shell settings](docs/shell-settings.md).
+
+Window pickers show compositor-drawn live previews and a close control per window. Arrow keys and hover move the selection, Enter or a click activates, and Escape dismisses. Menus use the same keyboard handling. Outside clicks close a popup without reaching the application underneath. Switching workspace, opening Alt+Tab or removing the output closes shell popups and releases their keyboard focus. Super+T focuses the taskbar for keyboard navigation, and Escape returns focus. Super+1 through Super+9 act like clicking the matching application button.
+
+Start opens with a 120 ms fade and 8-pixel rise, closes in 90 ms, and menus and pickers fade in 80 ms. The compositor runs these transitions and they follow its animation duration scale. `reduced_motion` makes them immediate, and input works from the first frame.
 
 The shell draws the Alt+Tab panel on two transparent `floaters-switcher` layer surfaces per output. These surfaces receive no input. The compositor shows one between the blurred backdrop and the live previews while a switcher session is open. The shell prepares both opening directions on hidden surfaces, so warm Alt+Tab and Alt+Shift+Tab sessions show the panel and previews together on their first frame. During a session, the primary surface updates and the second keeps its prepared contents.
 
 Each buffer names its panel contents through a private Wayland protocol on the connection that commits it. The compositor matches live previews and pointer targets to that buffer's layout while the shell catches up. Selection and activation stay in the compositor; the highlight repaints through the shell. A stalled shell falls back to live previews and a plain selection tint.
 
-The taskbar and launcher use translucent backgrounds with compositor layer blur. `[layer_blur]` in the compositor's TOML config controls namespace selection, saturation, size, pass count, contrast, and additive RGB color bias. These settings reload live. See [Configuration](docs/configuration-usage.md) for defaults, ranges, and rendering costs. `scripts/layer-blur-smoke.py --release` checks live reload and shell transparency in isolated Cage with Vulkan validation.
+The taskbar, Start, menus and pickers use translucent backgrounds with compositor layer blur. Rounded panels tell the compositor their shape through a private Wayland protocol; a compositor without it gets rectangular panels with no transparent margins. Opaque mode paints solid fills and turns blur off for those panels. Panels also use opaque fills when their output has blur disabled, excluded by namespace, or suspended under load. `[layer_blur]` in the compositor's TOML config controls namespace selection, saturation, size, pass count, contrast, and additive RGB color bias. These settings reload live. See [Configuration](docs/configuration-usage.md) for defaults, ranges, and rendering costs. `scripts/layer-blur-smoke.py --release` checks live reload and shell transparency in isolated Cage with Vulkan validation.
 
-The shell subscribes to desktop snapshots over IPC and requests a redraw when a window, focus or the Alt+Tab session changes. GPUI draws the taskbar, launcher and Alt+Tab panel on demand through wgpu, Vulkan first with an OpenGL fallback, and presents them on the layer surfaces with alpha for compositor blur. The shell keeps its last desktop snapshot when an IPC request times out during a VT switch or another compositor stall, and polls snapshots every 250 ms while it is not subscribed. The subscription and taskbar layout updates resume when the compositor responds. Window actions are not replayed after a timeout because the compositor may already have applied them.
+The shell subscribes to desktop snapshots over IPC and requests a redraw when a window, focus or the Alt+Tab session changes. GPUI draws the shell's surfaces and the Alt+Tab panel on demand through wgpu, Vulkan first with an OpenGL fallback, and presents them on the layer surfaces with alpha for compositor blur. The shell keeps its last desktop snapshot when an IPC request times out during a VT switch or another compositor stall, and polls snapshots every 250 ms while it is not subscribed. The subscription and taskbar layout updates resume when the compositor responds. Window actions are not replayed after a timeout because the compositor may already have applied them.
 
-Application discovery reads XDG desktop entries at shell startup, respects hidden entries and desktop visibility, and launches desktop files through `gio launch`. Install GIO for desktop application launching. GPUI selects a system font for shell text and needs a Vulkan or OpenGL driver. The compositor starts the shell with the Floaters Wayland display, `XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP=Floaters`; applications inherit these settings even when Floaters starts from a virtual terminal. Applications with an existing instance on the session bus can reuse that instance; **Floaters demo** always opens a new test window.
+Application discovery reads XDG desktop entries on background work, repeats when the application directories change, respects hidden entries and desktop visibility, and launches desktop files through `gio launch`. Install GIO for desktop application launching. Shell text uses the bundled Instrument Sans with Noto Sans and DejaVu Sans fallbacks, and GPUI needs a Vulkan or OpenGL driver. The compositor starts the shell with the Floaters Wayland display, `XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP=Floaters`; applications inherit these settings even when Floaters starts from a virtual terminal. Applications with an existing instance on the session bus can reuse that instance.
+
+The shell exposes accessible roles, names, selection and click/context-menu actions through GPUI's AccessKit AT-SPI bridge. English, Czech, German, French, Arabic and Hebrew labels are bundled; Arabic and Hebrew mirror shell layouts. The clock uses locale date/time data, and controls grow with the text size preference. `scripts/accessibility-smoke.py --release` checks the real AT-SPI tree and actions on a private D-Bus session; `scripts/shell-locale-smoke.py --release` checks Arabic layouts at 200% text size.
+
+Reusable GPUI controls, panel materials, typography, glyphs, image loading and shadows live in [`floaters-ui`](crates/floaters-ui/src/lib.rs). Shell views compose these components with their own input handlers. The library has no dependency on window policy, IPC or shell state. `cargo doc -p floaters-ui --no-deps --open` opens its API documentation.
 
 The shell redraws when its content or pointer hover changes. It can restart independently; closing it releases panel reservations and leaves application windows functional. Without `--shell`, the compositor starts `floaters-shell --switcher-only` at startup, which draws only the Alt+Tab panel and maps no taskbar and reserves no screen space; a missing `floaters-shell` binary only logs a warning. If the shell has exited when Alt+Tab next opens, the compositor starts a switcher-only shell in its place, at most once every two seconds. To start it manually against a running compositor:
 
@@ -152,6 +174,9 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 | Super+Down | Restore, or minimize a floating window |
 | Ctrl+Super+Left or Ctrl+Super+Right | Switch workspace |
 | Super+D | Toggle show desktop |
+| Tap Super, with `--shell` | Open or close Start |
+| Super+T, with `--shell` | Focus the taskbar for keyboard navigation |
+| Super+1 through Super+9, with `--shell` | Act like clicking that application button |
 | Super+left mouse drag anywhere on a window | Move the window |
 | Super+right mouse drag anywhere on a floating window | Resize from the starting quadrant's corner, fixed until release |
 | Double-click a title bar | Toggle maximize |

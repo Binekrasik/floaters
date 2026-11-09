@@ -224,6 +224,7 @@ impl State {
                 return;
             };
             self.switcher.session = Some(session);
+            self.close_shell_popups();
             self.cancel_pointer_input();
             self.reconcile_focus();
         }

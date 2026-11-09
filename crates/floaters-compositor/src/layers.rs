@@ -1,9 +1,12 @@
 //! Layer surfaces stay outside window policy. Mapped exclusive zones reserve normal work areas.
 //! The event-loop thread owns layout and focus; rendering retains each surface's buffer guards.
+use crate::layer_motion::{AT_REST, Phase, Style, Transition, Visual};
 use crate::protocol::State;
+use crate::shell_surface::{self, Motion};
 use crate::switcher::{chrome::CommittedContent, content};
 use floaters_core::{OutputId, Placement, Rect, WindowId};
 use floaters_ipc::TaskbarLayout;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
     desktop::{
@@ -21,6 +24,7 @@ use smithay::{
     },
 };
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 pub(crate) struct Layer {
     pub(crate) surface: LayerSurface,
@@ -29,13 +33,83 @@ pub(crate) struct Layer {
     pub(crate) mapped: bool,
     configured: bool,
     closing: bool,
+    /// The running open or close transition; a close ends by sending `closed`.
+    transition: Option<Transition>,
     taskbar: Option<TaskbarLayout>,
 }
 
 /// Namespace of the shell's Alt+Tab overlays: one surface per output and prepared opening direction.
 const SWITCHER_NAMESPACE: &str = "floaters-switcher";
+const TASKBAR_NAMESPACE: &str = "floaters-taskbar";
+/// Namespace of the window-picker surface, over which the compositor draws preview sessions.
+pub(crate) const PICKER_NAMESPACE: &str = "floaters-picker";
+/// Shell popups that close on outside clicks, Alt+Tab and workspace changes.
+const POPUP_NAMESPACES: [&str; 3] = ["floaters-launcher", "floaters-menu", PICKER_NAMESPACE];
+/// Layers the shell may give keyboard focus without an exclusive grab.
+const FOCUSABLE_NAMESPACES: [&str; 2] = [TASKBAR_NAMESPACE, PICKER_NAMESPACE];
+/// Period of the frames driving popup transitions.
+const TRANSITION_TICK: Duration = Duration::from_millis(8);
 
 impl Layer {
+    /// The surface origin as drawn, including the transition's offset.
+    pub(crate) fn visual_location(
+        &self,
+        settings: &crate::config::schema::Animations,
+        now: Instant,
+    ) -> Point<i32, Logical> {
+        self.location + Point::from((0, self.visual(settings, now).y_offset))
+    }
+
+    fn is_popup(&self) -> bool {
+        POPUP_NAMESPACES.contains(&self.surface.namespace())
+    }
+
+    /// Whether this surface still accepts input, which ends when its close transition starts.
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.mapped
+            && !self.closing
+            && !self
+                .transition
+                .is_some_and(|transition| transition.phase() == Phase::Closing)
+    }
+
+    /// How the surface looks now.
+    pub(crate) fn visual(
+        &self,
+        settings: &crate::config::schema::Animations,
+        now: Instant,
+    ) -> Visual {
+        self.transition
+            .map_or(AT_REST, |transition| transition.sample(settings, now))
+    }
+
+    /// Starts this surface's close, or closes it at once when it has no transition.
+    fn dismiss(&mut self, settings: &crate::config::schema::Animations, now: Instant) {
+        if self.closing
+            || self
+                .transition
+                .is_some_and(|transition| transition.phase() == Phase::Closing)
+        {
+            return;
+        }
+        let surface_motion = shell_surface::effects(self.surface.wl_surface()).motion;
+        let visible = self.visual(settings, now).alpha;
+        let transition = (surface_motion != Motion::None && self.mapped)
+            .then(|| Style::of(self.surface.namespace()))
+            .flatten()
+            .and_then(|style| Transition::close_from(style, visible, settings, now));
+        match transition {
+            Some(transition) => self.transition = Some(transition),
+            None => self.close_now(),
+        }
+    }
+
+    fn close_now(&mut self) {
+        self.closing = true;
+        self.transition = None;
+        self.surface.layer_surface().send_close();
+    }
+
     /// A mapped shell surface carrying the Alt+Tab chrome.
     pub(crate) fn is_switcher_overlay(&self) -> bool {
         self.mapped && !self.closing && self.surface.namespace() == SWITCHER_NAMESPACE
@@ -105,6 +179,10 @@ impl State {
     }
 
     fn layer_outputs(&self) -> Vec<(OutputId, Rect, Output)> {
+        #[cfg(test)]
+        if let Some(output) = &self.test_layer_output {
+            return vec![output.clone()];
+        }
         self.output_areas()
             .into_iter()
             .filter_map(|(id, area)| {
@@ -225,8 +303,24 @@ impl State {
                 map.unmap_layer(&entry.surface);
             }
         }
+        let opened = buffered && !entry.mapped;
         entry.mapped = buffered;
+        if opened {
+            let surface_motion = shell_surface::effects(entry.surface.wl_surface()).motion;
+            entry.transition = (surface_motion != Motion::None)
+                .then(|| Style::of(entry.surface.namespace()))
+                .flatten()
+                .and_then(|style| {
+                    Transition::start(
+                        style,
+                        Phase::Opening,
+                        self.animations.settings(),
+                        Instant::now(),
+                    )
+                });
+        }
         let id = entry.output;
+        self.sync_layer_transitions();
         if let Err(error) = self.arrange_layers() {
             tracing::warn!(?error, "arrange layer work areas");
         }
@@ -270,6 +364,7 @@ impl State {
         for kind in layer_kinds(true) {
             if let Some(entry) = self.layers.iter().rev().find(|entry| {
                 layer_visible(entry, &self.policy)
+                    && entry.is_interactive()
                     && entry.surface.layer() == kind
                     && entry.surface.cached_state().keyboard_interactivity
                         == KeyboardInteractivity::Exclusive
@@ -277,7 +372,145 @@ impl State {
                 return Some(entry.surface.wl_surface().clone());
             }
         }
-        None
+        self.shell_focus_surface()
+    }
+
+    fn shell_focus_surface(&self) -> Option<WlSurface> {
+        let focus = self.shell_focus.as_ref()?;
+        self.layers
+            .iter()
+            .find(|entry| {
+                entry.surface.wl_surface() == focus
+                    && entry.is_interactive()
+                    && layer_visible(entry, &self.policy)
+            })
+            .map(|entry| entry.surface.wl_surface().clone())
+    }
+
+    /// Takes keyboard focus for `surface`, or releases it when `surface` holds it.
+    ///
+    /// Only taskbar and picker surfaces may take focus without an exclusive grab. A release from
+    /// any other surface leaves the current holder alone.
+    pub(crate) fn set_shell_focus(&mut self, surface: &WlSurface, focused: bool) {
+        if focused {
+            let focusable = self.layers.iter().any(|entry| {
+                entry.surface.wl_surface() == surface
+                    && FOCUSABLE_NAMESPACES.contains(&entry.surface.namespace())
+            });
+            if !focusable {
+                return;
+            }
+            self.shell_focus = Some(surface.clone());
+        } else if self.shell_focus.as_ref() == Some(surface) {
+            self.shell_focus = None;
+        } else {
+            return;
+        }
+        self.reconcile_focus();
+    }
+
+    /// Whether a mapped picker surface shows window previews, whose contents change without it.
+    pub(crate) fn previews_shown(&self) -> bool {
+        self.layers.iter().any(|entry| {
+            entry.mapped
+                && entry.surface.namespace() == PICKER_NAMESPACE
+                && !shell_surface::previews(entry.surface.wl_surface()).is_empty()
+        })
+    }
+
+    /// Whether the shell maps a taskbar, so taskbar shortcuts have a handler.
+    pub(crate) fn taskbar_mapped(&self) -> bool {
+        self.layers.iter().any(|entry| {
+            entry.mapped && !entry.closing && entry.surface.namespace() == TASKBAR_NAMESPACE
+        })
+    }
+
+    /// Runs the close transition of the popup on `surface`; only that surface is affected.
+    pub(crate) fn dismiss_layer(&mut self, surface: &WlSurface) {
+        let settings = self.animations.settings().clone();
+        let now = Instant::now();
+        let Some(entry) = self
+            .layers
+            .iter_mut()
+            .find(|entry| entry.surface.wl_surface() == surface && entry.is_popup())
+        else {
+            return;
+        };
+        entry.dismiss(&settings, now);
+        self.reconcile_focus();
+        self.sync_layer_transitions();
+        self.request_redraw();
+    }
+
+    /// Closes every popup at once, for Alt+Tab, workspace changes and output removal.
+    pub(crate) fn close_shell_popups(&mut self) {
+        let mut closed = false;
+        for entry in &mut self.layers {
+            if entry.is_popup() && entry.mapped && !entry.closing {
+                entry.close_now();
+                closed = true;
+            }
+        }
+        self.shell_focus = None;
+        if closed {
+            self.reconcile_focus();
+            self.request_redraw();
+        }
+    }
+
+    /// Starts or stops the frame timer that advances popup transitions.
+    fn sync_layer_transitions(&mut self) {
+        if self.layer_transition_timer.is_some()
+            || !self.layers.iter().any(|entry| entry.transition.is_some())
+        {
+            return;
+        }
+        match self
+            .handle
+            .insert_source(Timer::from_duration(TRANSITION_TICK), |_, (), state| {
+                if state.advance_layer_transitions() {
+                    TimeoutAction::ToDuration(TRANSITION_TICK)
+                } else {
+                    state.layer_transition_timer = None;
+                    TimeoutAction::Drop
+                }
+            }) {
+            Ok(token) => self.layer_transition_timer = Some(token),
+            Err(error) => {
+                tracing::warn!(error = ?error.error, "register popup transition timer");
+                for entry in &mut self.layers {
+                    if let Some(transition) = entry.transition.take()
+                        && transition.phase() == Phase::Closing
+                    {
+                        entry.close_now();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends finished transitions and redraws. Returns whether any remain.
+    fn advance_layer_transitions(&mut self) -> bool {
+        let now = Instant::now();
+        let mut focus_changed = false;
+        for entry in &mut self.layers {
+            let Some(transition) = entry.transition else {
+                continue;
+            };
+            if !transition.finished(now) {
+                continue;
+            }
+            entry.transition = None;
+            if transition.phase() == Phase::Closing {
+                entry.close_now();
+                focus_changed = true;
+            }
+        }
+        if focus_changed {
+            self.reconcile_focus();
+        }
+        self.request_redraw();
+        self.layers.iter().any(|entry| entry.transition.is_some())
     }
 
     pub(crate) fn layer_pointer_focus(
@@ -285,60 +518,60 @@ impl State {
         foreground: bool,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         for kind in layer_kinds(foreground) {
-            for entry in
-                self.layers.iter().rev().filter(|entry| {
-                    entry.surface.layer() == kind && layer_visible(entry, &self.policy)
-                })
-            {
+            for entry in self.layers.iter().rev().filter(|entry| {
+                entry.surface.layer() == kind
+                    && layer_visible(entry, &self.policy)
+                    && entry.is_interactive()
+            }) {
+                let location = entry.visual_location(self.animations.settings(), Instant::now());
                 if let Some((surface, origin)) = entry.surface.surface_under(
-                    self.pointer_location - entry.location.to_f64(),
+                    self.pointer_location - location.to_f64(),
                     WindowSurfaceType::ALL,
                 ) {
-                    return Some((surface, (entry.location + origin).to_f64()));
+                    return Some((surface, (location + origin).to_f64()));
                 }
             }
         }
         None
     }
 
-    pub(crate) fn dismiss_launcher_outside(&mut self) {
-        if self.layers.iter().any(|entry| {
-            entry.mapped
-                && !entry.closing
-                && entry.surface.namespace() == "floaters-taskbar"
+    /// Handles a press that lands outside every shell popup. Returns whether a popup closed.
+    ///
+    /// Presses on any shell surface leave popups to the shell, so the taskbar can toggle Start or
+    /// retarget a preview. Elsewhere every popup starts closing, and the caller consumes the press
+    /// so the click does not reach what lies beneath the popup.
+    pub(crate) fn dismiss_popups_outside(&mut self) -> bool {
+        let over_shell_surface = self.layers.iter().any(|entry| {
+            entry.is_interactive()
+                && (entry.is_popup() || entry.surface.namespace() == TASKBAR_NAMESPACE)
                 && entry
                     .surface
                     .surface_under(
-                        self.pointer_location - entry.location.to_f64(),
+                        self.pointer_location
+                            - entry
+                                .visual_location(self.animations.settings(), Instant::now())
+                                .to_f64(),
                         WindowSurfaceType::ALL,
                     )
                     .is_some()
-        }) {
-            return;
+        });
+        if over_shell_surface
+            || !self
+                .layers
+                .iter()
+                .any(|entry| entry.is_popup() && entry.is_interactive())
+        {
+            return false;
         }
-        let mut dismissed = false;
-        for entry in &mut self.layers {
-            if !entry.mapped || entry.closing || entry.surface.namespace() != "floaters-launcher" {
-                continue;
-            }
-            if entry
-                .surface
-                .surface_under(
-                    self.pointer_location - entry.location.to_f64(),
-                    WindowSurfaceType::ALL,
-                )
-                .is_some()
-            {
-                continue;
-            }
-            entry.closing = true;
-            entry.surface.layer_surface().send_close();
-            dismissed = true;
+        let settings = self.animations.settings().clone();
+        let now = Instant::now();
+        for entry in self.layers.iter_mut().filter(|entry| entry.is_popup()) {
+            entry.dismiss(&settings, now);
         }
-        if dismissed {
-            self.reconcile_focus();
-            self.request_redraw();
-        }
+        self.reconcile_focus();
+        self.sync_layer_transitions();
+        self.request_redraw();
+        true
     }
 
     pub(crate) fn refresh_layers(&mut self) -> anyhow::Result<()> {
@@ -433,6 +666,7 @@ impl WlrLayerShellHandler for State {
             mapped: false,
             configured: false,
             closing: false,
+            transition: None,
             taskbar: None,
         });
     }
@@ -446,6 +680,9 @@ impl WlrLayerShellHandler for State {
             return;
         };
         let entry = self.layers.remove(index);
+        if self.shell_focus.as_ref() == Some(entry.surface.wl_surface()) {
+            self.shell_focus = None;
+        }
         if let Some((_, _, output)) = self
             .layer_outputs()
             .into_iter()

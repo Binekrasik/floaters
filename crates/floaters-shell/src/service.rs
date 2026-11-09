@@ -8,7 +8,13 @@
 //! Requests: window actions run once and are never replayed after a timeout, because the
 //! compositor may already have applied them. Taskbar layouts report whether they applied, and the
 //! UI re-sends a layout that did not.
-use crate::ipc::{self, Watch, WatchEvent};
+//!
+//! A third worker owns `shell.toml`: it saves the newest preferences atomically and watches the
+//! file for user edits, sending a valid new state or a notice that keeps the last valid one.
+use crate::{
+    ipc::{self, Watch, WatchEvent},
+    preferences::{self, FileStamp, Preferences},
+};
 use anyhow::Error;
 use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender};
 use floaters_ipc::{Command, Snapshot, TaskbarLayout, WindowAction};
@@ -30,6 +36,8 @@ const REQUEST_CAPACITY: usize = 64;
 const EVENT_CAPACITY: usize = 32;
 const MAX_LAUNCHES: usize = 64;
 const DELIVERY_RETRY: Duration = Duration::from_millis(10);
+/// How often the settings worker looks for a pending save and for outside edits.
+const SETTINGS_POLL: Duration = Duration::from_millis(200);
 
 /// Identifies the launcher session that requested an application launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,19 +93,35 @@ pub(crate) enum Event {
         layout: TaskbarLayout,
         applied: bool,
     },
+    /// `shell.toml` changed outside the shell and parsed successfully.
+    Preferences(Box<Preferences>),
     /// The compositor IPC failed in a way the shell cannot recover from.
     Fatal(Error),
 }
 
 /// Handle the UI uses to enqueue work without blocking.
-pub(crate) struct Requests(SyncSender<Request>);
+pub(crate) struct Requests {
+    requests: SyncSender<Request>,
+    /// Holds only the newest unsaved preferences text.
+    saves: AsyncSender<String>,
+}
 
 impl Requests {
     /// Queues `request`. Returns it when the worker's bounded queue is full or the worker stopped.
     pub(crate) fn submit(&self, request: Request) -> Result<(), Box<Request>> {
-        self.0.try_send(request).map_err(|error| match error {
-            TrySendError::Full(request) | TrySendError::Disconnected(request) => Box::new(request),
-        })
+        self.requests
+            .try_send(request)
+            .map_err(|error| match error {
+                TrySendError::Full(request) | TrySendError::Disconnected(request) => {
+                    Box::new(request)
+                }
+            })
+    }
+
+    /// Queues `text` for an atomic save, replacing any save not yet written.
+    pub(crate) fn save_preferences(&self, text: String) {
+        // An error means the settings worker stopped during shutdown; the file keeps its last save.
+        let _ = self.saves.force_send(text);
     }
 }
 
@@ -118,18 +142,23 @@ pub(crate) struct Service {
 impl Service {
     /// # Errors
     /// Returns an error when the OS refuses to create a worker thread.
-    pub(crate) fn start(socket: PathBuf) -> anyhow::Result<(Self, ServiceChannels)> {
+    pub(crate) fn start(
+        socket: PathBuf,
+        preferences_path: Option<PathBuf>,
+    ) -> anyhow::Result<(Self, ServiceChannels)> {
         let (request_sender, request_receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
         let (snapshot_sender, snapshots) = async_channel::bounded(1);
         let (event_sender, events) = async_channel::bounded(EVENT_CAPACITY);
+        let (saves, save_receiver) = async_channel::bounded(1);
         let stop = Arc::new(AtomicBool::new(false));
         let event_sender = Events {
             sender: event_sender,
             stop: Arc::clone(&stop),
         };
+        let settings_events = event_sender.clone();
         let mut service = Self {
             stop: Arc::clone(&stop),
-            threads: Vec::with_capacity(2),
+            threads: Vec::with_capacity(3),
         };
         service.threads.push({
             let socket = socket.clone();
@@ -141,23 +170,35 @@ impl Service {
         });
         service
             .threads
-            .push(
+            .push(thread::Builder::new().name("shell-watch".into()).spawn({
+                let stop = Arc::clone(&stop);
+                move || {
+                    let watcher = Watcher {
+                        socket: &socket,
+                        stop: &stop,
+                        snapshots: &snapshot_sender,
+                        events: &event_sender,
+                    };
+                    watcher.run();
+                }
+            })?);
+        // Without a settings path the receiver drops here, and saves are discarded.
+        if let Some(path) = preferences_path {
+            let stop = Arc::clone(&stop);
+            let events = settings_events;
+            service.threads.push(
                 thread::Builder::new()
-                    .name("shell-watch".into())
-                    .spawn(move || {
-                        let watcher = Watcher {
-                            socket: &socket,
-                            stop: &stop,
-                            snapshots: &snapshot_sender,
-                            events: &event_sender,
-                        };
-                        watcher.run();
-                    })?,
+                    .name("shell-settings".into())
+                    .spawn(move || run_settings(&path, &save_receiver, &stop, &events))?,
             );
+        }
         Ok((
             service,
             ServiceChannels {
-                requests: Requests(request_sender),
+                requests: Requests {
+                    requests: request_sender,
+                    saves,
+                },
                 snapshots,
                 events,
             },
@@ -190,6 +231,42 @@ fn run_requests(socket: &Path, requests: &Receiver<Request>, stop: &AtomicBool, 
             Err(RecvTimeoutError::Disconnected) => return,
         }
         reap_launches(&mut launches, events);
+    }
+}
+
+/// Saves the newest preferences and reports valid outside edits.
+///
+/// Malformed files change nothing: the shell keeps its last valid state and logs a notice.
+fn run_settings(path: &Path, saves: &AsyncReceiver<String>, stop: &AtomicBool, events: &Events) {
+    let mut seen = FileStamp::read(path);
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(SETTINGS_POLL);
+        if let Ok(text) = saves.try_recv() {
+            match preferences::save_atomically(path, &text) {
+                Ok(()) => seen = FileStamp::read(path),
+                Err(error) => {
+                    events.send(Event::Notice(format!("Could not save settings: {error:#}")));
+                }
+            }
+            continue;
+        }
+        let stamp = FileStamp::read(path);
+        if stamp == seen {
+            continue;
+        }
+        seen = stamp;
+        match preferences::load(path) {
+            Ok(Some(preferences)) => events.send(Event::Preferences(Box::new(preferences))),
+            Ok(None) => {}
+            Err(error) => events.send(Event::Notice(format!(
+                "Keeping the last valid settings: {error:#}"
+            ))),
+        }
+    }
+    while let Ok(text) = saves.try_recv() {
+        if let Err(error) = preferences::save_atomically(path, &text) {
+            eprintln!("floaters-shell: save settings on exit: {error:#}");
+        }
     }
 }
 

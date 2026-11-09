@@ -12,6 +12,25 @@ import tempfile
 import time
 
 
+KEY_SUPER = 125
+KEY_ESCAPE = 1
+KEY_TAB = 15
+KEY_ENTER = 28
+KEY_LEFT_SHIFT = 42
+KEY_F10 = 68
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
+SHELL_SETTLE = 1.0
+# The shell's taskbar geometry: Start, Search, an 8 px gap, then 48 px application buttons.
+START_X = 22
+SEARCH_X = 66
+
+
+def app_x(slot):
+    return 96 + 48 * slot + 24
+
+
 class Session:
     def __init__(self, repository, artifacts):
         self.repository = repository
@@ -53,8 +72,8 @@ class Session:
     def snapshot(self):
         return self.request(dict(type="snapshot"))["snapshot"]
 
-    def wait_for(self, predicate, description):
-        deadline = time.monotonic() + 10
+    def wait_for(self, predicate, description, timeout=10):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 value = predicate()
@@ -65,7 +84,8 @@ class Session:
             if self.processes[0].poll() is not None:
                 raise AssertionError("Cage or Floaters exited during " + description)
             time.sleep(0.02)
-        raise AssertionError("Timed out waiting for " + description)
+        layers = [(layer["namespace"], layer["previews"]) for layer in self.snapshot()["layers"]]
+        raise AssertionError(f"Timed out waiting for {description}; mapped layers: {layers}")
 
     def action(self, action):
         self.request(dict(type="action", action=action, window=self.window_id))
@@ -93,6 +113,9 @@ class Session:
 
     def capture(self, name):
         self.wait_for_animations()
+        # Popup fades run on the compositor's clock and do not count as window animations.
+        if any(self.layer(namespace) for namespace in ("floaters-launcher", "floaters-menu", "floaters-picker")):
+            time.sleep(0.25)
         subprocess.run(["grim", str(self.artifacts / f"{name}.png")],
                        env=self.env | dict(WAYLAND_DISPLAY="wayland-0"), check=True, timeout=10)
 
@@ -103,6 +126,7 @@ class Session:
         self.motion(x + width - 60, y + 16)
         self.button(True)
         self.button(False)
+        snap = self.snapshot()
         assert self.window()["placement"] == "maximized"
         self.capture("maximized")
         output = self.snapshot()["outputs"][0]["geometry"]
@@ -185,64 +209,211 @@ class Session:
     def check_shell(self, profile):
         bar = self.wait_for(lambda: self.layer("floaters-taskbar"), "taskbar mapping")
         output = self.snapshot()["outputs"][0]
-        assert bar["geometry"] == [0, output["geometry"][3] - 44, output["geometry"][2], 44]
-        assert output["work_area"] == [0, 0, output["geometry"][2], output["geometry"][3] - 44]
+        width, height = output["geometry"][2:]
+        assert bar["geometry"] == [0, height - 44, width, 44]
+        assert output["work_area"] == [0, 0, width, height - 44]
         bar_y = bar["geometry"][1] + 22
         assert len(self.snapshot()["windows"]) == 2, "shell surfaces entered normal window policy"
+        assert self.snapshot()["shell"]["contract"] >= 1, "compositor offers no shell contract"
         self.capture("shell-taskbar")
-        self.click(32, bar_y)
-        self.wait_for(lambda: self.layer("floaters-launcher"), "launcher mapping")
-        for key in [33, 38, 31, 50, 24, 37, 18]:
-            self.combination(key)
-        self.capture("shell-search")
-        self.combination(28)
-        self.wait_for(lambda: len(self.snapshot()["windows"]) == 3, "desktop-entry launch")
-        self.wait_for(lambda: not self.layer("floaters-launcher"), "launcher dismissal after launch")
-        launched = next(window for window in self.snapshot()["windows"]
-                        if window["title"] == "Floaters shell launch test")
-        self.click(150, bar_y)
-        self.wait_for(lambda: self.snapshot()["focused"] == self.window_id, "taskbar activation")
-        self.click(150, bar_y)
-        self.wait_for(lambda: self.window()["minimized"], "taskbar minimization")
-        self.click(150, bar_y)
-        self.wait_for(lambda: not self.window()["minimized"], "taskbar restore")
+        self.check_start_opening(bar_y, width)
+        self.check_group_clicks(bar_y)
+        shm = next(window for window in self.snapshot()["windows"] if window["title"] == "Floaters SHM test")
         self.action("maximize")
         assert self.window()["geometry"] == output["work_area"], "maximized window covers the taskbar"
         self.capture("shell-maximized")
         self.action("fullscreen")
         assert self.window()["geometry"] == output["geometry"]
         assert not self.layer("floaters-taskbar"), "taskbar overlays fullscreen"
-        self.request(dict(type="action", action="activate", window=launched["id"]))
+        self.request(dict(type="action", action="activate", window=shm["id"]))
         assert self.layer("floaters-taskbar"), "taskbar stays hidden after switching away from fullscreen"
         self.action("activate")
         assert not self.layer("floaters-taskbar")
         self.capture("shell-fullscreen")
         self.action("fullscreen")
         self.action("restore")
-        self.click(32, bar_y)
-        self.wait_for(lambda: self.layer("floaters-launcher"), "launcher reopen")
-        self.combination(1)
-        self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape dismissal")
-        self.click(32, bar_y)
-        self.wait_for(lambda: self.layer("floaters-launcher"), "launcher reopen for outside click")
-        self.click(output["geometry"][2] - 20, 200)
-        self.wait_for(lambda: not self.layer("floaters-launcher"), "outside-click dismissal")
-        self.click(32, bar_y)
-        self.wait_for(lambda: self.layer("floaters-launcher"), "launcher reopen for Start toggle")
-        self.click(32, bar_y)
-        self.wait_for(lambda: not self.layer("floaters-launcher"), "Start toggle dismissal")
-        self.click(output["geometry"][2] - 44, bar_y)
+        self.check_popups(bar_y)
+        self.check_pin_replacement(bar_y)
+        self.check_tile_editing(bar_y)
+        self.click(width - 4, bar_y)
         self.wait_for(lambda: all(window["minimized"] for window in self.snapshot()["windows"]), "taskbar show desktop")
-        self.click(output["geometry"][2] - 44, bar_y)
+        self.click(width - 4, bar_y)
         self.wait_for(lambda: not any(window["minimized"] for window in self.snapshot()["windows"]), "taskbar restore desktop")
-        width = min(180, (output["geometry"][2] - 180) // 3)
-        ordered = sorted(self.snapshot()["windows"], key=lambda window: window["id"])
-        index = next(index for index, window in enumerate(ordered) if window["id"] == launched["id"])
-        self.click(80 + index * width + width / 2, bar_y, code=273)
-        self.wait_for(lambda: len(self.snapshot()["windows"]) == 2, "taskbar close")
         self.capture("shell-after-launch")
         self.check_shell_recovery()
         self.check_shell_restart(profile)
+
+    def toggle_start(self, x, y, description):
+        self.click(x, y)
+        self.wait_for(lambda: self.layer("floaters-launcher"), description)
+
+    def check_start_opening(self, bar_y, width):
+        self.toggle_start(START_X, bar_y, "Start opening")
+        self.capture("shell-start")
+        self.combination(1)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Start")
+        self.toggle_start(START_X, bar_y, "Start before an outside click")
+        focused = self.snapshot()["focused"]
+        self.click(width - 20, 200)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "outside click closing Start")
+        assert self.snapshot()["focused"] == focused, "an outside click reached the window beneath it"
+        self.toggle_start(START_X, bar_y, "Start before its toggle")
+        self.click(START_X, bar_y)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Start toggle closing it")
+        self.toggle_start(SEARCH_X, bar_y, "Search opening Start")
+        self.combination(1)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Search")
+        self.combination(KEY_SUPER)
+        self.wait_for(lambda: self.layer("floaters-launcher"), "Super tap opening Start")
+        self.combination(KEY_SUPER)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Super tap closing Start")
+        self.combination(KEY_SUPER, 32)
+        self.wait_for(lambda: all(window["minimized"] for window in self.snapshot()["windows"]), "Super+D minimizing")
+        time.sleep(0.3)
+        assert not self.layer("floaters-launcher"), "a consumed Super shortcut opened Start"
+        self.combination(KEY_SUPER, 32)
+        self.wait_for(lambda: not any(window["minimized"] for window in self.snapshot()["windows"]), "Super+D restoring")
+        self.toggle_start(START_X, bar_y, "Start for search")
+        for key in [33, 38, 31, 50, 24, 37, 18]:
+            self.combination(key)
+        self.capture("shell-search")
+        self.combination(28)
+        self.wait_for(lambda: len(self.snapshot()["windows"]) == 3, "desktop-entry launch")
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Start closing after launch")
+
+    def check_group_clicks(self, bar_y):
+        # The pinned smoke application holds both zenity windows, and the Vulkan client follows it.
+        # Each click decides from the shell's snapshot, so let the last change reach it first.
+        self.click(app_x(1), bar_y)
+        self.wait_for(lambda: self.snapshot()["focused"] == self.window_id, "taskbar activation")
+        time.sleep(SHELL_SETTLE)
+        self.click(app_x(1), bar_y)
+        self.wait_for(lambda: self.window()["minimized"], "taskbar minimization")
+        time.sleep(SHELL_SETTLE)
+        self.click(app_x(1), bar_y)
+        self.wait_for(lambda: not self.window()["minimized"], "taskbar restore")
+        self.action("activate")
+
+    def check_popups(self, bar_y):
+        # A multi-window group opens its picker on click and is never minimized as a whole.
+        self.click(app_x(0), bar_y)
+        self.wait_for(lambda: (self.layer("floaters-picker") or {}).get("previews"), "multi-window picker preview")
+        assert not any(window["minimized"] for window in self.snapshot()["windows"]), "click minimized a group"
+        self.capture("shell-picker")
+        self.combination(1)
+        self.wait_for(lambda: not self.layer("floaters-picker"), "Escape closing the picker")
+        # Hover opens the same panel once the pointer re-enters, and leaving dismisses it.
+        self.motion(600, 200)
+        time.sleep(0.1)
+        self.motion(app_x(0), bar_y)
+        self.wait_for(lambda: self.layer("floaters-picker"), "hover picker", timeout=3)
+        self.motion(600, 200)
+        self.wait_for(lambda: not self.layer("floaters-picker"), "hover picker dismissal", timeout=3)
+        # Keyboard selection in a clicked picker activates the chosen window.
+        windows = [window for window in self.snapshot()["windows"] if window["id"] != self.window_id]
+        ordered = sorted(windows, key=lambda window: window["id"])
+        self.click(app_x(0), bar_y)
+        self.wait_for(lambda: self.layer("floaters-picker"), "clicked picker")
+        self.combination(106)
+        self.combination(28)
+        self.wait_for(lambda: self.snapshot()["focused"] == ordered[1]["id"], "picker activation")
+        self.wait_for(lambda: not self.layer("floaters-picker"), "picker closing after activation")
+        # Menus open on right-click, and an outside click closes them without reaching a window.
+        self.action("activate")
+        self.click(app_x(1), bar_y, code=273)
+        self.wait_for(lambda: self.layer("floaters-menu"), "group context menu")
+        self.capture("shell-menu")
+        focused = self.snapshot()["focused"]
+        self.click(600, 200)
+        self.wait_for(lambda: not self.layer("floaters-menu"), "outside click closing the menu")
+        assert self.snapshot()["focused"] == focused, "a menu's outside click reached a window"
+        self.click(app_x(0), bar_y, code=273)
+        self.wait_for(lambda: self.layer("floaters-menu"), "group menu by keyboard")
+        self.combination(1)
+        self.wait_for(lambda: not self.layer("floaters-menu"), "Escape closing the menu")
+        self.check_submenu_navigation(bar_y)
+        # Super+T walks the bar without changing the focused window's existence.
+        self.combination(KEY_SUPER, 20)
+        self.wait_for(lambda: self.snapshot()["shell"]["shortcuts"], "Super+T delivery")
+        self.combination(1)
+        launched = next(window for window in self.snapshot()["windows"]
+                        if window["title"] == "Floaters shell launch test")
+        self.request(dict(type="action", action="close", window=launched["id"]))
+        self.wait_for(lambda: len(self.snapshot()["windows"]) == 2, "closing the launched window")
+
+    def layers_named(self, namespace):
+        return [layer for layer in self.snapshot()["layers"] if layer["namespace"] == namespace]
+
+    def write_settings(self, text):
+        path = self.artifacts / "config" / "floaters" / "shell.toml"
+        temporary = path.with_suffix(".test")
+        temporary.write_text(text)
+        temporary.replace(path)
+        # The shell looks for outside edits five times a second.
+        time.sleep(0.6)
+
+    def read_settings(self):
+        return (self.artifacts / "config" / "floaters" / "shell.toml").read_text()
+
+    def check_submenu_navigation(self, bar_y):
+        # A submenu is its own surface: going back and replacing it never touches the root menu.
+        self.click(app_x(0), bar_y, code=273)
+        self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 1, "the group menu")
+        root = self.layers_named("floaters-menu")[0]["geometry"]
+        for _ in range(3):
+            self.combination(KEY_DOWN)
+        self.combination(KEY_RIGHT)
+        self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 2, "the Windows submenu")
+        self.capture("shell-submenu")
+        assert root in [layer["geometry"] for layer in self.layers_named("floaters-menu")], "the root menu moved"
+        self.combination(KEY_LEFT)
+        self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 1, "the submenu closing on Back")
+        assert self.layers_named("floaters-menu")[0]["geometry"] == root, "Back closed the root menu instead"
+        # The root keeps working: open the same submenu again, then close everything.
+        self.combination(KEY_RIGHT)
+        self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 2, "reopening the submenu")
+        self.combination(KEY_ESCAPE)
+        self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 1, "Escape closing the submenu")
+        self.combination(KEY_ESCAPE)
+        self.wait_for(lambda: not self.layers_named("floaters-menu"), "Escape closing the root menu")
+    def check_pin_replacement(self, bar_y):
+        original = self.read_settings()
+        # A missing pin is replaced where it stands; its menu offers no launch.
+        self.write_settings('schema_version = 1\n\n[taskbar]\npins = ["zenity", "flsmoke-gone"]\n')
+        self.click(app_x(1), bar_y, code=273)
+        self.wait_for(lambda: self.layers_named("floaters-menu"), "the missing pin's menu")
+        self.combination(KEY_DOWN)
+        self.combination(KEY_RIGHT)
+        self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 2, "the replacement list")
+        self.capture("shell-pin-replace")
+        self.combination(KEY_DOWN)
+        self.combination(KEY_ENTER)
+        self.wait_for(lambda: '"flsmoke-gone"' not in self.read_settings(), "the replaced pin being saved")
+        settings = self.read_settings()
+        assert settings.index('"zenity"') < settings.index('"flsmoke-replacement"'), settings
+        self.wait_for(lambda: not self.layers_named("floaters-menu"), "the menu closing after replacement")
+        self.write_settings(original)
+
+    def check_tile_editing(self, bar_y):
+        original = self.read_settings()
+        self.write_settings('schema_version = 1\n\n[taskbar]\npins = ["zenity"]\n\n'
+                            '[[start.groups]]\nname = "Tools"\n'
+                            'tiles = [{ desktop_id = "zenity", size = "medium" }]\n')
+        self.toggle_start(START_X, bar_y, "Start for tile editing")
+        self.combination(KEY_TAB)
+        self.combination(KEY_LEFT_SHIFT, KEY_F10)
+        self.wait_for(lambda: self.layers_named("floaters-menu"), "the tile menu")
+        # Open, then Small: the medium tile offers Small first among its size choices.
+        self.combination(KEY_DOWN)
+        self.combination(KEY_DOWN)
+        self.combination(KEY_ENTER)
+        self.wait_for(lambda: 'size = "small"' in self.read_settings(), "the tile resize being saved")
+        self.wait_for(lambda: not self.layers_named("floaters-menu"), "the tile menu closing")
+        assert self.layer("floaters-launcher"), "editing a tile closed Start"
+        self.capture("shell-tile-edited")
+        self.combination(KEY_ESCAPE)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Start after the tile edit")
+        self.write_settings(original)
 
     def child_pid(self, name):
         pending = [self.processes[0].pid]
@@ -266,7 +437,7 @@ class Session:
                 time.sleep(1.5)
             finally:
                 os.kill(compositor_pid, signal.SIGCONT)
-            self.click(32, bar_y)
+            self.click(START_X, bar_y)
             self.wait_for(lambda: self.layer("floaters-launcher"), "launcher after compositor pause")
             assert self.child_pid("floaters-shell") == shell_pid, "shell restarted after IPC timeout"
             self.combination(1)
@@ -289,6 +460,16 @@ class Session:
         self.wait_for(lambda: self.window()["geometry"] == self.snapshot()["outputs"][0]["work_area"],
                       "restored taskbar reservation")
         self.capture("shell-restarted")
+        # The pin file survives the restart, so the pinned group keeps the first slot.
+        bar_y = self.layer("floaters-taskbar")["geometry"][1] + 22
+        shm = next(window for window in self.snapshot()["windows"] if window["title"] == "Floaters SHM test")
+        self.click(app_x(0), bar_y)
+        self.wait_for(lambda: self.snapshot()["focused"] == shm["id"], "pinned group after restart")
+        # Leaving the bar closes a hover preview, whose outside clicks would otherwise be consumed.
+        self.motion(600, 200)
+        self.wait_for(lambda: not self.layer("floaters-picker"), "hover preview closing", timeout=3)
+        time.sleep(0.4)
+        self.action("activate")
         self.action("restore")
 
     def close(self):
@@ -309,7 +490,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--release", action="store_true", help="Use optimized compositor and client binaries")
-    parser.add_argument("--shell", action="store_true", help="Also check the taskbar, launcher and reserved work area")
+    parser.add_argument("--shell", action="store_true", help="Also check the taskbar, Start, popups and reserved work area")
     args = parser.parse_args()
     for tool in ["cage", "grim", "zenity"]:
         if not shutil.which(tool):
@@ -330,10 +511,17 @@ def main():
         if args.shell:
             application_dir = artifacts / "data" / "applications"
             application_dir.mkdir(parents=True)
-            (application_dir / "floaters-shell-test.desktop").write_text(
+            (application_dir / "flsmoke-replacement.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=AAA Replacement\nExec=true\n")
+            (application_dir / "zenity.desktop").write_text(
                 "[Desktop Entry]\nType=Application\nName=Shell smoke app\nKeywords=flsmoke;\n"
                 "Exec=zenity --info --title=\"Floaters shell launch test\" --text=\"Launched by Floaters\" --no-wrap\n")
-            native_env.update(XDG_DATA_HOME=str(artifacts / "data"), GSK_RENDERER="cairo")
+            config_dir = artifacts / "config" / "floaters"
+            config_dir.mkdir(parents=True)
+            (config_dir / "shell.toml").write_text(
+                'schema_version = 1\n\n[taskbar]\npins = ["zenity"]\n')
+            native_env.update(XDG_DATA_HOME=str(artifacts / "data"), XDG_CONFIG_HOME=str(artifacts / "config"),
+                              GSK_RENDERER="cairo")
             shell_args = ["--shell"]
         session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
                        "--wayland", "--socket", "wayland-floaters-test", "--test-input", "--latency-trace", *shell_args], native_env)
@@ -349,7 +537,7 @@ def main():
         if args.shell:
             session.check_shell(profile)
         session.check_interactions()
-        shell_result = ", launcher, taskbar, IPC timeout recovery and shell restart" if args.shell else ""
+        shell_result = ", Start, taskbar groups, picker, menus, pins, IPC timeout recovery and shell restart" if args.shell else ""
         print(f"PASS real SHM/Vulkan clients, window controls, shortcuts, resize{shell_result} and Ctrl+Alt+Delete. Artifacts: {artifacts}")
     finally:
         session.close()

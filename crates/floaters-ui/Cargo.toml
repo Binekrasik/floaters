@@ -1,0 +1,15 @@
+[package]
+name = "floaters-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui = { package = "gpui-ce", version = "=0.3.0", default-features = false, features = ["wayland"] }
+image = { version = "0.25", default-features = false }
+png = "0.18"
+resvg = { version = "0.45", default-features = false }
+
+[lints]
+workspace = true

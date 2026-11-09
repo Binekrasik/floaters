@@ -153,6 +153,7 @@ impl State {
                 self.button(event.button_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerAxis { event } => {
+                self.super_tap = None;
                 if self.recovery_prompt.is_some() {
                     return;
                 }
@@ -240,6 +241,10 @@ impl State {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the keyboard filter and its shortcut, tap and modal handling share one closure"
+    )]
     pub(crate) fn keyboard_input(
         &mut self,
         keycode: smithay::backend::input::Keycode,
@@ -258,6 +263,10 @@ impl State {
             }),
         );
         let suppressed = state == KeyState::Released && self.shortcut_keys.remove(&keycode);
+        let tapped_super = state == KeyState::Released && self.super_tap == Some(keycode);
+        if state == KeyState::Released {
+            self.super_tap = None;
+        }
         let modal = self.recovery_prompt.is_some();
         let mut wait = false;
         let mut configuration_recovery = false;
@@ -293,6 +302,30 @@ impl State {
                         !matches!(action, Action::SwitchVt(_)) || data.native_session.is_some()
                     },
                 );
+                let action = action
+                    .filter(|action| !matches!(action, Action::Shell(_)) || data.taskbar_mapped())
+                    .or_else(|| {
+                        data.taskbar_mapped()
+                            .then(|| {
+                                // XKB keycodes are evdev codes offset by 8.
+                                let evdev = key.raw_code().raw().checked_sub(8)?;
+                                crate::actions::digit_shortcut(modifiers, evdev)
+                            })
+                            .flatten()
+                    });
+                // A tap only counts when Super went down alone and nothing else interrupts it.
+                data.super_tap = (state == KeyState::Pressed
+                    && !modal
+                    && !switcher_open
+                    && matches!(
+                        key.modified_sym().raw(),
+                        smithay::input::keyboard::keysyms::KEY_Super_L
+                            | smithay::input::keyboard::keysyms::KEY_Super_R
+                    )
+                    && !(modifiers.ctrl || modifiers.alt || modifiers.shift)
+                    && data.super_tap.is_none()
+                    && data.shortcut_keys.is_empty())
+                .then_some(keycode);
                 if modal {
                     if matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
                         return FilterResult::Intercept(action);
@@ -344,8 +377,12 @@ impl State {
         if !keyboard.modifier_state().alt {
             self.finish_switcher(true);
         }
+        if tapped_super && self.taskbar_mapped() {
+            self.publish_super_tap();
+        }
     }
     pub(crate) fn release_keyboard_input(&mut self) {
+        self.super_tap = None;
         self.finish_switcher(false);
         if let Some(keyboard) = self.seat.get_keyboard() {
             let time = self.clock.now().as_millis();
@@ -739,6 +776,10 @@ impl State {
     }
 
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
+        self.super_tap = None;
+        if state == ButtonState::Released && self.consumed_buttons.remove(&button) {
+            return;
+        }
         if self.switcher_button(button, state) {
             return;
         }
@@ -798,7 +839,10 @@ impl State {
             && self.caption_grab.is_none()
             && !pointer.is_grabbed()
         {
-            self.dismiss_launcher_outside();
+            if self.dismiss_popups_outside() {
+                self.consumed_buttons.insert(button);
+                return;
+            }
             if self.window_button_press(button, time, previous_title_click) {
                 return;
             }
@@ -1300,6 +1344,21 @@ impl State {
 mod tests {
     use super::*;
     use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+
+    #[test]
+    fn a_pointer_button_cancels_a_super_tap_and_consumed_releases_stop_here() -> anyhow::Result<()>
+    {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        state.super_tap = Some(smithay::backend::input::Keycode::new(133));
+        state.button(0x110, ButtonState::Pressed, 0);
+        assert_eq!(state.super_tap, None);
+        state.consumed_buttons.insert(0x110);
+        state.button(0x110, ButtonState::Released, 1);
+        assert!(state.consumed_buttons.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn tiling_activation_uses_output_edges_with_priority_for_corners() {

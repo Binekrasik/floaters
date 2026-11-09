@@ -472,6 +472,7 @@ impl State {
             title_font: self.title_font.as_ref(),
             caption_hover,
             layers: &self.layers,
+            preview: &mut self.preview,
             layer_blur: self
                 .config
                 .as_ref()

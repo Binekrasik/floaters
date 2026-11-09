@@ -10,6 +10,15 @@ pub const VERSION: u32 = 1;
 pub const MAX_REQUEST: usize = 65_536;
 /// Maximum encoded response bytes.
 pub const MAX_RESPONSE: usize = 1_048_576;
+/// Shell integration contract this crate describes.
+///
+/// A compositor publishes the contract it implements in [`ShellIntegration::contract`]. A shell
+/// treats every capability in it as absent on a compositor reporting a lower value.
+pub const SHELL_CONTRACT: u32 = 1;
+/// Most window previews one shell surface holds through `floaters_shell_surface_effects_v1`.
+pub const MAX_PREVIEW_CARDS: usize = 64;
+/// Shortcut events retained in [`ShellIntegration::shortcuts`].
+pub const MAX_RECENT_SHORTCUTS: usize = 16;
 
 /// One newline-delimited JSON request per connection.
 #[derive(Debug, Serialize, Deserialize)]
@@ -175,6 +184,51 @@ pub struct Snapshot {
     /// [`Snapshot::next_switcher`].
     #[serde(default)]
     pub next_switcher_reverse: Option<Switcher>,
+    /// Shell contract, effect capabilities and recent shortcuts. Zeroed by an older compositor.
+    #[serde(default)]
+    pub shell: ShellIntegration,
+}
+/// What the compositor offers its shell and what is in effect now.
+///
+/// Republished through the snapshot watch on every change, including configuration reloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellIntegration {
+    /// Implemented contract version; zero means none of the shell extensions exist.
+    pub contract: u32,
+    /// Whether surfaces can set a rounded blur region through `floaters_shell_surface_v1`.
+    pub shaped_regions: bool,
+    /// Whether backdrop blur is enabled in the active configuration.
+    pub blur_enabled: bool,
+    /// Layer namespaces selected for backdrop blur.
+    pub blur_namespaces: Vec<String>,
+    /// The newest shortcuts for the shell to handle, oldest first, at most
+    /// [`MAX_RECENT_SHORTCUTS`]. Compare [`ShortcutEvent::sequence`] to skip ones already handled.
+    pub shortcuts: Vec<ShortcutEvent>,
+}
+/// A shell shortcut the compositor consumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortcutEvent {
+    /// Increases by one per event for the compositor's lifetime.
+    pub sequence: u64,
+    /// The output Start or the taskbar should act on, when one is known.
+    pub output: Option<u32>,
+    /// What the user pressed.
+    pub shortcut: ShellShortcut,
+}
+/// Keyboard shortcuts the compositor hands to the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShellShortcut {
+    /// A Super tap that no other key or pointer binding consumed.
+    Start,
+    /// Super+T, to enter taskbar navigation.
+    Taskbar,
+    /// Super+1 through Super+9.
+    ActivateApp {
+        /// Zero-based button index, 0 through 8.
+        index: u8,
+    },
 }
 /// Window metadata without buffer contents or compositor internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +259,12 @@ pub struct Output {
     pub geometry: [i64; 4],
     /// Available normal-window area after panel reservations, in logical pixels.
     pub work_area: [i64; 4],
+    /// Connector name such as `DP-1`, empty when unknown. Stable across sessions.
+    #[serde(default)]
+    pub name: String,
+    /// Whether backdrop blur is suspended here because composition is slow.
+    #[serde(default)]
+    pub blur_suspended: bool,
 }
 
 /// The current Alt+Tab session: enough for the shell to draw the panel, cards and controls.
@@ -252,6 +312,12 @@ pub struct Layer {
     pub output: u32,
     /// Global logical x/y/width/height.
     pub geometry: [i64; 4],
+    /// Whether the compositor currently blurs behind this surface, apart from load suspension.
+    #[serde(default)]
+    pub blurred: bool,
+    /// Window IDs of the previews this surface's last commit declared.
+    #[serde(default)]
+    pub previews: Vec<u64>,
 }
 
 #[cfg(test)]
@@ -290,6 +356,22 @@ mod tests {
         assert!(bytes.len() < MAX_RESPONSE / 2);
         let parsed: Switcher = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed, switcher);
+    }
+
+    #[test]
+    fn snapshots_without_shell_integration_report_no_contract() {
+        let snapshot: Snapshot =
+            serde_json::from_str(r#"{"workspace":0,"focused":null,"windows":[],"outputs":[]}"#)
+                .unwrap();
+        assert_eq!(snapshot.shell, ShellIntegration::default());
+        assert_eq!(snapshot.shell.contract, 0);
+    }
+
+    #[test]
+    fn shell_commands_round_trip_with_their_wire_names() {
+        let encoded = serde_json::to_value(ShellShortcut::ActivateApp { index: 2 }).unwrap();
+        assert_eq!(encoded["type"], "activate_app");
+        assert_eq!(encoded["index"], 2);
     }
 
     #[test]

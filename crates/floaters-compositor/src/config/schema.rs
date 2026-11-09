@@ -98,7 +98,12 @@ impl Default for LayerBlur {
     fn default() -> Self {
         Self {
             enabled: true,
-            namespaces: vec!["floaters-taskbar".into(), "floaters-launcher".into()],
+            namespaces: vec![
+                "floaters-taskbar".into(),
+                "floaters-launcher".into(),
+                "floaters-menu".into(),
+                "floaters-picker".into(),
+            ],
             size: 8.0,
             passes: 3,
             saturation: 1.0,

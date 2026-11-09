@@ -80,6 +80,11 @@ impl TransitionKind {
     }
 }
 
+/// The configured easing at `time` in 0..=1.
+pub(crate) fn ease(time: f64, curve: [f64; 4]) -> f64 {
+    cubic_bezier(time, curve)
+}
+
 fn cubic_bezier(time: f64, [x1, y1, x2, y2]: [f64; 4]) -> f64 {
     if time <= 0.0 || time >= 1.0 {
         return time.clamp(0.0, 1.0);
@@ -309,6 +314,10 @@ pub(crate) struct Animations {
     pub(crate) tiling_preview: Option<TilingPreview>,
 }
 impl Animations {
+    pub(crate) fn settings(&self) -> &crate::config::schema::Animations {
+        &self.settings
+    }
+
     pub(crate) fn configure(&mut self, settings: crate::config::schema::Animations) {
         if self.settings != settings {
             self.settings = settings;

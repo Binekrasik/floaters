@@ -777,6 +777,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "pure-rust-locales",
  "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
@@ -1527,9 +1528,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "chrono",
  "env_logger",
  "floaters-ipc",
  "floaters-protocols",
+ "floaters-ui",
  "freedesktop-icons",
  "gpui-ce",
  "gpui_ce_linux",
@@ -1537,11 +1540,24 @@ dependencies = [
  "image",
  "naga 29.0.4",
  "png 0.18.1",
+ "pure-rust-locales",
  "raw-window-handle",
  "resvg 0.45.1",
+ "serde",
  "serde_json",
+ "toml_edit",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "floaters-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui-ce",
+ "image",
+ "png 0.18.1",
+ "resvg 0.45.1",
 ]
 
 [[package]]
@@ -1964,8 +1980,6 @@ dependencies = [
 [[package]]
 name = "gpui-ce"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7691a905fc9b283228c14b9b5ca93d002be88e203aa5878746152210b33c8dbf"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2564,6 +2578,9 @@ dependencies = [
  "image-webp",
  "moxcms",
  "num-traits",
+ "png 0.18.1",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4236,6 +4253,12 @@ dependencies = [
  "tempfile",
  "unarray",
 ]
+
+[[package]]
+name = "pure-rust-locales"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "869675ad2d7541aea90c6d88c81f46a7f4ea9af8cd0395d38f11a95126998a0d"
 
 [[package]]
 name = "pxfm"

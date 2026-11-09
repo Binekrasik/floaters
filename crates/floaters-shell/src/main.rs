@@ -1,21 +1,30 @@
-//! A layer-shell taskbar, searchable launcher and Alt+Tab overlay built on GPUI.
+//! A layer-shell taskbar, Metro Start, window picker, wallpaper and Alt+Tab overlay on GPUI.
 //!
 //! GPUI owns the event loop, windows, input and rendering. Blocking work runs on the worker
 //! threads in [`service`]: a snapshot subscription keeps the taskbar current, and against a
 //! compositor without one the shell polls snapshots every 250 ms. Application discovery runs on
 //! GPUI's background executor. GIO launches apps, which outlive shell shutdown.
 mod catalog;
+mod clock;
+mod groups;
+mod identity;
 mod ipc;
-mod launcher;
 mod layout;
+mod locale;
+mod popup;
+mod preferences;
 mod service;
 mod shell;
+mod start;
+mod surface_protocols;
 mod switcher;
 mod taskbar;
+mod wallpaper;
 
 use anyhow::{Context as _, Result};
 use floaters_ipc::Snapshot;
 use gpui::{Application, QuitMode};
+use preferences::Preferences;
 use service::Service;
 use shell::{Mode, Shell};
 use std::{cell::RefCell, rc::Rc};
@@ -26,7 +35,7 @@ fn main() -> Result<()> {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!(
-            "Floaters taskbar, application launcher and Alt+Tab overlay\n\nUsage: WAYLAND_DISPLAY=wayland-floaters floaters-shell [--switcher-only]\n\nClick Start to search installed apps. Enter opens, Escape closes.\nClick a task to activate or minimize it; right-click requests close.\n--switcher-only draws only the Alt+Tab overlay."
+            "Floaters taskbar, Start and Alt+Tab overlay\n\nUsage: WAYLAND_DISPLAY=wayland-floaters floaters-shell [--switcher-only]\n\nClick Start or press Super to open Start. Type to search installed apps.\nSettings live in $XDG_CONFIG_HOME/floaters/shell.toml.\n--switcher-only draws only the Alt+Tab overlay."
         );
         return Ok(());
     }
@@ -52,15 +61,36 @@ fn main() -> Result<()> {
             switcher: None,
             next_switcher: None,
             next_switcher_reverse: None,
+            shell: floaters_ipc::ShellIntegration::default(),
         });
-    let (service, channels) = Service::start(socket)?;
+    let settings_path = preferences::config_path()
+        .inspect_err(|error| eprintln!("floaters-shell: locate settings: {error:#}"))
+        .ok();
+    // Startup precedes the UI, so reading the file here cannot stall input handling.
+    let initial_preferences = settings_path
+        .as_deref()
+        .map_or_else(Preferences::default, |path| match preferences::load(path) {
+            Ok(preferences) => preferences.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("floaters-shell: ignoring invalid settings: {error:#}");
+                Preferences::default()
+            }
+        });
+    let (service, channels) = Service::start(socket, settings_path)?;
     let failure = Rc::new(RefCell::new(None));
     let shell_failure = Rc::clone(&failure);
     // Panels come and go with outputs, so the last window closing must not end the shell.
     Application::with_platform(gpui_linux::current_platform(false))
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            Shell::start(cx, snapshot, channels, shell_failure, mode);
+            Shell::start(
+                cx,
+                snapshot,
+                channels,
+                shell_failure,
+                mode,
+                initial_preferences,
+            );
         });
     drop(service);
     failure.take().map_or(Ok(()), Err)

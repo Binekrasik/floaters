@@ -540,6 +540,74 @@ pub(crate) fn cursor_elements(
     }
     Ok((elements, guards))
 }
+/// Elements of a surface tree at `alpha`, for layers mid transition.
+fn transitioned_surface_elements(
+    renderer: &mut VulkanRenderer,
+    surface: &WlSurface,
+    position: Point<i32, Logical>,
+    alpha: f32,
+) -> Vec<SceneElement> {
+    render_elements_from_surface_tree::<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>(
+        renderer,
+        surface,
+        position.to_physical(1),
+        1.0,
+        alpha,
+        Kind::Unspecified,
+    )
+    .into_iter()
+    .map(|element| {
+        RescaleRenderElement::from_element(element, position.to_physical(1), (1.0, 1.0)).into()
+    })
+    .collect()
+}
+
+/// The backdrop of a surface at `location`, clipped to its bounds, and the radius in pixels.
+fn blur_region(
+    blur: crate::shell_surface::Blur,
+    location: Point<i32, Logical>,
+    size: smithay::utils::Size<i32, Logical>,
+) -> Option<(Rectangle<i32, smithay::utils::Physical>, f32)> {
+    use crate::shell_surface::Blur;
+    let (surface_width, surface_height) =
+        (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?);
+    let (x, y, width, height, radius) = match blur {
+        Blur::Disabled => return None,
+        Blur::Surface => (0, 0, surface_width, surface_height, 0),
+        Blur::Region {
+            x,
+            y,
+            width,
+            height,
+            radius,
+        } => (
+            x.min(surface_width),
+            y.min(surface_height),
+            width.min(surface_width.saturating_sub(x)),
+            height.min(surface_height.saturating_sub(y)),
+            radius,
+        ),
+    };
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let x = location.x.checked_add(i32::try_from(x).ok()?)?;
+    let y = location.y.checked_add(i32::try_from(y).ok()?)?;
+    let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    x.checked_add(width)?;
+    y.checked_add(height)?;
+    let region = Rectangle::new((x, y).into(), (width, height).into());
+    let radius = i32::try_from(radius)
+        .unwrap_or(i32::MAX)
+        .min(width.min(height) / 2);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "corner radii are bounded by surface dimensions"
+    )]
+    let radius = radius as f32;
+    Some((region, radius))
+}
+
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) animations: &'a crate::animations::Animations,
@@ -549,6 +617,7 @@ pub(crate) struct Scene<'a> {
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) layer_blur: &'a crate::config::schema::LayerBlur,
+    pub(crate) preview: &'a mut crate::preview::Previews,
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
     pub(crate) x11_popups: &'a [crate::xwayland::X11Popup],
     pub(crate) cursor: &'a smithay::input::pointer::CursorImageStatus,
@@ -784,7 +853,7 @@ impl Scene<'_> {
     }
 
     fn layer_elements(
-        &self,
+        &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
@@ -795,41 +864,74 @@ impl Scene<'_> {
         let mut surfaces = Vec::new();
         let mut guards = Vec::new();
         let settings = self.layer_blur.settings();
+        let motion = self.animations.settings();
+        let now = std::time::Instant::now();
+        let mut previous_preview_ids = std::mem::take(&mut self.preview.ids);
         for kind in crate::layers::layer_kinds(foreground) {
             for entry in self.layers.iter().rev().filter(|entry| {
                 entry.output == output_id
                     && entry.surface.layer() == kind
                     && crate::layers::layer_visible(entry, self.policy)
             }) {
-                elements.extend(surface_elements(
+                let visual = entry.visual(motion, now);
+                let location = entry.location + Point::from((0, visual.y_offset));
+                // Previews sit above the picker's own surface; the list is front to back.
+                for (window, slot) in crate::preview::picker_slots(entry, location) {
+                    let Some(id) = self
+                        .windows
+                        .values()
+                        .find(|candidate| candidate.external_id == window)
+                        .map(|candidate| candidate.id)
+                    else {
+                        continue;
+                    };
+                    crate::switcher::thumbnail::push_live_thumbnail(
+                        renderer,
+                        self.policy,
+                        self.windows,
+                        id,
+                        slot,
+                        origin,
+                        visual.alpha,
+                        &mut previous_preview_ids,
+                        &mut self.preview.ids,
+                        &mut elements,
+                        &mut surfaces,
+                        &mut guards,
+                    );
+                }
+                elements.extend(transitioned_surface_elements(
                     renderer,
                     entry.surface.wl_surface(),
-                    entry.location - Point::from(origin),
-                    (1.0, 1.0),
-                    Kind::Unspecified,
+                    location - Point::from(origin),
+                    visual.alpha,
                 ));
+                let surface_effects = crate::shell_surface::effects(entry.surface.wl_surface());
                 if let Some(settings) = settings
+                    && visual.blur > 0.02
                     && self
                         .layer_blur
                         .namespaces
                         .iter()
                         .any(|namespace| namespace == entry.surface.namespace())
+                    && surface_effects.blur != crate::shell_surface::Blur::Disabled
                 {
                     let bbox = entry.surface.bbox();
-                    let location = entry.location + bbox.loc - Point::from(origin);
-                    let region = Rectangle::new(
-                        (location.x, location.y).into(),
-                        (bbox.size.w, bbox.size.h).into(),
-                    );
-                    let key =
-                        blur::BackdropKey::Layer(smithay::reexports::wayland_server::Resource::id(
-                            entry.surface.wl_surface(),
-                        ));
-                    elements.extend(
-                        backdrops
-                            .element(key, region, 0.0, settings)
-                            .map(SceneElement::from),
-                    );
+                    let local = location + bbox.loc - Point::from(origin);
+                    if let Some((region, radius)) =
+                        blur_region(surface_effects.blur, local, bbox.size)
+                    {
+                        let key = blur::BackdropKey::Layer(
+                            smithay::reexports::wayland_server::Resource::id(
+                                entry.surface.wl_surface(),
+                            ),
+                        );
+                        elements.extend(
+                            backdrops
+                                .element(key, region, radius, settings.at_strength(visual.blur))
+                                .map(SceneElement::from),
+                        );
+                    }
                 }
                 retain_buffers(entry.surface.wl_surface(), &mut guards);
                 surfaces.push(entry.surface.wl_surface().clone());
@@ -956,6 +1058,7 @@ impl State {
                                 &config.active().layer_blur
                             })
                     },
+                    preview: &mut self.preview,
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,
                     cursor: &self.cursor,

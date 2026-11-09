@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="floaters_shell_surface_v1">
+  <copyright>
+    Copyright (c) Floaters contributors. Licensed under the MIT license.
+  </copyright>
+  <description summary="compositor-applied effects of shell layer surfaces">
+    A private protocol between the Floaters compositor and its shell. Everything here concerns one
+    wl_surface, so an old popup and its replacement never affect each other.
+
+    Backdrop shape, motion and window previews are double-buffered and apply with the surface's
+    next wl_surface.commit, so they stay with the buffer that draws the panel. Keyboard focus and
+    dismissal apply when the compositor reads the request.
+  </description>
+
+  <interface name="floaters_shell_surface_manager_v1" version="1">
+    <description summary="creates per-surface effect objects"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager; existing objects keep working"/>
+    </request>
+
+    <request name="get_surface_effects">
+      <description summary="describe the effects of a layer surface"/>
+      <arg name="id" type="new_id" interface="floaters_shell_surface_effects_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="floaters_shell_surface_effects_v1" version="1">
+    <description summary="backdrop and motion of one shell surface">
+      Without any request the compositor filters behind the whole surface when its namespace is
+      selected for layer blur, and uses the namespace's default transition.
+    </description>
+
+    <enum name="motion">
+      <entry name="default" value="0" summary="the namespace's transition"/>
+      <entry name="none" value="1" summary="open and close immediately"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="too_many_previews" value="0" summary="more previews than one surface may hold"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop describing; the state in effect stays"/>
+    </request>
+
+    <request name="set_blur_region">
+      <description summary="filter only inside a rounded rectangle">
+        The region is in surface-local logical pixels. Transparent pixels outside it receive no
+        filtering, which lets a surface carry a shadow margin and rounded corners. The compositor
+        clips the region to the surface and the radius to half the shorter side.
+      </description>
+      <arg name="x" type="uint" summary="left edge"/>
+      <arg name="y" type="uint" summary="top edge"/>
+      <arg name="width" type="uint" summary="width; zero disables filtering"/>
+      <arg name="height" type="uint" summary="height; zero disables filtering"/>
+      <arg name="radius" type="uint" summary="corner radius in logical pixels"/>
+    </request>
+
+    <request name="disable_blur">
+      <description summary="never filter behind this surface"/>
+    </request>
+
+    <request name="set_motion">
+      <description summary="select the open and close transition"/>
+      <arg name="motion" type="uint" enum="motion" summary="transition style"/>
+    </request>
+
+    <request name="clear_previews">
+      <description summary="show no window previews">
+        Double-buffered. Previews added after this request form the surface's new list.
+      </description>
+    </request>
+
+    <request name="add_preview">
+      <description summary="draw a live window image over this surface">
+        Double-buffered, and accumulating until the next clear_previews. The slot is in
+        surface-local logical pixels and the image keeps its aspect ratio. Unknown window IDs draw
+        nothing. A surface holds at most 64 previews; one more is a too_many_previews error.
+      </description>
+      <arg name="window_hi" type="uint" summary="high half of the desktop window ID"/>
+      <arg name="window_lo" type="uint" summary="low half of the desktop window ID"/>
+      <arg name="x" type="uint" summary="left edge"/>
+      <arg name="y" type="uint" summary="top edge"/>
+      <arg name="width" type="uint" summary="width; zero draws nothing"/>
+      <arg name="height" type="uint" summary="height; zero draws nothing"/>
+    </request>
+
+    <request name="set_keyboard_focus">
+      <description summary="take or release keyboard focus without an exclusive grab">
+        Applies immediately. Releasing affects only this surface: focus held by another surface
+        stays with it. The compositor forgets the request when the surface stops accepting input.
+      </description>
+      <arg name="focused" type="uint" summary="nonzero to take focus, zero to release it"/>
+    </request>
+
+    <request name="dismiss">
+      <description summary="run this surface's close transition">
+        Applies immediately and only to this surface. The compositor sends the layer surface's
+        closed event when the transition ends. Repeating the request changes nothing.
+      </description>
+    </request>
+
+    <request name="use_surface_blur">
+      <description summary="filter the whole surface when its namespace is selected">
+        Double-buffered. Resets any disabled or shaped blur request. The region follows the
+        surface bounds through later size changes.
+      </description>
+    </request>
+  </interface>
+</protocol>

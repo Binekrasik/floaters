@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-TEST = "switcher::session_name::tests::a_name_is_bound_to_its_live_window_across_removal_and_replacement"
+TEST = "surface_protocols::tests::a_name_is_bound_to_its_live_window_across_removal_and_replacement"
 
 
 def main():
