@@ -164,6 +164,17 @@ pub struct Snapshot {
     /// Visible layer surfaces, including shell panels and launchers.
     #[serde(default)]
     pub layers: Vec<Layer>,
+    /// The open Alt+Tab switcher session, drawn by the shell.
+    #[serde(default)]
+    pub switcher: Option<Switcher>,
+    /// The session the next Alt+Tab would open, so the shell can draw it before it is needed.
+    /// Absent while a session is open or window animations are running.
+    #[serde(default)]
+    pub next_switcher: Option<Switcher>,
+    /// The session the next Alt+Shift+Tab would open; published under the same conditions as
+    /// [`Snapshot::next_switcher`].
+    #[serde(default)]
+    pub next_switcher_reverse: Option<Switcher>,
 }
 /// Window metadata without buffer contents or compositor internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +207,42 @@ pub struct Output {
     pub work_area: [i64; 4],
 }
 
+/// The current Alt+Tab session: enough for the shell to draw the panel, cards and controls.
+///
+/// Rectangles are x/y/width/height in logical pixels relative to the origin of [`Switcher::output`],
+/// so they match a layer surface anchored to that whole output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Switcher {
+    /// Output the switcher appears on, by identity from [`Snapshot::outputs`].
+    pub output: u32,
+    /// Opaque identity of everything on the panel except the selection. Two
+    /// states with the same value draw the same panel, cards, titles and controls.
+    pub chrome: u64,
+    /// Selected opaque window ID.
+    pub selected: u64,
+    /// Window whose close button the pointer is over.
+    pub close_hover: Option<u64>,
+    /// Panel rectangle; the compositor blurs behind it with a 10 px corner radius.
+    pub panel: [u32; 4],
+    /// Row counter when the windows take more rows than fit, such as "2 / 5".
+    pub page: Option<String>,
+    /// Visible cards in reading order.
+    pub cards: Vec<SwitcherCard>,
+}
+
+/// One switcher card. Window titles and application identity come from [`Snapshot::windows`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitcherCard {
+    /// Opaque window ID.
+    pub window: u64,
+    /// Card rectangle.
+    pub geometry: [u32; 4],
+    /// Close button rectangle.
+    pub close: [u32; 4],
+    /// Window content rectangle, which the compositor fills with a live image.
+    pub preview: [u32; 4],
+}
+
 /// Mapped layer metadata without surface handles or pixel contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layer {
@@ -217,6 +264,32 @@ mod tests {
             serde_json::from_str(r#"{"workspace":0,"focused":null,"windows":[],"outputs":[]}"#)
                 .unwrap();
         assert!(!snapshot.animating);
+        assert_eq!(snapshot.switcher, None);
+    }
+
+    #[test]
+    fn a_full_switcher_fits_a_snapshot_response() {
+        // Cards are at least 1 px tall and wide; a real layout stays far below this count.
+        let switcher = Switcher {
+            output: u32::MAX,
+            chrome: u64::MAX,
+            selected: u64::MAX,
+            close_hover: Some(u64::MAX),
+            panel: [16_000, 16_000, 16_000, 16_000],
+            page: Some("1024 / 1024".to_owned()),
+            cards: (0..1024)
+                .map(|index| SwitcherCard {
+                    window: u64::MAX - index,
+                    geometry: [16_000, 16_000, 284, 150],
+                    close: [16_000, 16_000, 32, 32],
+                    preview: [16_000, 16_000, 274, 108],
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&switcher).unwrap();
+        assert!(bytes.len() < MAX_RESPONSE / 2);
+        let parsed: Switcher = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, switcher);
     }
 
     #[test]

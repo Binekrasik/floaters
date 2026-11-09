@@ -91,6 +91,10 @@ impl State {
                 {
                     self.finish_switcher(true);
                 }
+                // A cycle without Alt held closes at once and never shows the overlay.
+                if self.switcher.is_open() {
+                    self.ensure_switcher_shell();
+                }
                 return;
             }
             Action::Workspace(direction) => {

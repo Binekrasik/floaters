@@ -1,8 +1,7 @@
 //! Rounded thumbnail clipping through disjoint scissors and antialiased corner coverage.
-use super::canvas::Canvas;
 use crate::animations::MotionElement;
-use floaters_core::Rect;
 use floaters_vulkan::{Error, VulkanRenderer};
+use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform as RasterTransform};
 use smithay::{
     backend::renderer::{
         element::{Element, Id, Kind, RenderElement, utils::CropRenderElement},
@@ -52,14 +51,7 @@ fn rounded_regions(bounds: Rectangle<i32, Physical>) -> Coverage {
             regions.entry(255).or_default().push(rect);
         }
     }
-    let diameter = u32::try_from(radius * 2).expect("corner diameter in 2..=8");
-    let mut corners = Canvas::new(diameter, diameter);
-    corners.rounded_rect(
-        Rect::new(0, 0, diameter, diameter).expect("positive corner dimensions"),
-        f32::from(i16::try_from(radius).expect("radius at most 4")),
-        Some([255; 4]),
-    );
-    let pixels = corners.into_bgra();
+    let pixels = corner_coverage(radius);
     for dy in 0..radius {
         for dx in 0..radius {
             let index =
@@ -82,6 +74,32 @@ fn rounded_regions(bounds: Rectangle<i32, Physical>) -> Coverage {
         }
     }
     regions
+}
+
+/// Premultiplied white circle pixels of `radius`, which the corner coverage is read from.
+fn corner_coverage(radius: i32) -> Vec<u8> {
+    let diameter = u32::try_from(radius * 2).expect("corner diameter in 2..=8");
+    let mut pixmap = Pixmap::new(diameter, diameter).expect("positive corner dimensions");
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let radius = f32::from(i16::try_from(radius).expect("radius at most 4"));
+    let size = radius * 2.0;
+    let control = radius * 0.552_284_8;
+    let mut path = PathBuilder::new();
+    path.move_to(radius, 0.0);
+    path.cubic_to(radius + control, 0.0, size, radius - control, size, radius);
+    path.cubic_to(size, radius + control, radius + control, size, radius, size);
+    path.cubic_to(radius - control, size, 0.0, radius + control, 0.0, radius);
+    path.cubic_to(0.0, radius - control, radius - control, 0.0, radius, 0.0);
+    path.close();
+    pixmap.fill_path(
+        &path.finish().expect("circle path"),
+        &paint,
+        FillRule::Winding,
+        RasterTransform::identity(),
+        None,
+    );
+    pixmap.take()
 }
 
 impl Element for RoundedPreview {

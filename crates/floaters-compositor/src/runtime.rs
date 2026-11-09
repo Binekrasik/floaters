@@ -134,12 +134,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .context("bind Wayland socket")?;
     let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
     let x11_display = state.start_xwayland(options.xwayland)?;
-    let _shell = crate::companion::Companion::start(
+    state.companion = Some(crate::companion::Companion::start(
         options.shell,
         listener.socket_name(),
         x11_display.as_deref(),
         &state.cursor_theme.settings,
-    )?;
+    )?);
     tracing::info!(socket = ?listener.socket_name(), "Wayland server listening; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {
@@ -185,6 +185,7 @@ fn run_native_loop(
             .flush_clients()
             .context("flush client events before rendering")?;
         state.render()?;
+        state.follow_switcher_chrome();
         display.flush_clients().context("flush frame events")?;
         let now = std::time::Duration::from_micros(state.clock.now().as_micros());
         let deadline = state

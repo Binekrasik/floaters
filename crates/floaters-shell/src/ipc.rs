@@ -1,7 +1,8 @@
 //! Shell requests have bounded replies and half-second I/O timeouts; callers can retry idempotent commands.
 //!
 //! A [`Watch`] connection stays open and receives one snapshot line whenever the desktop
-//! changes, so the taskbar follows the compositor without polling.
+//! changes, so the taskbar follows the compositor without polling. All calls here block,
+//! so they run on the worker threads in [`crate::service`], never on the UI thread.
 use anyhow::{Context, Result, bail};
 use floaters_ipc::{Command, MAX_REQUEST, MAX_RESPONSE, Request, Response, Snapshot, VERSION};
 use std::{
@@ -10,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// How long [`Watch::read`] blocks waiting for data before letting its caller check for stop.
+const WATCH_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(crate) fn socket_path() -> Result<PathBuf> {
     let display = std::env::var_os("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is required")?;
@@ -83,17 +87,17 @@ fn exchange(path: &Path, command: Command) -> Result<Response> {
     parse(&bytes)
 }
 
-/// An open snapshot subscription; read it when its stream is readable.
+/// An open snapshot subscription, read by repeated calls to [`Watch::read`].
 pub(crate) struct Watch {
     received: Vec<u8>,
     /// Whether the compositor has accepted the subscription with its first snapshot.
     accepted: bool,
 }
 
-/// How a readable [`Watch`] stream ended its turn.
+/// How one [`Watch::read`] ended.
 pub(crate) enum WatchEvent {
-    /// The newest snapshot received, if any; the subscription continues.
-    Snapshots(Option<Snapshot>),
+    /// The newest snapshot received, or `None` after waiting without one; the subscription continues.
+    Snapshots(Option<Box<Snapshot>>),
     /// The compositor rejected the subscription before accepting it, so it lacks the command.
     Unsupported,
     /// The connection closed or broke; resubscribe and resynchronize.
@@ -101,10 +105,10 @@ pub(crate) enum WatchEvent {
 }
 
 impl Watch {
-    /// Subscribes to snapshot changes and returns the nonblocking stream to poll for reads.
+    /// Subscribes to snapshot changes and returns the stream to pass to [`Watch::read`].
     pub(crate) fn connect(path: &Path) -> Result<(Self, UnixStream)> {
         let stream = send(path, Command::Watch)?;
-        stream.set_nonblocking(true)?;
+        stream.set_read_timeout(Some(WATCH_READ_TIMEOUT))?;
         Ok((
             Self {
                 received: Vec::new(),
@@ -114,27 +118,20 @@ impl Watch {
         ))
     }
 
-    /// Reads every complete line available without blocking.
+    /// Waits for data, at most [`WATCH_READ_TIMEOUT`], and returns each complete line received.
     pub(crate) fn read(&mut self, mut stream: &UnixStream) -> WatchEvent {
         let mut buffer = [0; 16_384];
         let mut closed = false;
         loop {
             match stream.read(&mut buffer) {
-                Ok(0) => {
-                    closed = true;
-                    break;
-                }
+                Ok(0) => closed = true,
                 Ok(count) => self.received.extend_from_slice(&buffer[..count]),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(_) => {
-                    closed = true;
-                    break;
-                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => closed = true,
             }
-            if self.received.len() > MAX_RESPONSE.saturating_mul(4) {
-                break;
-            }
+            break;
         }
         let mut latest = None;
         loop {
@@ -160,7 +157,7 @@ impl Watch {
         if closed && latest.is_none() {
             return WatchEvent::Closed;
         }
-        WatchEvent::Snapshots(latest)
+        WatchEvent::Snapshots(latest.map(Box::new))
     }
 }
 

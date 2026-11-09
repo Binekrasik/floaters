@@ -1,0 +1,19 @@
+--- a/src/shaders/shadows.rs
++++ b/src/shaders/shadows.rs
+@@ -34,12 +34,13 @@
+     }
+ 
+     pub fn shadow_paint(shadow: Shadow) -> Paint {
+-        let mut bounds = shadow.bounds;
++        // A local `var` of a buffer-shared struct type fails Vulkan's
++        // VUID-StandaloneSpirv-None-10684 once Naga has written the type's layout.
+         if is_enabled(shadow.inset) {
+-            bounds = shadow.element_bounds;
++            return Paint::new(shadow.color, shadow.element_bounds);
+         }
+ 
+-        Paint::new(shadow.color, bounds)
++        Paint::new(shadow.color, shadow.bounds)
+     }
+ 
+     pub fn blurred_shadow_coverage(shadow: Shadow, position: Vec2f) -> f32 {

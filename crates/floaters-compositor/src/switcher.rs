@@ -1,15 +1,29 @@
 //! Immediate, compositor-owned Alt+Tab selection. The event loop owns the session and its render cache.
 //! Selection never changes desktop focus until acceptance; the order stays fixed while Alt is held.
-mod canvas;
-mod icons;
+//!
+//! The session, input and live previews live here so switching never waits on the shell. The shell
+//! draws the panel chrome on an overlay layer surface from the state published in [`Snapshot`], and
+//! that surface sits between the blurred backdrop and the previews. While no session is open the
+//! snapshot also publishes the sessions the next Alt+Tab and Alt+Shift+Tab would open, so a matching
+//! overlay is already drawn when it is needed; [`chrome`] keeps the previews in step with what the
+//! chosen overlay's buffer shows, which the shell names through [`content`].
+//!
+//! [`Snapshot`]: floaters_ipc::Snapshot
+pub(crate) mod chrome;
+pub(crate) mod content;
 mod layout;
-mod text;
 pub(crate) mod thumbnail;
 mod visuals;
 
 use crate::protocol::State;
 use floaters_core::{OutputId, WindowId, WindowManager, WorkspaceId};
-use smithay::{backend::input::ButtonState, input::keyboard::keysyms};
+use smithay::{
+    backend::input::ButtonState,
+    input::keyboard::keysyms,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Point},
+};
+use std::time::Instant;
 
 use visuals::Visuals;
 
@@ -27,6 +41,76 @@ struct Session {
     output: OutputId,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    opened_at: Instant,
+    selected_at: Instant,
+}
+
+impl Session {
+    /// The session an Alt+Tab would open now, before the first step of the cycle.
+    fn opening(policy: &WindowManager, backwards: bool) -> Option<Self> {
+        let order: Vec<_> = policy
+            .windows()
+            .rev()
+            .filter(|window| eligible(policy, window.id()))
+            .map(floaters_core::Window::id)
+            .collect();
+        let first = order.first().copied()?;
+        let selected = policy
+            .focused()
+            .filter(|id| order.contains(id))
+            .unwrap_or_else(|| {
+                if backwards {
+                    first
+                } else {
+                    *order.last().expect("nonempty candidates")
+                }
+            });
+        let output = policy
+            .window(selected)
+            .expect("candidate belongs to policy")
+            .output();
+        let now = Instant::now();
+        Some(Self {
+            order,
+            selected,
+            workspace: policy.workspace(),
+            output,
+            hover: None,
+            pressed: None,
+            opened_at: now,
+            selected_at: now,
+        })
+    }
+
+    fn advance(&mut self, backwards: bool, steps: usize) {
+        let count = self.order.len();
+        let current = self
+            .order
+            .iter()
+            .position(|id| *id == self.selected)
+            .unwrap_or(0);
+        let steps = steps % count;
+        let next = if backwards {
+            (current + count - steps) % count
+        } else {
+            (current + steps) % count
+        };
+        self.select(self.order[next]);
+        self.hover = None;
+        self.pressed = None;
+    }
+
+    fn select(&mut self, id: WindowId) {
+        if self.selected != id {
+            self.selected = id;
+            self.selected_at = Instant::now();
+        }
+    }
+
+    fn layout(&self, policy: &WindowManager) -> Option<layout::Layout> {
+        let area = policy.output_bounds(self.output)?;
+        Some(layout::Layout::new(area, &self.order, self.selected))
+    }
 }
 
 #[derive(Default)]
@@ -40,25 +124,21 @@ impl WindowSwitcher {
         self.session.is_some()
     }
 
+    /// The output showing the session, if any.
+    #[cfg(test)]
+    pub(crate) fn output(&self) -> Option<OutputId> {
+        self.session.as_ref().map(|session| session.output)
+    }
+
+    /// The overlay surface the last built frame drew, if any.
+    pub(crate) fn drawn_overlay(&self) -> Option<&WlSurface> {
+        self.visuals.drawn_overlay().filter(|_| self.is_open())
+    }
+
     fn advance(&mut self, backwards: bool, steps: usize) {
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        let count = session.order.len();
-        let current = session
-            .order
-            .iter()
-            .position(|id| *id == session.selected)
-            .unwrap_or(0);
-        let steps = steps % count;
-        let next = if backwards {
-            (current + count - steps) % count
-        } else {
-            (current + steps) % count
-        };
-        session.selected = session.order[next];
-        session.hover = None;
-        session.pressed = None;
+        if let Some(session) = &mut self.session {
+            session.advance(backwards, steps);
+        }
     }
 
     fn refresh(&mut self, policy: &WindowManager) -> bool {
@@ -94,7 +174,7 @@ impl WindowSwitcher {
         }
         let selection_removed = !session.order.contains(&session.selected);
         if selection_removed {
-            session.selected = session.order[old_index.min(session.order.len() - 1)];
+            session.select(session.order[old_index.min(session.order.len() - 1)]);
         }
         if changed {
             session.hover = None;
@@ -104,9 +184,29 @@ impl WindowSwitcher {
     }
 
     fn layout(&self, policy: &WindowManager) -> Option<layout::Layout> {
+        self.session.as_ref()?.layout(policy)
+    }
+
+    /// What the pointer at `point` targets on screen.
+    ///
+    /// Hits follow the last drawn layout because a layout that is held or still catching up is
+    /// what the user clicks on. A card whose window has left the session no longer has a target.
+    fn visible_hit(&self, policy: &WindowManager, point: Point<f64, Logical>) -> Option<Hit> {
         let session = self.session.as_ref()?;
-        let area = policy.output_bounds(session.output)?;
-        Some(layout::Layout::new(area, &session.order, session.selected))
+        let hit = match self.visuals.drawn_layout() {
+            Some(layout) => layout.hit(point),
+            None => session.layout(policy)?.hit(point),
+        }?;
+        let target_live = |id| session.order.contains(&id);
+        match hit {
+            Hit::Window(id) | Hit::Close(id) if !target_live(id) => None,
+            hit => Some(hit),
+        }
+    }
+
+    /// Whether a frame must follow to catch the shell committing or stalling.
+    pub(crate) fn chrome_waiting(&self) -> bool {
+        self.is_open() && self.visuals.chrome_waiting()
     }
 }
 
@@ -120,40 +220,10 @@ impl State {
     pub(crate) fn cycle_switcher(&mut self, backwards: bool) {
         self.refresh_switcher();
         if !self.switcher.is_open() {
-            let order: Vec<_> = self
-                .policy
-                .windows()
-                .rev()
-                .filter(|window| eligible(&self.policy, window.id()))
-                .map(floaters_core::Window::id)
-                .collect();
-            let Some(first) = order.first().copied() else {
+            let Some(session) = Session::opening(&self.policy, backwards) else {
                 return;
             };
-            let selected = self
-                .policy
-                .focused()
-                .filter(|id| order.contains(id))
-                .unwrap_or_else(|| {
-                    if backwards {
-                        first
-                    } else {
-                        *order.last().expect("nonempty candidates")
-                    }
-                });
-            let output = self
-                .policy
-                .window(selected)
-                .expect("candidate belongs to policy")
-                .output();
-            self.switcher.session = Some(Session {
-                order,
-                selected,
-                output,
-                workspace: self.policy.workspace(),
-                hover: None,
-                pressed: None,
-            });
+            self.switcher.session = Some(session);
             self.cancel_pointer_input();
             self.reconcile_focus();
         }
@@ -166,6 +236,7 @@ impl State {
             return;
         };
         self.switcher.visuals.clear();
+        self.release_hidden_switcher_frames();
         if accept && eligible(&self.policy, session.selected) {
             if let Err(error) = self.policy.focus(session.selected) {
                 tracing::debug!(?error, "activate switcher selection");
@@ -191,8 +262,36 @@ impl State {
         if self.switcher.refresh(&self.policy) {
             if was_open && !self.switcher.is_open() {
                 self.switcher.visuals.clear();
+                self.release_hidden_switcher_frames();
                 self.reconcile_focus();
             }
+            self.request_redraw();
+        }
+    }
+
+    /// Keeps frames coming, and an overlay's callbacks answered, while its chrome is behind.
+    pub(crate) fn follow_switcher_chrome(&mut self) {
+        if self.switcher.visuals.take_drawn_changed() {
+            self.refresh_switcher_hover();
+        }
+        if self.switcher.chrome_waiting() {
+            self.release_hidden_switcher_frames();
+            self.request_redraw();
+        }
+    }
+
+    /// Re-aims the hover at what is now under a pointer that hasn't moved.
+    ///
+    /// Unlike pointer motion this leaves the selection alone, so a page turned from the keyboard
+    /// isn't undone by whatever card the idle pointer ends up over.
+    fn refresh_switcher_hover(&mut self) {
+        let hit = self
+            .switcher
+            .visible_hit(&self.policy, self.pointer_location);
+        if let Some(session) = &mut self.switcher.session
+            && session.hover != hit
+        {
+            session.hover = hit;
             self.request_redraw();
         }
     }
@@ -229,14 +328,13 @@ impl State {
     pub(crate) fn switcher_motion(&mut self) {
         let hit = self
             .switcher
-            .layout(&self.policy)
-            .and_then(|layout| layout.hit(self.pointer_location));
+            .visible_hit(&self.policy, self.pointer_location);
         if let Some(session) = &mut self.switcher.session
             && session.hover != hit
         {
             session.hover = hit;
             if let Some(Hit::Window(id) | Hit::Close(id)) = hit {
-                session.selected = id;
+                session.select(id);
             }
             self.request_redraw();
         }
@@ -245,8 +343,7 @@ impl State {
     pub(crate) fn switcher_button(&mut self, button: u32, state: ButtonState) -> bool {
         let hit = self
             .switcher
-            .layout(&self.policy)
-            .and_then(|layout| layout.hit(self.pointer_location));
+            .visible_hit(&self.policy, self.pointer_location);
         let Some(session) = &mut self.switcher.session else {
             return false;
         };
@@ -256,7 +353,7 @@ impl State {
             } else if session.pressed.take() == hit {
                 match hit {
                     Some(Hit::Window(id)) => {
-                        session.selected = id;
+                        session.select(id);
                         self.finish_switcher(true);
                     }
                     Some(Hit::Close(id)) => {
@@ -275,6 +372,67 @@ impl State {
 mod tests {
     use super::*;
     use floaters_core::Rect;
+
+    /// A two-output desktop whose two windows are both minimized, so nothing holds focus.
+    fn unfocused_desktop() -> (WindowManager, WindowId, WindowId) {
+        let mut policy = WindowManager::new(16);
+        let left = Rect::new(0, 0, 1280, 800).unwrap();
+        let right = Rect::new(1280, 0, 1280, 800).unwrap();
+        policy.add_output(OutputId(1), left).unwrap();
+        policy.add_output(OutputId(2), right).unwrap();
+        let on_left = policy
+            .create_window(OutputId(1), WorkspaceId(0), left)
+            .unwrap();
+        let on_right = policy
+            .create_window(OutputId(2), WorkspaceId(0), right)
+            .unwrap();
+        policy.minimize(on_left).unwrap();
+        policy.minimize(on_right).unwrap();
+        assert_eq!(policy.focused(), None);
+        (policy, on_left, on_right)
+    }
+
+    #[test]
+    fn with_no_focus_the_two_directions_open_on_opposite_windows_and_outputs() {
+        let (policy, on_left, on_right) = unfocused_desktop();
+        let order: Vec<_> = policy
+            .windows()
+            .rev()
+            .map(floaters_core::Window::id)
+            .collect();
+        assert_eq!(order, [on_right, on_left]);
+
+        let mut forward = Session::opening(&policy, false).unwrap();
+        assert_eq!(forward.output, OutputId(1), "the bottom window's output");
+        forward.advance(false, 1);
+        assert_eq!(
+            forward.selected, on_right,
+            "the cycle wraps to the top window"
+        );
+
+        let mut backward = Session::opening(&policy, true).unwrap();
+        assert_eq!(backward.output, OutputId(2), "the top window's output");
+        backward.advance(true, 1);
+        assert_eq!(
+            backward.selected, on_left,
+            "the cycle wraps to the bottom window"
+        );
+    }
+
+    #[test]
+    fn with_focus_both_directions_open_on_the_focused_output() {
+        let (mut policy, on_left, on_right) = unfocused_desktop();
+        policy.focus(on_left).unwrap();
+        for backwards in [false, true] {
+            let mut session = Session::opening(&policy, backwards).unwrap();
+            assert_eq!(session.output, OutputId(1));
+            session.advance(backwards, 1);
+            assert_eq!(
+                session.selected, on_right,
+                "two windows: both ways reach the other"
+            );
+        }
+    }
 
     #[test]
     fn switcher_tracks_workspace_windows_across_outputs_and_replaces_closed_selection() {
@@ -302,6 +460,8 @@ mod tests {
                 output: OutputId(1),
                 hover: None,
                 pressed: None,
+                opened_at: Instant::now(),
+                selected_at: Instant::now(),
             }),
             ..WindowSwitcher::default()
         };

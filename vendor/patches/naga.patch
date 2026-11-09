@@ -1,0 +1,138 @@
+--- a/src/back/spv/writer.rs
++++ b/src/back/spv/writer.rs
+@@ -14,7 +14,7 @@
+     BITS_PER_BYTE,
+ };
+ use crate::{
+-    arena::{Handle, HandleVec, UniqueArena},
++    arena::{Handle, HandleSet, HandleVec, UniqueArena},
+     back::spv::{
+         helpers::{is_uniform_matcx2_struct_member_access, BindingDecorations},
+         BindingInfo, Std140CompatTypeInfo, WrappedFunction,
+@@ -65,6 +65,44 @@
+     }
+ }
+ 
++/// Returns the types that need `Offset`, `ArrayStride` and `MatrixStride` decorations.
++///
++/// Vulkan rejects these decorations on anything reachable from a pointer into memory with no
++/// host-visible layout (`VUID-StandaloneSpirv-None-10684`), so only types reached by a global in
++/// an address space that has one are included. A type used both in a buffer and by a
++/// function-local `var` stays decorated, which that rule still rejects.
++fn explicit_layout_types(module: &crate::Module) -> HandleSet<crate::Type> {
++    let mut types = HandleSet::for_arena(&module.types);
++    let mut pending: Vec<Handle<crate::Type>> = module
++        .global_variables
++        .iter()
++        .filter(|&(_, variable)| {
++            !matches!(
++                variable.space,
++                crate::AddressSpace::Private
++                    | crate::AddressSpace::WorkGroup
++                    | crate::AddressSpace::Handle
++            )
++        })
++        .map(|(_, variable)| variable.ty)
++        .collect();
++    while let Some(handle) = pending.pop() {
++        if !types.insert(handle) {
++            continue;
++        }
++        match module.types[handle].inner {
++            crate::TypeInner::Array { base, .. } | crate::TypeInner::BindingArray { base, .. } => {
++                pending.push(base);
++            }
++            crate::TypeInner::Struct { ref members, .. } => {
++                pending.extend(members.iter().map(|member| member.ty));
++            }
++            _ => {}
++        }
++    }
++    types
++}
++
+ impl Writer {
+     pub fn new(options: &Options) -> Result<Self, Error> {
+         let (major, minor) = options.lang_version;
+@@ -2074,6 +2112,7 @@
+         &mut self,
+         module: &crate::Module,
+         handle: Handle<crate::Type>,
++        explicit_layout_types: &HandleSet<crate::Type>,
+     ) -> Result<Word, Error> {
+         let ty = &module.types[handle];
+         // If it's a type that needs SPIR-V capabilities, request them now.
+@@ -2102,10 +2141,13 @@
+         } else {
+             use spirv::Decoration;
+ 
++            let explicit_layout = explicit_layout_types.contains(handle);
+             let id = self.id_gen.next();
+             let instruction = match ty.inner {
+                 crate::TypeInner::Array { base, size, stride } => {
+-                    self.decorate(id, Decoration::ArrayStride, &[stride]);
++                    if explicit_layout {
++                        self.decorate(id, Decoration::ArrayStride, &[stride]);
++                    }
+ 
+                     let type_id = self.get_handle_type_id(base);
+                     match size.resolve(module.to_ctx())? {
+@@ -2148,7 +2190,11 @@
+                             }
+                             _ => (),
+                         }
+-                        self.decorate_struct_member(id, index, member, &module.types)?;
++                        if explicit_layout {
++                            self.decorate_struct_member(id, index, member, &module.types)?;
++                        } else {
++                            self.write_struct_member_name(id, index, member);
++                        }
+                         let member_id = self.get_handle_type_id(member.ty);
+                         member_ids.push(member_id);
+                     }
+@@ -3469,12 +3515,7 @@
+             &[member.offset],
+         ));
+ 
+-        if self.flags.contains(WriterFlags::DEBUG) {
+-            if let Some(ref name) = member.name {
+-                self.debugs
+-                    .push(Instruction::member_name(struct_id, index as u32, name));
+-            }
+-        }
++        self.write_struct_member_name(struct_id, index, member);
+ 
+         // Matrices and (potentially nested) arrays of matrices both require decorations,
+         // so "see through" any arrays to determine if they're needed.
+@@ -3507,6 +3548,20 @@
+         Ok(())
+     }
+ 
++    fn write_struct_member_name(
++        &mut self,
++        struct_id: Word,
++        index: usize,
++        member: &crate::StructMember,
++    ) {
++        if self.flags.contains(WriterFlags::DEBUG) {
++            if let Some(ref name) = member.name {
++                self.debugs
++                    .push(Instruction::member_name(struct_id, index as u32, name));
++            }
++        }
++    }
++
+     pub(super) fn get_function_type(&mut self, lookup_function_type: LookupFunctionType) -> Word {
+         match self
+             .lookup_function_type
+@@ -3626,8 +3681,9 @@
+         }
+ 
+         // write all types
++        let explicit_layout_types = explicit_layout_types(ir_module);
+         for (handle, _) in ir_module.types.iter() {
+-            self.write_type_declaration_arena(ir_module, handle)?;
++            self.write_type_declaration_arena(ir_module, handle, &explicit_layout_types)?;
+         }
+ 
+         // write std140 layout compatible types required by uniforms
