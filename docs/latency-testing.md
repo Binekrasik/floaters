@@ -30,7 +30,13 @@ Cage must support its headless backend and Vulkan renderer.
 
 Synthetic motion enters Floaters through its existing nested `--test-input` IPC path.
 The start timestamp is immediately before sending the request on an established socket.
-A persistent screencopy client observes one pixel of the probe at Cage's output. The
+A persistent screencopy client observes one pixel of the probe at Cage's output.
+The runner arms it before injection with the expected response color. It captures until
+that color appears, then waits without requesting more frames during dwell and warmup.
+`--capture continuous` keeps capturing between trials for observer-overhead comparisons.
+Arming a burst can change the parent's repaint phase and increase observed latency.
+Keep the capture mode fixed when comparing compositor changes; fewer captures do not
+by themselves establish lower latency or steadier compositor frame pacing. The
 endpoint timestamp is CLOCK_MONOTONIC immediately after that pixel is read. Matching
 requires a new client response after injection, the expected color and an observation
 after the corresponding commit request. An IPC reply or a Wayland frame callback is
@@ -38,8 +44,7 @@ never counted as visible completion.
 
 The reported headless end-to-end time is an upper bound to software-observed output
 change. It includes nested Floaters presentation, Cage rendering, capture/readback and
-observer scheduling. Continuous screencopy also adds GPU work and requests parent
-repaints. Headless Cage has no physical display. This mode exercises the graphics/WSI
+observer scheduling. Screencopy adds GPU work and requests parent repaints during each observation burst. Headless Cage has no physical display. This mode exercises the graphics/WSI
 backend, not Floaters' native compute composition, hardware cursor planes or KMS policy.
 Its results must not be presented as native input-to-photon measurements.
 
@@ -138,14 +143,17 @@ Native mode leaves the existing compositor running.
   submission time. All `_ns` fields use the host's CLOCK_MONOTONIC.
 - `summary.json` contains per-phase counts and latency distributions. Percentiles use
   the nearest rank. They describe successful responses; always inspect missing counts.
-  Headless summaries also report observation intervals, which expose capture cadence
-  and observer stalls without subtracting them from the measured latency.
+  Headless summaries also report observation intervals within capture bursts, excluding
+  idle gaps between bursts. These expose capture cadence and observer stalls without
+  subtracting them from the measured latency. They are not compositor frame intervals.
+  A 60 Hz output has a 16.667 ms refresh interval; injection-to-visible latency through
+  two compositors can span several refreshes. An unchanged desktop need not repaint.
 - `gpu.jsonl` contains host-wide GPU busy observations with device paths and phase names.
 - `probe.log`, `observer.log`, `load.log` and `compositor.log` retain the protocol-client
   events, queue selections, workload progress and available compositor diagnostics.
 
 One response is outstanding at a time. Randomized dwell between trials reduces fixed
-phase alignment with refresh. The seed and dwell configuration are recorded. A run
+phase alignment with refresh. The seed and dwell configuration are recorded. On-demand capture stops further injection after a missing response. A run
 with any missing response, validation error or panic exits nonzero. A stalled load
 fails the run; fast probe responses alone do not establish workload health.
 

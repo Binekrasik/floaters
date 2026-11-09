@@ -106,13 +106,20 @@ class Session:
         self.next_telemetry_ns = 0
         self.phase = "setup"
 
-    def launch(self, name, command, extra_env=None):
+    def launch(self, name, command, extra_env=None, controlled=False):
         log = (self.artifacts / f"{name}.log").open("wb")
         self.logs.append(log)
         process = subprocess.Popen(command, env=self.env | (extra_env or {}), stdout=log,
-                                   stderr=log, start_new_session=True)
+                                   stderr=log, start_new_session=True,
+                                   stdin=subprocess.PIPE if controlled else subprocess.DEVNULL)
         self.processes[name] = process
         return process
+
+    def observe(self, token):
+        if self.owns_runtime and self.args.capture == "on-demand":
+            commands = self.processes["observer"].stdin
+            commands.write(struct.pack("<I", COLORS[token]))
+            commands.flush()
 
     def tail(self, name):
         tail = JsonTail(self.artifacts / f"{name}.log")
@@ -185,6 +192,8 @@ class Session:
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=5)
+        if process.stdin:
+            process.stdin.close()
 
     def close(self):
         for name in reversed(list(self.processes)):
@@ -285,8 +294,10 @@ def setup(session, binaries):
     observer = None
     if session.owns_runtime:
         x, y, _, _ = window["geometry"]
-        session.launch("observer", [str(binaries / "latency-capture"), str(x + 24), str(y + 80)],
-                       dict(WAYLAND_DISPLAY="wayland-0"))
+        capture_options = ["--on-demand"] if session.args.capture == "on-demand" else []
+        session.launch("observer", [str(binaries / "latency-capture"), *capture_options, str(x + 24), str(y + 80)],
+                       dict(WAYLAND_DISPLAY="wayland-0"), controlled=True)
+        session.observe(next(e["token"] for e in reversed(probe.events) if e["event"] == "committed"))
         observer = session.tail("observer")
         session.wait(lambda: any(e["rgb"] in COLORS for e in observer.events), "probe pixels at parent output")
     return probe, observer, window
@@ -300,6 +311,7 @@ def sample(session, probe, observer, mouse, window, token, index, phase):
     x, y, _, _ = window["geometry"]
     position = (x + (240 if token else 80), y + 120)
     row = dict(index=index, phase=phase, token=token, target=list(position))
+    session.observe(token)
     if mouse:
         started, sent = mouse.move(*position, session.snapshot()["outputs"][0]["geometry"])
     else:
@@ -349,15 +361,19 @@ def observation_intervals(artifacts, phase_markers, summary):
     events = [json.loads(line) for line in path.read_text().splitlines(keepends=True)
               if line.startswith("{") and line.endswith("\n")]
     for phase in phase_markers:
-        times = [event["observed_ns"] for event in events
+        observations = [event for event in events
                  if phase["start_ns"] <= event["observed_ns"] <= phase.get("end_ns", 0)]
         summary[phase["name"]]["observation_interval_ms"] = distribution(
-            [(right - left) / 1e6 for left, right in zip(times, times[1:])])
+            [(right["observed_ns"] - left["observed_ns"]) / 1e6
+             for left, right in zip(observations, observations[1:])
+             if left.get("capture_run") == right.get("capture_run")])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("headless", "native"), default="headless")
+    parser.add_argument("--capture", choices=("on-demand", "continuous"), default="on-demand",
+                        help="Headless pixel observation: only during trials, or continuously for comparisons")
     parser.add_argument("--socket", default=os.environ.get("WAYLAND_DISPLAY", "wayland-0"), help="Existing native Floaters socket")
     parser.add_argument("--seat", default="seat0", help="Expected udev seat for the native virtual mouse")
     parser.add_argument("--load", choices=("graphics", "compute", "both"), default="graphics")
@@ -456,8 +472,8 @@ def main():
                     rows.append(row)
                     raw.write(json.dumps(row) + "\n")
                     raw.flush()
-                    if args.mode == "native" and row["status"] != "ok":
-                        raise RuntimeError("native response missing; stopping input injection")
+                    if row["status"] != "ok" and (args.mode == "native" or args.capture == "on-demand"):
+                        raise RuntimeError("response missing; stopping input injection")
                 metadata["phases"][-1]["end_ns"] = time.monotonic_ns()
                 print(f"{phase}: {sum(r['status'] == 'ok' for r in rows if r['phase'] == phase)}/{args.samples} responses", flush=True)
         status = "complete" if all(row["status"] == "ok" for row in rows) else "complete_with_missing_responses"

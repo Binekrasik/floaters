@@ -1,12 +1,8 @@
-//! Continuously observes one output pixel through wlroots screencopy without PNG encoding.
+//! Observes one output pixel through wlroots screencopy, continuously or in requested color bursts.
 use anyhow::{Context, Result, bail, ensure};
 use floaters_latency::{emit, monotonic_ns, shared_file};
 use serde_json::json;
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    os::fd::AsFd,
-};
+use std::{fs::File, io::Read, os::fd::AsFd, os::unix::fs::FileExt};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
@@ -25,6 +21,9 @@ struct Capture {
     layout: Option<(wl_shm::Format, u32, u32, u32)>,
     position: (i32, i32),
     failure: Option<anyhow::Error>,
+    target_rgb: Option<u32>,
+    matched: bool,
+    run: u64,
 }
 
 impl Capture {
@@ -108,9 +107,8 @@ impl Capture {
 
     fn observed(&mut self, seconds_hi: u32, seconds_lo: u32, nanos: u32) -> Result<()> {
         let file = self.file.as_mut().context("capture file unavailable")?;
-        file.seek(SeekFrom::Start(0))?;
         let mut pixel = [0; 4];
-        file.read_exact(&mut pixel)?;
+        file.read_exact_at(&mut pixel, 0)?;
         let observed_ns = monotonic_ns();
         let (format, _, _, _) = self.layout.context("capture layout unavailable")?;
         let packed = u32::from_ne_bytes(pixel);
@@ -120,8 +118,9 @@ impl Capture {
             }
             _ => packed & 0x00ff_ffff,
         };
+        self.matched = self.target_rgb == Some(rgb);
         emit(
-            &json!({"event":"pixel", "observed_ns":observed_ns, "rgb":rgb,
+            &json!({"event":"pixel", "observed_ns":observed_ns, "rgb":rgb, "capture_run":self.run,
             "capture_seconds":(u64::from(seconds_hi) << 32) | u64::from(seconds_lo),
             "capture_nanoseconds":nanos}),
         )
@@ -180,7 +179,13 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1, ()> for Capture {
             } => {
                 let result = state.observed(tv_sec_hi, tv_sec_lo, tv_nsec);
                 frame.destroy();
-                result.and_then(|()| state.next(queue))
+                result.and_then(|()| {
+                    if state.matched {
+                        Ok(())
+                    } else {
+                        state.next(queue)
+                    }
+                })
             }
             frame::Event::Failed => {
                 frame.destroy();
@@ -201,11 +206,18 @@ delegate_noop!(Capture: ignore wl_output::WlOutput);
 delegate_noop!(Capture: ignore manager::ZwlrScreencopyManagerV1);
 
 fn main() -> Result<()> {
-    let position = std::env::args()
-        .skip(1)
+    let mut args = std::env::args().skip(1).peekable();
+    let on_demand = args.peek().is_some_and(|arg| arg == "--on-demand");
+    if on_demand {
+        args.next();
+    }
+    let position = args
         .map(|value| value.parse::<i32>())
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    ensure!(position.len() == 2, "usage: latency-capture X Y");
+    ensure!(
+        position.len() == 2,
+        "usage: latency-capture [--on-demand] X Y"
+    );
     let connection = Connection::connect_to_env()?;
     let mut events = connection.new_event_queue();
     let queue = events.handle();
@@ -215,11 +227,25 @@ fn main() -> Result<()> {
         ..Capture::default()
     };
     events.roundtrip(&mut state)?;
-    state.next(&queue)?;
+    let mut commands = std::io::stdin().lock();
     loop {
-        events.blocking_dispatch(&mut state)?;
-        if let Some(error) = state.failure.take() {
-            return Err(error);
+        if on_demand {
+            let mut target = [0; 4];
+            commands
+                .read_exact(&mut target)
+                .context("read target RGB command")?;
+            let rgb = u32::from_le_bytes(target);
+            ensure!(rgb <= 0x00ff_ffff, "target must be 24-bit RGB");
+            state.target_rgb = Some(rgb);
+            state.run = state.run.checked_add(1).context("capture run overflow")?;
+        }
+        state.matched = false;
+        state.next(&queue)?;
+        while !state.matched {
+            events.blocking_dispatch(&mut state)?;
+            if let Some(error) = state.failure.take() {
+                return Err(error);
+            }
         }
     }
 }

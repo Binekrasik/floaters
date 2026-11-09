@@ -3,6 +3,8 @@
 import importlib.util
 from pathlib import Path
 import sys
+import json
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -61,6 +63,17 @@ class LatencyAccounting(unittest.TestCase):
         self.assertEqual(summary["successful"], 1)
         self.assertEqual(summary["end_to_end_ms"]["p95"], 5)
         self.assertIsNone(pipeline.summarize([], [])["load"]["end_to_end_ms"]["p95"])
+
+    def test_observation_intervals_exclude_idle_between_capture_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory)
+            events = [dict(observed_ns=at, capture_run=run) for at, run in
+                      [(1_000_000, 1), (17_000_000, 1), (500_000_000, 2), (518_000_000, 2)]]
+            (artifacts / "observer.log").write_text("".join(json.dumps(e) + "\n" for e in events))
+            summary = {"baseline": {}}
+            pipeline.observation_intervals(artifacts, [dict(name="baseline", start_ns=0, end_ns=600_000_000)], summary)
+            self.assertEqual(summary["baseline"]["observation_interval_ms"],
+                             dict(median=16, p95=18, p99=18, worst=18))
 
     def test_percentiles_include_the_tail_at_small_sample_sizes(self):
         self.assertEqual(pipeline.distribution([1, 2, 40])["p95"], 40)
