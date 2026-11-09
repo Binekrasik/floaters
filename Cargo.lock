@@ -1533,7 +1533,9 @@ dependencies = [
  "freedesktop-icons",
  "gpui-ce",
  "gpui_ce_linux",
+ "gpui_ce_render",
  "image",
+ "naga 29.0.4",
  "png 0.18.1",
  "raw-window-handle",
  "resvg 0.45.1",
@@ -2137,8 +2139,6 @@ dependencies = [
 [[package]]
 name = "gpui_ce_render"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b326f0a39d3ca9c3e40efa3156bf4d371158e1c2281258bb6dafd97a6f321ca"
 dependencies = [
  "gpui-ce",
  "naga 24.0.0",
@@ -3201,8 +3201,6 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "29.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2bf919621e7975acb27d881bae2fb993e0d45c8e0446e85e6272971e00dc8df"
 dependencies = [
  "arrayvec",
  "bit-set 0.9.1",
