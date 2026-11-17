@@ -3878,7 +3878,7 @@ impl Interactivity {
             });
             let current_view = window.current_view();
 
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            let update_hover = Rc::new(move |phase, window: &mut Window, cx: &mut App| {
                 let hovered = hitbox.is_hovered(window);
                 let was_hovered = hover_state
                     .as_ref()
@@ -3890,6 +3890,14 @@ impl Interactivity {
                     }
                 }
             });
+            // Leaving the window ends the hover without a final move inside it.
+            let on_exit = update_hover.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                update_hover(phase, window, cx)
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                on_exit(phase, window, cx)
+            });
         }
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
@@ -3900,7 +3908,7 @@ impl Interactivity {
                     .cloned();
                 let current_view = window.current_view();
 
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                let update_hover = Rc::new(move |phase, window: &mut Window, cx: &mut App| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
                     let was_group_hovered = hover_state
                         .as_ref()
@@ -3911,6 +3919,13 @@ impl Interactivity {
                             cx.notify(current_view);
                         }
                     }
+                });
+                let on_exit = update_hover.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    update_hover(phase, window, cx)
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    on_exit(phase, window, cx)
                 });
             }
         }
@@ -5970,6 +5985,106 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    struct HoverStyleExitTestView {
+        width: Rc<Cell<Pixels>>,
+        group_width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for HoverStyleExitTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let width = self.width.clone();
+            let group_width = self.group_width.clone();
+            div()
+                .group("exit-group")
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("hover-style-target")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(10.))
+                        .hover(|style| style.size(px(20.)))
+                        .child(
+                            canvas(move |bounds, _, _| width.set(bounds.size.width), |_, _, _, _| {})
+                                .size_full(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("group-hover-style-target")
+                        .absolute()
+                        .top(px(50.))
+                        .left_0()
+                        .size(px(10.))
+                        .group_hover("exit-group", |style| style.size(px(20.)))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| group_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn hover_styles_need_the_pointer_inside_the_window(cx: &mut TestAppContext) {
+        let width = Rc::new(Cell::new(px(0.)));
+        let group_width = Rc::new(Cell::new(px(0.)));
+        let window = cx.add_window({
+            let width = width.clone();
+            let group_width = group_width.clone();
+            move |_, _| HoverStyleExitTestView { width, group_width }
+        });
+        let window = AnyWindowHandle::from(window);
+        let inside = point(px(5.), px(5.));
+
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(
+            (width.get(), group_width.get()),
+            (px(10.), px(10.)),
+            "the origin is no pointer position before the pointer enters"
+        );
+
+        cx.update_window(window, |_, window, cx| window.simulate_mouse_move(inside, cx))
+            .unwrap();
+        assert_eq!((width.get(), group_width.get()), (px(20.), px(20.)));
+
+        cx.update_window(window, |_, window, cx| {
+            // No final move: the window still holds the last inside position.
+            window.dispatch_event(
+                MouseExitEvent {
+                    position: inside,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            (width.get(), group_width.get()),
+            (px(10.), px(10.)),
+            "leaving the window ends hover styles"
+        );
+
+        // A full redraw while the pointer is away keeps them off.
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!((width.get(), group_width.get()), (px(10.), px(10.)));
+
+        cx.update_window(window, |_, window, cx| window.simulate_mouse_move(inside, cx))
+            .unwrap();
+        assert_eq!((width.get(), group_width.get()), (px(20.), px(20.)));
     }
 
     struct HoverListenerLayoutTestView {

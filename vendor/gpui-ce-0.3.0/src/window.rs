@@ -2698,7 +2698,8 @@ impl Window {
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
             mouse_position,
-            pointer_inside_window: true,
+            // A new window's mouse position is a placeholder until the pointer enters it.
+            pointer_inside_window: hovered.get(),
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -4664,7 +4665,7 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.pointer_hit_test(&self.next_frame);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -7731,17 +7732,25 @@ impl Window {
         &self.mouse_hit_test
     }
 
+    /// The hitboxes of `frame` under the pointer. A pointer that left the window hovers none,
+    /// although `mouse_position` keeps its last position inside.
+    fn pointer_hit_test(&self, frame: &Frame) -> HitTest {
+        if self.pointer_inside_window {
+            frame.hit_test(self.mouse_position())
+        } else {
+            HitTest::default()
+        }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         if event.is::<crate::MouseExitEvent>() {
             self.pointer_inside_window = false;
-        } else if event.is::<MouseMoveEvent>()
-            || event.is::<crate::MouseDownEvent>()
-            || event.is::<MouseUpEvent>()
-        {
+        } else if !event.is::<FileDropEvent>() {
+            // Scrolls, pinches and synthesized touch events also carry a position in the window.
             self.pointer_inside_window =
                 Bounds::new(Point::default(), self.viewport_size).contains(&self.mouse_position);
         }
-        let hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let hit_test = self.pointer_hit_test(&self.rendered_frame);
         if hit_test != self.mouse_hit_test {
             self.mouse_hit_test = hit_test;
         }

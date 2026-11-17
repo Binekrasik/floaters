@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 
+from PIL import Image, ImageChops, ImageStat
+
 
 KEY_SUPER = 125
 KEY_ESCAPE = 1
@@ -216,6 +218,7 @@ class Session:
         assert len(self.snapshot()["windows"]) == 2, "shell surfaces entered normal window policy"
         assert self.snapshot()["shell"]["contract"] >= 1, "compositor offers no shell contract"
         self.capture("shell-taskbar")
+        self.check_hover_leave(bar["geometry"][1])
         self.check_start_opening(bar_y, width)
         self.check_group_clicks(bar_y)
         shm = next(window for window in self.snapshot()["windows"] if window["title"] == "Floaters SHM test")
@@ -280,6 +283,34 @@ class Session:
         self.combination(28)
         self.wait_for(lambda: len(self.snapshot()["windows"]) == 3, "desktop-entry launch")
         self.wait_for(lambda: not self.layer("floaters-launcher"), "Start closing after launch")
+
+    def button_pixels(self, name, bar_top):
+        """The Start and Search buttons, captured together."""
+        self.capture(name)
+        with Image.open(self.artifacts / f"{name}.png") as image:
+            image = image.convert("RGB")
+            return [image.crop((x - 20, bar_top + 4, x + 20, bar_top + 40)) for x in (START_X, SEARCH_X)]
+
+    def check_hover_leave(self, bar_top):
+        # Hover needs the pointer inside the taskbar. GPUI's placeholder position at the origin,
+        # over Start, must not light it before the pointer enters, and Wayland's pointer leave
+        # carries no final position, so the last one inside must not keep Search lit.
+        def difference(first, second):
+            return max(ImageStat.Stat(ImageChops.difference(first, second)).mean)
+
+        self.motion(600, 200)
+        time.sleep(0.3)
+        idle_start, idle_search = self.button_pixels("shell-hover-idle", bar_top)
+        self.motion(SEARCH_X, bar_top + 22)
+        self.wait_for(lambda: difference(idle_search, self.button_pixels("shell-hover", bar_top)[1]) > 8,
+                      "Search button hover highlight", timeout=3)
+        self.motion(600, 200)
+
+        def unlit():
+            start, search = self.button_pixels("shell-hover-left", bar_top)
+            return difference(idle_search, search) < 2 and difference(idle_start, start) < 2
+
+        self.wait_for(unlit, "Start and Search unlit before the pointer entered and after it left", timeout=3)
 
     def check_group_clicks(self, bar_y):
         # The pinned smoke application holds both zenity windows, and the Vulkan client follows it.

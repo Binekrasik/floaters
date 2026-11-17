@@ -28,6 +28,8 @@ Naga's SPIR-V writer emits `Offset`, `ArrayStride` and `MatrixStride` only for t
 
 gpui-ce bounds the accessibility action queue of each window at 256 requests. Its AT-SPI callback is the only sender, and it drops the newest request when the queue is full rather than waiting on the D-Bus thread or growing without limit.
 
+gpui-ce hit-tests no hitboxes while the pointer is outside the window, so `.hover()` and `.group_hover()` styles end when it leaves. After a Wayland pointer leave the window still holds the last position inside it, and a new window holds a placeholder position at the origin, so neither position can stand for the pointer. A window starts with the pointer outside unless the platform reports it hovered. Every positional pointer event except file drops marks the pointer inside, and hover styles also update on `MouseExitEvent`. The `hover_styles_need_the_pointer_inside_the_window` test in `src/elements/div.rs` covers these. The crate's lib tests run only from a copy outside the workspace, with the SVG renderer's `gpui_fonts` lines removed, because the published package omits that crate.
+
 The [Smithay](patches/smithay.patch), [wayland-backend](patches/wayland-backend.patch), [Naga](patches/naga.patch), [gpui-ce](patches/gpui-ce.patch) and [gpui_ce_render](patches/gpui_ce_render.patch) patches contain the complete source differences against the registry packages. The workspace regression tests exercise buffered draining, ordering and shader layout. These patches are specific to the pinned versions; update the sources, patches and tests together when changing any of these dependencies.
 
 The checked cursor-copy helper has a standalone regression test for source strides, transparent padding and invalid extents:

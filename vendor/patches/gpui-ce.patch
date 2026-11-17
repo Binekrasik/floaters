@@ -1,3 +1,129 @@
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -3881 +3881 @@
+-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
++            let update_hover = Rc::new(move |phase, window: &mut Window, cx: &mut App| {
+@@ -3892,0 +3893,8 @@
++            // Leaving the window ends the hover without a final move inside it.
++            let on_exit = update_hover.clone();
++            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
++                update_hover(phase, window, cx)
++            });
++            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
++                on_exit(phase, window, cx)
++            });
+@@ -3903 +3911 @@
+-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
++                let update_hover = Rc::new(move |phase, window: &mut Window, cx: &mut App| {
+@@ -3914,0 +3923,7 @@
++                let on_exit = update_hover.clone();
++                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
++                    update_hover(phase, window, cx)
++                });
++                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
++                    on_exit(phase, window, cx)
++                });
+@@ -5972,0 +5988,100 @@
++    }
++
++    struct HoverStyleExitTestView {
++        width: Rc<Cell<Pixels>>,
++        group_width: Rc<Cell<Pixels>>,
++    }
++
++    impl Render for HoverStyleExitTestView {
++        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
++            let width = self.width.clone();
++            let group_width = self.group_width.clone();
++            div()
++                .group("exit-group")
++                .relative()
++                .size_full()
++                .child(
++                    div()
++                        .id("hover-style-target")
++                        .absolute()
++                        .top_0()
++                        .left_0()
++                        .size(px(10.))
++                        .hover(|style| style.size(px(20.)))
++                        .child(
++                            canvas(move |bounds, _, _| width.set(bounds.size.width), |_, _, _, _| {})
++                                .size_full(),
++                        ),
++                )
++                .child(
++                    div()
++                        .id("group-hover-style-target")
++                        .absolute()
++                        .top(px(50.))
++                        .left_0()
++                        .size(px(10.))
++                        .group_hover("exit-group", |style| style.size(px(20.)))
++                        .child(
++                            canvas(
++                                move |bounds, _, _| group_width.set(bounds.size.width),
++                                |_, _, _, _| {},
++                            )
++                            .size_full(),
++                        ),
++                )
++        }
++    }
++
++    #[gpui::test]
++    fn hover_styles_need_the_pointer_inside_the_window(cx: &mut TestAppContext) {
++        let width = Rc::new(Cell::new(px(0.)));
++        let group_width = Rc::new(Cell::new(px(0.)));
++        let window = cx.add_window({
++            let width = width.clone();
++            let group_width = group_width.clone();
++            move |_, _| HoverStyleExitTestView { width, group_width }
++        });
++        let window = AnyWindowHandle::from(window);
++        let inside = point(px(5.), px(5.));
++
++        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
++            .unwrap();
++        assert_eq!(
++            (width.get(), group_width.get()),
++            (px(10.), px(10.)),
++            "the origin is no pointer position before the pointer enters"
++        );
++
++        cx.update_window(window, |_, window, cx| window.simulate_mouse_move(inside, cx))
++            .unwrap();
++        assert_eq!((width.get(), group_width.get()), (px(20.), px(20.)));
++
++        cx.update_window(window, |_, window, cx| {
++            // No final move: the window still holds the last inside position.
++            window.dispatch_event(
++                MouseExitEvent {
++                    position: inside,
++                    ..Default::default()
++                }
++                .to_platform_input(),
++                cx,
++            );
++        })
++        .unwrap();
++        assert_eq!(
++            (width.get(), group_width.get()),
++            (px(10.), px(10.)),
++            "leaving the window ends hover styles"
++        );
++
++        // A full redraw while the pointer is away keeps them off.
++        cx.update_window(window, |_, window, cx| {
++            window.refresh();
++            window.draw(cx).clear(cx);
++        })
++        .unwrap();
++        assert_eq!((width.get(), group_width.get()), (px(10.), px(10.)));
++
++        cx.update_window(window, |_, window, cx| window.simulate_mouse_move(inside, cx))
++            .unwrap();
++        assert_eq!((width.get(), group_width.get()), (px(20.), px(20.)));
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -67,0 +68,3 @@
@@ -14,3 +140,31 @@
 +                    if action_sender.try_send(request).is_err() {
 +                        log::warn!("dropping an accessibility action: the queue is full");
 +                    }
+@@ -2695 +2701,2 @@
+-            pointer_inside_window: true,
++            // A new window's mouse position is a placeholder until the pointer enters it.
++            pointer_inside_window: hovered.get(),
+@@ -4661 +4668 @@
+-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
++        self.mouse_hit_test = self.pointer_hit_test(&self.next_frame);
+@@ -7727,0 +7735,10 @@
++    /// The hitboxes of `frame` under the pointer. A pointer that left the window hovers none,
++    /// although `mouse_position` keeps its last position inside.
++    fn pointer_hit_test(&self, frame: &Frame) -> HitTest {
++        if self.pointer_inside_window {
++            frame.hit_test(self.mouse_position())
++        } else {
++            HitTest::default()
++        }
++    }
++
+@@ -7731,4 +7748,2 @@
+-        } else if event.is::<MouseMoveEvent>()
+-            || event.is::<crate::MouseDownEvent>()
+-            || event.is::<MouseUpEvent>()
+-        {
++        } else if !event.is::<FileDropEvent>() {
++            // Scrolls, pinches and synthesized touch events also carry a position in the window.
+@@ -7738 +7753 @@
+-        let hit_test = self.rendered_frame.hit_test(self.mouse_position());
++        let hit_test = self.pointer_hit_test(&self.rendered_frame);
