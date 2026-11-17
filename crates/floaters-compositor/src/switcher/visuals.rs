@@ -50,6 +50,8 @@ pub(super) struct Visuals {
     visible_panel: Option<Rect>,
     /// The overlay the frame just built drew, whose frame callback the scene answers.
     drawn_overlay: Option<WlSurface>,
+    /// The highlight the last frame's overlay showed, which a trailing frame keeps on screen.
+    drawn_selection: Option<u64>,
 }
 
 impl Default for Visuals {
@@ -63,6 +65,7 @@ impl Default for Visuals {
             drawn_changed: false,
             visible_panel: None,
             drawn_overlay: None,
+            drawn_selection: None,
         }
     }
 }
@@ -76,6 +79,7 @@ impl Visuals {
         self.drawn_changed = false;
         self.visible_panel = None;
         self.drawn_overlay = None;
+        self.drawn_selection = None;
     }
 
     pub(super) fn drawn_overlay(&self) -> Option<&WlSurface> {
@@ -345,7 +349,9 @@ impl FramePlan {
 }
 
 /// The overlay whose buffer best fits the session: the exact state first, then this layout with a
-/// trailing highlight, then a layout the session drew. The newest commit wins within a tier.
+/// trailing highlight, then a layout the session drew. Within a tier, the buffer showing the
+/// highlight the last frame drew wins, so a trailing frame never moves the highlight elsewhere,
+/// such as to the last card of the frozen reverse forecast. The newest commit breaks what remains.
 fn best_overlay(
     visuals: &Visuals,
     overlays: &[Option<CommittedContent>],
@@ -362,7 +368,11 @@ fn best_overlay(
             (false, _) if visuals.layout_for(content.chrome).is_some() => 1,
             (false, _) => 0,
         };
-        (tier, content.at)
+        (
+            tier,
+            content.selected.is_some() && content.selected == visuals.drawn_selection,
+            content.at,
+        )
     };
     overlays
         .iter()
@@ -412,6 +422,9 @@ fn plan_frame(
         (Decision::Held, None) | (Decision::Bare, _) => (current, Decision::Bare),
         (Decision::Shown, _) => (current, Decision::Shown),
     };
+    visuals.drawn_selection = (decision != Decision::Bare)
+        .then(|| content.and_then(|content| content.selected))
+        .flatten();
     trace_frame(
         session,
         !overlays.is_empty(),

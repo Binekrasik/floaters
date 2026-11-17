@@ -764,3 +764,49 @@ fn clicks_on_a_held_page_act_on_the_card_the_user_sees() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_trailing_highlight_stays_on_the_surface_drawn_last() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let _wires = windows(&mut display, &mut state, 4)?;
+    let forward = buffer_of(
+        &state
+            .switcher
+            .upcoming(&state.policy, &state.windows, false)
+            .expect("windows exist"),
+        Instant::now(),
+    );
+    // The shell happened to commit the reverse forecast after the forward one.
+    let reverse = buffer_of(
+        &state
+            .switcher
+            .upcoming_reverse(&state.policy, &state.windows, false)
+            .expect("windows exist"),
+        forward.at + Duration::from_millis(1),
+    );
+    assert_eq!(forward.chrome, reverse.chrome, "one page holds every card");
+    let overlays = [Some(forward), Some(reverse)];
+
+    key(&mut state, 56, true);
+    tab(&mut state);
+    assert_eq!(
+        plan_overlays(&mut state, &overlays),
+        Some((Decision::Shown, Some(0)))
+    );
+
+    tab(&mut state);
+    let moved = session(&state);
+    assert_ne!(moved.selected, forward.selected.expect("named"));
+    assert_ne!(moved.selected, reverse.selected.expect("named"));
+    assert_eq!(
+        plan_overlays(&mut state, &overlays),
+        Some((Decision::Shown, Some(0))),
+        "the highlight trails on the card just shown, not the reverse forecast's last card"
+    );
+    key(&mut state, 1, true);
+    key(&mut state, 1, false);
+    key(&mut state, 56, false);
+    Ok(())
+}
