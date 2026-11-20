@@ -26,6 +26,8 @@ Each native output owns at most one prepared desktop and one outstanding KMS pre
 
 ## Build
 
+Keep the `thornyui` checkout next to `floaters`. The shell uses it as a local Cargo dependency.
+
 Use the toolchain pinned in `rust-toolchain.toml`:
 
 ```sh
@@ -152,7 +154,7 @@ Application discovery reads XDG desktop entries on background work, repeats when
 
 The shell exposes accessible roles, names, selection and click/context-menu actions through GPUI's AccessKit AT-SPI bridge. English, Czech, German, French, Arabic and Hebrew labels are bundled; Arabic and Hebrew mirror shell layouts. The clock uses locale date/time data, and controls grow with the text size preference. `scripts/accessibility-smoke.py --release` checks the real AT-SPI tree and actions on a private D-Bus session; `scripts/shell-locale-smoke.py --release` checks Arabic layouts at 200% text size.
 
-Reusable GPUI controls, panel materials, typography, glyphs, image loading and shadows live in [`floaters-ui`](crates/floaters-ui/src/lib.rs). Shell views compose these components with their own input handlers. The library has no dependency on window policy, IPC or shell state. `cargo doc -p floaters-ui --no-deps --open` opens its API documentation.
+Shell views use `thornyui` for GPUI controls, panel materials, typography, glyphs, image loading and shadows. Shell views supply their own state and input handlers. Run `cargo doc --no-deps --open` in the `thornyui` checkout to browse the library API.
 
 The shell redraws when its content or pointer hover changes. It can restart independently; closing it releases panel reservations and leaves application windows functional. Without `--shell`, the compositor starts `floaters-shell --switcher-only` at startup, which draws only the Alt+Tab panel and maps no taskbar and reserves no screen space; a missing `floaters-shell` binary only logs a warning. If the shell has exited when Alt+Tab next opens, the compositor starts a switcher-only shell in its place, at most once every two seconds. To start it manually against a running compositor:
 

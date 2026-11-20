@@ -2,7 +2,8 @@
 //!
 //! Views draw the state in [`popup`](super) and send every input back through the shell.
 use super::*;
-use floaters_ui::{
+use gpui::{ObjectFit, StyledImage as _, img};
+use thornyui::{
     controls::{
         app_icon, destructive_control, flat_control, focus_ring, glyph, label, panel_surface,
         place, tooltip,
@@ -10,7 +11,6 @@ use floaters_ui::{
     shadow::Shadows,
     theme::{PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL},
 };
-use gpui::{ObjectFit, StyledImage as _, img};
 
 /// One menu surface; submenus are separate surfaces with the same view.
 pub(crate) struct MenuView {
@@ -366,7 +366,7 @@ impl Render for PickerView {
                 let title = target.map_or_else(
                     || SharedString::from(strings.unavailable_window.clone()),
                     |target| {
-                        floaters_ui::text::single_line(if target.title.is_empty() {
+                        thornyui::text::single_line(if target.title.is_empty() {
                             &target.app_id
                         } else {
                             &target.title

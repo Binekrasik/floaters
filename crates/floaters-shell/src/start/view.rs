@@ -459,7 +459,7 @@ impl Render for StartView {
                 .child(label(
                     &theme,
                     status,
-                    floaters_ui::theme::TEXT_CAPTION,
+                    thornyui::theme::TEXT_CAPTION,
                     theme.text_primary,
                 ));
             panel = panel.child(place(notice, rect));
@@ -702,7 +702,7 @@ impl StartView {
             row = row.child(label(
                 theme,
                 message,
-                floaters_ui::theme::TEXT_CAPTION,
+                thornyui::theme::TEXT_CAPTION,
                 theme.text_secondary,
             ));
         }
@@ -933,7 +933,7 @@ impl StartView {
                 div().flex().items_center().justify_center().child(label(
                     theme,
                     notice,
-                    floaters_ui::theme::TEXT_CAPTION,
+                    thornyui::theme::TEXT_CAPTION,
                     theme.text_secondary,
                 )),
                 Rect::new(

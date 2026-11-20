@@ -5,7 +5,6 @@
 //! string is bounded. A file that fails validation changes nothing, and [`save_atomically`] writes
 //! through a synced temporary file, so a crash never leaves a torn file behind.
 use anyhow::{Context as _, Result, bail, ensure};
-use floaters_ui::{Accent, Direction, ThemeOptions, Transparency};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -13,6 +12,7 @@ use std::{
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
 };
+use thornyui::{Accent, Direction, ThemeOptions, Transparency};
 
 /// Schema version this shell reads and writes.
 pub(crate) const SCHEMA_VERSION: u32 = 1;

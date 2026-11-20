@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/floaters-core", "crates/floaters-render", "crates/floaters-vulkan", "crates/floaters-compositor", "crates/floaters-ipc", "crates/floaters-protocols", "crates/floaters-shell", "crates/floaters-ui", "crates/floaters-latency"]
+members = ["crates/floaters-core", "crates/floaters-render", "crates/floaters-vulkan", "crates/floaters-compositor", "crates/floaters-ipc", "crates/floaters-protocols", "crates/floaters-shell", "crates/floaters-latency"]
 resolver = "3"
 exclude = ["vendor/smithay-0.7.0", "vendor/wayland-backend-0.3.17", "vendor/gpui-ce-0.3.0"]
 

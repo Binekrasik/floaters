@@ -5,8 +5,8 @@
 //! and pure functions of the sizes passed in.
 use crate::preferences::TileSize;
 use floaters_ipc::{TaskbarButton, TaskbarLayout};
-use floaters_ui::{Direction, Rect};
 use gpui::{Pixels, px};
+use thornyui::{Direction, Rect};
 
 pub(crate) const BAR_HEIGHT: u32 = 44;
 const START_WIDTH: u32 = 44;
@@ -195,7 +195,7 @@ pub(crate) fn published_layout(
 
 /// Converts a layout value to GPUI pixels.
 pub(crate) fn pixels(value: u32) -> Pixels {
-    px(floaters_ui::geometry::coordinate(value))
+    px(thornyui::geometry::coordinate(value))
 }
 
 /// Whole logical pixels of a non-negative viewport length.

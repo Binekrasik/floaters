@@ -17,10 +17,6 @@ use crate::{
     surface_protocols::{self, EffectsOwner, PreviewRequest, SurfaceEffects},
 };
 use floaters_ipc::{MAX_PREVIEW_CARDS, WindowAction};
-use floaters_ui::{
-    Glyph, Rect, Theme,
-    theme::{GAP, Transparency},
-};
 use gpui::{
     AccessibleAction, AnyElement, App, AppContext as _, ClickEvent, Context, DisplayId, Entity,
     FocusHandle, KeyDownEvent, Role, ScrollWheelEvent, SharedString, Subscription, Window,
@@ -28,6 +24,10 @@ use gpui::{
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     prelude::*,
     px,
+};
+use thornyui::{
+    Glyph, Rect, Theme,
+    theme::{GAP, Transparency},
 };
 
 const MENU_NAMESPACE: &str = "floaters-menu";

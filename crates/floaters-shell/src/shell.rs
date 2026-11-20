@@ -23,7 +23,6 @@ use crate::{
 };
 use chrono::{DateTime, Local};
 use floaters_ipc::{SHELL_CONTRACT, ShellShortcut, Snapshot, WindowAction};
-use floaters_ui::{Rect, Theme, Transparency};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity, Global,
     LinuxWindowBackground, RenderImage, Subscription, Task, TitlebarOptions, WindowBounds,
@@ -38,6 +37,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use thornyui::{Rect, Theme, Transparency};
 
 /// Keeps the shell alive when no panel window holds it, such as with no outputs connected.
 struct ShellRoot {
@@ -178,7 +178,7 @@ impl Shell {
         mode: Mode,
         preferences: Preferences,
     ) {
-        if let Err(error) = floaters_ui::fonts::register(cx) {
+        if let Err(error) = thornyui::fonts::register(cx) {
             eprintln!("floaters-shell: register the shell font: {error:#}");
         }
         let shell = cx.new(|cx| Self::new(snapshot, channels, failure, mode, preferences, cx));
@@ -241,7 +241,7 @@ impl Shell {
             next_menu_id: 1,
             failure,
             switcher_icons: HashMap::new(),
-            fallback_icon: floaters_ui::images::fallback_icon(),
+            fallback_icon: thornyui::images::fallback_icon(),
             close_buttons: switcher::CloseButtons::load(),
             icons_to_load: HashMap::new(),
             icon_loader: None,
@@ -1292,7 +1292,7 @@ fn icon_bucket(logical: u32, scale: f32) -> u32 {
         clippy::cast_sign_loss,
         reason = "icon sizes are small and positive"
     )]
-    let physical = (floaters_ui::geometry::coordinate(logical) * scale.max(1.0)).ceil() as u32;
+    let physical = (thornyui::geometry::coordinate(logical) * scale.max(1.0)).ceil() as u32;
     ICON_BUCKETS
         .iter()
         .copied()

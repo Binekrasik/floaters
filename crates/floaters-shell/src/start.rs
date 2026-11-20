@@ -19,7 +19,14 @@ use crate::{
     shell::Shell,
     surface_protocols::{self, EffectsOwner, SurfaceEffects},
 };
-use floaters_ui::{
+use gpui::{
+    AccessibleAction, AnyElement, Context, DisplayId, Entity, FocusHandle, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, Role,
+    ScrollWheelEvent, SharedString, StyledImage as _, Subscription, Window, WindowHandle,
+    accesskit::Live, div, img, layer_shell::KeyboardInteractivity, prelude::*, px,
+};
+use std::sync::Arc;
+use thornyui::{
     Glyph, Rect, Theme,
     controls::{
         app_icon, flat_control, focus_ring, heading, label, panel_surface, place, place_scrolled,
@@ -29,13 +36,6 @@ use floaters_ui::{
     text::single_line,
     theme::{PANEL_RADIUS, TEXT_CONTROL, TEXT_GROUP, Transparency},
 };
-use gpui::{
-    AccessibleAction, AnyElement, Context, DisplayId, Entity, FocusHandle, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, Role,
-    ScrollWheelEvent, SharedString, StyledImage as _, Subscription, Window, WindowHandle,
-    accesskit::Live, div, img, layer_shell::KeyboardInteractivity, prelude::*, px,
-};
-use std::sync::Arc;
 
 const MAX_QUERY_CHARS: usize = 128;
 const APP_ICON: u32 = 24;

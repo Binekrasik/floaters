@@ -294,7 +294,7 @@ impl Shell {
     /// Taskbar pins flow right to left in a right-to-left language, so the side that counts as
     /// "before" a button's midpoint flips with the direction.
     pub(crate) fn pin_before(&self, x: f32, slot: &crate::layout::AppSlot) -> bool {
-        let midpoint = floaters_ui::geometry::coordinate(slot.rect.x + slot.rect.width / 2);
+        let midpoint = thornyui::geometry::coordinate(slot.rect.x + slot.rect.width / 2);
         if self.theme.is_rtl() {
             x > midpoint
         } else {

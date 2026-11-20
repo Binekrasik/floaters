@@ -15,17 +15,17 @@ use crate::{
     surface_protocols::{self, SessionName},
 };
 use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
-use floaters_ui::{
-    FONT_FAMILY,
-    images::premultiplied_rgba_image,
-    shadow::Shadows,
-    text::{fit_text, measure, single_line},
-};
 use gpui::{
     AnyElement, App, Context, DisplayId, Entity, FontWeight, Img, ObjectFit, RenderImage,
     SharedString, StyledImage as _, Subscription, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use std::sync::Arc;
+use thornyui::{
+    FONT_FAMILY,
+    images::premultiplied_rgba_image,
+    shadow::Shadows,
+    text::{fit_text, measure, single_line},
+};
 
 /// Namespace of the overlay surface; the compositor recognizes it by this name.
 pub(crate) const NAMESPACE: &str = "floaters-switcher";

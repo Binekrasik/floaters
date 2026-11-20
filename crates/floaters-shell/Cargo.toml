@@ -10,7 +10,7 @@ anyhow = "1"
 async-channel = "2"
 env_logger = { version = "0.11", default-features = false }
 floaters-ipc = { path = "../floaters-ipc" }
-floaters-ui = { path = "../floaters-ui" }
+thornyui = { path = "../../../thornyui" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
 pure-rust-locales = "0.8"
 serde = { version = "1", features = ["derive"] }

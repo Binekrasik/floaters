@@ -11,16 +11,16 @@ use crate::{
     surface_protocols::{self, BlurRequest, EffectsOwner, SurfaceEffects},
 };
 use floaters_ipc::WindowAction;
-use floaters_ui::{
-    Glyph, Rect, Theme,
-    controls::{app_icon, flat_control, focus_ring, glyph, label, place, tooltip},
-    text::{measure, single_line},
-    theme::{TEXT_CAPTION, TEXT_CONTROL, Transparency},
-};
 use gpui::{
     AccessibleAction, AnyElement, ClickEvent, Context, DisplayId, Entity, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, SharedString,
     Subscription, Task, Window, accesskit::Live, div, prelude::*, px,
+};
+use thornyui::{
+    Glyph, Rect, Theme,
+    controls::{app_icon, flat_control, focus_ring, glyph, label, place, tooltip},
+    text::{measure, single_line},
+    theme::{TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
 const APP_ICON: u32 = 24;

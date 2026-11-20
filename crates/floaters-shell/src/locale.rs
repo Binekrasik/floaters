@@ -4,9 +4,9 @@
 //! disk access. [`Strings`] rejects unknown and missing keys, so a translation is complete or is
 //! not used. Date and time formatting uses GNU libc's `LC_TIME` data through `pure-rust-locales`.
 //! Language tags are `ll`, `ll_CC` or `ll-CC`; encoding and modifier suffixes are ignored.
-use floaters_ui::Direction;
 use serde::Deserialize;
 use std::sync::Arc;
+use thornyui::Direction;
 
 /// Shell-chrome labels in one language. Application names and window titles are not here.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

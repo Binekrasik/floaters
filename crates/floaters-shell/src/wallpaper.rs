@@ -4,13 +4,13 @@ use crate::{
     preferences::{self, WallpaperFit},
     shell::Shell,
 };
-use floaters_ui::images::bgra_image;
 use gpui::{
     Context, DisplayId, Entity, ObjectFit, Pixels, RenderImage, Size, StyledImage as _,
     Subscription, Window, div, img, prelude::*, rgb,
 };
 use image::imageops::FilterType;
 use std::{path::Path, sync::Arc};
+use thornyui::images::bgra_image;
 
 /// Largest wallpaper file read, in bytes.
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -38,7 +38,7 @@ pub(crate) fn decode(
     fit: WallpaperFit,
     size: Option<Size<Pixels>>,
 ) -> Option<WallpaperImage> {
-    let bytes = floaters_ui::images::read_bounded(path, FILE_LIMIT)?;
+    let bytes = thornyui::images::read_bounded(path, FILE_LIMIT)?;
     let decoded = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;

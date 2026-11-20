@@ -2,13 +2,13 @@
 //!
 //! Loading reads files and rasterizes, so it runs on GPUI's background executor. Files are bounded
 //! in size and SVG references to other files are ignored.
-use floaters_ui::images::{fallback_icon as fallback, load_icon, read_bounded};
 use gpui::RenderImage;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+use thornyui::images::{fallback_icon as fallback, load_icon, read_bounded};
 
 /// The cache key for `app_id`; lookups ignore case like the desktop-entry aliases.
 pub(crate) fn key(app_id: &str) -> String {

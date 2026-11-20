@@ -31,7 +31,6 @@ use floaters_protocols::client::{
     floaters_switcher_content_manager_v1::FloatersSwitcherContentManagerV1,
     floaters_switcher_surface_content_v1::FloatersSwitcherSurfaceContentV1,
 };
-use floaters_ui::Rect;
 use gpui::{App, Context, Global, Render, Window, WindowHandle, WindowId};
 use raw_window_handle::{
     HasDisplayHandle as _, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -39,6 +38,7 @@ use raw_window_handle::{
 use std::{
     cell::RefCell, ffi::c_void, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull, rc::Rc,
 };
+use thornyui::Rect;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
     Connection, EventQueue, Proxy, delegate_noop,
