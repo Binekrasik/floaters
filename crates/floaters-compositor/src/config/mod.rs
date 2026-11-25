@@ -1106,14 +1106,14 @@ impl crate::protocol::State {
         options: &crate::cli::Options,
     ) -> anyhow::Result<()> {
         self.config = Some(Coordinator::start(options, &self.cursor_theme.settings)?);
-        self.animations.configure(
-            self.config
-                .as_ref()
-                .expect("configuration initialized")
-                .active()
-                .animations
-                .clone(),
-        );
+        let active = self
+            .config
+            .as_ref()
+            .expect("configuration initialized")
+            .active();
+        let (animations, keyboard) = (active.animations.clone(), active.keyboard.clone());
+        self.animations.configure(animations);
+        self.apply_keyboard(&keyboard);
         self.handle
             .insert_source(
                 smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(8)),
@@ -1152,6 +1152,7 @@ impl crate::protocol::State {
         if previous != config.generation() {
             let settings = config.active().clone();
             self.animations.configure(settings.animations.clone());
+            self.apply_keyboard(&settings.keyboard);
             for managed in self.windows.values_mut() {
                 managed.decoration.configure(settings.decorations.clone());
             }

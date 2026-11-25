@@ -272,6 +272,8 @@ impl State {
         let mut configuration_recovery = false;
         let switcher_open = self.switcher.is_open();
         let mut switcher_key = None;
+        let layouts_open = self.keyboard_layouts.is_open();
+        let mut layout_key = None;
         let action = keyboard.input(
             self,
             keycode,
@@ -347,6 +349,23 @@ impl State {
                     switcher_key = Some((key.modified_sym().raw(), modifiers.shift));
                     return FilterResult::Intercept(None);
                 }
+                if layouts_open || data.keyboard_layouts.switchable() {
+                    if layouts_open && matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
+                        return FilterResult::Intercept(action);
+                    }
+                    // XKB keycodes are evdev codes offset by 8.
+                    layout_key = key.raw_code().raw().checked_sub(8).and_then(|evdev| {
+                        crate::keyboard_layouts::SwitcherKey::classify(
+                            modifiers,
+                            evdev,
+                            key.modified_sym().raw(),
+                            layouts_open,
+                        )
+                    });
+                    if layout_key.is_some() {
+                        return FilterResult::Intercept(None);
+                    }
+                }
                 action.map_or(FilterResult::Forward, |action| {
                     FilterResult::Intercept(Some(action))
                 })
@@ -365,6 +384,10 @@ impl State {
             self.shortcut_keys.insert(keycode);
             self.switcher_key(symbol, shift);
         }
+        if let Some(key) = layout_key {
+            self.shortcut_keys.insert(keycode);
+            self.keyboard_layout_key(key);
+        }
         if wait {
             self.recovery_wait();
         }
@@ -377,6 +400,9 @@ impl State {
         if !keyboard.modifier_state().alt {
             self.finish_switcher(true);
         }
+        if !keyboard.modifier_state().logo {
+            self.finish_keyboard_layout(true);
+        }
         if tapped_super && self.taskbar_mapped() {
             self.publish_super_tap();
         }
@@ -384,6 +410,7 @@ impl State {
     pub(crate) fn release_keyboard_input(&mut self) {
         self.super_tap = None;
         self.finish_switcher(false);
+        self.finish_keyboard_layout(false);
         if let Some(keyboard) = self.seat.get_keyboard() {
             let time = self.clock.now().as_millis();
             for keycode in keyboard.pressed_keys() {

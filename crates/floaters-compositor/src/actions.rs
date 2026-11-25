@@ -51,7 +51,7 @@ fn publish_shell_shortcut(state: &mut State, shortcut: floaters_ipc::ShellShortc
 
 impl State {
     /// The output a keyboard shortcut applies to: the focused window's, then the pointer's.
-    fn shortcut_output(&self) -> Option<floaters_core::OutputId> {
+    pub(crate) fn shortcut_output(&self) -> Option<floaters_core::OutputId> {
         self.policy
             .focused()
             .and_then(|id| self.policy.window(id))

@@ -178,6 +178,7 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 | Ctrl+Alt+F1 through Ctrl+Alt+F12 | Switch virtual terminal on the native DRM backend |
 | Alt+F4 | Request close |
 | Alt+Tab or Alt+Shift+Tab | Open the window switcher and cycle forward or backward |
+| Super+Space or Super+Shift+Space | Switch keyboard layout, cycling forward or backward while Super is held |
 | Alt+F11 | Toggle fullscreen |
 | Super+Left or Super+Right | Snap to a half |
 | Super+Up | Toggle maximize |
@@ -218,6 +219,22 @@ selection. Release Alt, press Enter or click a card to activate it. Escape or a 
 Click a card's close button, or press Delete or Alt+F4, to request close. Opening, dismissing and
 changing the selection are immediate. Activating a minimized window through the switcher restores
 it without an animation.
+
+### Keyboard layouts
+
+The keymap's layouts come from the system's layout configuration: the `XKB_DEFAULT_*` environment
+variables, then the `XKBLAYOUT`, `XKBVARIANT`, `XKBMODEL` and `XKBOPTIONS` that systemd-localed writes to
+`/etc/vconsole.conf`, then its `/etc/X11/xorg.conf.d/00-keyboard.conf`. `localectl set-x11-keymap us,cz`
+selects two layouts there. The `[keyboard]` section of the compositor's configuration overrides them
+field by field and reloads live; see [Configuration](docs/configuration-usage.md#keyboard-layouts).
+
+Super+Space switches layouts the way Alt+Tab switches windows. The layouts stay in most-recently-used
+order, so a quick Super+Space toggles between the two latest. Holding Super and pressing Space again
+moves further down the list, Shift+Space moves back, and releasing Super makes the selection active.
+Escape cancels. With `--shell`, a centered popup lists the configured layouts while Super is held.
+Selection and input stay in the compositor, which publishes the layouts, the active one and the open
+session in the snapshot's `keyboard` field. With a single layout, Super+Space reaches the focused
+application.
 
 ## Private IPC
 
@@ -260,6 +277,14 @@ It requires Cage, grim, Xwayland, Python Pillow and GTK 3 PyGObject:
 
 ```sh
 python3 scripts/alt-tab-smoke.py --release --shell
+```
+
+The keyboard layout test types into a GTK client through Super+Space switches, checks the popup's
+position and pixels, cancellation, Shift+Space and a live `[keyboard]` reload. It requires Cage, grim,
+Python Pillow and GTK 3 PyGObject:
+
+```sh
+python3 scripts/keyboard-layout-smoke.py --release
 ```
 
 The Chromium decoration test starts the compositor with `XDG_SESSION_TYPE=tty` and opens Chromium through the shell launcher with an isolated profile and desktop settings. It checks that the application inherits a Wayland session, requests and receives client decorations, and maximizes and restores through its own title-bar buttons. It requires `chromium-browser`, GIO and `gsettings` with the GNOME desktop schemas in addition to Cage and grim:

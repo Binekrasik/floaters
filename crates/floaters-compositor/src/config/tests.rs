@@ -357,6 +357,7 @@ impl Fixture {
             Defaults {
                 cursor_theme: "default".into(),
                 cursor_size: 24,
+                keyboard: schema::Keyboard::default(),
                 locks: BTreeMap::new(),
             },
             false,
@@ -507,6 +508,58 @@ fn parser_rejects_unknown_duplicate_nonfinite_and_extreme_values() {
         schema::parse("schema_version=1").unwrap(),
         Document::default()
     );
+}
+
+#[test]
+fn keyboard_names_must_build_a_keymap_and_fit_four_layouts() {
+    let keyboard = |fields: &str| schema::parse(&format!("schema_version=1\n[keyboard]\n{fields}"));
+    let parsed =
+        keyboard("layouts=['us','cz(qwerty)']\nmodel='pc105'\noptions='ctrl:nocaps,compose:ralt'")
+            .unwrap()
+            .keyboard;
+    assert_eq!(parsed.layout_names(), [("us", ""), ("cz", "qwerty")]);
+    assert_eq!(
+        keyboard("options=''").unwrap().keyboard.options.as_deref(),
+        Some("")
+    );
+    for fields in [
+        "layouts=[]",
+        "layouts=['us','cz','de','fr','it']",
+        "layouts=['us','us']",
+        "layouts=['us,cz']",
+        "layouts=['cz()']",
+        "layouts=['cz(qwerty']",
+        "layouts=['no-such-layout']",
+        "layouts=['cz(no-such-variant)']",
+        "model='pc 105'",
+        "options='ctrl:nocaps,'",
+        "variant='qwerty'",
+    ] {
+        assert!(keyboard(fields).is_err(), "accepted {fields}");
+    }
+}
+
+#[test]
+fn unset_keyboard_fields_resolve_to_the_system_and_report_it() {
+    let defaults = Defaults {
+        keyboard: schema::Keyboard {
+            layouts: Some(vec!["us".into(), "cz".into()]),
+            model: Some("pc105".into()),
+            options: None,
+        },
+        ..Defaults::default()
+    };
+    let mut document = Document::default();
+    document.keyboard.model = Some("pc104".into());
+    let resolved = defaults.resolve(&document);
+    assert_eq!(resolved.keyboard.layouts, defaults.keyboard.layouts);
+    assert_eq!(resolved.keyboard.model.as_deref(), Some("pc104"));
+    assert_eq!(resolved.keyboard.options, None);
+    let explicit = BTreeSet::from(["keyboard.model".to_owned()]);
+    let origins = defaults.origins(&resolved, &document, Some(&document), &explicit, false);
+    assert_eq!(origins["keyboard.layouts"]["source"], "system");
+    assert_eq!(origins["keyboard.model"]["source"], "file");
+    assert_eq!(origins["keyboard.options"]["source"], "default");
 }
 
 #[test]
@@ -863,6 +916,7 @@ fn session_only_changes_do_not_become_startup_defaults() {
         Defaults {
             cursor_theme: "default".into(),
             cursor_size: 24,
+            keyboard: schema::Keyboard::default(),
             locks: BTreeMap::new(),
         },
         false,
@@ -995,6 +1049,7 @@ fn restart(f: &mut Fixture) {
             Defaults {
                 cursor_theme: "default".into(),
                 cursor_size: 24,
+                keyboard: schema::Keyboard::default(),
                 locks: BTreeMap::new(),
             },
             false,

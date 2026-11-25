@@ -71,6 +71,7 @@ pub(crate) struct Strings {
     pub(crate) a11y_group_running: String,
     pub(crate) a11y_desktop: String,
     pub(crate) a11y_switcher: String,
+    pub(crate) a11y_layouts: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

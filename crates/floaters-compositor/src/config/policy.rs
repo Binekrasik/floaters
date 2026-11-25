@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Defaults {
     pub(super) cursor_theme: String,
     pub(super) cursor_size: u32,
+    /// The system's keyboard layout configuration, used for unset keyboard fields.
+    pub(super) keyboard: schema::Keyboard,
     pub(super) locks: BTreeMap<String, Value>,
 }
 impl Defaults {
@@ -15,6 +17,7 @@ impl Defaults {
         let mut result = Self {
             cursor_theme: cursor.name.clone(),
             cursor_size: cursor.size,
+            keyboard: crate::keyboard_layouts::system_keyboard(),
             locks: BTreeMap::new(),
         };
         if options.safe_mode {
@@ -61,6 +64,16 @@ impl Defaults {
         }
         if resolved.cursor.size.is_none() {
             resolved.cursor.size = Some(self.cursor_size);
+        }
+        let keyboard = &mut resolved.keyboard;
+        if keyboard.layouts.is_none() {
+            keyboard.layouts.clone_from(&self.keyboard.layouts);
+        }
+        if keyboard.model.is_none() {
+            keyboard.model.clone_from(&self.keyboard.model);
+        }
+        if keyboard.options.is_none() {
+            keyboard.options.clone_from(&self.keyboard.options);
         }
         if !self.locks.is_empty() {
             resolved = schema::edit(
@@ -116,7 +129,7 @@ impl Defaults {
         Value::Object(FIELDS.iter().map(|path| {
             let origin = if self.locks.contains_key(*path) { if path.starts_with("cursor.") { "environment" } else { "launch" } }
                 else if schema::field(&preferences,path) != schema::field(&stored,path) { if preview {"preview"} else {"session"} }
-                else if explicit.contains(*path) { "file" } else if matches!(*path, "cursor.theme" | "cursor.size") { "desktop_default" } else { "default" };
+                else if explicit.contains(*path) { "file" } else if matches!(*path, "cursor.theme" | "cursor.size") { "desktop_default" } else if path.starts_with("keyboard.") && schema::field(&value, path).is_some_and(|value| !value.is_null()) { "system" } else { "default" };
             ((*path).into(), json!({"source": origin, "locked": self.locks.contains_key(*path), "value": schema::field(&value, path), "stored_value":schema::field(&stored,path), "stored_inactive":self.locks.contains_key(*path)&&explicit.contains(*path)}))
         }).collect())
     }
@@ -142,7 +155,10 @@ pub(super) fn prepare_diff(baseline: &Document, candidate: &Document) -> Result<
 pub(super) fn live_field(path: &str) -> bool {
     matches!(
         path,
-        "decorations.title_active"
+        "keyboard.layouts"
+            | "keyboard.model"
+            | "keyboard.options"
+            | "decorations.title_active"
             | "decorations.title_inactive"
             | "decorations.border_active"
             | "decorations.border_inactive"
@@ -163,7 +179,7 @@ pub(super) fn capabilities() -> Value {
         "schema_version": 1, "configuration_version": 2,
         "fields": FIELDS.iter().map(|path| json!({"path":path,"application":if live_field(path) {"live"} else {"unsupported"}})).collect::<Vec<_>>(),
         "ranges": {"layer_blur.size":[1,32],"layer_blur.passes":[1,8],"layer_blur.saturation":[0,2],"layer_blur.contrast":[0,2],"layer_blur.color_bias":[-1,1],"pointer.speed":[-1,1],"cursor.size":[16,96],"animations.duration_scale":[0,2],"animations.curve":[0,1],"decorations.border_width":[0,16],"decorations.title_height":[16,64],"decorations.shadow_radius":[0,64],"outputs.rules.position":[-32_768,32_767]},
-        "limits":{"file_bytes":65_536,"expanded_bytes":262_144,"nesting":16,"bindings":256,"output_rules":32,"layer_blur_namespaces":64,"subscriptions":8,"subscription_queue_bytes":65_536,"request_records":256,"client_epochs":32},
+        "limits":{"file_bytes":65_536,"expanded_bytes":262_144,"nesting":16,"bindings":256,"keyboard_layouts":4,"output_rules":32,"layer_blur_namespaces":64,"subscriptions":8,"subscription_queue_bytes":65_536,"request_records":256,"client_epochs":32},
         "preview_lease_ms":5000,"preview_max_hz":60,"epoch_lifetime_ms":600_000,
         "risky_live_changes":false,"native_output_changes":"unsupported","nested_outputs":"parent_controlled",
         "recovery_overlay":false,"output_scale":"unsupported","output_transform":"unsupported",

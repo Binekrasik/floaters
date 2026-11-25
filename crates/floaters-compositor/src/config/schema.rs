@@ -21,6 +21,7 @@ pub(crate) struct Document {
     pub(crate) schema_version: u32,
     pub(crate) pointer: Pointer,
     pub(crate) cursor: Cursor,
+    pub(crate) keyboard: Keyboard,
     pub(crate) decorations: Decorations,
     pub(crate) animations: Animations,
     pub(crate) layer_blur: LayerBlur,
@@ -33,6 +34,7 @@ impl Default for Document {
             schema_version: 1,
             pointer: Pointer::default(),
             cursor: Cursor::default(),
+            keyboard: Keyboard::default(),
             decorations: Decorations::default(),
             animations: Animations::default(),
             layer_blur: LayerBlur::default(),
@@ -58,6 +60,56 @@ pub(crate) enum Profile {
 pub(crate) struct Cursor {
     pub(crate) theme: Option<String>,
     pub(crate) size: Option<u32>,
+}
+/// XKB keymap names. Unset fields come from the system's layout configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Keyboard {
+    /// Layouts Super+Space switches between, as `layout` or `layout(variant)`.
+    pub(crate) layouts: Option<Vec<String>>,
+    pub(crate) model: Option<String>,
+    /// Comma-separated XKB options such as `ctrl:nocaps,compose:ralt`.
+    pub(crate) options: Option<String>,
+}
+/// XKB keymaps hold at most four layout groups.
+pub(crate) const MAX_KEYBOARD_LAYOUTS: usize = 4;
+impl Keyboard {
+    /// The layout names and variants, split from `layout(variant)` entries.
+    pub(crate) fn layout_names(&self) -> Vec<(&str, &str)> {
+        self.layouts
+            .iter()
+            .flatten()
+            .map(|entry| split_layout(entry))
+            .collect()
+    }
+    /// The keymap these names select; unset fields use the `XKB_DEFAULT_*` variables.
+    pub(crate) fn compile(
+        &self,
+        context: &smithay::input::keyboard::xkb::Context,
+    ) -> Option<smithay::input::keyboard::xkb::Keymap> {
+        let names = self.layout_names();
+        let layout = names.iter().map(|(layout, _)| *layout).collect::<Vec<_>>();
+        let variant = names
+            .iter()
+            .map(|(_, variant)| *variant)
+            .collect::<Vec<_>>();
+        smithay::input::keyboard::xkb::Keymap::new_from_names(
+            context,
+            "",
+            self.model.as_deref().unwrap_or(""),
+            &layout.join(","),
+            &variant.join(","),
+            self.options.clone(),
+            smithay::input::keyboard::xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+    }
+}
+/// Splits `layout(variant)` into its parts; a plain layout has an empty variant.
+pub(crate) fn split_layout(entry: &str) -> (&str, &str) {
+    entry
+        .strip_suffix(')')
+        .and_then(|rest| rest.split_once('('))
+        .unwrap_or((entry, ""))
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -103,6 +155,7 @@ impl Default for LayerBlur {
                 "floaters-launcher".into(),
                 "floaters-menu".into(),
                 "floaters-picker".into(),
+                "floaters-layouts".into(),
             ],
             size: 8.0,
             passes: 3,
@@ -248,6 +301,7 @@ pub(super) fn parse(text: &str) -> Result<Document, Diagnostic> {
     bound_item(syntax.as_item(), 0)?;
     for (path, limit) in [
         ("bindings", 256),
+        ("keyboard.layouts", MAX_KEYBOARD_LAYOUTS),
         ("outputs.rules", 32),
         ("layer_blur.namespaces", 64),
     ] {
@@ -374,6 +428,7 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
             "Cursor size must be 16 through 96 logical pixels",
         ));
     }
+    validate_keyboard(&document.keyboard)?;
     validate_visuals(document)?;
     validate_layer_blur(&document.layer_blur)?;
     validate_bindings(document)?;
@@ -423,6 +478,90 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
             "",
             "Resolved document exceeds 256 KiB",
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_keyboard(keyboard: &Keyboard) -> Result<(), Diagnostic> {
+    let xkb_name = |name: &str, extra: &[char]| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || extra.contains(&c))
+    };
+    if let Some(layouts) = &keyboard.layouts {
+        if layouts.is_empty() || layouts.len() > MAX_KEYBOARD_LAYOUTS {
+            return Err(error(
+                "out_of_range",
+                "keyboard.layouts",
+                format!("List 1 through {MAX_KEYBOARD_LAYOUTS} layouts"),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for entry in layouts {
+            bounded_name(entry, "keyboard.layouts", 64)?;
+            let (layout, variant) = split_layout(entry);
+            let variant_valid = !entry.contains('(') || xkb_name(variant, &[]);
+            if !xkb_name(layout, &[]) || !variant_valid {
+                return Err(error(
+                    "invalid_value",
+                    "keyboard.layouts",
+                    "Layouts are XKB names such as \"us\" or \"cz(qwerty)\"",
+                ));
+            }
+            if !seen.insert(entry.as_str()) {
+                return Err(error(
+                    "invalid_value",
+                    "keyboard.layouts",
+                    "A layout is listed twice",
+                ));
+            }
+        }
+    }
+    if let Some(model) = &keyboard.model {
+        bounded_name(model, "keyboard.model", 64)?;
+        if !xkb_name(model, &[]) {
+            return Err(error(
+                "invalid_value",
+                "keyboard.model",
+                "The model is an XKB name such as \"pc105\"",
+            ));
+        }
+    }
+    if let Some(options) = &keyboard.options {
+        // An empty string selects no options, overriding the system's.
+        if !options.is_empty() {
+            bounded_name(options, "keyboard.options", 256)?;
+            if !options
+                .split(',')
+                .all(|option| xkb_name(option, &[':', '+']))
+            {
+                return Err(error(
+                    "invalid_value",
+                    "keyboard.options",
+                    "Options are comma-separated XKB names such as \"ctrl:nocaps\"",
+                ));
+            }
+        }
+    }
+    if *keyboard != Keyboard::default() {
+        let context = smithay::input::keyboard::xkb::Context::new(
+            smithay::input::keyboard::xkb::CONTEXT_NO_FLAGS,
+        );
+        if keyboard.compile(&context).is_none() {
+            let field = if keyboard.layouts.is_some() {
+                "keyboard.layouts"
+            } else if keyboard.model.is_some() {
+                "keyboard.model"
+            } else {
+                "keyboard.options"
+            };
+            return Err(error(
+                "invalid_value",
+                field,
+                "The installed XKB data cannot build a keymap from these names",
+            ));
+        }
     }
     Ok(())
 }
@@ -616,6 +755,9 @@ pub(super) const FIELDS: &[&str] = &[
     "pointer.speed",
     "cursor.theme",
     "cursor.size",
+    "keyboard.layouts",
+    "keyboard.model",
+    "keyboard.options",
     "decorations.title_active",
     "decorations.title_inactive",
     "decorations.border_active",

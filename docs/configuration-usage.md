@@ -12,7 +12,7 @@ curve = [0.143, 0.737, 0.397, 1.0]
 
 [layer_blur]
 enabled = true
-namespaces = ["floaters-taskbar", "floaters-launcher", "floaters-menu", "floaters-picker"]
+namespaces = ["floaters-taskbar", "floaters-launcher", "floaters-menu", "floaters-picker", "floaters-layouts"]
 size = 8.0
 passes = 3
 saturation = 1.0
@@ -28,9 +28,9 @@ border_inactive = [0.22, 0.25, 0.31, 1.0]
 
 Each document declares `schema_version = 1`. Missing preference fields use defaults. Unknown or duplicate fields, unsupported schema versions, invalid types, non-finite numbers and out-of-range values reject the whole document. Sources are limited to 64 KiB, expanded preferences to 256 KiB, and nesting to 16 levels. There are no includes, substitutions or executable settings.
 
-All animation, decoration color, and layer blur fields in the example apply live. Colors use four components between 0 and 1 and require opaque alpha 1. Duration scale is between 0 and 2. A scale of zero disables transitions. Curve control points are between 0 and 1, and evaluation uses a fixed iteration limit. Window transitions last at most 600 ms at the maximum scale. Changing animation settings ends existing transitions and redraws the resulting geometry.
+All animation, decoration color, and layer blur fields in the example apply live, as do the [keyboard layout](#keyboard-layouts) fields. Colors use four components between 0 and 1 and require opaque alpha 1. Duration scale is between 0 and 2. A scale of zero disables transitions. Curve control points are between 0 and 1, and evaluation uses a fixed iteration limit. Window transitions last at most 600 ms at the maximum scale. Changing animation settings ends existing transitions and redraws the resulting geometry.
 
-Layer blur filters the content behind mapped layer-shell surfaces whose namespace exactly matches an entry in `namespaces`. The defaults select the shell's taskbar, Start panel, menus and window pickers, which use translucent backgrounds. Other clients opt in by using a listed namespace and painting translucent pixels. Text, icons, and other foreground content remain sharp. By default the blur covers the layer's rectangular surface-tree bounds, including fully transparent pixels; it does not infer rounded corners or a per-pixel mask. A surface can instead declare a rounded blur region or turn blur off through the private `floaters-shell-surface-v1` protocol, as the shell does for its rounded panels and opaque mode. Opaque client pixels conceal the effect, and a surface whose blur region is hidden completely behind opaque content in front of it, including its own opaque fill, runs no filter and does not block direct scanout. An empty namespace list or `enabled = false` disables it. The compositor's window tiling indicator and Alt+Tab switcher use the same filter settings, clipped to their rounded corners, whenever `enabled` is true, independently of `namespaces`.
+Layer blur filters the content behind mapped layer-shell surfaces whose namespace exactly matches an entry in `namespaces`. The defaults select the shell's taskbar, Start panel, menus, window pickers and keyboard layout switcher, which use translucent backgrounds. Other clients opt in by using a listed namespace and painting translucent pixels. Text, icons, and other foreground content remain sharp. By default the blur covers the layer's rectangular surface-tree bounds, including fully transparent pixels; it does not infer rounded corners or a per-pixel mask. A surface can instead declare a rounded blur region or turn blur off through the private `floaters-shell-surface-v1` protocol, as the shell does for its rounded panels and opaque mode. Opaque client pixels conceal the effect, and a surface whose blur region is hidden completely behind opaque content in front of it, including its own opaque fill, runs no filter and does not block direct scanout. An empty namespace list or `enabled = false` disables it. The compositor's window tiling indicator and Alt+Tab switcher use the same filter settings, clipped to their rounded corners, whenever `enabled` is true, independently of `namespaces`.
 
 `size` (1 to 32) and `passes` (1 to 8) set the blur strength: that of `passes` horizontal and vertical five-tap Gaussian passes with taps `size / 2` physical output pixels apart, which is a Gaussian with a standard deviation of `size / 2 × √passes` pixels, about 6.9 pixels for the defaults. Larger values spread the blur further. The renderer computes that Gaussian on a downsampled copy of the backdrop whose grid is fixed to the output, so a moving blur region does not shimmer. A blurred pixel depends only on content within a fixed margin around it: 24 pixels for the defaults and at most 167 pixels. Saturation and contrast range from 0 to 2, with 1 neutral. Saturation 0 produces grayscale. After filtering, the renderer adjusts saturation, applies contrast around 0.5, adds `color_bias` in RGB order, then clamps to [0, 1]. Each bias component ranges from -1 to 1; `[0.15, 0.0, 0.0]` adds red. Color operations use the compositor's encoded RGB values. At most 64 namespace entries are accepted, each with 1 through 128 bytes and no control characters.
 
@@ -67,6 +67,19 @@ Startup storage has a five-second deadline. A late startup result reconciles the
 Worker deadlines are checked before consuming completions or publishing ready candidates. A newer file revision observed during startup finalization enters normal validation after finalization completes. Safe mode retains its active preferences when such a revision arrives.
 
 A separate supervisor starts before GPU initialization. It requests policy recovery after two seconds without event-loop progress and terminates a process still stalled after five seconds. It performs no DRM operations and does not restart the session. Termination disconnects clients. Presentation monitoring, supervised restart and risky trials remain disabled with the live backend gates. A driver or kernel hang can prevent cleanup, so VT and console recovery remain necessary.
+
+## Keyboard layouts
+
+```toml
+[keyboard]
+layouts = ["us", "cz(qwerty)"]
+model = "pc105"
+options = "ctrl:nocaps,compose:ralt"
+```
+
+`layouts` lists one to four XKB layouts in the order the keymap holds them, each as `layout` or `layout(variant)`. They are the layouts Super+Space switches between and the shell's layout switcher shows. `model` names the XKB keyboard model and `options` holds comma-separated XKB options; an empty `options` string selects none. Every field left unset comes from the system's layout configuration, which `config get` reports with the `system` source: the `XKB_DEFAULT_*` environment variables, then `/etc/vconsole.conf`, then `/etc/X11/xorg.conf.d/00-keyboard.conf`. Layouts and variants always come from the same place. A system configuration the installed XKB data cannot compile is logged and ignored. The compositor reads the system configuration at startup.
+
+Names contain letters, digits, `_` and `-`, and options also `:` and `+`. Validation compiles the keymap against the installed XKB data, so an unknown layout or variant rejects the document. All three fields apply live: the keymap is rebuilt, sent to clients, starts on the first listed layout and resets the switching order. XKB options that switch groups on their own, such as `grp:alt_shift_toggle`, keep working alongside Super+Space.
 
 ## Command-line client
 

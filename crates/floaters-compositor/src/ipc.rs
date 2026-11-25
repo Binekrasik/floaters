@@ -540,6 +540,7 @@ fn snapshot(state: &State) -> Snapshot {
             state.animation_timer.is_some(),
         ),
         shell: shell_integration(state),
+        keyboard: state.keyboard_layouts_snapshot(),
     }
 }
 

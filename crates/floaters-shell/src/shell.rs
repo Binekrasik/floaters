@@ -163,6 +163,9 @@ pub(crate) struct Shell {
     /// A pending popup-close timer or fallback destroy for a dismissed window.
     close_timers: VecDeque<Task<()>>,
     pub(crate) picker_hide_task: Option<Task<()>>,
+    /// The Super+Space keyboard layout switcher surface.
+    pub(crate) layout_popup: Option<crate::layouts::LayoutPopup>,
+    pub(crate) next_layout_popup: u64,
     #[expect(dead_code, reason = "keeps the task alive; dropped with the entity")]
     worker_tasks: [Task<()>; 4],
     _subscriptions: [Subscription; 2],
@@ -256,6 +259,8 @@ impl Shell {
             clock_task: None,
             close_timers: VecDeque::new(),
             picker_hide_task: None,
+            layout_popup: None,
+            next_layout_popup: 0,
             worker_tasks: [
                 Self::watch_catalog(cx, mode),
                 Self::receive_snapshots(snapshots, cx),
@@ -358,6 +363,7 @@ impl Shell {
         self.expire_pending_launches();
         self.refresh_panels(cx);
         self.refresh_picker(cx);
+        self.refresh_layout_switcher(cx);
         // Shortcuts run last, so a group shortcut sees the groups of this snapshot.
         self.handle_shortcuts(compositor_answered, cx);
     }
@@ -1033,6 +1039,7 @@ impl Shell {
             cx.notify();
         }
         self.popup_window_closed(window, cx);
+        self.layout_window_closed(window);
     }
 
     /// Records a new launch of `desktop_id` and marks its button pending.
@@ -1343,6 +1350,7 @@ mod tests {
             switcher: None,
             next_switcher: None,
             next_switcher_reverse: None,
+            keyboard: floaters_ipc::KeyboardLayouts::default(),
             shell: ShellIntegration {
                 contract: SHELL_CONTRACT,
                 shortcuts,

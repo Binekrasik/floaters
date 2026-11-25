@@ -187,6 +187,39 @@ pub struct Snapshot {
     /// Shell contract, effect capabilities and recent shortcuts. Zeroed by an older compositor.
     #[serde(default)]
     pub shell: ShellIntegration,
+    /// Keyboard layouts and the open Super+Space layout switcher.
+    #[serde(default)]
+    pub keyboard: KeyboardLayouts,
+}
+/// The keymap's layouts, the active one and the open Super+Space switcher session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLayouts {
+    /// Layouts in keymap order. Indices elsewhere refer to this list.
+    pub layouts: Vec<KeyboardLayout>,
+    /// Index of the active layout.
+    pub active: u32,
+    /// The switcher session while Super is held after Super+Space, drawn by the shell.
+    pub switcher: Option<LayoutSwitcher>,
+}
+/// One layout of the keymap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLayout {
+    /// XKB layout name such as `cz`, empty when the keymap came from XKB's built-in defaults.
+    pub layout: String,
+    /// XKB variant such as `qwerty`, empty for the layout's default variant.
+    pub variant: String,
+    /// Human-readable name from the XKB data, such as `Czech (QWERTY)`.
+    pub name: String,
+}
+/// An open layout switcher session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSwitcher {
+    /// Output to show the switcher on, by identity from [`Snapshot::outputs`], when one is known.
+    pub output: Option<u32>,
+    /// Layout indices from the most to the least recently used, fixed for the session.
+    pub order: Vec<u32>,
+    /// Selected layout index, which becomes active when Super is released.
+    pub selected: u32,
 }
 /// What the compositor offers its shell and what is in effect now.
 ///

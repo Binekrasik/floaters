@@ -414,6 +414,7 @@ mod tests {
             switcher: None,
             next_switcher: None,
             next_switcher_reverse: None,
+            keyboard: floaters_ipc::KeyboardLayouts::default(),
             shell: ShellIntegration::default(),
         }
     }

@@ -9,6 +9,7 @@ mod cursor;
 mod decorations;
 mod input;
 mod ipc;
+mod keyboard_layouts;
 mod latency;
 mod layer_motion;
 mod layers;

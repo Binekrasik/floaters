@@ -10,6 +10,7 @@ mod groups;
 mod identity;
 mod ipc;
 mod layout;
+mod layouts;
 mod locale;
 mod popup;
 mod preferences;
@@ -61,6 +62,7 @@ fn main() -> Result<()> {
             switcher: None,
             next_switcher: None,
             next_switcher_reverse: None,
+            keyboard: floaters_ipc::KeyboardLayouts::default(),
             shell: floaters_ipc::ShellIntegration::default(),
         });
     let settings_path = preferences::config_path()

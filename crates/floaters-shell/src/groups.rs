@@ -192,6 +192,7 @@ mod tests {
             switcher: None,
             next_switcher: None,
             next_switcher_reverse: None,
+            keyboard: floaters_ipc::KeyboardLayouts::default(),
             shell: floaters_ipc::ShellIntegration::default(),
         }
     }

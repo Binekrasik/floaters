@@ -192,6 +192,7 @@ pub(crate) struct State {
     /// Workspace popups were last valid for; a change closes them.
     pub(crate) popup_workspace: floaters_core::WorkspaceId,
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
+    pub(crate) keyboard_layouts: crate::keyboard_layouts::Layouts,
 }
 impl State {
     #[cfg(test)]
@@ -302,6 +303,7 @@ impl State {
             layer_transition_timer: None,
             popup_workspace: floaters_core::WorkspaceId(0),
             input_serials: VecDeque::with_capacity(64),
+            keyboard_layouts: crate::keyboard_layouts::Layouts::default(),
         };
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;
