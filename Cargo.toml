@@ -50,8 +50,14 @@ allow_attributes_without_reason = "warn"
 debug = "line-tables-only"
 incremental = false
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 overflow-checks = true
 debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
+
+[profile.release.package."*"]
+debug = false

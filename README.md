@@ -36,6 +36,14 @@ cargo build --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
+Development and test builds disable incremental compilation. All profiles retain
+source-line debug information for workspace crates and omit it for dependencies,
+including vendored crates. Dependency backtraces therefore lack source locations.
+Use workspace-wide commands consistently to reuse the same unified dependency
+features across builds. Cargo retains artifacts for different profiles, features,
+compiler flags and dependency fingerprints; these settings reduce their size but
+do not impose a size limit on `target/`.
+
 ## Scheduling under load
 
 The native backend composites with a compute shader on an asynchronous compute queue. On GPUs that run compute queues alongside the graphics queue, such as AMD RDNA, desktop frames don't wait for other processes' graphics work to finish. Devices without a compute-only queue, format-less storage image access for every composited format, or partially bound descriptors fall back to the graphics pipeline. `--composition graphics` selects the graphics pipeline explicitly for comparison. `--check` and the startup log report the selected queue as `Vulkan composition queue composition=Compute` or `Graphics`. The nested backend presents through a Vulkan swapchain and always uses the graphics queue. GPUI renders the shell through wgpu on its own Vulkan context, with OpenGL as a fallback.
