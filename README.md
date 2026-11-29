@@ -98,6 +98,8 @@ An active local seat and available DRM device are required:
 
 `--check` queries DRM connectors and Vulkan capabilities without modesetting. `--device /dev/dri/cardN` selects a primary DRM device. Both backends require a valid `XDG_RUNTIME_DIR`.
 
+On a kmscon console, such as Fedora's default virtual terminals, kmscon holds the display. When the native backend finds kmscon among its parent processes, it asks kmscon to release the display before opening the DRM device. On exit it hands the display back, first waiting until the terminal Floaters started from is active again. Under tmux on kmscon this detection does not work, so launch through `kmscon-launch-gui floaters ...`.
+
 Ctrl+Alt+F1 through Ctrl+Alt+F12 switch to the corresponding virtual terminal. Return with Ctrl+Alt+Fn for the terminal where Floaters is running. The native backend pauses input and DRM while away and resumes when its terminal becomes active. Ctrl+Alt+Delete or Ctrl+Alt+Escape exits Floaters and releases the seat so the launching terminal accepts keyboard input again. VT switching requires the native DRM backend; nested mode leaves VT switching to the parent compositor.
 
 Use `--max-refresh-rate` to select each monitor's highest advertised refresh rate at its preferred resolution and scan type:

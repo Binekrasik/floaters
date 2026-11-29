@@ -70,6 +70,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     if options.check {
         return probe(options);
     }
+    // Declared first so it drops last, after the DRM device closes.
+    let _console = crate::kmscon::ConsoleHandoff::release();
     let mut event_loop = EventLoop::<State>::try_new().context("create event loop")?;
     let handle = event_loop.handle();
     let mut display = Display::<State>::new().context("create Wayland display")?;
