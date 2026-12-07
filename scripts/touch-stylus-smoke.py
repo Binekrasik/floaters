@@ -345,6 +345,66 @@ def test_input_latency(session, win_a, log_a):
     assert median < 100.0, f"touch delivery latency too high: {median:.1f}ms"
 
 
+def touch_drag(session, start, delta, steps=6):
+    session.input("touch_down", slot=0, x=start[0], y=start[1])
+    session.input("touch_frame")
+    for step in range(1, steps + 1):
+        session.input(
+            "touch_motion",
+            slot=0,
+            x=start[0] + delta[0] * step / steps,
+            y=start[1] + delta[1] * step / steps,
+        )
+        session.input("touch_frame")
+        time.sleep(0.02)
+    session.input("touch_up", slot=0)
+    session.input("touch_frame")
+
+
+def float_window(session, window_id):
+    session.window_id = window_id
+    session.action("restore")
+    session.action("activate")
+    session.wait_for_animations()
+    window = session.window()
+    assert window["placement"] == "floating", window
+    return window["geometry"]
+
+
+def test_touch_window_management(session, window_id, log):
+    x, y, w, h = float_window(session, window_id)
+
+    # A finger dragging a client-side title bar moves the window through xdg_toplevel.move.
+    offset = len(log.read_text(errors="replace"))
+    touch_drag(session, (x + w // 2, y + 14), (120, 60))
+
+    def moved():
+        gx, gy, gw, gh = session.window()["geometry"]
+        return 80 <= gx - x <= 121 and 40 <= gy - y <= 61 and (gw, gh) == (w, h)
+
+    session.wait_for(moved, "touch move of a client-side decorated window")
+    assert re.search(r"xdg_toplevel#\d+\.move\(", read_log(log, offset)), "client did not request a move"
+    assert re.search(r"wl_touch#\d+\.up\(", read_log(log, offset)), "client never saw its touch point lift"
+    print(f"PASS: touch title bar drag moved the CSD window to {session.window()['geometry']}", flush=True)
+
+    # A finger landing in the invisible band just outside an edge resizes from that edge.
+    x, y, w, h = session.window()["geometry"]
+    offset = len(log.read_text(errors="replace"))
+    touch_drag(session, (x + w + 9, y + h // 2), (60, 0))
+    session.wait_for(lambda: session.window()["geometry"] == [x, y, w + 60, h], "touch resize from the right band")
+    assert not re.search(r"wl_touch#\d+\.down\(", read_log(log, offset)), "band touch leaked to the client"
+
+    # Corners reach further along each edge than the mouse border does.
+    x, y, w, h = session.window()["geometry"]
+    touch_drag(session, (x - 6, y + 18), (-30, -20))
+    expected = [x - 30, y - 20, w + 30, h + 20]
+    try:
+        session.wait_for(lambda: session.window()["geometry"] == expected, "touch resize from the top-left corner band")
+    except AssertionError as error:
+        raise AssertionError(f"{error}; geometry {session.window()['geometry']}, expected {expected}") from None
+    print(f"PASS: touch resize from edge and corner bands, now {session.window()['geometry']}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
@@ -425,6 +485,7 @@ def main():
         test_mixed_inputs(session, win_a, log_a, win_b, log_b)
         test_stylus_cursor_visual(session, win_b, artifacts)
         test_input_latency(session, win_a, log_a)
+        test_touch_window_management(session, win_a_info["id"], log_a)
 
         comp_log = compositor_log.read_text(errors="replace")
         assert not re.search(r"Validation Error|VUID-|panicked at", comp_log), (

@@ -592,19 +592,11 @@ impl State {
             let Some(managed) = self.windows.get(&window.id()) else {
                 continue;
             };
-            let origin = content_origin(managed, window.geometry(), window.placement());
-            for (popup, offset) in PopupManager::popups_for_surface(managed.surface.wl_surface()) {
-                if let Some((surface, location)) = under_from_surface_tree(
-                    popup.wl_surface(),
-                    position,
-                    origin + offset - popup.geometry().loc,
-                    WindowSurfaceType::ALL,
-                ) {
-                    return Some(SurfaceTarget::Surface {
-                        focus: (surface, location.to_f64()),
-                        window: Some(window.id()),
-                    });
-                }
+            if let Some(focus) = window_popup_at(managed, window, position) {
+                return Some(SurfaceTarget::Surface {
+                    focus,
+                    window: Some(window.id()),
+                });
             }
             let now = std::time::Instant::now();
             let viewport = window_content_viewport(&self.animations, managed, window, now);
@@ -660,6 +652,72 @@ impl State {
                 focus,
                 window: None,
             })
+    }
+
+    /// The target of a touch or stylus press at `position`.
+    ///
+    /// Fingers and pens are less precise than a mouse, so floating windows also resize from an
+    /// invisible band outside their edges, and server-side borders resize diagonally further
+    /// from each corner. The band of a window yields to anything stacked above it.
+    pub(crate) fn coarse_target_at(&self, position: Point<f64, Logical>) -> Option<SurfaceTarget> {
+        let target = self.target_at(position);
+        let now = std::time::Instant::now();
+        match target {
+            Some(SurfaceTarget::Decoration(id, crate::decorations::Hit::Resize(edge))) => {
+                let edge = self
+                    .policy
+                    .window(id)
+                    .and_then(|window| {
+                        let (rect, point) =
+                            self.animations
+                                .input_coordinates(id, window.geometry(), position, now);
+                        crate::decorations::coarse_edge(rect, point.x, point.y)
+                    })
+                    .unwrap_or(edge);
+                return Some(SurfaceTarget::Decoration(
+                    id,
+                    crate::decorations::Hit::Resize(edge),
+                ));
+            }
+            Some(SurfaceTarget::Decoration(..)) => return target,
+            Some(SurfaceTarget::Surface { .. }) | None => {}
+        }
+        if self.recovery_prompt.is_some()
+            || self.switcher.is_open()
+            || self.layer_focus_at(position, true).is_some()
+            || self.x11_popup_focus_at(position).is_some()
+        {
+            return target;
+        }
+        let dragged_toplevel = self.dragged_toplevel();
+        for window in self
+            .policy
+            .windows()
+            .rev()
+            .filter(|window| self.policy.is_visible(window.id()))
+            .filter(|window| dragged_toplevel != Some(window.id()))
+        {
+            let Some(managed) = self.windows.get(&window.id()) else {
+                continue;
+            };
+            let (rect, point) =
+                self.animations
+                    .input_coordinates(window.id(), window.geometry(), position, now);
+            if rect.contains(point.x, point.y)
+                || window_popup_at(managed, window, position).is_some()
+            {
+                break;
+            }
+            if window.placement() == Placement::Floating
+                && let Some(edge) = crate::decorations::coarse_edge(rect, point.x, point.y)
+            {
+                return Some(SurfaceTarget::Decoration(
+                    window.id(),
+                    crate::decorations::Hit::Resize(edge),
+                ));
+            }
+        }
+        target
     }
 
     pub(crate) fn surface_origin_for(&self, target: &WlSurface) -> Option<Point<f64, Logical>> {
@@ -1254,6 +1312,9 @@ impl State {
         serial: Serial,
         edge: Option<ResizeEdge>,
     ) {
+        if self.start_touch_client_interaction(surface, serial, edge) {
+            return;
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -1433,6 +1494,24 @@ fn tiling_action(area: Rect, pointer: Point<f64, Logical>) -> Option<Action> {
         (_, _, true, _) => Some(Action::Maximize),
         _ => None,
     }
+}
+
+/// The popup surface of `window` under `position` and its global origin.
+fn window_popup_at(
+    managed: &crate::protocol::ManagedWindow,
+    window: &floaters_core::Window,
+    position: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    let origin = content_origin(managed, window.geometry(), window.placement());
+    PopupManager::popups_for_surface(managed.surface.wl_surface()).find_map(|(popup, offset)| {
+        under_from_surface_tree(
+            popup.wl_surface(),
+            position,
+            origin + offset - popup.geometry().loc,
+            WindowSurfaceType::ALL,
+        )
+        .map(|(surface, location)| (surface, location.to_f64()))
+    })
 }
 
 /// The smallest rectangle containing every area, or `None` when there are none.

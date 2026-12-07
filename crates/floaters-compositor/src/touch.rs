@@ -9,7 +9,7 @@ use smithay::{
     backend::input::TouchSlot,
     input::touch::{DownEvent, MotionEvent, UpEvent},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Logical, Point, SERIAL_COUNTER, Serial},
 };
 use std::{collections::HashMap, time::Instant};
 
@@ -23,6 +23,8 @@ enum TouchSlotTarget {
     Surface {
         surface: WlSurface,
         window: Option<WindowId>,
+        /// The `wl_touch.down` serial, which a client passes to start a move or resize.
+        serial: Serial,
     },
     Caption {
         id: WindowId,
@@ -80,7 +82,7 @@ impl State {
             );
             return;
         }
-        let target = match self.target_at(position) {
+        let target = match self.coarse_target_at(position) {
             Some(SurfaceTarget::Surface {
                 focus: (surface, mut origin),
                 window,
@@ -105,7 +107,11 @@ impl State {
                         },
                     );
                 }
-                TouchSlotTarget::Surface { surface, window }
+                TouchSlotTarget::Surface {
+                    surface,
+                    window,
+                    serial,
+                }
             }
             Some(SurfaceTarget::Decoration(id, hit)) => {
                 self.focus(id);
@@ -262,6 +268,55 @@ impl State {
         }
     }
 
+    /// Turns the touch point that pressed `surface` with `serial` into a compositor move or
+    /// resize, as a client asks for with `xdg_toplevel.move` or `resize` on a touch down.
+    ///
+    /// Returns whether `serial` belongs to a touch point, so the caller stops looking for
+    /// another input that owns it.
+    pub(crate) fn start_touch_client_interaction(
+        &mut self,
+        surface: &WlSurface,
+        serial: Serial,
+        edge: Option<floaters_core::ResizeEdge>,
+    ) -> bool {
+        let Some((slot, position)) = self.touch.slots.iter().find_map(|(slot, active)| {
+            matches!(
+                &active.target,
+                TouchSlotTarget::Surface { surface: pressed, serial: down, .. }
+                    if *down == serial && root_surface(pressed) == *surface
+            )
+            .then_some((*slot, active.position))
+        }) else {
+            return false;
+        };
+        if !self.authorized_serial(serial, surface) {
+            return true;
+        }
+        let Some(id) = self.window_id(surface) else {
+            return true;
+        };
+        let target = self.begin_touch_drag(id, edge, position);
+        if matches!(target, TouchSlotTarget::Consumed) {
+            return true;
+        }
+        // The compositor owns the touch point from here, so the client sees it lift.
+        if let Some(touch) = self.seat.get_touch() {
+            touch.up(
+                self,
+                &UpEvent {
+                    slot,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: self.clock.now().as_millis(),
+                },
+            );
+            touch.frame(self);
+        }
+        if let Some(active) = self.touch.slots.get_mut(&slot) {
+            active.target = target;
+        }
+        true
+    }
+
     fn start_touch_decoration(
         &mut self,
         id: WindowId,
@@ -395,4 +450,12 @@ impl State {
             self.configure_interaction(id, old_output);
         }
     }
+}
+
+fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        root = parent;
+    }
+    root
 }
