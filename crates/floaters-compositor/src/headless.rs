@@ -240,21 +240,25 @@ impl HeadlessOutput {
         let committed = self.queued.as_mut().and_then(|frame| {
             let readiness = frame.timing.ready()?;
             frame.ready_at = Some(now);
-            Some((readiness, frame.timing.fenced))
+            Some((readiness, frame.timing.fenced, frame.timing.rendered))
         });
-        if let Some((readiness, fenced)) = committed {
+        if let Some((readiness, fenced, rendered)) = committed {
             if fenced {
                 self.observe_render_wait(readiness);
             }
+            self.schedule
+                .observe_frame_cost(rendered.saturating_add(readiness));
             self.latency.record(Metric::FenceReady, readiness);
         }
         let prepared = self.prepared.as_mut().and_then(|frame| {
             let readiness = frame.timing.ready()?;
             frame.ready_at = Some(now);
-            Some(readiness)
+            Some((readiness, frame.timing.rendered))
         });
-        if let Some(readiness) = prepared {
+        if let Some((readiness, rendered)) = prepared {
             self.observe_render_wait(readiness);
+            self.schedule
+                .observe_frame_cost(rendered.saturating_add(readiness));
             self.latency.record(Metric::FenceReady, readiness);
         }
     }
@@ -481,7 +485,7 @@ impl HeadlessOutput {
             feedback.discarded();
         } else {
             self.swapchain.mark_prepared(slot);
-            self.schedule.render_started();
+            self.schedule.render_started(now);
             self.latency.record(
                 Metric::SubmitCpu,
                 submitted
@@ -636,6 +640,8 @@ impl HeadlessBackend {
             });
             x = x.saturating_add(i32::try_from(spec.width)?);
         }
+        // Each output holds at most one prepared and one queued frame.
+        renderer.set_submission_slots(outputs.len().saturating_mul(2));
         Ok((
             Self {
                 renderer,
@@ -1231,6 +1237,7 @@ impl State {
                     title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
+                    effects_suspended: output.effects.suspended(),
                     layer_blur: if output.effects.suspended() {
                         &crate::config::schema::SUSPENDED_LAYER_BLUR
                     } else {

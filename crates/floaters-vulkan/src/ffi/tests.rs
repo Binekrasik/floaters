@@ -128,10 +128,18 @@ fn device() -> Rc<Device> {
         instance: Rc::clone(&instance),
         raw: raw.clone(),
         physical: vk::PhysicalDevice::null(),
-        queue: vk::Queue::null(),
-        family: 0,
+        lanes: vec![Lane {
+            queue: vk::Queue::null(),
+            family: 0,
+            composition: Composition::Graphics,
+            blur: false,
+            timestamp_bits: 0,
+            timeline: vk::Semaphore::null(),
+            signaled: Cell::new(0),
+        }],
         composition: Composition::Graphics,
-        blur: false,
+        memory_priority: false,
+        calibrated: None,
         window_readable: true,
         storage_alignment: 16,
         external: Some(ash::khr::external_semaphore_fd::Device::new(
@@ -152,7 +160,6 @@ fn device() -> Rc<Device> {
         presenter: None,
         max_dimension: 4096,
         timestamp_period: 1.0,
-        timestamp_bits: 0,
         name: "mock".into(),
         render_node_id: None,
     })
@@ -160,6 +167,9 @@ fn device() -> Rc<Device> {
 fn flight(device: &Rc<Device>) -> Flight {
     Flight {
         device: Rc::clone(device),
+        lane: 0,
+        composition: Composition::Graphics,
+        work: 0.0,
         pool: vk::CommandPool::null(),
         command: vk::CommandBuffer::null(),
         fence: vk::Fence::null(),
@@ -182,7 +192,11 @@ fn flight(device: &Rc<Device>) -> Flight {
 fn engine(device: &Rc<Device>) -> Engine {
     Engine {
         flights: Vec::new(),
-        idle: vec![flight(device), flight(device)],
+        idle: vec![vec![flight(device), flight(device)]],
+        created: vec![2],
+        slots: 2,
+        selector: adaptive::Selector::new(1, 0),
+        probes: Vec::new(),
         failed: false,
         pipelines: Pipelines {
             device: Rc::clone(device),
@@ -192,9 +206,11 @@ fn engine(device: &Rc<Device>) -> Engine {
             linear: vk::Sampler::null(),
             nearest: vk::Sampler::null(),
             compose: vk::Pipeline::null(),
+            compose_rects: vk::Pipeline::null(),
             compose_layout: vk::PipelineLayout::null(),
             compose_descriptor: vk::DescriptorSetLayout::null(),
-            blur: None,
+            blur: vec![None],
+            probe: None,
         },
         device: Rc::clone(device),
         images: Vec::new(),
@@ -228,6 +244,7 @@ fn image(device: &Rc<Device>) -> Rc<Image> {
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
         swapchain: None,
+        uses: Cell::new([0; 2]),
     })
 }
 #[derive(Debug)]
@@ -404,12 +421,12 @@ fn rejected_frames_recycle_both_slots_and_a_later_draw_succeeds() {
             engine.draw(&target, &[], &[SyncPoint::from(NonExportable)]),
             Err(Error::Unsupported("frame wait needs a sync-file"))
         ));
-        assert_eq!(engine.idle.len(), 2);
+        assert_eq!(engine.idle[0].len(), 2);
         assert!(engine.flights.is_empty());
     }
     assert!(engine.draw(&target, &[], &[]).unwrap().is_reached());
     engine.reap().unwrap();
-    assert_eq!(engine.idle.len(), 2);
+    assert_eq!(engine.idle[0].len(), 2);
 }
 #[test]
 fn staging_history_charges_current_bytes_and_trims_unused_allocations() {
@@ -497,7 +514,8 @@ fn blocking_present_runs_on_the_owned_worker_and_excludes_queue_submissions() {
     let gate = PRESENT_GATE.lock().unwrap();
     let device = device();
     let presenter =
-        wsi::presenter::Presenter::new(&device.instance.raw, &device.raw, device.queue).unwrap();
+        wsi::presenter::Presenter::new(&device.instance.raw, &device.raw, device.lanes[0].queue)
+            .unwrap();
     let reply = presenter
         .present(
             vk::SwapchainKHR::null(),

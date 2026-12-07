@@ -473,6 +473,7 @@ impl State {
             caption_hover,
             layers: &self.layers,
             preview: &mut self.preview,
+            effects_suspended: false,
             layer_blur: self
                 .config
                 .as_ref()

@@ -8,6 +8,7 @@
     reason = "Vulkan and DMA-BUF FFI are isolated behind owned, validated resources"
 )]
 
+mod adaptive;
 mod blur;
 mod compose;
 mod priority;
@@ -90,16 +91,34 @@ impl Drop for Instance {
         unsafe { self.raw.destroy_instance(None) };
     }
 }
+/// One queue and the composition path its submissions record.
+struct Lane {
+    queue: vk::Queue,
+    family: u32,
+    /// [`Composition::Compute`] records `compose.comp` on a compute-only queue;
+    /// [`Composition::Graphics`] records the graphics pipeline.
+    composition: Composition,
+    /// Whether the queue family runs compute shaders, which the backdrop blur needs.
+    blur: bool,
+    timestamp_bits: u32,
+    /// Counts this lane's submissions on adaptive devices, so the other lane can wait for
+    /// the ones that used an image before it touches the image; null on single-lane devices.
+    timeline: vk::Semaphore,
+    /// Value of this lane's latest timeline signal.
+    signaled: Cell<u64>,
+}
 struct Device {
     instance: Rc<Instance>,
     raw: ash::Device,
     physical: vk::PhysicalDevice,
-    queue: vk::Queue,
-    family: u32,
-    /// Compute devices record composition with `compose.comp` on a compute-only queue.
+    /// One lane, or for [`Composition::Adaptive`] a compute lane followed by a graphics lane.
+    lanes: Vec<Lane>,
+    /// The configured composition after fallback.
     composition: Composition,
-    /// Whether the queue family runs compute shaders, which the backdrop blur needs.
-    blur: bool,
+    /// Whether `VK_EXT_memory_priority` is enabled for compositor allocations.
+    memory_priority: bool,
+    /// Present when `VK_EXT_calibrated_timestamps` reads the device clock for lane probes.
+    calibrated: Option<ash::ext::calibrated_timestamps::Device>,
     /// Whether swapchain images of the window surface can be transfer sources, which
     /// graphics composition needs to blur them in place.
     window_readable: bool,
@@ -111,13 +130,30 @@ struct Device {
     presenter: Option<wsi::presenter::Presenter>,
     max_dimension: u32,
     timestamp_period: f32,
-    timestamp_bits: u32,
     name: String,
     render_node_id: Option<libc::dev_t>,
+}
+impl Device {
+    /// Whether some lane records `composition`.
+    fn supports(&self, composition: Composition) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.composition == composition)
+    }
+    /// The lane recording `composition`.
+    fn lane_of(&self, composition: Composition) -> Option<usize> {
+        self.lanes
+            .iter()
+            .position(|lane| lane.composition == composition)
+    }
 }
 impl Drop for Device {
     fn drop(&mut self) {
         self.presenter.take();
+        for lane in &self.lanes {
+            // SAFETY: Engine drained every submission that signals or waits on this semaphore; null handles are permitted.
+            unsafe { self.raw.destroy_semaphore(lane.timeline, None) };
+        }
         // SAFETY: Every resource retains this device and Engine drains submissions before its final reference is dropped.
         unsafe { self.raw.destroy_device(None) };
     }
@@ -143,13 +179,16 @@ pub(super) struct Image {
     dma_identity: Option<(u64, u64)>,
     age: Cell<usize>,
     renderable: bool,
-    /// A render target the backdrop blur can read in place: a storage image under compute
-    /// composition, a transfer source under graphics composition.
+    /// A render target graphics composition can copy a backdrop out of: a transfer source.
+    /// Compute composition reads every render target in place; see [`Image::readable_by`].
     readable: bool,
     pixels: RefCell<Option<Vec<u8>>>,
     dirty: Cell<Option<Rectangle<i32, Buffer>>>,
     attachment: vk::ImageView,
     swapchain: Option<Rc<wsi::Swapchain>>,
+    /// Per lane, the timeline value of the latest submission that used this image. Only
+    /// device-local images that no implicit DMA-BUF synchronization covers are tracked.
+    uses: Cell<[u64; 2]>,
 }
 impl std::fmt::Debug for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,6 +217,10 @@ impl Image {
     }
     pub(super) fn age(&self) -> usize {
         self.age.get()
+    }
+    /// Whether the backdrop blur can read this render target in place under `composition`.
+    fn readable_by(&self, composition: Composition) -> bool {
+        self.renderable && (composition == Composition::Compute || self.readable)
     }
 }
 impl Drop for Image {
@@ -213,6 +256,11 @@ impl Drop for HostBuffer {
 
 struct Flight {
     device: Rc<Device>,
+    /// Index of the lane whose queue runs this flight.
+    lane: usize,
+    composition: Composition,
+    /// Pixels the recorded frame draws, an estimate of its GPU work.
+    work: f64,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     fence: vk::Fence,
@@ -232,9 +280,13 @@ struct Flight {
     semaphore_used: usize,
 }
 impl Flight {
-    fn new(device: Rc<Device>) -> Result<Self, Error> {
+    fn new(device: Rc<Device>, lane: usize) -> Result<Self, Error> {
+        let composition = device.lanes[lane].composition;
         let mut flight = Self {
             device,
+            lane,
+            composition,
+            work: 0.0,
             pool: vk::CommandPool::null(),
             command: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -256,7 +308,8 @@ impl Flight {
         // SAFETY: This thread owns the device and a valid graphics queue family is selected.
         flight.pool = unsafe {
             flight.device.raw.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(flight.device.family),
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(flight.device.lanes[lane].family),
                 None,
             )
         }?;
@@ -285,7 +338,7 @@ impl Flight {
                 .raw
                 .create_fence(&vk::FenceCreateInfo::default(), None)
         }?;
-        if flight.device.timestamp_bits > 0 {
+        if flight.device.lanes[lane].timestamp_bits > 0 {
             // SAFETY: This flight owns two timestamp slots on a queue supporting timestamps.
             flight.query = unsafe {
                 flight.device.raw.create_query_pool(
@@ -296,7 +349,7 @@ impl Flight {
                 )
             }?;
         }
-        let (max_sets, sizes) = descriptor_budget(flight.device.composition);
+        let (max_sets, sizes) = descriptor_budget(composition);
         // SAFETY: The bounded descriptor pool is owned by this flight.
         flight.descriptors = unsafe {
             flight.device.raw.create_descriptor_pool(
@@ -327,6 +380,7 @@ impl Flight {
         self.staging_bytes = 0;
         self.semaphore_used = 0;
         self.pixel_probe = None;
+        self.work = 0.0;
         // SAFETY: Reset returned this command buffer to its initial state.
         unsafe {
             self.device.raw.begin_command_buffer(
@@ -449,7 +503,7 @@ impl Flight {
                 )
             }?;
             let mask = u64::MAX
-                .checked_shr(64 - self.device.timestamp_bits)
+                .checked_shr(64 - self.device.lanes[self.lane].timestamp_bits)
                 .unwrap_or(0);
             let elapsed = ticks[1].wrapping_sub(ticks[0]) & mask;
             Some(
@@ -463,6 +517,7 @@ impl Flight {
             id,
             execution,
             readiness: submitted.elapsed(),
+            composition: self.composition,
         }))
     }
     fn pixel_sample(&self) -> Result<Option<(u64, u32)>, Error> {
@@ -538,12 +593,22 @@ struct Pipelines {
     variants: Vec<(Fourcc, [vk::Pipeline; 2])>,
     linear: vk::Sampler,
     nearest: vk::Sampler,
-    /// Null on graphics devices.
+    /// Null on devices without a compute lane.
     compose: vk::Pipeline,
+    /// `compose.comp` without triangle coverage, for batches of rectangles; null with `compose`.
+    compose_rects: vk::Pipeline,
     compose_layout: vk::PipelineLayout,
     compose_descriptor: vk::DescriptorSetLayout,
-    /// Absent when the queue family cannot run compute shaders.
-    blur: Option<blur::Pipelines>,
+    /// Per lane; absent when the lane's queue family cannot run compute shaders.
+    blur: Vec<Option<blur::Pipelines>>,
+    /// Present on adaptive devices whose lanes have timestamps.
+    probe: Option<Rc<adaptive::ProbePipeline>>,
+}
+impl Pipelines {
+    /// The backdrop blur for flights of `lane`.
+    fn blur(&self, lane: usize) -> Option<&blur::Pipelines> {
+        self.blur.get(lane).and_then(Option::as_ref)
+    }
 }
 impl Drop for Pipelines {
     fn drop(&mut self) {
@@ -553,6 +618,8 @@ impl Drop for Pipelines {
         }
         // SAFETY: Engine drops flights before pipelines; null handles are permitted.
         unsafe { self.device.raw.destroy_pipeline(self.compose, None) };
+        // SAFETY: Engine drops flights before pipelines; null handles are permitted.
+        unsafe { self.device.raw.destroy_pipeline(self.compose_rects, None) };
         // SAFETY: The compute pipeline using this layout is destroyed; null handles are permitted.
         unsafe {
             self.device
@@ -618,8 +685,18 @@ impl Fence for SyncFile {
 }
 
 pub(super) struct Engine {
+    /// Submitted flights of every lane.
     flights: Vec<Flight>,
-    idle: Vec<Flight>,
+    /// Per lane, completed flights ready for reuse.
+    idle: Vec<Vec<Flight>>,
+    /// Per lane, flights created so far.
+    created: Vec<usize>,
+    /// Flights each lane may create.
+    slots: usize,
+    selector: adaptive::Selector,
+    /// Per lane, the probe the selector measures inactive lanes with; empty when the
+    /// device does not adapt.
+    probes: Vec<adaptive::Probe>,
     failed: bool,
     pipelines: Pipelines,
     device: Rc<Device>,
@@ -685,13 +762,32 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let idle = vec![
-            Flight::new(Rc::clone(&device))?,
-            Flight::new(Rc::clone(&device))?,
-        ];
+        let lanes = device.lanes.len();
+        let mut idle = Vec::with_capacity(lanes);
+        let mut created = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            idle.push(vec![
+                Flight::new(Rc::clone(&device), lane)?,
+                Flight::new(Rc::clone(&device), lane)?,
+            ]);
+            created.push(2);
+        }
+        let probes = match &pipelines.probe {
+            Some(pipeline) => (0..lanes)
+                .map(|lane| adaptive::Probe::new(&device, pipeline, lane))
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        };
+        // Adaptive devices start on the graphics lane, which costs less GPU time when the
+        // graphics queue is not saturated.
+        let initial = device.lane_of(Composition::Graphics).unwrap_or(0);
         Ok(Self {
             flights: Vec::new(),
             idle,
+            created,
+            slots: 2,
+            selector: adaptive::Selector::new(if probes.is_empty() { 1 } else { lanes }, initial),
+            probes,
             failed: false,
             pipelines,
             device,
@@ -723,11 +819,22 @@ impl Engine {
     pub(super) fn composition(&self) -> Composition {
         self.device.composition
     }
+    pub(super) fn active_composition(&self) -> Composition {
+        self.device.lanes[self.selector.active()].composition
+    }
+    pub(super) fn force_composition(&mut self, composition: Option<Composition>) {
+        self.selector
+            .force(composition.and_then(|composition| self.device.lane_of(composition)));
+    }
+    pub(super) fn set_slots(&mut self, slots: usize) {
+        self.slots = slots.max(2);
+    }
     /// Whether some accepted render target is unreadable for the blur, which then takes a
     /// round trip through a full-size scene image.
     pub(super) fn backdrop_needs_full_damage(&self) -> bool {
-        self.device.composition == Composition::Graphics
-            && self.pipelines.blur.is_some()
+        self.device
+            .lane_of(Composition::Graphics)
+            .is_some_and(|lane| self.pipelines.blur(lane).is_some())
             && (self
                 .formats
                 .iter()
@@ -741,12 +848,21 @@ impl Engine {
             Err(Error::WrongDevice)
         }
     }
+    /// Retires completed submissions and lets an adaptive device switch lanes, so a later
+    /// [`Self::has_capacity`] answers for the lane the next frame uses.
     pub(super) fn reap(&mut self) -> Result<(), Error> {
+        self.retire()?;
+        self.adapt()
+    }
+    /// Retires completed submissions without changing lanes.
+    fn retire(&mut self) -> Result<(), Error> {
         let mut i = 0;
         while i < self.flights.len() {
             if self.flights[i].complete()? {
                 let mut finished = self.flights.swap_remove(i);
                 if let Some(timing) = finished.timing()? {
+                    self.selector
+                        .observe_frame(finished.lane, timing.readiness, finished.work);
                     if self.timings.len() == 64 {
                         self.timings.pop_front();
                     }
@@ -759,7 +875,7 @@ impl Engine {
                     self.pixel_samples.push_back(sample);
                 }
                 finished.recycle();
-                self.idle.push(finished);
+                self.idle[finished.lane].push(finished);
             } else {
                 i += 1;
             }
@@ -771,9 +887,52 @@ impl Engine {
         }
         Ok(())
     }
+    /// Feeds completed probes to the selector and switches lanes when it decides to.
+    fn adapt(&mut self) -> Result<(), Error> {
+        for probe in &mut self.probes {
+            if let Some((wait, execution)) = probe.poll()? {
+                self.selector.observe_probe(probe.lane(), wait, execution);
+            }
+        }
+        let active = self.selector.active();
+        let pending = self
+            .flights
+            .iter()
+            .filter(|flight| flight.lane == active)
+            .filter_map(|flight| flight.submission.map(|(_, submitted)| submitted.elapsed()))
+            .max();
+        if let Some(lane) = self.selector.update(std::time::Instant::now(), pending) {
+            let [compute, graphics] = self.selector.estimates();
+            tracing::info!(
+                composition = ?self.device.lanes[lane].composition,
+                estimate_us = ?self.selector.estimates()[lane].map(|seconds| (seconds * 1e6).round()),
+                compute_us = ?compute.map(|seconds| (seconds * 1e6).round()),
+                graphics_us = ?graphics.map(|seconds| (seconds * 1e6).round()),
+                "adaptive composition switched lanes"
+            );
+        }
+        Ok(())
+    }
+    /// Probes the inactive lane when its last probe is older than the probe interval.
+    fn probe_inactive_lane(&mut self) -> Result<(), Error> {
+        let Some(lane) = self.selector.probe_lane() else {
+            return Ok(());
+        };
+        let Some(probe) = self.probes.get_mut(lane) else {
+            return Ok(());
+        };
+        if probe
+            .last
+            .is_some_and(|last| last.elapsed() < adaptive::PROBE_INTERVAL)
+        {
+            return Ok(());
+        }
+        probe.submit(self.device.calibrated.as_ref())
+    }
     pub(super) fn has_capacity(&self) -> bool {
+        let lane = self.selector.active();
         !self.failed
-            && !self.idle.is_empty()
+            && (!self.idle[lane].is_empty() || self.created[lane] < self.slots)
             && self
                 .device
                 .presenter
@@ -806,12 +965,19 @@ impl Engine {
                 "renderer requires recreation after submission failure",
             ));
         }
-        self.reap()?;
-        let Some(mut flight) = self.idle.pop() else {
-            return Err(Error::Busy);
+        self.retire()?;
+        let lane = self.selector.active();
+        let mut flight = match self.idle[lane].pop() {
+            Some(flight) => flight,
+            None if self.created[lane] < self.slots => {
+                let flight = Flight::new(Rc::clone(&self.device), lane)?;
+                self.created[lane] += 1;
+                flight
+            }
+            None => return Err(Error::Busy),
         };
         if let Err(error) = flight.start() {
-            self.idle.push(flight);
+            self.idle[lane].push(flight);
             return Err(error);
         }
         Ok(flight)
@@ -865,7 +1031,7 @@ impl Engine {
             }
         }
         if self.images.len() >= 4096 {
-            self.reap()?;
+            self.retire()?;
             if self.images.len() >= 4096 {
                 return Err(Error::Invalid("too many live DMA-BUF images"));
             }
@@ -1045,7 +1211,7 @@ impl Engine {
                 acquired.flight = Some(flight);
                 self.acquired = Some(acquired);
             } else {
-                self.idle.push(flight);
+                self.idle[flight.lane].push(flight);
             }
         }
         result
@@ -1081,8 +1247,9 @@ impl Engine {
             }
         }
         let uploads = self.record_uploads(flight)?;
-        let composition = self.device.composition;
+        let composition = flight.composition;
         let target_layout = target_layout(composition);
+        flight.work = draw_work(draws);
         let mut dependencies = self
             .pending_waits
             .iter()
@@ -1120,7 +1287,7 @@ impl Engine {
                 false,
             );
         }
-        if self.pipelines.blur.is_some()
+        if self.pipelines.blur(flight.lane).is_some()
             && draws.iter().any(|draw| matches!(draw, Draw::Blur { .. }))
         {
             self.record_blurred_scene(flight, target, draws)?;
@@ -1201,6 +1368,7 @@ impl Engine {
         }
         let images = flight.images.clone();
         let sync = self.submit(reservation, dependencies, true, acquired)?;
+        self.probe_inactive_lane()?;
         self.pending_waits.clear();
         for image in uploads {
             image.dirty.set(None);
@@ -1314,15 +1482,24 @@ impl Engine {
             return Ok(());
         }
         let buffer = flight.stage(&encoded.bytes)?;
-        // SAFETY: The compute pipeline was created on this device and the command buffer is recording.
-        unsafe {
-            self.device.raw.cmd_bind_pipeline(
-                flight.command,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipelines.compose,
-            );
-        };
+        let mut bound = vk::Pipeline::null();
         for (index, batch) in encoded.batches.iter().enumerate() {
+            let pipeline = if batch.triangles {
+                self.pipelines.compose
+            } else {
+                self.pipelines.compose_rects
+            };
+            if pipeline != bound {
+                // SAFETY: The compute pipeline was created on this device and the command buffer is recording.
+                unsafe {
+                    self.device.raw.cmd_bind_pipeline(
+                        flight.command,
+                        vk::PipelineBindPoint::COMPUTE,
+                        pipeline,
+                    );
+                };
+                bound = pipeline;
+            }
             if index > 0 {
                 let ordering = [vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::GENERAL)
@@ -1583,6 +1760,10 @@ impl Engine {
         unsafe { self.device.raw.update_descriptor_sets(&write, &[]) };
         Ok(set)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Waits, signals, submission and sync-file export form one queue submission"
+    )]
     fn submit(
         &mut self,
         reservation: &mut Option<Flight>,
@@ -1625,6 +1806,19 @@ impl Engine {
             waits.push(acquired.available);
             signals.push(acquired.finished);
         }
+        // Binary semaphores ignore their entries in the timeline value arrays.
+        let mut wait_values = vec![0; waits.len()];
+        let mut signal_values = vec![0; signals.len()];
+        let lane = &self.device.lanes[flight.lane];
+        let timeline_value = lane.signaled.get() + 1;
+        if lane.timeline != vk::Semaphore::null() {
+            for (other, value) in cross_lane_waits(&self.device, flight)? {
+                waits.push(self.device.lanes[other].timeline);
+                wait_values.push(value);
+            }
+            signals.push(lane.timeline);
+            signal_values.push(timeline_value);
+        }
         if flight.query != vk::QueryPool::null() {
             // SAFETY: Slot one is reset and all recorded commands precede this bottom-of-pipe timestamp.
             unsafe {
@@ -1640,18 +1834,34 @@ impl Engine {
         unsafe { self.device.raw.end_command_buffer(flight.command) }?;
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
         let commands = [flight.command];
-        let submit = [vk::SubmitInfo::default()
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
+        let mut info = vk::SubmitInfo::default()
             .wait_semaphores(&waits)
             .wait_dst_stage_mask(&stages)
             .command_buffers(&commands)
-            .signal_semaphores(&signals)];
+            .signal_semaphores(&signals);
+        if lane.timeline != vk::Semaphore::null() {
+            info = info.push_next(&mut values);
+        }
         // SAFETY: Queue access is exclusive; all referenced resources are owned by flight.
         unsafe {
             self.device
                 .raw
-                .queue_submit(self.device.queue, &submit, flight.fence)
+                .queue_submit(lane.queue, &[info], flight.fence)
         }?;
         flight.submitted = true;
+        if lane.timeline != vk::Semaphore::null() {
+            lane.signaled.set(timeline_value);
+            for image in &flight.images {
+                if image.dma.is_none() && image.swapchain.is_none() {
+                    let mut uses = image.uses.get();
+                    uses[flight.lane] = timeline_value;
+                    image.uses.set(uses);
+                }
+            }
+        }
         self.submission_id = self
             .submission_id
             .checked_add(1)
@@ -1660,7 +1870,10 @@ impl Engine {
         self.flights
             .push(reservation.take().expect("submitted flight"));
         let exported = (|| -> Result<SyncPoint, Error> {
-            if let Some(semaphore) = signals.first() {
+            if let Some(semaphore) = signals
+                .first()
+                .filter(|_| export && self.device.external.is_some())
+            {
                 let external = self
                     .device
                     .external
@@ -1708,7 +1921,7 @@ impl Engine {
         let result = self.readback_reserved(image, len, &mut reservation);
         if let Some(mut flight) = reservation {
             flight.recycle();
-            self.idle.push(flight);
+            self.idle[flight.lane].push(flight);
         }
         result
     }
@@ -1787,7 +2000,7 @@ impl Engine {
         }?;
         let mut bytes = read_host(&buffer)?;
         bytes.truncate(len);
-        self.reap()?;
+        self.retire()?;
         Ok(bytes)
     }
 }
@@ -1807,7 +2020,7 @@ fn descriptor_budget(composition: Composition) -> (u32, Vec<vk::DescriptorPoolSi
         descriptor_count,
     };
     match composition {
-        Composition::Graphics => {
+        Composition::Graphics | Composition::Adaptive => {
             let samplers = super::MAX_COMMANDS_U32 + blurs + 1;
             (
                 samplers + blur_sets,
@@ -1835,6 +2048,45 @@ fn descriptor_budget(composition: Composition) -> (u32, Vec<vk::DescriptorPoolSi
         }
     }
 }
+/// Pixels `draws` write, counting overlap: an estimate of a frame's GPU work for the
+/// adaptive lane selector. A blur reads and writes its region about twice.
+fn draw_work(draws: &[Draw]) -> f64 {
+    let area = |scissor: &[u32; 4]| f64::from(scissor[2]) * f64::from(scissor[3]);
+    draws
+        .iter()
+        .map(|draw| match draw {
+            Draw::Clear { scissor, .. } => area(scissor),
+            Draw::Quad { scissors, .. } => scissors.iter().map(area).sum(),
+            Draw::Blur { scissor, .. } => 2.0 * area(scissor),
+        })
+        .sum()
+}
+/// Timeline values of other lanes' unfinished submissions that used a tracked image of
+/// `flight`, which must complete before the flight touches that image.
+fn cross_lane_waits(device: &Device, flight: &Flight) -> Result<Vec<(usize, u64)>, Error> {
+    let mut waits = Vec::new();
+    for (other, lane) in device.lanes.iter().enumerate() {
+        if other == flight.lane {
+            continue;
+        }
+        let needed = flight
+            .images
+            .iter()
+            .filter(|image| image.dma.is_none() && image.swapchain.is_none())
+            .map(|image| image.uses.get().get(other).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        if needed == 0 {
+            continue;
+        }
+        // SAFETY: Adaptive devices create a live timeline semaphore for every lane.
+        let completed = unsafe { device.raw.get_semaphore_counter_value(lane.timeline) }?;
+        if needed > completed {
+            waits.push((other, needed));
+        }
+    }
+    Ok(waits)
+}
 fn scissor_rect(scissor: [u32; 4]) -> Result<vk::Rect2D, Error> {
     Ok(vk::Rect2D {
         offset: vk::Offset2D {
@@ -1858,7 +2110,7 @@ fn color_layers() -> vk::ImageSubresourceLayers {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .layer_count(1)
 }
-/// Stage and access scope of `layout`; shader reads belong to the compute stage on compute devices.
+/// Stage and access scope of `layout`; shader reads belong to the compute stage on compute lanes.
 fn layout_scope(
     layout: vk::ImageLayout,
     composition: Composition,
@@ -1878,10 +2130,18 @@ fn layout_scope(
         ),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
             match composition {
-                Composition::Graphics => vk::PipelineStageFlags::FRAGMENT_SHADER,
+                Composition::Graphics | Composition::Adaptive => {
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                }
                 Composition::Compute => vk::PipelineStageFlags::COMPUTE_SHADER,
             },
             vk::AccessFlags::SHADER_READ,
+        ),
+        // On a compute lane this layout comes from the graphics lane, whose writes the
+        // timeline wait before the submission already made visible to all commands.
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL if composition == Composition::Compute => (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::empty(),
         ),
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -1905,7 +2165,8 @@ fn barrier(
     acquire: bool,
     release: bool,
 ) {
-    let composition = flight.device.composition;
+    let composition = flight.composition;
+    let family = flight.device.lanes[flight.lane].family;
     let (source_stage, source_access) = layout_scope(old, composition);
     let (destination_stage, destination_access) = layout_scope(new, composition);
     let external = acquire || release;
@@ -1927,14 +2188,14 @@ fn barrier(
         .src_queue_family_index(if acquire {
             vk::QUEUE_FAMILY_FOREIGN_EXT
         } else if release {
-            flight.device.family
+            family
         } else {
             vk::QUEUE_FAMILY_IGNORED
         })
         .dst_queue_family_index(if release {
             vk::QUEUE_FAMILY_FOREIGN_EXT
         } else if acquire {
-            flight.device.family
+            family
         } else {
             vk::QUEUE_FAMILY_IGNORED
         })];
@@ -2133,9 +2394,16 @@ fn create_device(
         }
         let mut dynamic = vk::PhysicalDeviceDynamicRenderingFeatures::default();
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut priority_features = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut dynamic)
-            .push_next(&mut indexing);
+            .push_next(&mut indexing)
+            .push_next(&mut timeline);
+        let memory_priority_extension = has(ash::ext::memory_priority::NAME);
+        if memory_priority_extension {
+            features = features.push_next(&mut priority_features);
+        }
         let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
         if surface.is_some() {
             features = features.push_next(&mut maintenance);
@@ -2159,7 +2427,7 @@ fn create_device(
                 .raw
                 .get_physical_device_queue_family_properties(physical)
         };
-        let compute_family = if surface.is_none() && composition == Composition::Compute {
+        let compute_family = if surface.is_none() && composition != Composition::Graphics {
             compute_family(
                 &instance.raw,
                 physical,
@@ -2186,15 +2454,27 @@ fn create_device(
         };
         let graphics_family = graphics(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
             .or_else(|| graphics(vk::QueueFlags::GRAPHICS));
-        let (family, selected) = match (compute_family, graphics_family) {
-            (Some(family), _) => (family, Composition::Compute),
-            (None, Some(family)) => (family, Composition::Graphics),
+        let adaptive = composition == Composition::Adaptive && timeline.timeline_semaphore != 0;
+        let (lane_families, selected) = match (compute_family, graphics_family) {
+            (Some(compute), Some(graphics)) if adaptive => (
+                vec![
+                    (compute, Composition::Compute),
+                    (graphics, Composition::Graphics),
+                ],
+                Composition::Adaptive,
+            ),
+            (Some(family), _) if composition == Composition::Compute => {
+                (vec![(family, Composition::Compute)], Composition::Compute)
+            }
+            (_, Some(family)) => (vec![(family, Composition::Graphics)], Composition::Graphics),
+            (Some(family), None) => (vec![(family, Composition::Compute)], Composition::Compute),
             (None, None) => continue,
         };
-        let blur = usize::try_from(family)
-            .ok()
-            .and_then(|family| families.get(family))
-            .is_some_and(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE));
+        let family_flags = |family: u32| {
+            usize::try_from(family)
+                .ok()
+                .and_then(|family| families.get(family))
+        };
         let window_readable = surface.as_ref().is_none_or(|surface| {
             surface.supports_usage(physical, vk::ImageUsageFlags::TRANSFER_SRC)
         });
@@ -2202,10 +2482,19 @@ fn create_device(
             tracing::info!(
                 composition = ?selected,
                 requested = ?composition,
-                family,
+                families = ?lane_families.iter().map(|(family, _)| *family).collect::<Vec<_>>(),
                 "Vulkan composition queue"
             );
         }
+        let memory_priority = memory_priority_extension && priority_features.memory_priority != 0;
+        let calibrated =
+            lane_families.len() == 2 && has(ash::ext::calibrated_timestamps::NAME) && {
+                let domains =
+                    ash::ext::calibrated_timestamps::Instance::new(&instance.entry, &instance.raw);
+                // SAFETY: The extension is present and the physical device is live.
+                unsafe { domains.get_physical_device_calibrateable_time_domains(physical) }
+                    .is_ok_and(|domains| domains.contains(&vk::TimeDomainEXT::DEVICE))
+            };
         let priority_extension = priority::extension(priority, has);
         let mut ext: Vec<_> =
             if requested.is_some() || (surface.is_some() && names.iter().all(|name| has(name))) {
@@ -2220,6 +2509,12 @@ fn create_device(
         if let Some(extension) = priority_extension {
             ext.push(extension.as_ptr());
         }
+        if memory_priority {
+            ext.push(ash::ext::memory_priority::NAME.as_ptr());
+        }
+        if calibrated {
+            ext.push(ash::ext::calibrated_timestamps::NAME.as_ptr());
+        }
         let mut enabled =
             vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
         let mut enabled_maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
@@ -2230,27 +2525,77 @@ fn create_device(
             .shader_sampled_image_array_dynamic_indexing(true);
         let mut enabled_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
             .descriptor_binding_partially_bound(true);
+        let mut enabled_timeline =
+            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let mut enabled_priority =
+            vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
         let mut info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&ext)
             .push_next(&mut enabled);
         if surface.is_some() {
             info = info.push_next(&mut enabled_maintenance);
         }
-        if selected == Composition::Compute {
+        if selected != Composition::Graphics {
             info = info
                 .enabled_features(&compute_features)
                 .push_next(&mut enabled_indexing);
         }
+        if selected == Composition::Adaptive {
+            info = info.push_next(&mut enabled_timeline);
+        }
+        if memory_priority {
+            info = info.push_next(&mut enabled_priority);
+        }
+        let queue_families: Vec<u32> = lane_families.iter().map(|(family, _)| *family).collect();
         let raw = priority::create(
             &instance.raw,
             physical,
             &info,
-            family,
+            &queue_families,
             priority,
             priority_extension,
         )?;
-        // SAFETY: Queue zero was requested at device creation.
-        let queue = unsafe { raw.get_device_queue(family, 0) };
+        let mut lanes = Vec::with_capacity(lane_families.len());
+        for (family, lane_composition) in &lane_families {
+            let properties = family_flags(*family);
+            let timeline = if selected == Composition::Adaptive {
+                let mut kind = vk::SemaphoreTypeCreateInfo::default()
+                    .semaphore_type(vk::SemaphoreType::TIMELINE)
+                    .initial_value(0);
+                // SAFETY: Timeline semaphores are enabled; Device::drop destroys this one.
+                match unsafe {
+                    raw.create_semaphore(
+                        &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                        None,
+                    )
+                } {
+                    Ok(semaphore) => semaphore,
+                    Err(error) => {
+                        for lane in &lanes {
+                            let lane: &Lane = lane;
+                            // SAFETY: No submission used the semaphores created so far.
+                            unsafe { raw.destroy_semaphore(lane.timeline, None) };
+                        }
+                        // SAFETY: Nothing else was created on the new device.
+                        unsafe { raw.destroy_device(None) };
+                        return Err(error.into());
+                    }
+                }
+            } else {
+                vk::Semaphore::null()
+            };
+            lanes.push(Lane {
+                // SAFETY: Queue zero of every lane family was requested at device creation.
+                queue: unsafe { raw.get_device_queue(*family, 0) },
+                family: *family,
+                composition: *lane_composition,
+                blur: properties
+                    .is_some_and(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE)),
+                timestamp_bits: properties.map_or(0, |family| family.timestamp_valid_bits),
+                timeline,
+                signaled: Cell::new(0),
+            });
+        }
         // SAFETY: Physical device memory properties are immutable.
         let memory = unsafe { instance.raw.get_physical_device_memory_properties(physical) };
         // SAFETY: Vulkan device_name is a NUL-terminated fixed-size C array.
@@ -2261,14 +2606,16 @@ fn create_device(
             &instance.raw,
             &raw,
         ));
+        let calibrated =
+            calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance.raw, &raw));
         let mut device = Device {
             instance,
             raw,
             physical,
-            queue,
-            family,
+            lanes,
             composition: selected,
-            blur,
+            memory_priority,
+            calibrated,
             window_readable,
             storage_alignment: usize::try_from(
                 properties.limits.min_storage_buffer_offset_alignment,
@@ -2283,9 +2630,6 @@ fn create_device(
             presenter: None,
             max_dimension: properties.limits.max_image_dimension2_d,
             timestamp_period: properties.limits.timestamp_period,
-            timestamp_bits: families
-                .get(usize::try_from(family).expect("selected family fits usize"))
-                .map_or(0, |family| family.timestamp_valid_bits),
             name,
             render_node_id: render_device,
         };
@@ -2293,7 +2637,7 @@ fn create_device(
             device.presenter = Some(wsi::presenter::Presenter::new(
                 &device.instance.raw,
                 &device.raw,
-                device.queue,
+                device.lanes[0].queue,
             )?);
         }
         return Ok(Rc::new(device));
@@ -2392,12 +2736,13 @@ fn create_image(
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
         swapchain: None,
+        uses: Cell::new([0; 2]),
     };
     let target_usage = target_usage(device.composition);
     let usage = if dma.is_some() {
         match role {
             Role::Texture => vk::ImageUsageFlags::SAMPLED,
-            Role::Target if device.composition == Composition::Graphics => {
+            Role::Target if device.supports(Composition::Graphics) => {
                 target_usage | vk::ImageUsageFlags::TRANSFER_SRC
             }
             Role::Target | Role::UnreadableTarget => target_usage,
@@ -2408,11 +2753,11 @@ fn create_image(
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
     };
-    image.readable = renderable
-        && match device.composition {
-            Composition::Compute => true,
-            Composition::Graphics => usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
-        };
+    image.readable = renderable && usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    // Device-local images move between the lanes of an adaptive device without ownership
+    // transfers; timeline waits order their use.
+    let families: Vec<u32> = device.lanes.iter().map(|lane| lane.family).collect();
+    let concurrent = dma.is_none() && families.len() > 1;
     let mut info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(native)
@@ -2430,8 +2775,15 @@ fn create_image(
             vk::ImageTiling::OPTIMAL
         })
         .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .sharing_mode(if concurrent {
+            vk::SharingMode::CONCURRENT
+        } else {
+            vk::SharingMode::EXCLUSIVE
+        })
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    if concurrent {
+        info = info.queue_family_indices(&families);
+    }
     let mut external = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut layouts = Vec::new();
@@ -2497,12 +2849,16 @@ fn create_image(
             .fd(fd.as_raw_fd());
         owned = Some(fd);
     }
+    let mut priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
     let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
         .memory_type_index(memory_type(device, bits, vk::MemoryPropertyFlags::empty())?)
         .push_next(&mut dedicated);
     if dma.is_some() {
         allocate = allocate.push_next(&mut import);
+    } else if device.memory_priority {
+        // Keeps compositor textures and targets resident when applications fill VRAM.
+        allocate = allocate.push_next(&mut priority);
     }
     // SAFETY: Memory type intersects image and fd requirements; successful import consumes the duplicate fd.
     image.memory = unsafe { device.raw.allocate_memory(&allocate, None) }?;
@@ -2555,16 +2911,20 @@ enum Role {
     UnreadableTarget,
 }
 /// Usage a render target needs: color attachment for the graphics pipeline, storage for `compose.comp`.
+/// Adaptive composition needs both.
 fn target_usage(composition: Composition) -> vk::ImageUsageFlags {
     match composition {
         Composition::Graphics => vk::ImageUsageFlags::COLOR_ATTACHMENT,
         Composition::Compute => vk::ImageUsageFlags::STORAGE,
+        Composition::Adaptive => {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
+        }
     }
 }
-/// Image layout of a render target while commands write it.
+/// Image layout of a render target while a lane recording `composition` writes it.
 fn target_layout(composition: Composition) -> vk::ImageLayout {
     match composition {
-        Composition::Graphics => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        Composition::Graphics | Composition::Adaptive => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         Composition::Compute => vk::ImageLayout::GENERAL,
     }
 }
@@ -2728,14 +3088,14 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                 modifier.drm_format_modifier,
                 vk::ImageUsageFlags::SAMPLED,
             );
-            // Compute devices already require format-less storage access for this format with
+            // Compute lanes already require format-less storage access for this format with
             // optimal tiling; the modifier must also allow storage images.
+            let graphics_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
             let render_features = match device.composition {
-                Composition::Graphics => {
-                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                        | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
-                }
+                Composition::Graphics => graphics_features,
                 Composition::Compute => vk::FormatFeatureFlags::STORAGE_IMAGE,
+                Composition::Adaptive => graphics_features | vk::FormatFeatureFlags::STORAGE_IMAGE,
             };
             let render = modifier
                 .drm_format_modifier_tiling_features
@@ -2750,7 +3110,7 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
             let readable = render
                 && match device.composition {
                     Composition::Compute => true,
-                    Composition::Graphics => {
+                    Composition::Graphics | Composition::Adaptive => {
                         modifier
                             .drm_format_modifier_tiling_features
                             .contains(vk::FormatFeatureFlags::TRANSFER_SRC)
@@ -2848,9 +3208,11 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
         linear: vk::Sampler::null(),
         nearest: vk::Sampler::null(),
         compose: vk::Pipeline::null(),
+        compose_rects: vk::Pipeline::null(),
         compose_layout: vk::PipelineLayout::null(),
         compose_descriptor: vk::DescriptorSetLayout::null(),
-        blur: None,
+        blur: Vec::new(),
+        probe: None,
     };
     let binding = [vk::DescriptorSetLayoutBinding::default()
         .binding(0)
@@ -2980,13 +3342,21 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
         }
         pipelines.variants.push((code, pair));
     }
-    if device.composition == Composition::Compute {
+    if device.supports(Composition::Compute) {
         create_compose_pipeline(device, &mut pipelines)?;
     }
-    if device.blur {
-        pipelines.blur = Some(blur::Pipelines::new(device)?);
-    } else {
-        tracing::warn!("the Vulkan queue family has no compute support; backdrop blur is disabled");
+    for lane in &device.lanes {
+        pipelines.blur.push(if lane.blur {
+            Some(blur::Pipelines::new(device, lane.composition)?)
+        } else {
+            tracing::warn!(
+                "the Vulkan queue family has no compute support; backdrop blur is disabled"
+            );
+            None
+        });
+    }
+    if device.lanes.len() == 2 && device.lanes.iter().all(|lane| lane.timestamp_bits > 0) {
+        pipelines.probe = Some(Rc::new(adaptive::ProbePipeline::new(device)?));
     }
     Ok(pipelines)
 }
@@ -3040,25 +3410,51 @@ fn create_compose_pipeline(device: &Rc<Device>, pipelines: &mut Pipelines) -> Re
         )
     }?;
     let module = shader(device, include_bytes!("../shaders/compose.comp.spv"))?;
-    let info = [vk::ComputePipelineCreateInfo::default()
-        .stage(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(stage)
-                .module(module.raw)
-                .name(c"main"),
-        )
-        .layout(pipelines.compose_layout)];
+    // Constant 0 is HAS_TRIANGLES, a 32-bit boolean.
+    let entries = [vk::SpecializationMapEntry {
+        constant_id: 0,
+        offset: 0,
+        size: 4,
+    }];
+    let without_triangles = 0u32.to_ne_bytes();
+    let specialization = vk::SpecializationInfo::default()
+        .map_entries(&entries)
+        .data(&without_triangles);
+    let info = [
+        vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(stage)
+                    .module(module.raw)
+                    .name(c"main"),
+            )
+            .layout(pipelines.compose_layout),
+        vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(stage)
+                    .module(module.raw)
+                    .name(c"main")
+                    .specialization_info(&specialization),
+            )
+            .layout(pipelines.compose_layout),
+    ];
     // SAFETY: The shader interface matches the layout, and format-less storage access is enabled.
     let created = unsafe {
         device
             .raw
             .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
     };
-    pipelines.compose = match created {
-        Ok(created) => created
-            .into_iter()
-            .next()
-            .ok_or(Error::Invalid("no compute pipeline"))?,
+    match created {
+        Ok(created) => {
+            let mut created = created.into_iter();
+            pipelines.compose = created
+                .next()
+                .ok_or(Error::Invalid("no compute pipeline"))?;
+            pipelines.compose_rects = created
+                .next()
+                .ok_or(Error::Invalid("no compute pipeline"))?;
+        }
         Err((partial, error)) => {
             for pipeline in partial {
                 // SAFETY: Partially constructed pipelines have never been submitted.
@@ -3066,7 +3462,7 @@ fn create_compose_pipeline(device: &Rc<Device>, pipelines: &mut Pipelines) -> Re
             }
             return Err(error.into());
         }
-    };
+    }
     Ok(())
 }
 

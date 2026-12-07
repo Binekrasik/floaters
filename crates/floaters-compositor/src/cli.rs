@@ -78,7 +78,7 @@ impl Options {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output WxH@HZ in headless mode (repeatable, up to 16)\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs on a compute (default) or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output WxH@HZ in headless mode (repeatable, up to 16)\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
@@ -242,9 +242,10 @@ fn parse_pointer_speed(value: Option<String>) -> Result<f64> {
 
 fn parse_composition(value: Option<&str>) -> Result<floaters_vulkan::Composition> {
     match value {
+        Some("adaptive") => Ok(floaters_vulkan::Composition::Adaptive),
         Some("compute") => Ok(floaters_vulkan::Composition::Compute),
         Some("graphics") => Ok(floaters_vulkan::Composition::Graphics),
-        _ => bail!("--composition needs compute or graphics"),
+        _ => bail!("--composition needs adaptive, compute or graphics"),
     }
 }
 
@@ -314,12 +315,14 @@ mod tests {
     }
 
     #[test]
-    fn composition_queue_defaults_to_compute_and_applies_to_drm_only() {
+    fn composition_queue_defaults_to_adaptive_and_applies_to_drm_only() {
         let parse = |arguments: &[&str]| {
             Options::parse_arguments(arguments.iter().copied().map(String::from))
         };
         let defaults = parse(&[]).unwrap().unwrap();
-        assert_eq!(defaults.composition, floaters_vulkan::Composition::Compute);
+        assert_eq!(defaults.composition, floaters_vulkan::Composition::Adaptive);
+        let compute = parse(&["--composition", "compute"]).unwrap().unwrap();
+        assert_eq!(compute.composition, floaters_vulkan::Composition::Compute);
         let graphics = parse(&["--composition", "graphics"]).unwrap().unwrap();
         assert_eq!(graphics.composition, floaters_vulkan::Composition::Graphics);
         assert!(parse(&["--composition"]).is_err());

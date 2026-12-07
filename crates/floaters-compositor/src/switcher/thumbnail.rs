@@ -54,7 +54,8 @@ pub(crate) fn push_live_thumbnail(
     let snapshot = if managed.snapshot.rect.is_some() && policy.is_visible(id) {
         &managed.snapshot
     } else {
-        generated = crate::scene::window_snapshot(renderer, managed, window, None, false, None);
+        generated =
+            crate::scene::window_snapshot(renderer, managed, window, None, false, None, true);
         &generated
     };
     let source = snapshot.rect.expect("live snapshot bounds");

@@ -355,6 +355,7 @@ impl WindowState {
                 dirty: Cell::new(None),
                 attachment: vk::ImageView::null(),
                 swapchain: Some(Rc::clone(&chain)),
+                uses: Cell::new([0; 2]),
             };
             // SAFETY: The view references a retained swapchain image using its declared format and color range.
             image.attachment = unsafe {
@@ -521,7 +522,7 @@ impl Engine {
                 let Some(flight) = acquired.abandon()? else {
                     return Ok(None);
                 };
-                self.idle.push(flight);
+                self.idle[flight.lane].push(flight);
                 self.acquired = None;
             } else {
                 return Ok(acquired
@@ -543,7 +544,7 @@ impl Engine {
         let available = match flight.semaphore() {
             Ok(available) => available,
             Err(error) => {
-                self.idle.push(flight);
+                self.idle[flight.lane].push(flight);
                 return Err(error);
             }
         };
@@ -553,7 +554,7 @@ impl Engine {
             .ok_or(Error::Invalid("missing swapchain"))?;
         // SAFETY: The flight is idle; any previous acquisition completed before its render fence signaled.
         if let Err(error) = unsafe { self.device.raw.reset_fences(&[flight.acquire_fence]) } {
-            self.idle.push(flight);
+            self.idle[flight.lane].push(flight);
             return Err(error.into());
         }
         flight.acquire_pending = false;
@@ -569,16 +570,16 @@ impl Engine {
         let (index, _) = match acquired {
             Ok(image) => image,
             Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
-                self.idle.push(flight);
+                self.idle[flight.lane].push(flight);
                 return Ok(None);
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.idle.push(flight);
+                self.idle[flight.lane].push(flight);
                 window.chain.outdated.set(true);
                 return Ok(None);
             }
             Err(error) => {
-                self.idle.push(flight);
+                self.idle[flight.lane].push(flight);
                 return Err(error.into());
             }
         };

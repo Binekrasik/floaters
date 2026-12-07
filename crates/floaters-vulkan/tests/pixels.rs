@@ -10,13 +10,74 @@ use smithay::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Runs `test` with a renderer for each composition queue. The reference machine supports
-/// compute composition, so a fallback there is a failure rather than a skipped path.
+/// Runs `test` with a renderer for each composition queue, including both lanes of an
+/// adaptive renderer. The reference machine supports compute and adaptive composition, so
+/// a fallback there is a failure rather than a skipped path.
 fn each_composition(test: impl Fn(&mut VulkanRenderer) -> TestResult) -> TestResult {
-    for composition in [Composition::Compute, Composition::Graphics] {
+    for (composition, lane) in [
+        (Composition::Compute, None),
+        (Composition::Graphics, None),
+        (Composition::Adaptive, Some(Composition::Compute)),
+        (Composition::Adaptive, Some(Composition::Graphics)),
+    ] {
         let mut renderer = VulkanRenderer::new_offscreen_with(composition)?;
         assert_eq!(renderer.composition(), composition, "composition fallback");
-        test(&mut renderer).map_err(|error| format!("{composition:?}: {error}"))?;
+        renderer.force_composition(lane);
+        if let Some(lane) = lane {
+            assert_eq!(renderer.active_composition(), lane);
+        }
+        test(&mut renderer).map_err(|error| format!("{composition:?} {lane:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn adaptive_lanes_alternate_frames_without_losing_uploads_or_target_contents() -> TestResult {
+    let mut renderer = VulkanRenderer::new_offscreen_with(Composition::Adaptive)?;
+    assert_eq!(
+        renderer.composition(),
+        Composition::Adaptive,
+        "composition fallback"
+    );
+    let size = (64, 64);
+    let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+    let texture =
+        renderer.import_memory(&checker(size, 4, 0), Fourcc::Argb8888, size.into(), false)?;
+    let lanes = [Composition::Compute, Composition::Graphics];
+    for index in 0..48 {
+        let lane = lanes[usize::try_from(index % 2)?];
+        renderer.force_composition(Some(lane));
+        assert_eq!(renderer.active_composition(), lane);
+        while !renderer.has_submission_capacity() {
+            renderer.reap()?;
+        }
+        // The upload overwrites a texture the other lane may still be sampling.
+        renderer.update_memory(
+            &texture,
+            &checker(size, 4, index),
+            Rectangle::from_size(size.into()),
+        )?;
+        let damage = [Rectangle::new(((index * 8) % 64, 0).into(), (8, 64).into())];
+        let mut framebuffer = renderer.bind(&mut target)?;
+        let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+        draw_full(&mut frame, &texture, size, &damage)?;
+        let _sync = frame.finish()?;
+    }
+    let pixels = renderer.readback(&target)?;
+    for index in 40..48 {
+        let expected = checker(size, 4, index);
+        let column = (index * 8) % 64;
+        for y in 0..size.1 {
+            for x in column..column + 8 {
+                let at = pixel_index(size, x, y);
+                let (actual, wanted) = (&pixels[at..at + 4], &expected[at..at + 4]);
+                assert!(
+                    actual.iter().zip(wanted).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "frame {index} at ({x}, {y}): {actual:?} != {wanted:?}"
+                );
+            }
+        }
     }
     Ok(())
 }

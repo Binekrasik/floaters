@@ -43,6 +43,9 @@ pub(super) struct Batch<'a> {
     pub(super) commands: Range<usize>,
     pub(super) tiles: Range<usize>,
     pub(super) tile_count: u32,
+    /// Whether some command is a pair of triangles rather than an axis-aligned rectangle;
+    /// batches without one run the shader variant that has no triangle coverage.
+    pub(super) triangles: bool,
     /// Slot `n` of the shader's sampler array, in slot order.
     pub(super) textures: Vec<(&'a Rc<Image>, TextureFilter)>,
 }
@@ -159,6 +162,9 @@ pub(super) fn encode(
             commands: commands_range,
             tiles: tiles_start..encoded.bytes.len(),
             tile_count: u32::try_from(bins.listed.len()).expect("tile count fits u32"),
+            triangles: batch
+                .iter()
+                .any(|command| matches!(command.shape, Shape::Triangles { .. })),
             textures: firsts
                 .into_iter()
                 .filter_map(|index| batch[index].texture)

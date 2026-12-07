@@ -72,7 +72,8 @@ impl Drop for Pipelines {
     }
 }
 impl Pipelines {
-    pub(super) fn new(device: &Rc<Device>) -> Result<Self, Error> {
+    /// Creates the filter for flights recording `composition`.
+    pub(super) fn new(device: &Rc<Device>, composition: Composition) -> Result<Self, Error> {
         let mut pipelines = Self {
             device: Rc::clone(device),
             descriptor: vk::DescriptorSetLayout::null(),
@@ -110,12 +111,12 @@ impl Pipelines {
                 None,
             )
         }?;
-        let (down, up): (&[u8], &[u8]) = match device.composition {
+        let (down, up): (&[u8], &[u8]) = match composition {
             Composition::Compute => (
                 include_bytes!("../../shaders/blur_down_target.comp.spv"),
                 include_bytes!("../../shaders/blur_up_target.comp.spv"),
             ),
-            Composition::Graphics => (
+            Composition::Graphics | Composition::Adaptive => (
                 include_bytes!("../../shaders/blur_down_copy.comp.spv"),
                 include_bytes!("../../shaders/blur_up_copy.comp.spv"),
             ),
@@ -247,10 +248,12 @@ impl Engine {
         prefix: &[Draw],
         draws: &[Draw],
     ) -> Result<(), Error> {
-        let layout = target_layout(self.device.composition);
+        let layout = target_layout(flight.composition);
         barrier(flight, target, layout, layout, false, false);
-        match self.device.composition {
-            Composition::Graphics => self.record_rendering(flight, target, prefix, draws),
+        match flight.composition {
+            Composition::Graphics | Composition::Adaptive => {
+                self.record_rendering(flight, target, prefix, draws)
+            }
             Composition::Compute => {
                 if !prefix.is_empty() {
                     self.record_composition(flight, target, prefix)?;
@@ -271,14 +274,13 @@ impl Engine {
     ) -> Result<(), Error> {
         let pipelines = self
             .pipelines
-            .blur
-            .as_ref()
+            .blur(flight.lane)
             .ok_or(Error::Unsupported("backdrop blur needs compute shaders"))?;
         flight.blur.forget_layouts();
-        let writable = target_layout(self.device.composition);
+        let writable = target_layout(flight.composition);
         let full = [0, 0, target.width, target.height];
         let mut prefix = Vec::new();
-        let canvas = if target.readable {
+        let canvas = if target.readable_by(flight.composition) {
             Rc::clone(target)
         } else {
             let scene = ensure_scene(flight, target)?;
@@ -403,7 +405,7 @@ impl Engine {
         backdrop: &Backdrop,
     ) -> Result<[Rc<Image>; 2], Error> {
         let Backdrop { area, plan, .. } = *backdrop;
-        let mut source = match self.device.composition {
+        let mut source = match flight.composition {
             Composition::Compute => Level {
                 view: canvas.attachment,
                 offset: [0, 0],
@@ -411,7 +413,7 @@ impl Engine {
                 pipeline: pipelines.down,
                 swap: false,
             },
-            Composition::Graphics => {
+            Composition::Graphics | Composition::Adaptive => {
                 let copy = ensure(
                     &mut flight.blur.source,
                     &mut flight.images,
@@ -519,9 +521,9 @@ impl Engine {
             ..
         } = *backdrop;
         let size = [region[2] - region[0], region[3] - region[1]];
-        let (output, offset, result) = match self.device.composition {
+        let (output, offset, result) = match flight.composition {
             Composition::Compute => (canvas.attachment, [0, 0], None),
-            Composition::Graphics => {
+            Composition::Graphics | Composition::Adaptive => {
                 let result = ensure(
                     &mut flight.blur.result,
                     &mut flight.images,
@@ -902,6 +904,7 @@ fn create_scratch(
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
         swapchain: None,
+        uses: Cell::new([0; 2]),
     };
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -936,16 +939,16 @@ fn create_scratch(
         )
     })?;
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.raw);
+    let mut priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+    let mut allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(index)
+        .push_next(&mut dedicated);
+    if device.memory_priority {
+        allocate = allocate.push_next(&mut priority);
+    }
     // SAFETY: The memory type satisfies the image's requirements.
-    image.memory = unsafe {
-        device.raw.allocate_memory(
-            &vk::MemoryAllocateInfo::default()
-                .allocation_size(requirements.size)
-                .memory_type_index(index)
-                .push_next(&mut dedicated),
-            None,
-        )
-    }?;
+    image.memory = unsafe { device.raw.allocate_memory(&allocate, None) }?;
     // SAFETY: The dedicated allocation satisfies the requirements at offset zero.
     unsafe { device.raw.bind_image_memory(image.raw, image.memory, 0) }?;
     // SAFETY: The view covers the image's only mip level and layer in its own format.

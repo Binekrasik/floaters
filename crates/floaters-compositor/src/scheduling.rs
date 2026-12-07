@@ -62,6 +62,11 @@ enum Presentation {
 /// Consecutive render waits that must all reach half the refresh interval before a
 /// preparation may overlap a pending flip, so one slow frame does not enable overlap.
 const SLOW_WAITS: usize = 3;
+/// Recent frame costs (CPU render plus submission-to-fence readiness) the latch lead covers.
+const LATCH_COSTS: usize = 16;
+/// Time the latch lead keeps beyond the slowest recent frame cost, for the commit and
+/// wakeup jitter.
+const LATCH_MARGIN: Duration = Duration::from_micros(1500);
 
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
@@ -70,6 +75,16 @@ pub(crate) struct Schedule {
     pending_since: Option<Duration>,
     /// Most recent render waits, newest first.
     render_waits: [Duration; SLOW_WAITS],
+    /// Most recent frame costs, in a ring starting anywhere.
+    costs: [Duration; LATCH_COSTS],
+    next_cost: usize,
+    /// Frame costs recorded so far, up to [`LATCH_COSTS`].
+    cost_samples: usize,
+    /// Extra lead after frames that missed the refresh they were latched for; decays on
+    /// frames that make it.
+    latch_penalty: Duration,
+    /// The refresh the frame being rendered or pending aims for, when it was latched.
+    aim: Option<Duration>,
     cursor_dirty: bool,
     hardware_cursor: bool,
     presentation: Option<Duration>,
@@ -86,6 +101,11 @@ impl Default for Schedule {
             rendering: None,
             pending_since: None,
             render_waits: [Duration::ZERO; SLOW_WAITS],
+            costs: [Duration::ZERO; LATCH_COSTS],
+            next_cost: 0,
+            cost_samples: 0,
+            latch_penalty: Duration::ZERO,
+            aim: None,
             cursor_dirty: false,
             hardware_cursor: false,
             presentation: None,
@@ -129,6 +149,13 @@ impl Schedule {
     pub(crate) fn set_cursor_plane(&mut self, assigned: bool) {
         self.hardware_cursor = assigned;
     }
+    /// Whether a frame still rendering should wait for its fence in userspace instead of
+    /// going to KMS with it: the output shows a hardware cursor and each of the recent
+    /// render waits exceeded the refresh interval. A fenced commit would then keep the flip
+    /// pending, and cursor-only commits blocked, for more than a refresh.
+    pub(crate) fn hold_fenced_commit(&self) -> bool {
+        self.hardware_cursor && self.render_waits.iter().all(|wait| *wait > self.interval)
+    }
     pub(crate) fn cursor_dirty(&self) -> bool {
         self.cursor_dirty
     }
@@ -169,8 +196,43 @@ impl Schedule {
         if self.pending() {
             self.overlap_deadline()
         } else {
-            Some(now)
+            Some(self.latch_deadline(now).unwrap_or(now).max(now))
         }
+    }
+    /// How long before a refresh a latched frame starts rendering: the slowest recent
+    /// frame cost with a quarter on top, [`LATCH_MARGIN`] and any miss penalty.
+    pub(crate) fn latch_lead(&self) -> Duration {
+        let slowest = self.costs.iter().max().copied().unwrap_or_default();
+        slowest
+            .saturating_add(slowest / 4)
+            .saturating_add(LATCH_MARGIN)
+            .saturating_add(self.latch_penalty)
+    }
+    /// While the output presents every refresh, a desktop frame starts [`Self::latch_lead`]
+    /// before the next refresh instead of right after the previous one, so it samples input
+    /// and client content as late as it can still make that refresh. Absent when the
+    /// output was idle, fewer than [`LATCH_COSTS`] frame costs are known, or the lead
+    /// covers the whole interval, which renders at once.
+    fn latch_deadline(&self, now: Duration) -> Option<Duration> {
+        if self.cost_samples < LATCH_COSTS {
+            return None;
+        }
+        let active = self
+            .desktop_presentation
+            .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2));
+        let lead = self.latch_lead();
+        if !active || lead >= self.interval {
+            return None;
+        }
+        self.target(now).map(|target| target.saturating_sub(lead))
+    }
+    /// Records one desktop frame's CPU render time plus its submission-to-fence readiness.
+    pub(crate) fn observe_frame_cost(&mut self, cost: Duration) {
+        if let Some(slot) = self.costs.get_mut(self.next_cost) {
+            *slot = cost;
+        }
+        self.next_cost = (self.next_cost + 1) % LATCH_COSTS;
+        self.cost_samples = (self.cost_samples + 1).min(LATCH_COSTS);
     }
     fn cursor_deadline(&self, now: Duration) -> Option<Duration> {
         if !self.hardware_cursor || !self.cursor_dirty || self.pending() {
@@ -208,7 +270,8 @@ impl Schedule {
     }
     pub(crate) fn submitted(&mut self) {
         if self.rendering.is_none() {
-            self.render_started();
+            self.rendering = self.scheduler.begin_frame();
+            self.aim = None;
         }
         if let Some(token) = self.rendering.take() {
             self.scheduler.complete(token);
@@ -216,9 +279,16 @@ impl Schedule {
         }
         self.cursor_dirty = false;
     }
-    pub(crate) fn render_started(&mut self) {
+    /// Starts a desktop frame at `now`. A frame rendered while no flip is pending aims for
+    /// the next refresh, and missing it lengthens the latch lead.
+    pub(crate) fn render_started(&mut self, now: Duration) {
         assert!(self.rendering.is_none(), "one prepared desktop per output");
         self.rendering = self.scheduler.begin_frame();
+        self.aim = if self.pending() {
+            None
+        } else {
+            self.target(now)
+        };
     }
     pub(crate) fn observe_render_wait(&mut self, wait: Duration) {
         self.render_waits.rotate_right(1);
@@ -262,6 +332,17 @@ impl Schedule {
             self.presentation = Some(presentation);
             if desktop {
                 self.desktop_presentation = Some(presentation);
+                if let Some(aim) = self.aim.take() {
+                    if presentation > aim.saturating_add(Duration::from_millis(1)) {
+                        self.latch_penalty = self
+                            .latch_penalty
+                            .saturating_add(self.interval / 4)
+                            .min(self.interval);
+                    } else {
+                        self.latch_penalty =
+                            self.latch_penalty.saturating_sub(self.latch_penalty / 8);
+                    }
+                }
             }
         }
         if let Some(refresh) = refresh.filter(|refresh| !refresh.is_zero()) {
@@ -269,6 +350,9 @@ impl Schedule {
         }
     }
     pub(crate) fn reset(&mut self) {
+        self.aim = None;
+        self.latch_penalty = Duration::ZERO;
+        self.cost_samples = 0;
         self.hardware_cursor = false;
         self.cursor_dirty = true;
         self.pending = None;
@@ -294,6 +378,103 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A schedule presenting every refresh of a 165 Hz output with `cost` per frame.
+    fn latched(cost: Duration) -> (Schedule, Duration) {
+        let mut schedule = Schedule::default();
+        let interval = Duration::from_nanos(6_060_606);
+        let mut vblank = Duration::from_secs(1);
+        schedule.completed(Some(vblank), Some(interval));
+        for _ in 0..LATCH_COSTS {
+            schedule.observe_frame_cost(cost);
+            schedule.request();
+            schedule.render_started(vblank);
+            schedule.submitted();
+            vblank += interval;
+            schedule.completed(Some(vblank), Some(interval));
+        }
+        (schedule, vblank)
+    }
+
+    #[test]
+    fn slow_gpu_frames_wait_for_their_fence_while_a_hardware_cursor_moves() {
+        let mut schedule = Schedule::default();
+        schedule.set_cursor_plane(true);
+        let slow = schedule.interval() + Duration::from_millis(1);
+        for _ in 0..SLOW_WAITS - 1 {
+            schedule.observe_render_wait(slow);
+        }
+        assert!(
+            !schedule.hold_fenced_commit(),
+            "one fast wait keeps fenced commits"
+        );
+        schedule.observe_render_wait(slow);
+        assert!(schedule.hold_fenced_commit());
+        schedule.set_cursor_plane(false);
+        assert!(
+            !schedule.hold_fenced_commit(),
+            "a software cursor waits for the frame anyway"
+        );
+        schedule.set_cursor_plane(true);
+        schedule.observe_render_wait(schedule.interval() / 2);
+        assert!(!schedule.hold_fenced_commit());
+    }
+
+    #[test]
+    fn active_outputs_latch_frames_shortly_before_the_next_refresh() {
+        let cost = Duration::from_micros(600);
+        let (mut schedule, vblank) = latched(cost);
+        let lead = schedule.latch_lead();
+        assert_eq!(lead, cost + cost / 4 + LATCH_MARGIN);
+        schedule.request_damage();
+        let after = vblank + Duration::from_micros(100);
+        assert!(
+            !schedule.desktop_due(after),
+            "damage right after a refresh waits"
+        );
+        let latch = (vblank + schedule.interval()).saturating_sub(lead);
+        assert_eq!(schedule.deadline(after), Some(latch));
+        assert!(schedule.desktop_due(latch));
+    }
+
+    #[test]
+    fn missed_latches_lengthen_the_lead_until_frames_render_at_once() {
+        let (mut schedule, mut vblank) = latched(Duration::from_micros(600));
+        let initial = schedule.latch_lead();
+        for _ in 0..8 {
+            schedule.request_damage();
+            schedule.render_started(vblank + Duration::from_micros(10));
+            schedule.submitted();
+            // Each frame shows a refresh late.
+            vblank += schedule.interval() * 2;
+            schedule.completed(Some(vblank), None);
+        }
+        assert!(schedule.latch_lead() > initial);
+        schedule.request_damage();
+        assert!(
+            schedule.desktop_due(vblank),
+            "a lead covering the interval renders at once"
+        );
+        schedule.reset();
+        assert!(schedule.desktop_due(vblank));
+    }
+
+    #[test]
+    fn slow_frames_and_idle_outputs_render_at_once() {
+        let (mut slow, vblank) = latched(Duration::from_millis(5));
+        slow.request_damage();
+        assert!(
+            slow.desktop_due(vblank),
+            "a lead beyond the interval cannot latch"
+        );
+        let (mut idle, vblank) = latched(Duration::from_micros(600));
+        let later = vblank + idle.interval() * 3;
+        idle.request_damage();
+        assert!(
+            idle.desktop_due(later),
+            "the first frame after idling renders at once"
+        );
+    }
 
     #[test]
     fn empty_frames_keep_callbacks_refresh_paced_after_long_idle() {
@@ -825,7 +1006,7 @@ mod long_stall_tests {
         let mut schedule = Schedule::default();
         schedule.set_cursor_plane(true);
         schedule.request();
-        schedule.render_started();
+        schedule.render_started(Duration::ZERO);
         schedule.wait_for_capacity();
         let token = schedule.rendering;
         for frame in 1..=8 {
@@ -857,7 +1038,7 @@ mod long_stall_tests {
         assert!(!schedule.desktop_due(now));
         let overdue = now + schedule.interval * 3;
         assert!(schedule.desktop_due(overdue));
-        schedule.render_started();
+        schedule.render_started(Duration::ZERO);
         for _ in 0..1000 {
             schedule.request_damage();
             assert!(!schedule.desktop_due(overdue));
@@ -894,7 +1075,7 @@ mod long_stall_tests {
         }
         schedule.observe_render_wait(slow);
         assert!(schedule.desktop_due(now));
-        schedule.render_started();
+        schedule.render_started(Duration::ZERO);
         assert!(!schedule.desktop_due(now));
         schedule.observe_render_wait(Duration::from_micros(100));
         schedule.completed(Some(now), None);
@@ -930,7 +1111,7 @@ mod long_stall_tests {
             schedule.submitted();
             schedule.flip_started(Duration::ZERO);
             schedule.request();
-            schedule.render_started();
+            schedule.render_started(Duration::ZERO);
             schedule.cancel_render();
             assert!(schedule.rendering.is_none());
             assert!(schedule.pending());
