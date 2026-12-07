@@ -194,6 +194,8 @@ pub(crate) struct State {
     pub(crate) popup_workspace: floaters_core::WorkspaceId,
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
     pub(crate) keyboard_layouts: crate::keyboard_layouts::Layouts,
+    /// The performance overlay, present with `--perf-overlay`.
+    pub(crate) overlay: Option<crate::overlay::Overlay>,
 }
 impl State {
     #[cfg(test)]
@@ -306,6 +308,7 @@ impl State {
             popup_workspace: floaters_core::WorkspaceId(0),
             input_serials: VecDeque::with_capacity(64),
             keyboard_layouts: crate::keyboard_layouts::Layouts::default(),
+            overlay: None,
         };
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;

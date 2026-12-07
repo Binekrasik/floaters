@@ -120,6 +120,8 @@ pub(crate) struct NativeOutput {
     pub(crate) scanout_status: crate::scene::scanout::Scanout,
     /// Optional effects suspended while composition is slow.
     pub(crate) effects: crate::scene::effects::Effects,
+    /// Presented desktop frames for the performance overlay.
+    pub(crate) perf: crate::overlay::History,
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -343,6 +345,7 @@ impl NativeBackend {
                 dmabuf_feedback,
                 scanout_status: crate::scene::scanout::Scanout::NoCandidate,
                 effects: crate::scene::effects::Effects::default(),
+                perf: crate::overlay::History::default(),
                 rendering_buffers: Vec::new(),
             });
             if let Some(output) = self.outputs.last_mut() {

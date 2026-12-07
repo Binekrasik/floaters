@@ -162,6 +162,8 @@ pub(crate) struct HeadlessOutput {
     pub(crate) schedule: Schedule,
     pub(crate) latency: Diagnostics,
     pub(crate) effects: crate::scene::effects::Effects,
+    /// Presented desktop frames for the performance overlay.
+    pub(crate) perf: crate::overlay::History,
     refresh_interval: Duration,
     next_vblank: Duration,
     vblank_seq: u64,
@@ -337,8 +339,12 @@ impl HeadlessOutput {
                 self.vblank_seq,
                 wp_presentation_feedback::Kind::Vsync,
             );
-            self.schedule
-                .completed(Some(vblank_at), Some(self.refresh_interval));
+            if let Some(frame) = self
+                .schedule
+                .completed(Some(vblank_at), Some(self.refresh_interval))
+            {
+                self.perf.presented(vblank_at, frame, &queued.timing);
+            }
             break;
         }
         // Catch up any remaining past vblanks if nothing is queued anymore.
@@ -624,6 +630,7 @@ impl HeadlessBackend {
                 schedule,
                 latency: Diagnostics::default(),
                 effects: crate::scene::effects::Effects::default(),
+                perf: crate::overlay::History::default(),
                 refresh_interval,
                 next_vblank,
                 vblank_seq: 0,
@@ -1092,6 +1099,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     }
     let areas: Vec<_> = backend.areas().collect();
     state.headless = Some(backend);
+    crate::overlay::enable(&mut state, &handle, options.perf_overlay)?;
     for (id, area) in areas {
         state.policy.add_output(id, area)?;
     }
@@ -1216,6 +1224,8 @@ impl State {
             let Some(backend) = &mut self.headless else {
                 break;
             };
+            let primary =
+                crate::overlay::primary(backend.outputs.iter().map(|output| output.origin));
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
@@ -1227,6 +1237,16 @@ impl State {
                 continue;
             }
             output.last_rendered = now;
+            let overlay = match self.overlay.as_mut() {
+                Some(overlay) if index == primary => overlay.element(
+                    &mut backend.renderer,
+                    self.title_font.as_ref(),
+                    &output.perf,
+                    output.schedule.interval(),
+                    now,
+                ),
+                _ => None,
+            };
             if let Err(error) = output.render_scene(
                 &mut backend.renderer,
                 Scene {
@@ -1254,6 +1274,7 @@ impl State {
                     cursor_theme: &mut self.cursor_theme,
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
+                    overlay,
                 },
                 self.pointer_sample,
                 now,

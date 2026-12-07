@@ -123,6 +123,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             output.latency.frames = options.frame_trace;
         }
     }
+    crate::overlay::enable(&mut state, &handle, options.perf_overlay)?;
     state.sync_outputs()?;
     state.start_configuration(options)?;
 

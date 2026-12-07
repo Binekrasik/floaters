@@ -41,6 +41,8 @@ pub(crate) struct Options {
     pub(crate) pointer: PointerSettings,
     pub(crate) latency_trace: bool,
     pub(crate) frame_trace: bool,
+    /// Draw the performance overlay on the primary output.
+    pub(crate) perf_overlay: bool,
     pub(crate) shell: bool,
     pub(crate) xwayland: bool,
     pub(crate) config: Option<PathBuf>,
@@ -69,6 +71,7 @@ impl Options {
             pointer: PointerSettings::default(),
             latency_trace: false,
             frame_trace: false,
+            perf_overlay: false,
             shell: false,
             xwayland: true,
             config: None,
@@ -78,12 +81,13 @@ impl Options {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output WxH@HZ in headless mode (repeatable, up to 16)\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output WxH@HZ in headless mode (repeatable, up to 16)\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
                 "--latency-trace" => result.latency_trace = true,
                 "--frame-trace" => result.frame_trace = true,
+                "--perf-overlay" => result.perf_overlay = true,
                 "--config" => {
                     result.config = Some(
                         arguments
@@ -190,6 +194,9 @@ impl Options {
         if self.backend == BackendKind::Wayland && self.frame_trace {
             bail!("--frame-trace applies to the DRM and headless backends");
         }
+        if self.backend == BackendKind::Wayland && self.perf_overlay {
+            bail!("--perf-overlay applies to the DRM and headless backends");
+        }
         if self.backend != BackendKind::Drm && self.pointer != PointerSettings::default() {
             bail!("pointer acceleration settings apply to the DRM backend");
         }
@@ -286,6 +293,7 @@ mod tests {
             "--composition",
             "graphics",
             "--frame-trace",
+            "--perf-overlay",
             "--input-socket",
             "/tmp/test-in.sock",
         ])
@@ -309,6 +317,8 @@ mod tests {
         );
         assert_eq!(options.composition, floaters_vulkan::Composition::Graphics);
         assert!(options.frame_trace);
+        assert!(options.perf_overlay);
+        assert!(parse(&["--wayland", "--perf-overlay"]).is_err());
         assert!(parse(&["--headless-output", "1920x1080@165"]).is_err());
         assert!(parse(&["--backend", "headless", "--headless-output", "10x10@165"]).is_err());
         assert!(parse(&["--backend", "headless", "--headless-output", "1920x1080@0"]).is_err());

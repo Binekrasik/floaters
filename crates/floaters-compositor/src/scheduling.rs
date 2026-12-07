@@ -85,6 +85,12 @@ pub(crate) struct Schedule {
     latch_penalty: Duration,
     /// The refresh the frame being rendered or pending aims for, when it was latched.
     aim: Option<Duration>,
+    /// When damage first arrived since the latest desktop frame started. Requests of the
+    /// performance overlay set nothing.
+    damaged_at: Option<Duration>,
+    /// The first damage the frame being rendered or pending includes; absent when only the
+    /// performance overlay asked for the frame.
+    frame_damaged_at: Option<Duration>,
     cursor_dirty: bool,
     hardware_cursor: bool,
     presentation: Option<Duration>,
@@ -106,6 +112,8 @@ impl Default for Schedule {
             cost_samples: 0,
             latch_penalty: Duration::ZERO,
             aim: None,
+            damaged_at: None,
+            frame_damaged_at: None,
             cursor_dirty: false,
             hardware_cursor: false,
             presentation: None,
@@ -129,6 +137,15 @@ impl Schedule {
         self.interval
     }
     pub(crate) fn request(&mut self) {
+        if self.damaged_at.is_none() {
+            let now = smithay::utils::Clock::<smithay::utils::Monotonic>::new().now();
+            self.damaged_at = Some(Duration::from(now));
+        }
+        self.scheduler.damage();
+    }
+    /// Asks for a frame that redraws the performance overlay, which is not scene damage:
+    /// frames that only it asked for are not counted as presented desktop frames.
+    pub(crate) fn request_overlay(&mut self) {
         self.scheduler.damage();
     }
     /// Known scene changes cancel no-op retry pacing, while flip and GPU capacity limits still apply.
@@ -271,6 +288,7 @@ impl Schedule {
     pub(crate) fn submitted(&mut self) {
         if self.rendering.is_none() {
             self.rendering = self.scheduler.begin_frame();
+            self.frame_damaged_at = self.damaged_at.take();
             self.aim = None;
         }
         if let Some(token) = self.rendering.take() {
@@ -284,6 +302,7 @@ impl Schedule {
     pub(crate) fn render_started(&mut self, now: Duration) {
         assert!(self.rendering.is_none(), "one prepared desktop per output");
         self.rendering = self.scheduler.begin_frame();
+        self.frame_damaged_at = self.damaged_at.take();
         self.aim = if self.pending() {
             None
         } else {
@@ -317,12 +336,26 @@ impl Schedule {
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
     }
-    pub(crate) fn completed(&mut self, presentation: Option<Duration>, refresh: Option<Duration>) {
+    /// Records the completion of the pending flip. Returns the frame time of a presented
+    /// desktop frame, from the later of the previous desktop presentation and the frame's
+    /// first damage to `presentation`, and whether scene damage asked for the frame.
+    pub(crate) fn completed(
+        &mut self,
+        presentation: Option<Duration>,
+        refresh: Option<Duration>,
+    ) -> Option<(Duration, bool)> {
         self.pending_since = None;
         let desktop = match self.pending.take() {
             Some(Presentation::Desktop) => true,
             Some(Presentation::Cursor) | None => false,
         };
+        let damaged_at = if desktop {
+            self.frame_damaged_at.take()
+        } else {
+            None
+        };
+        let previous = self.desktop_presentation;
+        let mut frame_time = None;
         if let Some(presentation) = presentation.filter(|timestamp| {
             !timestamp.is_zero()
                 && self
@@ -332,6 +365,11 @@ impl Schedule {
             self.presentation = Some(presentation);
             if desktop {
                 self.desktop_presentation = Some(presentation);
+                frame_time = previous
+                    .into_iter()
+                    .chain(damaged_at)
+                    .max()
+                    .map(|start| (presentation.saturating_sub(start), damaged_at.is_some()));
                 if let Some(aim) = self.aim.take() {
                     if presentation > aim.saturating_add(Duration::from_millis(1)) {
                         self.latch_penalty = self
@@ -348,6 +386,7 @@ impl Schedule {
         if let Some(refresh) = refresh.filter(|refresh| !refresh.is_zero()) {
             self.interval = refresh;
         }
+        frame_time
     }
     pub(crate) fn reset(&mut self) {
         self.aim = None;
@@ -418,6 +457,47 @@ mod tests {
         schedule.set_cursor_plane(true);
         schedule.observe_render_wait(schedule.interval() / 2);
         assert!(!schedule.hold_fenced_commit());
+    }
+
+    #[test]
+    fn frame_times_follow_presentations_and_start_at_damage_after_idle() {
+        let mut schedule = Schedule::default();
+        let interval = Duration::from_nanos(6_060_606);
+        schedule.frame_damaged_at = None;
+        schedule.request();
+        schedule.render_started(Duration::ZERO);
+        schedule.submitted();
+        let damage = schedule.frame_damaged_at.expect("damage time");
+        let first = damage + Duration::from_millis(4);
+        assert_eq!(
+            schedule.completed(Some(first), Some(interval)),
+            Some((Duration::from_millis(4), true))
+        );
+        // Damage that arrived before the previous presentation counts from that presentation.
+        schedule.damaged_at = Some(first.saturating_sub(Duration::from_millis(1)));
+        schedule.request();
+        schedule.render_started(first);
+        schedule.submitted();
+        let late = first + interval * 3;
+        assert_eq!(
+            schedule.completed(Some(late), None),
+            Some((interval * 3, true))
+        );
+        schedule.cursor_submitted();
+        assert_eq!(
+            schedule.completed(Some(late + interval), None),
+            None,
+            "cursor-only flip"
+        );
+        schedule.request_overlay();
+        schedule.render_started(late + interval);
+        schedule.submitted();
+        let shown = late + interval * 2;
+        assert_eq!(
+            schedule.completed(Some(shown), None),
+            Some((interval * 2, false)),
+            "a frame only the overlay asked for"
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod layer_motion;
 mod layers;
 mod nested;
 mod output_modes;
+mod overlay;
 mod pointer_constraints;
 mod preview;
 mod protocol;

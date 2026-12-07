@@ -636,6 +636,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) cursor_theme: &'a mut crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<&'a crate::cursor::DragIcon>,
     pub(crate) pointer_location: Point<f64, Logical>,
+    /// The performance overlay, on the primary output while `--perf-overlay` is set.
+    pub(crate) overlay: Option<SceneElement>,
 }
 impl Scene<'_> {
     /// Front-to-back elements of `output_id`, with backdrop damage and occlusion applied
@@ -665,6 +667,7 @@ impl Scene<'_> {
         }
         elements.extend(cursor_elements);
         guards.extend(cursor_guards);
+        elements.extend(scene.overlay.take());
         if let Some(icon) = scene.drag_icon
             && let Some(location) = icon.location(scene.pointer_location, origin)
             && icon.bounds(scene.pointer_location).is_some()
@@ -990,6 +993,10 @@ pub(crate) fn update_surface_outputs(
     }
 }
 impl State {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "admission, cursor updates and the scene of every output share one pass"
+    )]
     pub(crate) fn render(&mut self) -> Result<()> {
         let caption_hover = self.caption_hover();
         let Some(backend) = &mut self.backend else {
@@ -1010,6 +1017,8 @@ impl State {
             let Some(backend) = &mut self.backend else {
                 break;
             };
+            let primary =
+                crate::overlay::primary(backend.outputs.iter().map(|output| output.origin));
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
@@ -1052,6 +1061,16 @@ impl State {
                 continue;
             }
             output.last_rendered = now;
+            let overlay = match self.overlay.as_mut() {
+                Some(overlay) if index == primary => overlay.element(
+                    &mut backend.renderer,
+                    self.title_font.as_ref(),
+                    &output.perf,
+                    output.schedule.interval(),
+                    now,
+                ),
+                _ => None,
+            };
             if let Err(error) = output.render_scene(
                 &mut backend.renderer,
                 Scene {
@@ -1079,6 +1098,7 @@ impl State {
                     cursor_theme: &mut self.cursor_theme,
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
+                    overlay,
                 },
                 self.pointer_sample,
                 now,
@@ -1156,14 +1176,18 @@ impl State {
                 if !output.cursor_only {
                     output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
                 }
-                output.timing = None;
+                let timing = output.timing.take();
                 let interval = output
                     .output
                     .current_mode()
                     .and_then(|mode| u64::try_from(mode.refresh).ok())
                     .filter(|refresh| *refresh > 0)
                     .map(|refresh| Duration::from_nanos(1_000_000_000_000 / refresh));
-                output.schedule.completed(timestamp, interval);
+                if let Some(frame) = output.schedule.completed(timestamp, interval)
+                    && let (Some(timestamp), Some(timing)) = (timestamp, &timing)
+                {
+                    output.perf.presented(timestamp, frame, timing);
+                }
             }
             Ok(None) => {
                 output.schedule.completed(None, None);
