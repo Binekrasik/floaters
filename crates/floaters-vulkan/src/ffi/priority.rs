@@ -22,7 +22,7 @@ pub(super) fn create(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     info: &vk::DeviceCreateInfo<'_>,
-    family: u32,
+    families: &[u32],
     priority: GpuPriority,
     extension: Option<&CStr>,
 ) -> Result<ash::Device, vk::Result> {
@@ -31,15 +31,21 @@ pub(super) fn create(
     }
     with_fallback(extension.is_some(), |high| {
         let priorities = [1.0];
-        let mut global = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
-            .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
-        let mut queue = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities);
-        if high {
-            queue = queue.push_next(&mut global);
-        }
-        let queues = [queue];
+        let mut globals = vec![
+            vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
+            families.len()
+        ];
+        let queues: Vec<_> = families
+            .iter()
+            .zip(&mut globals)
+            .map(|(family, global)| {
+                let queue = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(*family)
+                    .queue_priorities(&priorities);
+                if high { queue.push_next(global) } else { queue }
+            })
+            .collect();
         let info = (*info).queue_create_infos(&queues);
         // SAFETY: Queried features and an existing family are requested; all create-info chains live through the call.
         let device = unsafe { instance.create_device(physical, &info, None) }?;

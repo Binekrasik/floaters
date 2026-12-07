@@ -114,6 +114,12 @@ impl Decoration {
             self.settings.title_inactive
         }
     }
+    /// Title bar, buttons and border of a window at `rect`, and with `shadows` the drop
+    /// shadow of a floating window.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "decoration state of one window in one frame"
+    )]
     fn elements(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -122,6 +128,7 @@ impl Decoration {
         focused: bool,
         placement: Placement,
         hover: Option<crate::actions::Action>,
+        shadows: bool,
     ) -> Vec<SceneElement> {
         let x = rect.x();
         let y = rect.y();
@@ -210,7 +217,7 @@ impl Decoration {
                     .into(),
             );
         }
-        if placement == Placement::Floating {
+        if shadows && placement == Placement::Floating {
             elements.extend(self.shadow_elements(rect, focused));
         }
         elements
@@ -386,6 +393,7 @@ fn crop_element(element: std::rc::Rc<SceneElement>, bounds: Rect) -> Option<Scen
     .map(Into::into)
 }
 
+/// Elements of one window; `shadows` is false while the output suspends optional effects.
 pub(crate) fn window_snapshot(
     renderer: &mut VulkanRenderer,
     managed: &mut ManagedWindow,
@@ -393,6 +401,7 @@ pub(crate) fn window_snapshot(
     viewport: Option<Rect>,
     focused: bool,
     hover: Option<crate::actions::Action>,
+    shadows: bool,
 ) -> crate::animations::Snapshot {
     let rect = viewport.unwrap_or(window.geometry());
     let placement = window.placement();
@@ -436,6 +445,7 @@ pub(crate) fn window_snapshot(
             focused,
             placement,
             hover,
+            shadows,
         ));
     }
     let mut buffers = Vec::new();
@@ -451,7 +461,7 @@ pub(crate) struct SurfaceBuffer {
     pub(crate) surface: WlSurface,
     pub(crate) buffer: Buffer,
 }
-fn partition_buffers(
+pub(crate) fn partition_buffers(
     guards: Vec<SurfaceBuffer>,
     states: &RenderElementStates,
 ) -> (Vec<Buffer>, Vec<Buffer>) {
@@ -618,6 +628,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) layer_blur: &'a crate::config::schema::LayerBlur,
+    /// Whether the output suspends optional effects: backdrop blur and window shadows.
+    pub(crate) effects_suspended: bool,
     pub(crate) preview: &'a mut crate::preview::Previews,
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
     pub(crate) x11_popups: &'a [crate::xwayland::X11Popup],
@@ -626,6 +638,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) drag_icon: Option<&'a crate::cursor::DragIcon>,
     pub(crate) pointer_location: Point<f64, Logical>,
     pub(crate) stylus: &'a mut crate::stylus::StylusState,
+    /// The performance overlay, on the primary output while `--perf-overlay` is set.
+    pub(crate) overlay: Option<SceneElement>,
 }
 impl Scene<'_> {
     /// Front-to-back elements of `output_id`, with backdrop damage and occlusion applied
@@ -659,6 +673,7 @@ impl Scene<'_> {
         if let Some(stylus_cursor) = scene.stylus.element(renderer, origin, now)? {
             elements.push(stylus_cursor);
         }
+        elements.extend(scene.overlay.take());
         if let Some(icon) = scene.drag_icon
             && let Some(location) = icon.location(scene.pointer_location, origin)
             && icon.bounds(scene.pointer_location).is_some()
@@ -819,6 +834,7 @@ impl Scene<'_> {
                 self.caption_hover
                     .filter(|(id, _)| *id == window.id())
                     .map(|(_, action)| action),
+                !self.effects_suspended,
             );
             let visual = self.animations.rect(window.id(), rect, now);
             let source = snapshot.rect.expect("live snapshot has window bounds");
@@ -982,6 +998,10 @@ pub(crate) fn update_surface_outputs(
     }
 }
 impl State {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "admission, cursor updates and the scene of every output share one pass"
+    )]
     pub(crate) fn render(&mut self) -> Result<()> {
         let caption_hover = self.caption_hover();
         let Some(backend) = &mut self.backend else {
@@ -1002,6 +1022,8 @@ impl State {
             let Some(backend) = &mut self.backend else {
                 break;
             };
+            let primary =
+                crate::overlay::primary(backend.outputs.iter().map(|output| output.origin));
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
@@ -1044,6 +1066,16 @@ impl State {
                 continue;
             }
             output.last_rendered = now;
+            let overlay = match self.overlay.as_mut() {
+                Some(overlay) if index == primary => overlay.element(
+                    &mut backend.renderer,
+                    self.title_font.as_ref(),
+                    &output.perf,
+                    output.schedule.interval(),
+                    now,
+                ),
+                _ => None,
+            };
             if let Err(error) = output.render_scene(
                 &mut backend.renderer,
                 Scene {
@@ -1054,6 +1086,7 @@ impl State {
                     title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
+                    effects_suspended: output.effects.suspended(),
                     layer_blur: if output.effects.suspended() {
                         &crate::config::schema::SUSPENDED_LAYER_BLUR
                     } else {
@@ -1071,6 +1104,7 @@ impl State {
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
+                    overlay,
                 },
                 self.pointer_sample,
                 now,
@@ -1102,18 +1136,7 @@ impl State {
         if !output.schedule.pending() {
             return;
         }
-        let readiness = output
-            .timing
-            .as_mut()
-            .and_then(|timing| Some((timing.ready()?, timing.fenced)));
-        if let Some((readiness, fenced)) = readiness {
-            if fenced {
-                output.observe_render_wait(readiness);
-            }
-            output
-                .latency
-                .record(crate::latency::Metric::FenceReady, readiness);
-        }
+        output.observe_committed_readiness();
         if let Some(timing) = &mut output.timing
             && let Some(timestamp) = timestamp
         {
@@ -1159,14 +1182,18 @@ impl State {
                 if !output.cursor_only {
                     output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
                 }
-                output.timing = None;
+                let timing = output.timing.take();
                 let interval = output
                     .output
                     .current_mode()
                     .and_then(|mode| u64::try_from(mode.refresh).ok())
                     .filter(|refresh| *refresh > 0)
                     .map(|refresh| Duration::from_nanos(1_000_000_000_000 / refresh));
-                output.schedule.completed(timestamp, interval);
+                if let Some(frame) = output.schedule.completed(timestamp, interval)
+                    && let (Some(timestamp), Some(timing)) = (timestamp, &timing)
+                {
+                    output.perf.presented(timestamp, frame, timing);
+                }
             }
             Ok(None) => {
                 output.schedule.completed(None, None);
@@ -1182,7 +1209,11 @@ impl State {
 
 /// When a frame still rendering for `target` is committed with its fence: [`FENCE_COMMIT_LEAD`]
 /// before the target, at most a quarter of the refresh `interval`, and at once without a target.
-fn fence_commit_at(target: Option<Duration>, interval: Duration, now: Duration) -> Duration {
+pub(crate) fn fence_commit_at(
+    target: Option<Duration>,
+    interval: Duration,
+    now: Duration,
+) -> Duration {
     target.map_or(now, |target| {
         target.saturating_sub(FENCE_COMMIT_LEAD.min(interval / 4))
     })
@@ -1227,13 +1258,15 @@ impl crate::backend::NativeBackend {
 /// How long before its target refresh a prepared frame whose rendering is still running is
 /// handed to KMS with its render fence. Until then the frame waits in userspace, so its
 /// hardware cursor can still be refreshed and cursor-only commits can still flip; after it, a
-/// userspace wakeup and commit could miss the refresh that the GPU itself would make.
+/// userspace wakeup and commit could miss the refresh that the GPU itself would make. While
+/// frames take longer than a refresh, [`crate::scheduling::Schedule::hold_fenced_commit`] keeps them in
+/// userspace until they are ready.
 const FENCE_COMMIT_LEAD: Duration = Duration::from_micros(1500);
 
 impl NativeOutput {
     /// When to queue the prepared frame: as soon as its rendering is complete or, when KMS
-    /// accepts render fences, [`FENCE_COMMIT_LEAD`] before its target refresh even if it is not.
-    /// `None` while a flip is pending or no frame is prepared.
+    /// accepts render fences and the GPU keeps up, [`FENCE_COMMIT_LEAD`] before its target
+    /// refresh even if it is not. `None` while a flip is pending or no frame is prepared.
     pub(crate) fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
         let frame = self.prepared.as_ref()?;
         if self.schedule.pending() {
@@ -1247,7 +1280,7 @@ impl NativeOutput {
         {
             return Some(now);
         }
-        if !self.scanout.supports_fencing() {
+        if !self.scanout.supports_fencing() || self.schedule.hold_fenced_commit() {
             return None;
         }
         Some(fence_commit_at(
@@ -1284,26 +1317,40 @@ impl NativeOutput {
         let y = pointer.y - f64::from(self.origin.1);
         ((0.0..size.w).contains(&x) && (0.0..size.h).contains(&y)).then_some((pointer.x, pointer.y))
     }
-    fn retire_buffers_and_timing(&mut self) {
-        self.rendering_buffers
-            .retain(|(sync, _)| !sync.is_reached());
-        let committed = self
-            .timing
-            .as_mut()
-            .and_then(|timing| Some((timing.ready()?, timing.fenced)));
-        if let Some((readiness, fenced)) = committed {
+    /// Records the committed frame's readiness once its fence is first seen signaled.
+    fn observe_committed_readiness(&mut self) {
+        let committed = self.timing.as_mut().and_then(|timing| {
+            Some((
+                timing.ready()?,
+                timing.fenced,
+                timing.rendered,
+                timing.cursor_only,
+            ))
+        });
+        if let Some((readiness, fenced, rendered, cursor_only)) = committed {
             if fenced {
                 self.observe_render_wait(readiness);
+            }
+            if !cursor_only {
+                self.schedule
+                    .observe_frame_cost(rendered.saturating_add(readiness));
             }
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);
         }
+    }
+    fn retire_buffers_and_timing(&mut self) {
+        self.rendering_buffers
+            .retain(|(sync, _)| !sync.is_reached());
+        self.observe_committed_readiness();
         let prepared = self
             .prepared
             .as_mut()
-            .and_then(|frame| frame.timing.ready());
-        if let Some(readiness) = prepared {
+            .and_then(|frame| Some((frame.timing.ready()?, frame.timing.rendered)));
+        if let Some((readiness, rendered)) = prepared {
             self.observe_render_wait(readiness);
+            self.schedule
+                .observe_frame_cost(rendered.saturating_add(readiness));
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);
         }
@@ -1623,7 +1670,7 @@ impl NativeOutput {
             self.schedule.empty(now);
             feedback.discarded();
         } else {
-            self.schedule.render_started();
+            self.schedule.render_started(now);
             self.latency.record(
                 crate::latency::Metric::SubmitCpu,
                 submitted

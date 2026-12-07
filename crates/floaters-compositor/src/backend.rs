@@ -120,6 +120,8 @@ pub(crate) struct NativeOutput {
     pub(crate) scanout_status: crate::scene::scanout::Scanout,
     /// Optional effects suspended while composition is slow.
     pub(crate) effects: crate::scene::effects::Effects,
+    /// Presented desktop frames for the performance overlay.
+    pub(crate) perf: crate::overlay::History,
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -343,6 +345,7 @@ impl NativeBackend {
                 dmabuf_feedback,
                 scanout_status: crate::scene::scanout::Scanout::NoCandidate,
                 effects: crate::scene::effects::Effects::default(),
+                perf: crate::overlay::History::default(),
                 rendering_buffers: Vec::new(),
             });
             if let Some(output) = self.outputs.last_mut() {
@@ -350,6 +353,9 @@ impl NativeBackend {
             }
             used.insert(crtc);
         }
+        // Each output holds at most one prepared and one queued frame.
+        self.renderer
+            .set_submission_slots(self.outputs.len().saturating_mul(2));
         Ok(())
     }
     pub(crate) fn areas(&self) -> impl Iterator<Item = (OutputId, Rect)> + '_ {
@@ -445,10 +451,38 @@ mod tests {
 
     /// Composites into a GBM scanout buffer for every advertised target modifier, then samples
     /// that buffer into an offscreen image, so compute storage writes reach the DMA-BUF memory
-    /// that KMS would scan out.
+    /// that KMS would scan out. Adaptive renderers write on one lane and sample on the other
+    /// without CPU waits in between, which leaves their order to implicit DMA-BUF sync.
     #[test]
     #[ignore = "requires a GPU render node with GBM and Vulkan DMA-BUF support"]
     fn compute_composition_writes_every_scanout_modifier() {
+        use floaters_vulkan::Composition;
+        for (composition, write, sample) in [
+            (Composition::Compute, None, None),
+            (
+                Composition::Adaptive,
+                Some(Composition::Compute),
+                Some(Composition::Graphics),
+            ),
+            (
+                Composition::Adaptive,
+                Some(Composition::Graphics),
+                Some(Composition::Compute),
+            ),
+        ] {
+            write_and_sample_scanout_modifiers(composition, write, sample);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one write-then-sample round trip per modifier reads best in sequence"
+    )]
+    fn write_and_sample_scanout_modifiers(
+        composition: floaters_vulkan::Composition,
+        write: Option<floaters_vulkan::Composition>,
+        sample: Option<floaters_vulkan::Composition>,
+    ) {
         use smithay::backend::{
             allocator::{Allocator, dmabuf::AsDmabuf},
             renderer::{Frame, ImportDma, Offscreen, Renderer},
@@ -468,13 +502,10 @@ mod tests {
         let mut renderer = VulkanRenderer::new_with_options(
             &node,
             floaters_vulkan::GpuPriority::Normal,
-            floaters_vulkan::Composition::Compute,
+            composition,
         )
         .unwrap();
-        assert_eq!(
-            renderer.composition(),
-            floaters_vulkan::Composition::Compute
-        );
+        assert_eq!(renderer.composition(), composition);
         let file = File::options().read(true).write(true).open(&node).unwrap();
         let gbm = GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)))).unwrap();
         let mut allocator =
@@ -495,6 +526,7 @@ mod tests {
                 .create_buffer(32, 32, Fourcc::Argb8888, &[format.modifier])
                 .unwrap();
             let mut dmabuf = buffer.export().unwrap();
+            renderer.force_composition(write);
             {
                 let mut framebuffer = renderer.bind(&mut dmabuf).unwrap();
                 let mut frame = renderer
@@ -508,12 +540,16 @@ mod tests {
                         [0.0, 1.0, 0.0, 1.0].into(),
                     )
                     .unwrap();
-                frame.finish().unwrap().wait().unwrap();
+                let sync = frame.finish().unwrap();
+                if write.is_none() {
+                    sync.wait().unwrap();
+                }
             }
             renderer.reap().unwrap();
             if !sampled.contains(&format) {
                 continue;
             }
+            renderer.force_composition(sample);
             let texture = renderer.import_dmabuf(&dmabuf, None).unwrap();
             let mut target: floaters_vulkan::OffscreenBuffer = renderer
                 .create_buffer(Fourcc::Argb8888, (32, 32).into())
@@ -534,13 +570,24 @@ mod tests {
                         1.0,
                     )
                     .unwrap();
-                frame.finish().unwrap().wait().unwrap();
+                let sync = frame.finish().unwrap();
+                if sample.is_none() {
+                    sync.wait().unwrap();
+                }
             }
             renderer.reap().unwrap();
             let pixels = renderer.readback(&target).unwrap();
             let pixel = |x: usize, y: usize| &pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
-            assert_eq!(pixel(1, 1), [0, 255, 0, 255], "green quad, {format:?}");
-            assert_eq!(pixel(20, 20), [0, 0, 255, 255], "red clear, {format:?}");
+            assert_eq!(
+                pixel(1, 1),
+                [0, 255, 0, 255],
+                "green quad, {format:?}, {write:?}"
+            );
+            assert_eq!(
+                pixel(20, 20),
+                [0, 0, 255, 255],
+                "red clear, {format:?}, {write:?}"
+            );
             verified += 1;
         }
         assert!(verified > 0, "no scanout modifier could be sampled back");

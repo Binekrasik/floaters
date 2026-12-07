@@ -1,0 +1,1322 @@
+//! Simulated multi-output headless backend using the native Vulkan renderer and 165Hz-capable
+//! vblank scheduler without requiring a physical DRM display or nested parent compositor.
+//!
+//! Each simulated output owns a 3-buffer [`OffscreenBuffer`] swapchain, [`OutputDamageTracker`],
+//! [`Schedule`], and independent monotonic vblank clock. Rendering runs on the real DRM render node
+//! with the configured [`Composition`](floaters_vulkan::Composition) queue (`compute` or `graphics`),
+//! real DMA-BUF import, exportable sync-file wakeups, and optional zero-stall 1x1 GPU pixel
+//! readback verification.
+use crate::{
+    cli::{HeadlessOutputSpec, Options},
+    latency::{Diagnostics, FrameTiming, Metric},
+    protocol::{State, client_data},
+    scene::{Scene, fence_commit_at, partition_buffers, update_surface_outputs},
+    scheduling::{Schedule, admission_order},
+};
+use anyhow::{Context, Result};
+use floaters_core::{OutputId, Rect};
+use floaters_vulkan::{OffscreenBuffer, VulkanRenderer};
+use serde::Deserialize;
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        drm::{DrmDeviceFd, DrmNode, NodeType},
+        input::{ButtonState, KeyState},
+        renderer::{
+            Bind, Color32F, Offscreen, damage::OutputDamageTracker, sync::SyncPoint, utils::Buffer,
+        },
+    },
+    desktop::utils::{
+        OutputPresentationFeedback, send_frames_surface_tree,
+        surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
+        take_presentation_feedback_surface_tree,
+    },
+    input::pointer::RelativeMotionEvent,
+    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, generic::Generic},
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
+        wayland_server::{Display, DisplayHandle},
+    },
+    utils::{DeviceFd, Logical, Monotonic, Point, Time, Transform},
+    wayland::{
+        drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
+        presentation::Refresh,
+        socket::ListeningSocketSource,
+    },
+};
+use std::{
+    fs::File,
+    io::{ErrorKind, Read},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{FileTypeExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+/// Maximum line length accepted on the private simulated-input socket.
+const MAX_INPUT_LINE: usize = 4096;
+/// Maximum input messages drained per epoll readiness callback to keep dispatch bounded.
+const MAX_INPUT_BATCH: usize = 64;
+/// Maximum concurrent simulated-input clients.
+const MAX_INPUT_CLIENTS: usize = 4;
+
+/// Fixed 3-buffer offscreen swapchain tracking buffer ages and ownership across
+/// displayed, queued, and prepared slots.
+pub(crate) struct HeadlessSwapchain {
+    buffers: [OffscreenBuffer; 3],
+    ages: [usize; 3],
+    displayed: Option<usize>,
+    queued: Option<usize>,
+    prepared: Option<usize>,
+}
+
+impl HeadlessSwapchain {
+    fn new(renderer: &mut VulkanRenderer, width: u32, height: u32) -> Result<Self> {
+        let size = (i32::try_from(width)?, i32::try_from(height)?).into();
+        let buffers = [
+            renderer.create_buffer(Fourcc::Argb8888, size)?,
+            renderer.create_buffer(Fourcc::Argb8888, size)?,
+            renderer.create_buffer(Fourcc::Argb8888, size)?,
+        ];
+        Ok(Self {
+            buffers,
+            ages: [0; 3],
+            displayed: None,
+            queued: None,
+            prepared: None,
+        })
+    }
+
+    fn acquire_free(&mut self) -> Option<(usize, usize)> {
+        let slot = (0..3).find(|&i| {
+            self.displayed != Some(i) && self.queued != Some(i) && self.prepared != Some(i)
+        })?;
+        Some((slot, self.ages[slot]))
+    }
+
+    fn buffer_mut(&mut self, slot: usize) -> &mut OffscreenBuffer {
+        &mut self.buffers[slot]
+    }
+
+    fn mark_prepared(&mut self, slot: usize) {
+        self.prepared = Some(slot);
+    }
+
+    fn discard_prepared(&mut self) {
+        self.prepared = None;
+    }
+
+    fn queue_prepared(&mut self) -> Option<usize> {
+        let slot = self.prepared.take()?;
+        self.queued = Some(slot);
+        Some(slot)
+    }
+
+    fn present_queued(&mut self) -> Option<usize> {
+        let slot = self.queued.take()?;
+        self.displayed = Some(slot);
+        for (index, age) in self.ages.iter_mut().enumerate() {
+            if index == slot {
+                *age = 1;
+            } else if *age > 0 {
+                *age = age.saturating_add(1);
+            }
+        }
+        Some(slot)
+    }
+
+    fn reset_ages(&mut self) {
+        self.ages = [0; 3];
+    }
+}
+
+struct HeadlessPrepared {
+    slot: usize,
+    feedback: OutputPresentationFeedback,
+    buffers: Vec<Buffer>,
+    timing: FrameTiming,
+    ready_at: Option<Duration>,
+    pixel_rgb: Option<u32>,
+}
+
+struct HeadlessQueued {
+    #[expect(dead_code, reason = "Retains slot index for diagnostics and symmetry")]
+    slot: usize,
+    feedback: OutputPresentationFeedback,
+    buffers: Vec<Buffer>,
+    timing: FrameTiming,
+    ready_at: Option<Duration>,
+    pixel_rgb: Option<u32>,
+}
+
+pub(crate) struct HeadlessOutput {
+    pub(crate) id: OutputId,
+    pub(crate) output: Output,
+    pub(crate) origin: (i32, i32),
+    pub(crate) schedule: Schedule,
+    pub(crate) latency: Diagnostics,
+    pub(crate) effects: crate::scene::effects::Effects,
+    /// Presented desktop frames for the performance overlay.
+    pub(crate) perf: crate::overlay::History,
+    refresh_interval: Duration,
+    next_vblank: Duration,
+    vblank_seq: u64,
+    swapchain: HeadlessSwapchain,
+    damage: OutputDamageTracker,
+    backdrops: crate::scene::blur::Backdrops,
+    prepared: Option<HeadlessPrepared>,
+    queued: Option<HeadlessQueued>,
+    rendering_buffers: Vec<(SyncPoint, Vec<Buffer>)>,
+    displayed_buffers: Vec<Buffer>,
+    last_rendered: Duration,
+    last_submission_id: u64,
+    pixel_probe: Option<(u32, u32)>,
+}
+
+impl HeadlessOutput {
+    fn area(&self) -> Option<Rect> {
+        let mode = self.output.current_mode()?;
+        Rect::new(
+            self.origin.0,
+            self.origin.1,
+            u32::try_from(mode.size.w).ok()?,
+            u32::try_from(mode.size.h).ok()?,
+        )
+        .ok()
+    }
+
+    fn shown_cursor(&self, pointer: Point<f64, Logical>) -> Option<(f64, f64)> {
+        let mode = self.output.current_mode()?;
+        let x = pointer.x - f64::from(self.origin.0);
+        let y = pointer.y - f64::from(self.origin.1);
+        let w = f64::from(mode.size.w);
+        let h = f64::from(mode.size.h);
+        ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((pointer.x, pointer.y))
+    }
+
+    fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
+        let frame = self.prepared.as_ref()?;
+        if self.schedule.pending() {
+            return None;
+        }
+        if frame.timing.sync.as_ref().is_none_or(SyncPoint::is_reached) {
+            return Some(now);
+        }
+        Some(fence_commit_at(
+            frame.timing.target,
+            self.schedule.interval(),
+            now,
+        ))
+    }
+
+    fn next_wakeup(&self, now: Duration) -> Option<Duration> {
+        self.prepared_commit_at(now)
+            .into_iter()
+            .chain(self.schedule.deadline(now))
+            .chain(self.queued.is_some().then_some(self.next_vblank))
+            .min()
+    }
+
+    fn observe_render_wait(&mut self, wait: Duration) {
+        self.schedule.observe_render_wait(wait);
+        if let Some(suspended) = self.effects.observe(wait, self.schedule.interval()) {
+            tracing::info!(
+                output = %self.output.name(),
+                suspended,
+                wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX),
+                "backdrop blur suspension changed with composition speed"
+            );
+            self.schedule.request_damage();
+        }
+    }
+
+    fn retire_buffers_and_timing(&mut self, now: Duration) {
+        self.rendering_buffers
+            .retain(|(sync, _)| !sync.is_reached());
+        let committed = self.queued.as_mut().and_then(|frame| {
+            let readiness = frame.timing.ready()?;
+            frame.ready_at = Some(now);
+            Some((readiness, frame.timing.fenced, frame.timing.rendered))
+        });
+        if let Some((readiness, fenced, rendered)) = committed {
+            if fenced {
+                self.observe_render_wait(readiness);
+            }
+            self.schedule
+                .observe_frame_cost(rendered.saturating_add(readiness));
+            self.latency.record(Metric::FenceReady, readiness);
+        }
+        let prepared = self.prepared.as_mut().and_then(|frame| {
+            let readiness = frame.timing.ready()?;
+            frame.ready_at = Some(now);
+            Some((readiness, frame.timing.rendered))
+        });
+        if let Some((readiness, rendered)) = prepared {
+            self.observe_render_wait(readiness);
+            self.schedule
+                .observe_frame_cost(rendered.saturating_add(readiness));
+            self.latency.record(Metric::FenceReady, readiness);
+        }
+    }
+
+    fn advance_vblanks(&mut self, now: Duration) {
+        if now < self.next_vblank {
+            return;
+        }
+        if self.queued.is_none() {
+            // Keep exact refresh phase without iterating through long idle intervals.
+            let elapsed = now.saturating_sub(self.next_vblank);
+            let steps = u32::try_from(elapsed.as_nanos() / self.refresh_interval.as_nanos())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            self.next_vblank = self
+                .next_vblank
+                .saturating_add(self.refresh_interval.saturating_mul(steps));
+            self.vblank_seq = self.vblank_seq.saturating_add(u64::from(steps));
+            return;
+        }
+        while now >= self.next_vblank {
+            let vblank_at = self.next_vblank;
+            self.next_vblank = self.next_vblank.saturating_add(self.refresh_interval);
+            self.vblank_seq = self.vblank_seq.saturating_add(1);
+            let can_present = self.queued.as_ref().is_some_and(|queued| {
+                let committed_in_time = queued
+                    .timing
+                    .committed
+                    .is_some_and(|committed| committed <= vblank_at);
+                let fence_ready = queued.timing.sync.is_none()
+                    && queued.ready_at.is_none_or(|ready| ready <= vblank_at);
+                committed_in_time && fence_ready
+            });
+            if !can_present {
+                continue;
+            }
+            let Some(mut queued) = self.queued.take() else {
+                continue;
+            };
+            let _slot = self.swapchain.present_queued();
+            self.displayed_buffers = queued.buffers;
+            self.latency.record(
+                Metric::Presentation,
+                vblank_at.saturating_sub(queued.timing.sampled),
+            );
+            let missed = queued
+                .timing
+                .target
+                .is_some_and(|target| vblank_at > target.saturating_add(Duration::from_millis(1)));
+            if missed {
+                self.latency.missed();
+            }
+            self.latency
+                .frame(&self.output.name(), &queued.timing, vblank_at, missed);
+            if let Some(rgb) = queued.pixel_rgb {
+                let ready_ns = queued
+                    .ready_at
+                    .map_or(0, |at| u64::try_from(at.as_nanos()).unwrap_or(u64::MAX));
+                let presented_ns = u64::try_from(vblank_at.as_nanos()).unwrap_or(u64::MAX);
+                let wakeup_jitter_us =
+                    u64::try_from(now.saturating_sub(vblank_at).as_micros()).unwrap_or(u64::MAX);
+                tracing::info!(
+                    output = %self.output.name(),
+                    submission_id = queued.timing.submission_id,
+                    pixel_rgb = format_args!("{rgb:06x}"),
+                    gpu_ready_ns = ready_ns,
+                    presented_ns,
+                    wakeup_jitter_us,
+                    "headless_pixel"
+                );
+            }
+            let time = Time::<Monotonic>::from(vblank_at);
+            queued.feedback.presented(
+                time,
+                Refresh::fixed(self.refresh_interval),
+                self.vblank_seq,
+                wp_presentation_feedback::Kind::Vsync,
+            );
+            if let Some(frame) = self
+                .schedule
+                .completed(Some(vblank_at), Some(self.refresh_interval))
+            {
+                self.perf.presented(vblank_at, frame, &queued.timing);
+            }
+            break;
+        }
+        // Catch up any remaining past vblanks if nothing is queued anymore.
+        if self.queued.is_none() && now >= self.next_vblank {
+            let elapsed = now.saturating_sub(self.next_vblank);
+            let steps = u32::try_from(elapsed.as_nanos() / self.refresh_interval.as_nanos())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            self.next_vblank = self
+                .next_vblank
+                .saturating_add(self.refresh_interval.saturating_mul(steps));
+            self.vblank_seq = self.vblank_seq.saturating_add(u64::from(steps));
+        }
+    }
+
+    fn advance_prepared(&mut self, pointer_sample: Option<Duration>, now: Duration) {
+        if self
+            .prepared_commit_at(now)
+            .is_none_or(|commit_at| commit_at > now)
+        {
+            return;
+        }
+        let Some(frame) = self.prepared.take() else {
+            return;
+        };
+        if let Some(sample) = pointer_sample {
+            self.latency
+                .record(Metric::PointerAge, now.saturating_sub(sample));
+        }
+        let fenced = frame
+            .timing
+            .sync
+            .as_ref()
+            .is_some_and(|sync| !sync.is_reached());
+        let commit_started = Instant::now();
+        let slot = self.swapchain.queue_prepared().unwrap_or(frame.slot);
+        let mut timing = frame.timing;
+        timing.committed = Some(now);
+        timing.commit_cpu = Some(commit_started.elapsed());
+        timing.fenced = fenced;
+        self.queued = Some(HeadlessQueued {
+            slot,
+            feedback: frame.feedback,
+            buffers: frame.buffers,
+            timing,
+            ready_at: frame.ready_at,
+            pixel_rgb: frame.pixel_rgb,
+        });
+        self.schedule.set_cursor_plane(false);
+        self.schedule.submitted();
+        self.schedule.flip_started(now);
+    }
+
+    fn cancel_prepared(&mut self) {
+        if let Some(mut frame) = self.prepared.take() {
+            frame.feedback.discarded();
+            self.swapchain.discard_prepared();
+            self.schedule.cancel_render();
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Scene rendering, damage retry, sync registration, and feedback share one frame transaction"
+    )]
+    fn render_scene(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        scene: Scene<'_>,
+        pointer_sample: Option<Duration>,
+        now: Duration,
+        clock: &smithay::utils::Clock<Monotonic>,
+        handle: &LoopHandle<'static, State>,
+    ) -> Result<()> {
+        let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
+            return Ok(());
+        };
+        let render_started = Instant::now();
+        let shown_cursor = self.shown_cursor(scene.pointer_location);
+        let (elements, surfaces, guards) =
+            scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
+        let scene_cpu = render_started.elapsed();
+        self.latency.record(Metric::SceneCpu, scene_cpu);
+        let submission_before = renderer.submission_id();
+        let overlap = self.schedule.pending();
+        let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
+        let mut age = initial_age;
+        let mut retried = false;
+        renderer.set_pixel_probe(self.pixel_probe);
+        let render_result = loop {
+            let result = {
+                let target = self.swapchain.buffer_mut(slot);
+                let mut framebuffer = renderer.bind(target)?;
+                self.damage
+                    .render_output(renderer, &mut framebuffer, age, &elements, clear)
+            };
+            // An exhausted command budget and a backdrop drawn over partial damage both
+            // abort before GPU submission and render cleanly when repainted in full.
+            let retry = matches!(
+                &result,
+                Err(smithay::backend::renderer::damage::Error::Rendering(
+                    floaters_vulkan::Error::CommandCapacity
+                        | floaters_vulkan::Error::PartialBackdrop,
+                ))
+            );
+            if !retry || retried {
+                break result;
+            }
+            tracing::debug!(output = %self.output.name(), "repainting headless frame in full");
+            retried = true;
+            self.swapchain.reset_ages();
+            age = 0;
+        };
+        renderer.set_pixel_probe(None);
+        let result = render_result.context("render headless output")?;
+        let submitted = Instant::now();
+        let empty = result.damage.is_none();
+        let sync = (!empty).then(|| result.sync.clone());
+        update_surface_outputs(&surfaces, &self.output, &result.states);
+        let mut feedback = OutputPresentationFeedback::new(&self.output);
+        for surface in &surfaces {
+            take_presentation_feedback_surface_tree(
+                surface,
+                &mut feedback,
+                surface_primary_scanout_output,
+                |surface, _| {
+                    surface_presentation_feedback_flags_from_states(surface, &result.states)
+                },
+            );
+        }
+        let (mut scanout_guards, rendering_guards) = partition_buffers(guards, &result.states);
+        if let Some(sync) = &sync {
+            self.rendering_buffers
+                .push((sync.clone(), rendering_guards));
+            crate::runtime::watch_sync(handle, sync)?;
+        } else if !empty {
+            scanout_guards.extend(rendering_guards);
+        }
+        drop(result);
+        if sync.is_none() {
+            self.observe_render_wait(Duration::ZERO);
+        }
+        if empty {
+            self.schedule.empty(now);
+            feedback.discarded();
+        } else {
+            self.swapchain.mark_prepared(slot);
+            self.schedule.render_started(now);
+            self.latency.record(
+                Metric::SubmitCpu,
+                submitted
+                    .saturating_duration_since(render_started)
+                    .saturating_sub(scene_cpu),
+            );
+            if let Some(sample) = pointer_sample {
+                self.latency.record(
+                    Metric::PointerAge,
+                    Duration::from_micros(clock.now().as_micros()).saturating_sub(sample),
+                );
+            }
+            let submission_id = if submission_before == renderer.submission_id() {
+                0
+            } else {
+                renderer.submission_id()
+            };
+            let mut timing = FrameTiming::new(
+                now,
+                self.schedule.target(now),
+                submitted,
+                sync,
+                submission_id,
+            );
+            timing.rendered = submitted.saturating_duration_since(render_started);
+            timing.cursor = shown_cursor;
+            timing.overlap = overlap;
+            self.last_submission_id = timing.submission_id;
+            self.prepared = Some(HeadlessPrepared {
+                slot,
+                feedback,
+                buffers: scanout_guards,
+                timing,
+                ready_at: None,
+                pixel_rgb: None,
+            });
+        }
+        let now_time = clock.now();
+        for surface in surfaces {
+            send_frames_surface_tree(
+                &surface,
+                &self.output,
+                now_time,
+                None,
+                surface_primary_scanout_output,
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct HeadlessBackend {
+    pub(crate) renderer: VulkanRenderer,
+    pub(crate) outputs: Vec<HeadlessOutput>,
+    input_clients: usize,
+}
+
+impl HeadlessBackend {
+    fn new(
+        device: Option<&Path>,
+        specs: &[HeadlessOutputSpec],
+        composition: floaters_vulkan::Composition,
+        display: &DisplayHandle,
+        now: Duration,
+    ) -> Result<(Self, PathBuf)> {
+        let render_path = select_render_node(device)?;
+        let mut renderer = VulkanRenderer::new_with_options(
+            &render_path,
+            floaters_vulkan::GpuPriority::High,
+            composition,
+        )
+        .context("initialize headless Vulkan renderer")?;
+        let mut outputs = Vec::with_capacity(specs.len());
+        let mut x = 0i32;
+        let count = specs.len().max(1);
+        for (index, spec) in specs.iter().enumerate() {
+            let name = format!("Headless-{}", index + 1);
+            let output = Output::new(
+                name.clone(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Floaters".into(),
+                    model: format!(
+                        "Simulated {}x{}@{}Hz",
+                        spec.width, spec.height, spec.refresh_hz
+                    ),
+                },
+            );
+            let mode = OutputMode {
+                size: (i32::try_from(spec.width)?, i32::try_from(spec.height)?).into(),
+                refresh: i32::try_from(spec.refresh_hz.saturating_mul(1000))?,
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                None,
+                Some((x, 0).into()),
+            );
+            output.set_preferred(mode);
+            output.create_global::<State>(display);
+            let damage = OutputDamageTracker::from_output(&output);
+            let swapchain = HeadlessSwapchain::new(&mut renderer, spec.width, spec.height)?;
+            let refresh_interval = Duration::from_nanos(1_000_000_000 / u64::from(spec.refresh_hz));
+            // Stagger multi-output vblank phases deterministically across the refresh interval.
+            let phase = Duration::from_nanos(
+                u64::try_from(refresh_interval.as_nanos()).unwrap_or(0)
+                    * u64::try_from(index).unwrap_or(0)
+                    / u64::try_from(count).unwrap_or(1),
+            );
+            let next_vblank = now.saturating_add(refresh_interval).saturating_add(phase);
+            let mut schedule = Schedule::default();
+            schedule.set_cursor_plane(false);
+            schedule.completed(
+                Some(next_vblank.saturating_sub(refresh_interval)),
+                Some(refresh_interval),
+            );
+            schedule.request();
+            let id = OutputId(u32::try_from(index + 1)?);
+            tracing::info!(
+                ?id,
+                connector = %name,
+                origin_x = x,
+                width = spec.width,
+                height = spec.height,
+                refresh_hz = spec.refresh_hz,
+                phase_us = u64::try_from(phase.as_micros()).unwrap_or(u64::MAX),
+                composition = ?renderer.composition(),
+                device = renderer.device_name(),
+                "simulated headless output ready"
+            );
+            outputs.push(HeadlessOutput {
+                id,
+                output,
+                origin: (x, 0),
+                schedule,
+                latency: Diagnostics::default(),
+                effects: crate::scene::effects::Effects::default(),
+                perf: crate::overlay::History::default(),
+                refresh_interval,
+                next_vblank,
+                vblank_seq: 0,
+                swapchain,
+                damage,
+                backdrops: crate::scene::blur::Backdrops::default(),
+                prepared: None,
+                queued: None,
+                rendering_buffers: Vec::new(),
+                displayed_buffers: Vec::new(),
+                last_rendered: Duration::ZERO,
+                last_submission_id: 0,
+                pixel_probe: None,
+            });
+            x = x.saturating_add(i32::try_from(spec.width)?);
+        }
+        // Each output holds at most one prepared and one queued frame.
+        renderer.set_submission_slots(outputs.len().saturating_mul(2));
+        Ok((
+            Self {
+                renderer,
+                outputs,
+                input_clients: 0,
+            },
+            render_path,
+        ))
+    }
+
+    pub(crate) fn areas(&self) -> impl Iterator<Item = (OutputId, Rect)> + '_ {
+        self.outputs
+            .iter()
+            .filter_map(|output| Some((output.id, output.area()?)))
+    }
+
+    fn retire_submissions(&mut self) -> Result<()> {
+        self.renderer
+            .reap()
+            .context("retire headless Vulkan submissions")?;
+        if self.renderer.has_submission_capacity() {
+            for output in &mut self.outputs {
+                output.schedule.capacity_available();
+            }
+        }
+        let timings: Vec<_> = self.renderer.take_timings().collect();
+        for timing in timings {
+            for output in &mut self.outputs {
+                let frame = output
+                    .prepared
+                    .as_mut()
+                    .map(|frame| &mut frame.timing)
+                    .into_iter()
+                    .chain(output.queued.as_mut().map(|frame| &mut frame.timing))
+                    .find(|frame| frame.submission_id == timing.id);
+                if let Some(frame) = frame {
+                    if let Some(execution) = timing.execution {
+                        output.latency.record(Metric::GpuExecution, execution);
+                        frame.gpu = Some(execution);
+                    }
+                    break;
+                }
+            }
+        }
+        let pixels: Vec<_> = self.renderer.take_pixel_samples().collect();
+        for (submission_id, rgb) in pixels {
+            for output in &mut self.outputs {
+                if let Some(prepared) = &mut output.prepared
+                    && prepared.timing.submission_id == submission_id
+                {
+                    prepared.pixel_rgb = Some(rgb);
+                    break;
+                }
+                if let Some(queued) = &mut output.queued
+                    && queued.timing.submission_id == submission_id
+                {
+                    queued.pixel_rgb = Some(rgb);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_pixel_probe(&mut self, output_name: &str, x: u32, y: u32) {
+        for output in &mut self.outputs {
+            if output.output.name() == output_name
+                && let Some(mode) = output.output.current_mode()
+                && i64::from(x) < i64::from(mode.size.w)
+                && i64::from(y) < i64::from(mode.size.h)
+            {
+                output.pixel_probe = Some((x, y));
+                tracing::info!(
+                    output = %output.output.name(),
+                    x,
+                    y,
+                    "headless pixel probe armed"
+                );
+            }
+        }
+    }
+
+    fn clear_pixel_probe(&mut self) {
+        for output in &mut self.outputs {
+            output.pixel_probe = None;
+        }
+    }
+}
+
+fn select_render_node(requested: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = requested {
+        let node = DrmNode::from_path(path).context("identify requested DRM device")?;
+        if let Some(Ok(render)) = node.node_with_type(NodeType::Render) {
+            return render
+                .dev_path()
+                .context("requested DRM device has no render node path");
+        }
+        return Ok(path.to_owned());
+    }
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .context("enumerate /dev/dri render nodes")?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+        .into_iter()
+        .next()
+        .context("no /dev/dri/renderD* device found for headless Vulkan rendering")
+}
+
+/// Removes the private input socket when the headless compositor exits.
+struct InputSocketGuard {
+    path: PathBuf,
+}
+
+impl Drop for InputSocketGuard {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(?error, "remove headless input socket");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InputMessage {
+    Motion {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        sent_ns: Option<u64>,
+    },
+    RelativeMotion {
+        dx: f64,
+        dy: f64,
+        #[serde(default)]
+        sent_ns: Option<u64>,
+    },
+    Button {
+        code: u32,
+        pressed: bool,
+    },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    PixelProbe {
+        output: String,
+        x: u32,
+        y: u32,
+    },
+    PixelProbeClear,
+    PlaceWindow {
+        window: u64,
+        output: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+fn apply_input_message(state: &mut State, message: InputMessage) {
+    let now_us = state.clock.now().as_micros();
+    let now = Duration::from_micros(now_us);
+    let time = state.clock.now().as_millis();
+    match message {
+        InputMessage::Motion { x, y, sent_ns } if x.is_finite() && y.is_finite() => {
+            let sample = sent_ns.map_or(now, Duration::from_nanos);
+            state.pointer_sample = Some(sample);
+            state
+                .latency
+                .record(Metric::InputDispatch, now.saturating_sub(sample));
+            state.motion((x, y).into(), time);
+        }
+        InputMessage::RelativeMotion { dx, dy, sent_ns } if dx.is_finite() && dy.is_finite() => {
+            let sample = sent_ns.map_or(now, Duration::from_nanos);
+            state.pointer_sample = Some(sample);
+            state
+                .latency
+                .record(Metric::InputDispatch, now.saturating_sub(sample));
+            let delta = (dx, dy).into();
+            state.relative_motion(&RelativeMotionEvent {
+                delta,
+                delta_unaccel: delta,
+                utime: now_us,
+            });
+            state.motion(state.pointer_location + delta, time);
+        }
+        InputMessage::Button { code, pressed } if (0x110..=0x117).contains(&code) => {
+            state.button(
+                code,
+                if pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                time,
+            );
+        }
+        InputMessage::Key { code, pressed } if code <= 767 => {
+            state.keyboard_input(
+                (code + 8).into(),
+                if pressed {
+                    KeyState::Pressed
+                } else {
+                    KeyState::Released
+                },
+                time,
+            );
+        }
+        InputMessage::PixelProbe { output, x, y } => {
+            if let Some(headless) = &mut state.headless {
+                headless.set_pixel_probe(&output, x, y);
+            }
+        }
+        InputMessage::PixelProbeClear => {
+            if let Some(headless) = &mut state.headless {
+                headless.clear_pixel_probe();
+            }
+        }
+        InputMessage::PlaceWindow {
+            window,
+            output,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let target = state
+                .windows
+                .values()
+                .find(|entry| entry.external_id == window)
+                .map(|entry| entry.id);
+            if let (Some(id), Ok(geometry)) = (target, Rect::new(x, y, width, height)) {
+                let old_output = state
+                    .policy
+                    .window(id)
+                    .map_or(OutputId(output), floaters_core::Window::output);
+                if state
+                    .policy
+                    .move_resize(id, OutputId(output), geometry)
+                    .is_ok()
+                {
+                    state.configure_interaction(id, old_output);
+                    state.request_redraw();
+                }
+            }
+        }
+        _ => tracing::warn!("ignoring invalid headless input message"),
+    }
+}
+
+fn listen_input_socket(
+    handle: &LoopHandle<'static, State>,
+    path: PathBuf,
+) -> Result<InputSocketGuard> {
+    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        && UnixStream::connect(&path)
+            .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+    {
+        std::fs::remove_file(&path).context("remove inactive headless input socket")?;
+    }
+    let listener = UnixListener::bind(&path).context("bind headless input socket")?;
+    let guard = InputSocketGuard { path };
+    std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let loop_handle = handle.clone();
+    handle
+        .insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            move |_, listener, state| {
+                for _ in 0..MAX_INPUT_CLIENTS {
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                        Err(error) => {
+                            tracing::warn!(?error, "accept headless input client");
+                            break;
+                        }
+                    };
+                    let under_limit = state
+                        .headless
+                        .as_ref()
+                        .is_some_and(|headless| headless.input_clients < MAX_INPUT_CLIENTS);
+                    if !under_limit {
+                        continue;
+                    }
+                    if !rustix::net::sockopt::socket_peercred(&stream)
+                        .is_ok_and(|cred| cred.uid == rustix::process::getuid())
+                    {
+                        continue;
+                    }
+                    if let Err(error) = stream.set_nonblocking(true) {
+                        tracing::warn!(?error, "configure headless input client");
+                        continue;
+                    }
+                    if let Some(headless) = &mut state.headless {
+                        headless.input_clients = headless.input_clients.saturating_add(1);
+                    }
+                    let mut pending = Vec::new();
+                    if let Err(error) = loop_handle.insert_source(
+                        Generic::new(stream, Interest::READ, Mode::Level),
+                        move |_, stream, state| {
+                            let action = drain_input_client(stream, &mut pending, state);
+                            if matches!(action, PostAction::Remove)
+                                && let Some(headless) = &mut state.headless
+                            {
+                                headless.input_clients = headless.input_clients.saturating_sub(1);
+                            }
+                            Ok(action)
+                        },
+                    ) {
+                        tracing::warn!(error = ?error.error, "register headless input client");
+                        if let Some(headless) = &mut state.headless {
+                            headless.input_clients = headless.input_clients.saturating_sub(1);
+                        }
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|error| error.error)
+        .context("register headless input listener")?;
+    tracing::info!(path = %guard.path.display(), "event-driven headless input socket listening");
+    Ok(guard)
+}
+
+fn drain_input_client(
+    mut stream: &UnixStream,
+    pending: &mut Vec<u8>,
+    state: &mut State,
+) -> PostAction {
+    let mut scratch = [0u8; 4096];
+    let mut eof = false;
+    loop {
+        match stream.read(&mut scratch) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(count) => {
+                pending.extend_from_slice(&scratch[..count]);
+                if pending.len() > MAX_INPUT_LINE * 8 {
+                    tracing::warn!("headless input client exceeded buffer bound; disconnecting");
+                    return PostAction::Remove;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) => {
+                tracing::debug!(?error, "read headless input client");
+                return PostAction::Remove;
+            }
+        }
+    }
+    let mut processed = 0usize;
+    while processed < MAX_INPUT_BATCH {
+        let Some(newline) = pending.iter().position(|&byte| byte == b'\n') else {
+            break;
+        };
+        let line: Vec<u8> = pending.drain(..=newline).collect();
+        if line.len() > MAX_INPUT_LINE {
+            tracing::warn!("headless input line exceeds bound; disconnecting");
+            return PostAction::Remove;
+        }
+        let trimmed = &line[..line.len().saturating_sub(1)];
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<InputMessage>(trimmed) {
+            Ok(message) => {
+                apply_input_message(state, message);
+                processed += 1;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "invalid headless input JSON");
+            }
+        }
+    }
+    if processed > 0
+        && let Err(error) = state.display.flush_clients()
+    {
+        tracing::warn!(?error, "flush headless input batch");
+    }
+    if eof && pending.is_empty() {
+        PostAction::Remove
+    } else {
+        PostAction::Continue
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Headless compositor initialization and main loop share local calloop/display ownership"
+)]
+pub(crate) fn run(options: &Options) -> Result<()> {
+    let mut event_loop =
+        EventLoop::<State>::try_new().context("create headless compositor event loop")?;
+    let handle = event_loop.handle();
+    let mut display = Display::<State>::new().context("create headless Wayland display")?;
+    let mut state = State::new_with_safe_mode(
+        display.handle(),
+        "floaters-headless",
+        handle.clone(),
+        options.safe_mode,
+    )?;
+    smithay::wayland::presentation::PresentationState::new::<State>(
+        &display.handle(),
+        u32::try_from(state.clock.id() as i32).expect("monotonic clock ID is positive"),
+    );
+    let specs = if options.headless_outputs.is_empty() {
+        vec![HeadlessOutputSpec {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }]
+    } else {
+        options.headless_outputs.clone()
+    };
+    let now = Duration::from_micros(state.clock.now().as_micros());
+    let (mut backend, render_path) = HeadlessBackend::new(
+        options.device.as_deref(),
+        &specs,
+        options.composition,
+        &display.handle(),
+        now,
+    )?;
+    state.dmabuf_global(&backend.renderer)?;
+    if let Ok(file) = File::options().read(true).write(true).open(&render_path) {
+        let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+        if supports_syncobj_eventfd(&drm_fd) {
+            state.syncobj = Some(DrmSyncobjState::new::<State>(&display.handle(), drm_fd));
+        }
+    }
+    state.latency.enabled = options.latency_trace;
+    state.latency.frames = options.frame_trace;
+    for output in &mut backend.outputs {
+        output.latency.enabled = options.latency_trace;
+        output.latency.frames = options.frame_trace;
+    }
+    let areas: Vec<_> = backend.areas().collect();
+    state.headless = Some(backend);
+    crate::overlay::enable(&mut state, &handle, options.perf_overlay)?;
+    for (id, area) in areas {
+        state.policy.add_output(id, area)?;
+    }
+    state.refresh_layers()?;
+    state.configure_windows();
+    state.start_configuration(options)?;
+    state.test_input = options.test_input;
+
+    let listener = options
+        .socket
+        .as_deref()
+        .map_or_else(
+            ListeningSocketSource::new_auto,
+            ListeningSocketSource::with_name,
+        )
+        .context("bind headless Wayland socket")?;
+    let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
+    let _input_socket = options
+        .input_socket
+        .clone()
+        .map(|path| listen_input_socket(&handle, path))
+        .transpose()?;
+    let x11_display = state.start_xwayland(options.xwayland)?;
+    state.companion = Some(crate::companion::Companion::start(
+        options.shell,
+        listener.socket_name(),
+        x11_display.as_deref(),
+        &state.cursor_theme.settings,
+    )?);
+    tracing::info!(
+        socket = ?listener.socket_name(),
+        outputs = specs.len(),
+        "headless compositor ready"
+    );
+    handle
+        .insert_source(listener, |stream, (), state| {
+            if let Err(error) = state.display.insert_client(stream, client_data()) {
+                tracing::warn!(?error, "accept headless client");
+            }
+        })
+        .map_err(|error| error.error)
+        .context("register headless Wayland listener")?;
+    let poll_fd = display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .context("duplicate headless Wayland poll fd")?;
+    handle
+        .insert_source(
+            Generic::new(poll_fd, Interest::READ, Mode::Level),
+            |_, _, _| Ok(PostAction::Continue),
+        )
+        .map_err(|error| error.error)
+        .context("register headless Wayland readiness")?;
+    let _cpu_priority = crate::scheduling::prioritize_event_loop();
+
+    while state.running {
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .context("poll headless events")?;
+        let clients_pending = crate::runtime::dispatch_clients(&mut display, &mut state)?;
+        if !state.running {
+            break;
+        }
+        state.poll_configuration();
+        state.popups.cleanup();
+        display
+            .flush_clients()
+            .context("flush client events before headless rendering")?;
+        state.render_headless()?;
+        state.follow_switcher_chrome();
+        display
+            .flush_clients()
+            .context("flush headless frame events")?;
+        let now = Duration::from_micros(state.clock.now().as_micros());
+        let deadline = state
+            .headless
+            .as_ref()
+            .into_iter()
+            .flat_map(|backend| &backend.outputs)
+            .filter_map(|output| output.next_wakeup(now))
+            .min();
+        let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
+        event_loop
+            .dispatch(
+                if clients_pending {
+                    Some(Duration::ZERO)
+                } else {
+                    timeout
+                },
+                &mut state,
+            )
+            .context("dispatch headless events")?;
+    }
+    Ok(())
+}
+
+impl State {
+    pub(crate) fn render_headless(&mut self) -> Result<()> {
+        let caption_hover = self.caption_hover();
+        let Some(backend) = &mut self.headless else {
+            return Ok(());
+        };
+        backend.retire_submissions()?;
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        for output in &mut backend.outputs {
+            output.retire_buffers_and_timing(now);
+        }
+        // Reap once more if any output's fence just signaled so inline pixel samples arrive before vblank.
+        backend.retire_submissions()?;
+        for output in &mut backend.outputs {
+            output.advance_vblanks(now);
+            output.latency.report(now, &output.output.name());
+            output.advance_prepared(self.pointer_sample, now);
+        }
+        let order =
+            admission_order(backend.outputs.iter().enumerate().map(|(index, output)| {
+                (index, output.last_rendered, output.schedule.deadline(now))
+            }));
+        for index in order {
+            let now = Duration::from_micros(self.clock.now().as_micros());
+            let Some(backend) = &mut self.headless else {
+                break;
+            };
+            let primary =
+                crate::overlay::primary(backend.outputs.iter().map(|output| output.origin));
+            let Some(output) = backend.outputs.get_mut(index) else {
+                continue;
+            };
+            if !output.schedule.can_render(now) || !output.schedule.desktop_due(now) {
+                continue;
+            }
+            if !backend.renderer.has_submission_capacity() {
+                output.schedule.wait_for_capacity();
+                continue;
+            }
+            output.last_rendered = now;
+            let overlay = match self.overlay.as_mut() {
+                Some(overlay) if index == primary => overlay.element(
+                    &mut backend.renderer,
+                    self.title_font.as_ref(),
+                    &output.perf,
+                    output.schedule.interval(),
+                    now,
+                ),
+                _ => None,
+            };
+            if let Err(error) = output.render_scene(
+                &mut backend.renderer,
+                Scene {
+                    policy: &self.policy,
+                    animations: &self.animations,
+                    switcher: &mut self.switcher,
+                    recovery_prompt: self.recovery_prompt.as_mut(),
+                    title_font: self.title_font.as_ref(),
+                    caption_hover,
+                    layers: &self.layers,
+                    effects_suspended: output.effects.suspended(),
+                    layer_blur: if output.effects.suspended() {
+                        &crate::config::schema::SUSPENDED_LAYER_BLUR
+                    } else {
+                        self.config
+                            .as_ref()
+                            .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+                                &config.active().layer_blur
+                            })
+                    },
+                    preview: &mut self.preview,
+                    windows: &mut self.windows,
+                    x11_popups: &self.xwayland.popups,
+                    cursor: &self.cursor,
+                    cursor_theme: &mut self.cursor_theme,
+                    drag_icon: self.drag_icon.as_ref(),
+                    pointer_location: self.pointer_location,
+                    stylus: &mut self.stylus,
+                    overlay,
+                },
+                self.pointer_sample,
+                now,
+                &self.clock,
+                &self.handle,
+            ) {
+                output.cancel_prepared();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_message_parses_motion_and_probe_commands() {
+        let motion: InputMessage =
+            serde_json::from_str(r#"{"type":"motion","x":2000.5,"y":120.0,"sent_ns":42}"#).unwrap();
+        assert!(matches!(
+            motion,
+            InputMessage::Motion {
+                x,
+                y,
+                sent_ns: Some(42)
+            } if (x - 2000.5).abs() < f64::EPSILON && (y - 120.0).abs() < f64::EPSILON
+        ));
+        let probe: InputMessage =
+            serde_json::from_str(r#"{"type":"pixel_probe","output":"Headless-2","x":40,"y":80}"#)
+                .unwrap();
+        assert!(matches!(
+            probe,
+            InputMessage::PixelProbe {
+                ref output,
+                x: 40,
+                y: 80
+            } if output == "Headless-2"
+        ));
+    }
+}

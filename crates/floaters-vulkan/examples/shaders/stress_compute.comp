@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer FieldBuffer {
+    vec4 items[];
+} field_buf;
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint stride;
+    uint step_index;
+    float dt;
+} push;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= push.count) {
+        return;
+    }
+    uint mask = push.count - 1u;
+    vec4 state = field_buf.items[idx];
+    vec3 pos = state.xyz;
+    float energy = state.w;
+
+    // Gather strided neighbors across the 48 MiB buffer to stress L2/VRAM bandwidth and ALU.
+    vec3 acc = vec3(0.0);
+    uint offset = push.stride;
+    for (int tap = 0; tap < 12; ++tap) {
+        uint other_idx = (idx + offset * uint(tap + 1) + push.step_index * 131u) & mask;
+        vec4 other = field_buf.items[other_idx];
+        vec3 delta = other.xyz - pos;
+        float dist2 = dot(delta, delta) + 0.025;
+        float inv = inversesqrt(dist2);
+        float force = inv * inv * inv * (0.25 + 0.1 * other.w);
+        acc += delta * force;
+        acc += cross(pos, other.xyz) * 0.002 * sin(energy + float(tap));
+    }
+
+    vec3 vel = vec3(sin(pos.y + acc.x), cos(pos.z + acc.y), sin(pos.x + acc.z)) * 0.5;
+    pos = fract((pos + vel * push.dt + acc * (push.dt * push.dt)) * 0.5 + 0.5) * 2.0 - 1.0;
+    energy = fract(energy * 0.997 + length(acc) * 0.013 + 0.001 * float(push.step_index & 15u));
+    field_buf.items[idx] = vec4(pos, energy);
+}

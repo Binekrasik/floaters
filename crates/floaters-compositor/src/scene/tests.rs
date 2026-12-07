@@ -244,6 +244,7 @@ fn fading_decorations_leave_the_client_background_transparent() {
                 focused,
                 Placement::Floating,
                 None,
+                true,
             ));
             let visual = VisualRect {
                 opacity,
@@ -443,7 +444,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
     let mut schedule = crate::scheduling::Schedule::default();
     schedule.set_cursor_plane(true);
     schedule.request();
-    schedule.render_started();
+    schedule.render_started(std::time::Duration::ZERO);
     for refresh in 1..=8 {
         schedule.request_cursor_damage();
         let now = Duration::from_millis(refresh * 17);

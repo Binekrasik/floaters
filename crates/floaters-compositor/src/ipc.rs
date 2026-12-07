@@ -406,8 +406,8 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
     }
 }
 fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'static str> {
-    if !state.test_input || state.nested.is_none() {
-        return Err("test input requires nested --test-input mode");
+    if !state.test_input || (state.nested.is_none() && state.headless.is_none()) {
+        return Err("test input requires nested or headless --test-input mode");
     }
     let time = state.clock.now().as_millis();
     if matches!(
@@ -688,6 +688,14 @@ fn output_details(state: &State) -> Vec<(floaters_core::OutputId, String, bool)>
     if let Some(backend) = &state.backend {
         details.extend(
             backend
+                .outputs
+                .iter()
+                .map(|output| (output.id, output.output.name(), output.effects.suspended())),
+        );
+    }
+    if let Some(headless) = &state.headless {
+        details.extend(
+            headless
                 .outputs
                 .iter()
                 .map(|output| (output.id, output.output.name(), output.effects.suspended())),

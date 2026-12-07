@@ -25,13 +25,20 @@ pub enum GpuPriority {
 /// Queue and pipeline that record composition for renderers without a presentation window.
 ///
 /// Composition on an asynchronous compute queue does not wait behind other processes'
-/// graphics-queue work on GPUs that run compute queues alongside the graphics queue.
+/// graphics-queue work on GPUs that run compute queues alongside the graphics queue, but
+/// its shader waves get compute units only after graphics waves do. When other processes
+/// saturate both queues, graphics composition finishes far sooner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Composition {
+    /// Both paths on one device. Each frame goes to the compute-only or the graphics queue,
+    /// whichever recent frames and periodic probes of the other queue expect to finish
+    /// sooner; see [`VulkanRenderer::active_composition`]. A device that cannot run
+    /// [`Composition::Compute`] falls back to [`Composition::Graphics`].
+    #[default]
+    Adaptive,
     /// Compute shaders on a compute-only queue. A device without a compute-only queue,
     /// format-less storage image access for every supported format, or partially bound
     /// descriptors falls back to [`Composition::Graphics`].
-    #[default]
     Compute,
     /// The graphics pipeline on a graphics queue. Window renderers always use this.
     Graphics,
@@ -147,9 +154,12 @@ pub struct SubmissionTiming {
     pub execution: Option<std::time::Duration>,
     /// CPU-observed submission-to-fence duration, including time before the next poll.
     pub readiness: std::time::Duration,
+    /// The path that recorded the submission: [`Composition::Compute`] or [`Composition::Graphics`].
+    pub composition: Composition,
 }
 
-/// A thread-confined renderer with two nonblocking submission slots.
+/// A thread-confined renderer with bounded nonblocking submission slots; see
+/// [`VulkanRenderer::set_submission_slots`].
 #[derive(Debug)]
 pub struct VulkanRenderer {
     engine: ffi::Engine,
@@ -282,6 +292,12 @@ impl VulkanRenderer {
     pub fn has_submission_capacity(&self) -> bool {
         self.engine.has_capacity()
     }
+    /// Sets how many submissions each queue may have in flight, at least two. Backends that
+    /// keep one prepared and one queued frame per output pass twice their output count, so
+    /// a stalled output cannot take the slots another output needs.
+    pub fn set_submission_slots(&mut self, slots: usize) {
+        self.engine.set_slots(slots);
+    }
     /// Returns the last submitted identifier, or zero before any submission.
     pub fn submission_id(&self) -> u64 {
         self.engine.submission_id()
@@ -289,6 +305,18 @@ impl VulkanRenderer {
     /// Drains at most 64 completed timing records without waiting.
     pub fn take_timings(&mut self) -> impl Iterator<Item = SubmissionTiming> + '_ {
         self.engine.take_timings()
+    }
+    /// Sets an optional `(x, y)` pixel coordinate to sample from subsequent offscreen submissions.
+    ///
+    /// When set, the submission appends a 4-byte GPU copy into host-visible memory inside the same
+    /// command buffer, avoiding an extra submission or CPU fence wait. Completed samples are
+    /// collected by [`Self::reap`] and drained through [`Self::take_pixel_samples`].
+    pub fn set_pixel_probe(&mut self, coord: Option<(u32, u32)>) {
+        self.engine.set_pixel_probe(coord);
+    }
+    /// Drains at most 64 completed `(submission_id, rgb24)` pixel samples without waiting.
+    pub fn take_pixel_samples(&mut self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.engine.take_pixel_samples()
     }
     /// Linux DRM render-device number for DMA-BUF feedback, absent when Vulkan exposes no render node.
     pub fn render_device(&self) -> Option<u64> {
@@ -298,13 +326,25 @@ impl VulkanRenderer {
     pub fn device_name(&self) -> &str {
         self.engine.device_name()
     }
-    /// The composition queue in use, after any fallback from [`Composition::Compute`].
+    /// The configured composition after any fallback from [`Composition::Adaptive`] or
+    /// [`Composition::Compute`].
     pub fn composition(&self) -> Composition {
         self.engine.composition()
     }
+    /// The path the next frame uses: [`Composition::Compute`] or [`Composition::Graphics`].
+    /// Only [`Composition::Adaptive`] renderers change it, after [`Self::reap`].
+    pub fn active_composition(&self) -> Composition {
+        self.engine.active_composition()
+    }
+    /// Pins an adaptive renderer to one path, or returns it to automatic selection with
+    /// `None`. Renderers without both paths ignore it. Meant for tests and diagnostics.
+    #[doc(hidden)]
+    pub fn force_composition(&mut self, composition: Option<Composition>) {
+        self.engine.force_composition(composition);
+    }
     /// Whether a frame with a backdrop blur must repaint its whole target.
     ///
-    /// True only for graphics composition when some render target this renderer accepts
+    /// True only when graphics composition is possible and some render target this renderer accepts
     /// cannot be a transfer source: a DMA-BUF format and modifier that allow rendering but
     /// not transfer reads, or a window surface whose swapchain images allow no transfer
     /// reads. Frames that blur such a target render into a full-size scene image cleared

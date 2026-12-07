@@ -55,6 +55,11 @@ pub(crate) fn watch_sync(
                         output.schedule.capacity_available();
                     }
                 }
+                if let Some(headless) = &mut state.headless {
+                    for output in &mut headless.outputs {
+                        output.schedule.capacity_available();
+                    }
+                }
                 Ok(PostAction::Remove)
             },
         )
@@ -64,8 +69,10 @@ pub(crate) fn watch_sync(
 }
 
 pub(crate) fn run(options: &Options) -> Result<()> {
-    if options.wayland {
-        return crate::nested::run(options);
+    match options.backend {
+        crate::cli::BackendKind::Wayland => return crate::nested::run(options),
+        crate::cli::BackendKind::Headless => return crate::headless::run(options),
+        crate::cli::BackendKind::Drm => {}
     }
     if options.check {
         return probe(options);
@@ -116,6 +123,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             output.latency.frames = options.frame_trace;
         }
     }
+    crate::overlay::enable(&mut state, &handle, options.perf_overlay)?;
     state.sync_outputs()?;
     state.start_configuration(options)?;
 

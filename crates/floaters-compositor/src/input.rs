@@ -101,7 +101,10 @@ impl State {
         reason = "libinput event dispatch covers keyboard, pointer, touch and stylus devices"
     )]
     pub(crate) fn process_input(&mut self, event: InputEvent<LibinputInputBackend>) {
-        if !self.backend.as_ref().is_some_and(|backend| backend.active) && self.nested.is_none() {
+        if !self.backend.as_ref().is_some_and(|backend| backend.active)
+            && self.nested.is_none()
+            && self.headless.is_none()
+        {
             return;
         }
         match event {

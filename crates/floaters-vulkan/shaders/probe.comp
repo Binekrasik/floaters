@@ -1,0 +1,10 @@
+#version 450
+// Queue probe for adaptive composition: each invocation stores its index, so the cost of
+// one dispatch is the wave slots it waits for rather than its arithmetic.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Sink { uint values[]; };
+
+void main() {
+    values[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x;
+}
