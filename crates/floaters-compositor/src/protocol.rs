@@ -195,7 +195,6 @@ pub(crate) struct State {
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
     pub(crate) keyboard_layouts: crate::keyboard_layouts::Layouts,
     pub(crate) touch: crate::touch::TouchState,
-    pub(crate) touch_trail_timer: Option<RegistrationToken>,
     pub(crate) stylus: crate::stylus::StylusState,
     pub(crate) stylus_cursor_timer: Option<RegistrationToken>,
 }
@@ -316,7 +315,6 @@ impl State {
             input_serials: VecDeque::with_capacity(64),
             keyboard_layouts: crate::keyboard_layouts::Layouts::default(),
             touch: crate::touch::TouchState::default(),
-            touch_trail_timer: None,
             stylus: crate::stylus::StylusState::default(),
             stylus_cursor_timer: None,
         };

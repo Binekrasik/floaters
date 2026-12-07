@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Cage smoke test for multi-touch, artist-mode stylus, mixed inputs, touch trails and stylus dot cursor."""
+"""Headless Cage smoke test for multi-touch, artist-mode stylus, mixed inputs and the stylus dot cursor."""
 import argparse
 import importlib.util
 from pathlib import Path
@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image
 
 
 CANVAS_CLIENT = '''
@@ -62,7 +62,7 @@ Gtk.main()
 
 
 def capture_raw(session, name, artifacts):
-    """Capture immediately without waiting for timers so transient touch trails are caught live."""
+    """Capture immediately without waiting for timers so transient cursor states are caught live."""
     import subprocess
     out = artifacts / f"{name}.png"
     subprocess.run(
@@ -87,17 +87,6 @@ def bright_pixels_in_box(image, cx, cy, half=14, threshold=140):
             if (r + g + b) // 3 >= threshold:
                 count += 1
     return count
-
-
-def diff_pixels_in_box(img_a, img_b, x0, y0, x1, y1, tolerance=6):
-    changed = 0
-    for y in range(max(0, y0), min(img_a.height, y1)):
-        for x in range(max(0, x0), min(img_a.width, x1)):
-            pa = img_a.getpixel((x, y))
-            pb = img_b.getpixel((x, y))
-            if any(abs(a - b) > tolerance for a, b in zip(pa, pb)):
-                changed += 1
-    return changed
 
 
 def place_window(session, window_id, target_x, target_y):
@@ -273,53 +262,6 @@ def test_mixed_inputs(session, win_a, log_a, win_b, log_b):
     print("PASS: simultaneous mouse + stylus without cross-clobbering", flush=True)
 
 
-def test_touch_trail_visual(session, win_a, artifacts):
-    ax, ay, aw, ah = win_a
-    # Place mouse cursor right along the touch path so we verify the trail stays BEHIND the cursor.
-    cursor_x = ax + 190
-    cursor_y = ay + 180
-    session.motion(cursor_x, cursor_y)
-    time.sleep(0.08)
-    baseline = capture_raw(session, "touch-trail-baseline", artifacts)
-    cursor_patch_before = baseline.crop((cursor_x, cursor_y, cursor_x + 12, cursor_y + 18))
-
-    # Drag quickly across the checkerboard window and right past the mouse cursor.
-    start_x = ax + 80
-    end_x = ax + 320
-    y = cursor_y
-    session.input("touch_down", slot=0, x=start_x, y=y)
-    session.input("touch_frame")
-    for step in range(1, 13):
-        px = start_x + (end_x - start_x) * step / 12
-        session.input("touch_motion", slot=0, x=px, y=y)
-        session.input("touch_frame")
-    active = capture_raw(session, "touch-trail-active", artifacts)
-    session.input("touch_up", slot=0)
-    session.input("touch_frame")
-
-    # Verify trail pixels changed along the path behind the leading touch point.
-    trail_changed = diff_pixels_in_box(baseline, active, ax + 100, y - 14, ax + 310, y + 14, tolerance=4)
-    assert trail_changed >= 80, f"expected visible blurred touch trail along path, changed={trail_changed}"
-
-    # Verify the trail is behind the mouse cursor: opaque arrow pixels at (cursor_x, cursor_y..+7)
-    # and the dark arrow interior (cursor_x+1, cursor_y+3..+7) must stay intact while surrounding
-    # checkerboard pixels change strongly from the blurred trail.
-    opaque_cursor_changes = 0
-    for px, py in [(0, 0), (0, 3), (0, 4), (0, 5), (0, 6), (1, 3), (1, 4), (1, 5), (1, 6)]:
-        orig = baseline.getpixel((cursor_x + px, cursor_y + py))
-        cur = active.getpixel((cursor_x + px, cursor_y + py))
-        if any(abs(a - b) > 4 for a, b in zip(orig, cur)):
-            opaque_cursor_changes += 1
-    assert opaque_cursor_changes == 0, f"touch trail overwrote opaque cursor pixels: {opaque_cursor_changes}"
-
-    # Wait past TRAIL_LIFETIME (160ms) and verify trail fades away completely.
-    time.sleep(0.32)
-    faded = capture_raw(session, "touch-trail-faded", artifacts)
-    leftover = diff_pixels_in_box(baseline, faded, ax + 80, y - 18, ax + 340, y + 18, tolerance=4)
-    assert leftover == 0, f"touch trail did not fade cleanly back to baseline, leftover={leftover}"
-    print(f"PASS: blurred touch trail visible ({trail_changed} px), behind cursor, and fades cleanly", flush=True)
-
-
 def test_stylus_cursor_visual(session, win_b, artifacts):
     bx, by, bw, bh = win_b
     cx = bx + bw // 2
@@ -481,7 +423,6 @@ def main():
 
         test_multitouch(session, win_a, log_a, win_b, log_b)
         test_mixed_inputs(session, win_a, log_a, win_b, log_b)
-        test_touch_trail_visual(session, win_a, artifacts)
         test_stylus_cursor_visual(session, win_b, artifacts)
         test_input_latency(session, win_a, log_a)
 

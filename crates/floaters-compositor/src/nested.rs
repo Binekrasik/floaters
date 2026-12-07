@@ -508,9 +508,7 @@ impl State {
             cursor_theme: &mut self.cursor_theme,
             drag_icon: self.drag_icon.as_ref(),
             pointer_location: self.pointer_location,
-            touch: &mut self.touch,
             stylus: &mut self.stylus,
-            blur_suspended: false,
         };
         let (elements, surfaces, guards) = scene.elements(
             &mut nested.renderer,

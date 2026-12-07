@@ -77,8 +77,6 @@ pub(crate) enum BackdropKey {
     TilingPreview,
     /// The Alt+Tab switcher's translucent panel.
     Switcher,
-    /// One fading circular stamp of a moving touch trail.
-    TouchTrail(u64),
 }
 
 /// Per-output backdrop state that outlives frames.
