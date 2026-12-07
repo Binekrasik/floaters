@@ -405,6 +405,101 @@ def test_touch_window_management(session, window_id, log):
     print(f"PASS: touch resize from edge and corner bands, now {session.window()['geometry']}", flush=True)
 
 
+def stylus_drag(session, start, delta, steps=6):
+    session.input("stylus_proximity", x=start[0], y=start[1], in_proximity=True)
+    session.input("stylus_tip", x=start[0], y=start[1], down=True, pressure=0.6)
+    end = start
+    for step in range(1, steps + 1):
+        end = (start[0] + delta[0] * step / steps, start[1] + delta[1] * step / steps)
+        session.input("stylus_motion", x=end[0], y=end[1], pressure=0.6)
+        time.sleep(0.02)
+    session.input("stylus_tip", x=end[0], y=end[1], down=False, pressure=0.0)
+    session.input("stylus_proximity", x=end[0], y=end[1], in_proximity=False)
+
+
+def wait_geometry(session, expected, description):
+    try:
+        session.wait_for(lambda: session.window()["geometry"] == expected, description)
+    except AssertionError as error:
+        raise AssertionError(f"{error}; geometry {session.window()['geometry']}, expected {expected}") from None
+
+
+def test_stylus_shell(session):
+    bar = session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar mapping")
+    bar_y = bar["geometry"][1] + 22
+    start_x = 22
+    session.input("stylus_proximity", x=start_x, y=bar_y, in_proximity=True)
+    session.input("stylus_tip", x=start_x, y=bar_y, down=True, pressure=0.5)
+    session.input("stylus_tip", x=start_x, y=bar_y, down=False, pressure=0.0)
+    session.wait_for(lambda: session.layer("floaters-launcher"), "stylus tap opening Start")
+    session.input("stylus_proximity", x=start_x, y=bar_y, in_proximity=False)
+    session.combination(1)
+    session.wait_for(lambda: not session.layer("floaters-launcher"), "Escape closing Start")
+    print("PASS: stylus tap on the taskbar opened Start through pointer emulation", flush=True)
+
+
+def test_stylus_window_management(session, csd_id, csd_log, ssd_id, artifacts):
+    # Server-side title bar on a client without tablet support: the stylus drags it through the pointer.
+    x, y, w, h = float_window(session, ssd_id)
+    stylus_drag(session, (x + 60, y + 16), (-50, 40))
+    wait_geometry(session, [x - 50, y + 40, w, h], "stylus drag of a server-side title bar")
+    # Its resize band reaches past the window edge.
+    x, y, w, h = session.window()["geometry"]
+    stylus_drag(session, (x + w + 10, y + h // 2), (-40, 0))
+    wait_geometry(session, [x, y, w - 40, h], "stylus resize from the right band")
+    print(f"PASS: stylus moved and resized the SSD window, now {session.window()['geometry']}", flush=True)
+
+    # Driving the pointer, the stylus shows only its dot; the mouse brings the arrow back.
+    x, y, w, h = session.window()["geometry"]
+    cx, cy = x + w // 2, y + h // 2
+    session.motion(cx, cy)
+    time.sleep(0.08)
+    with_arrow = capture_raw(session, "pointer-arrow", artifacts)
+    session.input("stylus_proximity", x=cx, y=cy, in_proximity=True)
+    time.sleep(0.08)
+    with_dot = capture_raw(session, "stylus-over-pointer-client", artifacts)
+    session.input("stylus_proximity", x=cx, y=cy, in_proximity=False)
+    time.sleep(0.08)
+    hidden = capture_raw(session, "pointer-hidden", artifacts)
+    session.motion(cx + 1, cy)
+    time.sleep(0.08)
+    revealed = capture_raw(session, "pointer-revealed", artifacts)
+
+    def arrow_pixels(image):
+        # The arrow extends down and right of its hotspot, beyond the 6 px stylus dot radius.
+        return sum(
+            1
+            for py in range(cy + 8, cy + 18)
+            for px in range(cx, cx + 6)
+            if image.getpixel((px, py)) != hidden.getpixel((px, py))
+        )
+
+    assert arrow_pixels(with_arrow) > 0, "mouse arrow missing from the capture"
+    assert arrow_pixels(with_dot) == 0, "the pointer arrow showed under the stylus dot"
+    assert arrow_pixels(revealed) > 0, "mouse motion did not bring the arrow back"
+    print("PASS: the stylus hides the pointer arrow while driving the pointer", flush=True)
+
+    # Client-side title bar on a tablet-aware client: GTK asks for a move with the tablet serial.
+    x, y, w, h = float_window(session, csd_id)
+    offset = len(csd_log.read_text(errors="replace"))
+    stylus_drag(session, (x + w // 2, y + 14), (-90, 50))
+
+    def moved():
+        gx, gy, gw, gh = session.window()["geometry"]
+        return -91 <= gx - x <= -60 and 30 <= gy - y <= 51 and (gw, gh) == (w, h)
+
+    session.wait_for(moved, "stylus move of a client-side decorated window")
+    text = read_log(csd_log, offset)
+    assert re.search(r"zwp_tablet_tool_v2#\d+\.down\(", text), "tablet-aware client did not get the tip"
+    assert re.search(r"xdg_toplevel#\d+\.move\(", text), "client did not request a move"
+    x, y, w, h = session.window()["geometry"]
+    stylus_drag(session, (x + w + 8, y + h // 2), (30, 0))
+    wait_geometry(session, [x, y, w + 30, h], "stylus resize of a CSD window from the right band")
+    # The mouse brings its own cursor back after the stylus hid it.
+    session.motion(x + w // 2, y + h // 2)
+    print(f"PASS: stylus moved and resized the CSD window, now {session.window()['geometry']}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
@@ -430,6 +525,10 @@ def main():
         nodes = sorted(Path("/dev/dri").glob("renderD*"))
         if nodes:
             native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
+        # Keep the shell away from the user's own configuration and applications.
+        (artifacts / "config" / "floaters").mkdir(parents=True)
+        (artifacts / "data").mkdir()
+        native_env.update(XDG_DATA_HOME=str(artifacts / "data"), XDG_CONFIG_HOME=str(artifacts / "config"))
         session.launch(
             "compositor",
             [
@@ -441,6 +540,7 @@ def main():
                 "wayland-floaters-test",
                 "--test-input",
                 "--no-xwayland",
+                "--shell",
             ],
             native_env,
         )
@@ -486,6 +586,13 @@ def main():
         test_stylus_cursor_visual(session, win_b, artifacts)
         test_input_latency(session, win_a, log_a)
         test_touch_window_management(session, win_a_info["id"], log_a)
+        test_stylus_shell(session)
+        session.launch("ssd-client", [str(repository / "target" / profile / "examples/window")])
+        ssd = session.wait_for(
+            lambda: next((w for w in session.snapshot()["windows"] if w["title"] == "Floaters Vulkan client"), None),
+            "Floaters Vulkan client",
+        )
+        test_stylus_window_management(session, win_a_info["id"], log_a, ssd["id"], artifacts)
 
         comp_log = compositor_log.read_text(errors="replace")
         assert not re.search(r"Validation Error|VUID-|panicked at", comp_log), (

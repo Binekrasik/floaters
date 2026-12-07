@@ -410,6 +410,12 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
         return Err("test input requires nested --test-input mode");
     }
     let time = state.clock.now().as_millis();
+    if matches!(
+        event,
+        TestInput::Motion { .. } | TestInput::RelativeMotion { .. } | TestInput::Button { .. }
+    ) {
+        state.reveal_pointer();
+    }
     match *event {
         TestInput::Motion { x, y } => state.motion((x, y).into(), time),
         TestInput::RelativeMotion {

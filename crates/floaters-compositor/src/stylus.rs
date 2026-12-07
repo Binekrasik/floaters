@@ -1,6 +1,10 @@
 //! Artist-mode stylus (`zwp_tablet_manager_v2`) dispatch and the compressing dot cursor.
-use crate::{actions::Action, input::SurfaceTarget, protocol::State, scene::SceneElement};
-use floaters_core::WindowId;
+//!
+//! Surfaces whose client handles tablet input receive the stylus through the tablet protocol.
+//! Everywhere else (the shell, server-side decorations, the desktop and clients without
+//! tablet support) the stylus drives the pointer: the tip presses the primary button and
+//! the barrel buttons press the secondary and middle buttons.
+use crate::{input::SurfaceTarget, protocol::State, scene::SceneElement};
 use floaters_vulkan::{Error, VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::{
     backend::{
@@ -18,8 +22,10 @@ use smithay::{
         calloop::timer::{TimeoutAction, Timer},
         wayland_server::protocol::wl_surface::WlSurface,
     },
-    utils::{Buffer, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Transform},
-    wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait},
+    utils::{
+        Buffer, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Serial, Transform,
+    },
+    wayland::tablet_manager::{TabletDescriptor, TabletHandle, TabletSeatTrait, TabletToolHandle},
 };
 use std::{
     collections::BTreeSet,
@@ -37,6 +43,8 @@ const COMPRESSION_TICK: Duration = Duration::from_millis(8);
 const PRESS_DURATION_SECS: f32 = 0.035;
 /// Expansion duration on release back to hover.
 const RELEASE_DURATION_SECS: f32 = 0.045;
+/// Primary pointer button, which the stylus tip presses on surfaces without tablet support.
+const BTN_LEFT: u32 = 0x110;
 
 /// Optional artist-mode axes carried by a stylus proximity, motion, or tip event.
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,7 +67,7 @@ impl StylusAxes {
             || self.wheel.is_some()
     }
 
-    fn queue_on(self, tool: &smithay::wayland::tablet_manager::TabletToolHandle) {
+    fn queue_on(self, tool: &TabletToolHandle) {
         if let Some(pressure) = self.pressure
             && pressure.is_finite()
         {
@@ -151,15 +159,61 @@ struct ActiveStylus {
     position: Point<f64, Logical>,
     tip_down: bool,
     pressure: f64,
+    /// Stylus buttons held, as evdev codes.
     buttons: BTreeSet<u32>,
+    /// The tablet-aware surface that the tip or a button holds.
     grab: Option<WlSurface>,
     focused: Option<WlSurface>,
-    decoration_grab: Option<(WindowId, Action)>,
+    /// The `zwp_tablet_tool_v2.down` serial of the current contact on `grab`.
+    down_serial: Option<Serial>,
+    /// Pointer buttons the stylus holds on surfaces without tablet support.
+    pointer_buttons: BTreeSet<u32>,
     compression: f32,
     last_step_time: Instant,
 }
 
+/// Where the stylus sends its events.
+enum StylusRoute {
+    /// A surface whose client handles tablet input.
+    Tablet((WlSurface, Point<f64, Logical>)),
+    /// The pointer, for everything else.
+    Pointer,
+}
+
+/// The pointer button a stylus button presses on surfaces without tablet support.
+fn pointer_button(stylus_button: u32) -> Option<u32> {
+    match stylus_button {
+        // BTN_STYLUS and BTN_STYLUS2 act as the secondary and middle buttons.
+        0x14b => Some(0x111),
+        0x14c => Some(0x112),
+        0x110..=0x117 => Some(stylus_button),
+        _ => None,
+    }
+}
+
 impl ActiveStylus {
+    fn new(
+        tablet: TabletDescriptor,
+        tool: TabletToolDescriptor,
+        position: Point<f64, Logical>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            tablet,
+            tool,
+            position,
+            tip_down: false,
+            pressure: 0.0,
+            buttons: BTreeSet::new(),
+            grab: None,
+            focused: None,
+            down_serial: None,
+            pointer_buttons: BTreeSet::new(),
+            compression: 0.0,
+            last_step_time: now,
+        }
+    }
+
     fn target_compression(&self) -> f32 {
         if self.tip_down {
             #[expect(
@@ -213,6 +267,9 @@ impl ActiveStylus {
 /// Stylus proximity, tool grab, and cached compressing dot cursor textures.
 pub(crate) struct StylusState {
     active: Option<ActiveStylus>,
+    /// Whether the stylus moved the pointer last, which hides the pointer's cursor until the
+    /// mouse moves so the stylus dot stays the only cursor.
+    pub(crate) drives_pointer: bool,
     id: Id,
     commit: CommitCounter,
     last_rendered_step: Option<usize>,
@@ -223,6 +280,7 @@ impl Default for StylusState {
     fn default() -> Self {
         Self {
             active: None,
+            drives_pointer: false,
             id: Id::new(),
             commit: CommitCounter::default(),
             last_rendered_step: None,
@@ -439,10 +497,7 @@ impl State {
         tablet: TabletDescriptor,
         tool: TabletToolDescriptor,
         position: Point<f64, Logical>,
-    ) -> (
-        smithay::wayland::tablet_manager::TabletHandle,
-        smithay::wayland::tablet_manager::TabletToolHandle,
-    ) {
+    ) -> (TabletHandle, TabletToolHandle) {
         let tablet_seat = self.seat.tablet_seat();
         let display = self.display.clone();
         let tablet_handle = tablet_seat.add_tablet::<Self>(&display, &tablet);
@@ -456,40 +511,147 @@ impl State {
             self.cancel_stylus_input();
         }
         if self.stylus.active.is_none() {
-            self.stylus.active = Some(ActiveStylus {
-                tablet,
-                tool,
-                position,
-                tip_down: false,
-                pressure: 0.0,
-                buttons: BTreeSet::new(),
-                grab: None,
-                focused: None,
-                decoration_grab: None,
-                compression: 0.0,
-                last_step_time: Instant::now(),
-            });
+            self.stylus.active = Some(ActiveStylus::new(tablet, tool, position, Instant::now()));
         }
         (tablet_handle, tool_handle)
     }
 
-    fn stylus_focus_for(
-        &self,
-        position: Point<f64, Logical>,
-    ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if let Some(grab) = self
-            .stylus
-            .active
-            .as_ref()
-            .and_then(|active| active.grab.as_ref())
-        {
-            return self
-                .surface_origin_for(grab)
-                .map(|origin| (grab.clone(), origin));
+    fn update_stylus_position(&mut self, position: Point<f64, Logical>, axes: StylusAxes) {
+        if let Some(active) = &mut self.stylus.active {
+            active.position = position;
+            if let Some(pressure) = axes.pressure
+                && pressure.is_finite()
+            {
+                active.pressure = pressure.clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    /// Where stylus events at `position` go: a held tablet surface keeps them, held pointer
+    /// buttons keep them on the pointer, and otherwise the surface beneath decides.
+    fn stylus_route(&self, tool: &TabletToolHandle, position: Point<f64, Logical>) -> StylusRoute {
+        if let Some(active) = &self.stylus.active {
+            if let Some(grab) = &active.grab {
+                return self
+                    .surface_origin_for(grab)
+                    .map_or(StylusRoute::Pointer, |origin| {
+                        StylusRoute::Tablet((grab.clone(), origin))
+                    });
+            }
+            if !active.pointer_buttons.is_empty() {
+                return StylusRoute::Pointer;
+            }
         }
         match self.target_at(position) {
-            Some(SurfaceTarget::Surface { focus, .. }) => Some(focus),
-            Some(SurfaceTarget::Decoration(..)) | None => None,
+            Some(SurfaceTarget::Surface { focus, .. }) if tool.has_instance_for(&focus.0) => {
+                StylusRoute::Tablet(focus)
+            }
+            Some(SurfaceTarget::Surface { .. } | SurfaceTarget::Decoration(..)) | None => {
+                StylusRoute::Pointer
+            }
+        }
+    }
+
+    /// Sends a hovering or dragging stylus at `position` along its route.
+    fn stylus_hover(
+        &mut self,
+        tablet_handle: &TabletHandle,
+        tool_handle: &TabletToolHandle,
+        position: Point<f64, Logical>,
+        axes: StylusAxes,
+        time: u32,
+    ) {
+        match self.stylus_route(tool_handle, position) {
+            StylusRoute::Tablet(focus) => {
+                let entering = self
+                    .stylus
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.focused.as_ref() != Some(&focus.0));
+                if let Some(active) = &mut self.stylus.active {
+                    active.focused = Some(focus.0.clone());
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                self.record_input_serial(serial, Some(focus.0.clone()));
+                // Entering a surface sends proximity_in, which does not carry axes.
+                if !entering {
+                    axes.queue_on(tool_handle);
+                }
+                tool_handle.motion(position, Some(focus.clone()), tablet_handle, serial, time);
+                if entering && axes.any_present() {
+                    axes.queue_on(tool_handle);
+                    tool_handle.motion(
+                        position,
+                        Some(focus),
+                        tablet_handle,
+                        SERIAL_COUNTER.next_serial(),
+                        time,
+                    );
+                }
+            }
+            StylusRoute::Pointer => {
+                self.leave_stylus_tablet_focus(tablet_handle, tool_handle, position, time);
+                self.stylus_pointer_motion(position, time);
+            }
+        }
+    }
+
+    fn leave_stylus_tablet_focus(
+        &mut self,
+        tablet_handle: &TabletHandle,
+        tool_handle: &TabletToolHandle,
+        position: Point<f64, Logical>,
+        time: u32,
+    ) {
+        if let Some(active) = &mut self.stylus.active
+            && active.focused.take().is_some()
+        {
+            tool_handle.motion(
+                position,
+                None,
+                tablet_handle,
+                SERIAL_COUNTER.next_serial(),
+                time,
+            );
+        }
+    }
+
+    /// Whether the mouse holds a button or drags a window, so the stylus leaves the shared
+    /// pointer alone.
+    fn mouse_holds_pointer(&self) -> bool {
+        self.stylus
+            .active
+            .as_ref()
+            .is_none_or(|active| active.pointer_buttons.is_empty())
+            && (!self.pointer_buttons.is_empty() || self.interaction.is_some())
+    }
+
+    /// Moves the pointer with the stylus and hides the pointer's cursor behind the stylus dot.
+    fn stylus_pointer_motion(&mut self, position: Point<f64, Logical>, time: u32) {
+        if self.mouse_holds_pointer() {
+            return;
+        }
+        if !self.stylus.drives_pointer {
+            self.stylus.drives_pointer = true;
+            self.update_cursor();
+        }
+        self.motion(position, time);
+    }
+
+    fn stylus_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if state == ButtonState::Pressed && self.mouse_holds_pointer() {
+            return;
+        }
+        let changed = self
+            .stylus
+            .active
+            .as_mut()
+            .is_some_and(|active| match state {
+                ButtonState::Pressed => active.pointer_buttons.insert(button),
+                ButtonState::Released => active.pointer_buttons.remove(&button),
+            });
+        if changed {
+            self.button(button, state, time);
         }
     }
 
@@ -502,58 +664,17 @@ impl State {
         axes: StylusAxes,
         time: u32,
     ) {
-        let old_bounds = self.stylus.bounds();
         if !in_proximity {
-            if let Some(active) = self.stylus.active.take()
-                && let Some(tool_handle) = self.seat.tablet_seat().get_tool(&active.tool)
-            {
-                for button in active.buttons {
-                    tool_handle.button(
-                        button,
-                        ButtonState::Released,
-                        SERIAL_COUNTER.next_serial(),
-                        time,
-                    );
-                }
-                if active.tip_down {
-                    tool_handle.tip_up(time);
-                }
-                tool_handle.proximity_out(time);
-            }
-            self.request_stylus_damage(old_bounds, None);
+            self.end_stylus(time);
             return;
         }
         let Some(position) = self.clamp_pointer_position(position) else {
             return;
         };
+        let old_bounds = self.stylus.bounds();
         let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
-        if let Some(active) = &mut self.stylus.active {
-            active.position = position;
-            if let Some(pressure) = axes.pressure
-                && pressure.is_finite()
-            {
-                active.pressure = pressure.clamp(0.0, 1.0);
-            }
-        }
-        let focus = self.stylus_focus_for(position);
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some((ref surface, _)) = focus {
-            self.record_input_serial(serial, Some(surface.clone()));
-        }
-        if let Some(active) = &mut self.stylus.active {
-            active.focused = focus.as_ref().map(|(surface, _)| surface.clone());
-        }
-        tool_handle.motion(position, focus.clone(), &tablet_handle, serial, time);
-        if axes.any_present() && focus.is_some() {
-            axes.queue_on(&tool_handle);
-            tool_handle.motion(
-                position,
-                focus,
-                &tablet_handle,
-                SERIAL_COUNTER.next_serial(),
-                time,
-            );
-        }
+        self.update_stylus_position(position, axes);
+        self.stylus_hover(&tablet_handle, &tool_handle, position, axes, time);
         self.request_stylus_damage(old_bounds, self.stylus.bounds());
     }
 
@@ -570,26 +691,8 @@ impl State {
         };
         let old_bounds = self.stylus.bounds();
         let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
-        if let Some(active) = &mut self.stylus.active {
-            active.position = position;
-            if let Some(pressure) = axes.pressure
-                && pressure.is_finite()
-            {
-                active.pressure = pressure.clamp(0.0, 1.0);
-            }
-        }
-        let focus = self.stylus_focus_for(position);
-        if let Some(active) = &mut self.stylus.active {
-            active.focused = focus.as_ref().map(|(surface, _)| surface.clone());
-        }
-        axes.queue_on(&tool_handle);
-        tool_handle.motion(
-            position,
-            focus,
-            &tablet_handle,
-            SERIAL_COUNTER.next_serial(),
-            time,
-        );
+        self.update_stylus_position(position, axes);
+        self.stylus_hover(&tablet_handle, &tool_handle, position, axes, time);
         self.sync_stylus_cursor_timer();
         self.request_stylus_damage(old_bounds, self.stylus.bounds());
     }
@@ -610,15 +713,12 @@ impl State {
         self.super_tap = None;
         let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
         let now = Instant::now();
-        if let Some(active) = &mut self.stylus.active {
-            active.position = position;
-            if let Some(pressure) = axes.pressure
-                && pressure.is_finite()
-            {
-                active.pressure = pressure.clamp(0.0, 1.0);
-            } else if !down {
-                active.pressure = 0.0;
-            }
+        self.update_stylus_position(position, axes);
+        if !down
+            && axes.pressure.is_none()
+            && let Some(active) = &mut self.stylus.active
+        {
+            active.pressure = 0.0;
         }
         if down {
             self.stylus_tip_down(&tablet_handle, &tool_handle, position, axes, time, now);
@@ -631,132 +731,144 @@ impl State {
 
     fn stylus_tip_down(
         &mut self,
-        tablet_handle: &smithay::wayland::tablet_manager::TabletHandle,
-        tool_handle: &smithay::wayland::tablet_manager::TabletToolHandle,
+        tablet_handle: &TabletHandle,
+        tool_handle: &TabletToolHandle,
         position: Point<f64, Logical>,
         axes: StylusAxes,
         time: u32,
         now: Instant,
     ) {
-        if self.recovery_prompt.is_none()
-            && !self.switcher.is_open()
-            && !self.dismiss_popups_outside_at(position)
-        {
-            match self.target_at(position) {
-                Some(SurfaceTarget::Surface {
-                    focus: (surface, mut origin),
-                    window,
-                }) => {
-                    if let Some(id) = window {
-                        self.focus(id);
-                        if let Some(updated) = self.surface_origin_for(&surface) {
-                            origin = updated;
-                        }
-                    }
-                    if let Some(active) = &mut self.stylus.active {
-                        active.grab = Some(surface.clone());
-                        active.focused = Some(surface.clone());
-                    }
-                    let motion_serial = SERIAL_COUNTER.next_serial();
-                    self.record_input_serial(motion_serial, Some(surface.clone()));
-                    tool_handle.motion(
-                        position,
-                        Some((surface.clone(), origin)),
-                        tablet_handle,
-                        motion_serial,
-                        time,
-                    );
-                    let down_serial = SERIAL_COUNTER.next_serial();
-                    self.record_input_serial(down_serial, Some(surface.clone()));
-                    tool_handle.tip_down(down_serial, time);
-                    if axes.any_present() {
-                        axes.queue_on(tool_handle);
-                        tool_handle.motion(
-                            position,
-                            Some((surface, origin)),
-                            tablet_handle,
-                            SERIAL_COUNTER.next_serial(),
-                            time,
-                        );
-                    }
-                }
-                Some(SurfaceTarget::Decoration(id, hit)) => {
-                    self.focus(id);
-                    if let crate::decorations::Hit::Caption(action) = hit
-                        && let Some(active) = &mut self.stylus.active
-                    {
-                        active.decoration_grab = Some((id, action));
-                    }
-                }
-                None => {}
-            }
-        }
         if let Some(active) = &mut self.stylus.active {
             active.tip_down = true;
             active.impulse_press(now);
+        }
+        let held = self
+            .stylus
+            .active
+            .as_ref()
+            .is_some_and(|active| active.grab.is_some() || !active.pointer_buttons.is_empty());
+        if held {
+            // A barrel button already holds a surface; the tip joins that contact.
+            if matches!(
+                self.stylus_route(tool_handle, position),
+                StylusRoute::Tablet(_)
+            ) {
+                self.send_stylus_tip_down(tablet_handle, tool_handle, position, axes, time);
+            } else {
+                self.stylus_pointer_motion(position, time);
+                self.stylus_pointer_button(BTN_LEFT, ButtonState::Pressed, time);
+            }
+            return;
+        }
+        match self.coarse_target_at(position) {
+            Some(SurfaceTarget::Decoration(id, crate::decorations::Hit::Resize(edge))) => {
+                if self.mouse_holds_pointer() || self.dismiss_popups_outside_at(position) {
+                    return;
+                }
+                self.leave_stylus_tablet_focus(tablet_handle, tool_handle, position, time);
+                self.stylus_pointer_motion(position, time);
+                if self.start_pointer_interaction(id, Some(edge))
+                    && let Some(active) = &mut self.stylus.active
+                {
+                    active.pointer_buttons.insert(BTN_LEFT);
+                }
+            }
+            Some(SurfaceTarget::Surface {
+                focus: (surface, _),
+                window,
+            }) if tool_handle.has_instance_for(&surface) => {
+                if self.dismiss_popups_outside_at(position) {
+                    return;
+                }
+                if let Some(id) = window {
+                    self.focus(id);
+                }
+                if let Some(active) = &mut self.stylus.active {
+                    active.grab = Some(surface);
+                }
+                self.send_stylus_tip_down(tablet_handle, tool_handle, position, axes, time);
+            }
+            Some(SurfaceTarget::Surface { .. } | SurfaceTarget::Decoration(..)) | None => {
+                self.leave_stylus_tablet_focus(tablet_handle, tool_handle, position, time);
+                self.stylus_pointer_motion(position, time);
+                self.stylus_pointer_button(BTN_LEFT, ButtonState::Pressed, time);
+            }
+        }
+    }
+
+    /// Sends `down` to the held tablet surface, after a motion that puts the tool over it.
+    fn send_stylus_tip_down(
+        &mut self,
+        tablet_handle: &TabletHandle,
+        tool_handle: &TabletToolHandle,
+        position: Point<f64, Logical>,
+        axes: StylusAxes,
+        time: u32,
+    ) {
+        self.stylus_hover(tablet_handle, tool_handle, position, axes, time);
+        let Some(surface) = self
+            .stylus
+            .active
+            .as_ref()
+            .and_then(|active| active.focused.clone())
+        else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.record_input_serial(serial, Some(surface));
+        tool_handle.tip_down(serial, time);
+        if let Some(active) = &mut self.stylus.active {
+            active.down_serial = Some(serial);
         }
     }
 
     fn stylus_tip_up(
         &mut self,
-        tablet_handle: &smithay::wayland::tablet_manager::TabletHandle,
-        tool_handle: &smithay::wayland::tablet_manager::TabletToolHandle,
+        tablet_handle: &TabletHandle,
+        tool_handle: &TabletToolHandle,
         position: Point<f64, Logical>,
         axes: StylusAxes,
         time: u32,
         now: Instant,
     ) {
-        let focus = self.stylus_focus_for(position);
-        if axes.any_present() && focus.is_some() {
-            axes.queue_on(tool_handle);
-            tool_handle.motion(
-                position,
-                focus,
-                tablet_handle,
-                SERIAL_COUNTER.next_serial(),
-                time,
-            );
-        }
-        tool_handle.tip_up(time);
-        let caption = self
+        if self
             .stylus
             .active
-            .as_mut()
-            .and_then(|active| active.decoration_grab.take());
-        if let Some((id, action)) = caption
-            && matches!(
-                self.target_at(position),
-                Some(SurfaceTarget::Decoration(target, crate::decorations::Hit::Caption(hit)))
-                if target == id && hit == action
-            )
+            .as_ref()
+            .is_some_and(|active| active.pointer_buttons.contains(&BTN_LEFT))
         {
-            self.apply_action(action, Some(id));
+            self.stylus_pointer_motion(position, time);
+            self.stylus_pointer_button(BTN_LEFT, ButtonState::Released, time);
+        } else {
+            if let StylusRoute::Tablet(focus) = self.stylus_route(tool_handle, position)
+                && axes.any_present()
+            {
+                axes.queue_on(tool_handle);
+                tool_handle.motion(
+                    position,
+                    Some(focus),
+                    tablet_handle,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                );
+            }
+            tool_handle.tip_up(time);
         }
-        let release_grab = if let Some(active) = &mut self.stylus.active {
+        if let Some(active) = &mut self.stylus.active {
             active.tip_down = false;
+            active.down_serial = None;
             active.last_step_time = now;
             if active.buttons.is_empty() {
                 active.grab = None;
-                true
-            } else {
-                false
             }
-        } else {
-            false
-        };
-        if release_grab {
-            let hover = self.stylus_focus_for(position);
-            if let Some(active) = &mut self.stylus.active {
-                active.focused = hover.as_ref().map(|(surface, _)| surface.clone());
-            }
-            tool_handle.motion(
-                position,
-                hover,
-                tablet_handle,
-                SERIAL_COUNTER.next_serial(),
-                time,
-            );
         }
+        self.stylus_hover(
+            tablet_handle,
+            tool_handle,
+            position,
+            StylusAxes::default(),
+            time,
+        );
     }
 
     pub(crate) fn stylus_button(
@@ -776,77 +888,75 @@ impl State {
             .map_or(self.pointer_location, |active| active.position);
         let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
         let now = Instant::now();
-        let changed = if let Some(active) = &mut self.stylus.active {
-            match state {
+        let changed = self
+            .stylus
+            .active
+            .as_mut()
+            .is_some_and(|active| match state {
                 ButtonState::Pressed => active.buttons.insert(button),
                 ButtonState::Released => active.buttons.remove(&button),
-            }
-        } else {
-            false
-        };
+            });
         if !changed {
             return;
         }
-        if state == ButtonState::Pressed {
-            if self
-                .stylus
-                .active
-                .as_ref()
-                .is_some_and(|active| active.grab.is_none())
-                && let Some(SurfaceTarget::Surface {
-                    focus: (surface, origin),
-                    window,
-                }) = self.target_at(position)
-            {
-                if let Some(id) = window {
-                    self.focus(id);
-                }
-                let origin = self.surface_origin_for(&surface).unwrap_or(origin);
-                if let Some(active) = &mut self.stylus.active {
-                    active.grab = Some(surface.clone());
-                    active.focused = Some(surface.clone());
-                }
-                tool_handle.motion(
-                    position,
-                    Some((surface, origin)),
-                    &tablet_handle,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                );
-            }
-            if let Some(active) = &mut self.stylus.active {
+        if let Some(active) = &mut self.stylus.active {
+            if state == ButtonState::Pressed {
                 active.impulse_press(now);
+            } else {
+                active.last_step_time = now;
             }
-        } else if let Some(active) = &mut self.stylus.active {
-            active.last_step_time = now;
         }
-        let serial = SERIAL_COUNTER.next_serial();
-        let focused = self
-            .stylus
-            .active
-            .as_ref()
-            .and_then(|active| active.focused.clone());
-        self.record_input_serial(serial, focused);
-        tool_handle.button(button, state, serial, time);
-        if state == ButtonState::Released
-            && self
+        let on_pointer = match state {
+            ButtonState::Pressed => {
+                matches!(
+                    self.stylus_route(&tool_handle, position),
+                    StylusRoute::Pointer
+                )
+            }
+            ButtonState::Released => self.stylus.active.as_ref().is_some_and(|active| {
+                pointer_button(button).is_some_and(|code| active.pointer_buttons.contains(&code))
+            }),
+        };
+        if on_pointer {
+            if let Some(code) = pointer_button(button) {
+                self.stylus_pointer_motion(position, time);
+                self.stylus_pointer_button(code, state, time);
+            }
+        } else {
+            if state == ButtonState::Pressed
+                && let StylusRoute::Tablet((surface, _)) = self.stylus_route(&tool_handle, position)
+                && let Some(active) = &mut self.stylus.active
+                && active.grab.is_none()
+            {
+                active.grab = Some(surface);
+            }
+            self.stylus_hover(
+                &tablet_handle,
+                &tool_handle,
+                position,
+                StylusAxes::default(),
+                time,
+            );
+            let serial = SERIAL_COUNTER.next_serial();
+            let focused = self
                 .stylus
                 .active
                 .as_ref()
-                .is_some_and(|active| !active.tip_down && active.buttons.is_empty())
+                .and_then(|active| active.focused.clone());
+            self.record_input_serial(serial, focused);
+            tool_handle.button(button, state, serial, time);
+        }
+        if state == ButtonState::Released
+            && let Some(active) = &mut self.stylus.active
+            && !active.tip_down
+            && active.buttons.is_empty()
         {
-            if let Some(active) = &mut self.stylus.active {
-                active.grab = None;
-            }
-            let hover = self.stylus_focus_for(position);
-            if let Some(active) = &mut self.stylus.active {
-                active.focused = hover.as_ref().map(|(surface, _)| surface.clone());
-            }
-            tool_handle.motion(
-                position,
-                hover,
+            active.grab = None;
+            self.stylus_hover(
                 &tablet_handle,
-                SERIAL_COUNTER.next_serial(),
+                &tool_handle,
+                position,
+                StylusAxes::default(),
                 time,
             );
         }
@@ -854,26 +964,81 @@ impl State {
         self.request_stylus_damage(old_bounds, self.stylus.bounds());
     }
 
-    pub(crate) fn cancel_stylus_input(&mut self) {
-        let old_bounds = self.stylus.bounds();
+    /// Hands the stylus contact that pressed `surface` with `serial` over to a compositor move
+    /// or resize, as a client asks for with `xdg_toplevel.move` or `resize` on a tip down.
+    ///
+    /// Returns whether `serial` belongs to the stylus, so the caller stops looking for another
+    /// input that owns it.
+    pub(crate) fn start_stylus_client_interaction(
+        &mut self,
+        surface: &WlSurface,
+        serial: Serial,
+        edge: Option<floaters_core::ResizeEdge>,
+    ) -> bool {
+        let Some((tool, position)) = self.stylus.active.as_ref().and_then(|active| {
+            let grab = active.grab.as_ref()?;
+            (active.down_serial == Some(serial) && crate::touch::root_surface(grab) == *surface)
+                .then(|| (active.tool.clone(), active.position))
+        }) else {
+            return false;
+        };
+        if !self.authorized_serial(serial, surface) || self.mouse_holds_pointer() {
+            return true;
+        }
+        let Some(id) = self.window_id(surface) else {
+            return true;
+        };
         let time = self.clock.now().as_millis();
-        if let Some(active) = self.stylus.active.take()
-            && let Some(tool_handle) = self.seat.tablet_seat().get_tool(&active.tool)
-        {
-            for button in active.buttons {
-                tool_handle.button(
-                    button,
-                    ButtonState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                );
-            }
-            if active.tip_down {
-                tool_handle.tip_up(time);
-            }
+        // The client sees its contact end; the pointer carries the drag from here.
+        if let Some(tool_handle) = self.seat.tablet_seat().get_tool(&tool) {
+            tool_handle.tip_up(time);
             tool_handle.proximity_out(time);
         }
+        if let Some(active) = &mut self.stylus.active {
+            active.grab = None;
+            active.focused = None;
+            active.down_serial = None;
+        }
+        self.stylus_pointer_motion(position, time);
+        if self.start_pointer_interaction(id, edge)
+            && let Some(active) = &mut self.stylus.active
+        {
+            active.pointer_buttons.insert(BTN_LEFT);
+        }
+        true
+    }
+
+    /// Releases everything the stylus holds and removes its cursor, as when it leaves
+    /// proximity.
+    fn end_stylus(&mut self, time: u32) {
+        let old_bounds = self.stylus.bounds();
+        if let Some(active) = self.stylus.active.take() {
+            for button in active.pointer_buttons {
+                self.button(button, ButtonState::Released, time);
+            }
+            if let Some(tool_handle) = self.seat.tablet_seat().get_tool(&active.tool) {
+                if active.focused.is_some() {
+                    for button in active.buttons {
+                        tool_handle.button(
+                            button,
+                            ButtonState::Released,
+                            SERIAL_COUNTER.next_serial(),
+                            time,
+                        );
+                    }
+                }
+                if active.tip_down {
+                    tool_handle.tip_up(time);
+                }
+                tool_handle.proximity_out(time);
+            }
+        }
         self.request_stylus_damage(old_bounds, None);
+    }
+
+    pub(crate) fn cancel_stylus_input(&mut self) {
+        let time = self.clock.now().as_millis();
+        self.end_stylus(time);
     }
 
     pub(crate) fn cancel_surface_stylus(&mut self, surface: &WlSurface) {
@@ -890,6 +1055,7 @@ impl State {
             }
             active.grab = None;
             active.focused = None;
+            active.down_serial = None;
         }
     }
 
@@ -967,21 +1133,22 @@ mod tests {
     }
 
     #[test]
+    fn barrel_buttons_press_secondary_and_middle_pointer_buttons() {
+        assert_eq!(pointer_button(0x14b), Some(0x111));
+        assert_eq!(pointer_button(0x14c), Some(0x112));
+        assert_eq!(pointer_button(0x110), Some(0x110));
+        assert_eq!(pointer_button(0x149), None);
+    }
+
+    #[test]
     fn stylus_compression_responds_to_both_tip_landing_and_button_presses() {
         let now = Instant::now();
-        let mut active = ActiveStylus {
-            tablet: synthetic_tablet(),
-            tool: synthetic_tool(),
-            position: (200.0, 150.0).into(),
-            tip_down: false,
-            pressure: 0.0,
-            buttons: BTreeSet::new(),
-            grab: None,
-            focused: None,
-            decoration_grab: None,
-            compression: 0.0,
-            last_step_time: now,
-        };
+        let mut active = ActiveStylus::new(
+            synthetic_tablet(),
+            synthetic_tool(),
+            (200.0, 150.0).into(),
+            now,
+        );
         assert_eq!(active.target_compression(), 0.0);
 
         // Tip landing compresses immediately and reaches target within PRESS_DURATION_SECS.
@@ -1018,19 +1185,12 @@ mod gpu_tests {
         let mut stylus = StylusState::default();
         let now = Instant::now();
         assert!(stylus.element(&mut renderer, (0, 0), now)?.is_none());
-        stylus.active = Some(ActiveStylus {
-            tablet: synthetic_tablet(),
-            tool: synthetic_tool(),
-            position: (100.0, 100.0).into(),
-            tip_down: false,
-            pressure: 0.0,
-            buttons: BTreeSet::new(),
-            grab: None,
-            focused: None,
-            decoration_grab: None,
-            compression: 0.0,
-            last_step_time: now,
-        });
+        stylus.active = Some(ActiveStylus::new(
+            synthetic_tablet(),
+            synthetic_tool(),
+            (100.0, 100.0).into(),
+            now,
+        ));
         let hover = stylus
             .element(&mut renderer, (0, 0), now)?
             .expect("hover stylus dot");

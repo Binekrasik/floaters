@@ -120,6 +120,7 @@ impl State {
                 self.keyboard_input(event.key_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerMotion { event } => {
+                self.reveal_pointer();
                 let now = std::time::Duration::from_micros(self.clock.now().as_micros());
                 self.pointer_sample = Some(std::time::Duration::from_micros(event.time()));
                 self.latency.record(
@@ -136,15 +137,18 @@ impl State {
                 self.motion(self.pointer_location + delta, event.time_msec());
             }
             InputEvent::PointerMotionAbsolute { event } => {
+                self.reveal_pointer();
                 self.record_input_dispatch(event.time());
                 if let Some(position) = self.absolute_event_position(&event) {
                     self.motion(position, event.time_msec());
                 }
             }
             InputEvent::PointerButton { event } => {
+                self.reveal_pointer();
                 self.button(event.button_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerAxis { event } => {
+                self.reveal_pointer();
                 self.super_tap = None;
                 if self.recovery_prompt.is_some() {
                     return;
@@ -1312,7 +1316,9 @@ impl State {
         serial: Serial,
         edge: Option<ResizeEdge>,
     ) {
-        if self.start_touch_client_interaction(surface, serial, edge) {
+        if self.start_touch_client_interaction(surface, serial, edge)
+            || self.start_stylus_client_interaction(surface, serial, edge)
+        {
             return;
         }
         let Some(pointer) = self.seat.get_pointer() else {
@@ -1338,6 +1344,26 @@ impl State {
             return;
         };
         self.start_interaction(id, edge, InteractionSource::Client, grab.location);
+    }
+
+    /// Starts a compositor move or resize of `id` that the primary button holds, at the
+    /// current pointer location. Returns whether it started.
+    pub(crate) fn start_pointer_interaction(
+        &mut self,
+        id: WindowId,
+        edge: Option<ResizeEdge>,
+    ) -> bool {
+        self.focus(id);
+        self.start_interaction(
+            id,
+            edge,
+            InteractionSource::Compositor { button: 0x110 },
+            self.pointer_location,
+        );
+        self.update_pointer_cursor();
+        self.interaction
+            .as_ref()
+            .is_some_and(|interaction| interaction.id == id)
     }
 
     fn start_interaction(

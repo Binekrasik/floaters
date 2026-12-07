@@ -412,9 +412,12 @@ impl State {
     }
 
     pub(crate) fn update_cursor(&mut self) {
-        let image = self
-            .cursor_override
-            .map_or_else(|| self.client_cursor.clone(), CursorImageStatus::Named);
+        let image = if self.stylus.drives_pointer {
+            CursorImageStatus::Hidden
+        } else {
+            self.cursor_override
+                .map_or_else(|| self.client_cursor.clone(), CursorImageStatus::Named)
+        };
         if self.cursor == image {
             return;
         }
@@ -425,6 +428,13 @@ impl State {
         self.cursor = image;
         self.arm_cursor_animation();
         self.request_cursor_update(old);
+    }
+    /// Shows the pointer's cursor again after the stylus hid it; called on mouse input.
+    pub(crate) fn reveal_pointer(&mut self) {
+        if self.stylus.drives_pointer {
+            self.stylus.drives_pointer = false;
+            self.update_cursor();
+        }
     }
     pub(crate) fn request_output_redraw(&mut self, id: floaters_core::OutputId) {
         self.request_output_frame(id, false);

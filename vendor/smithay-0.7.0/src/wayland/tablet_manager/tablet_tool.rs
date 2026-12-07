@@ -314,6 +314,17 @@ impl TabletToolHandle {
         self.inner.lock().unwrap().instances.push(wl_tool.downgrade());
     }
 
+    /// Whether the client owning `surface` has an object for this tool, so tablet events
+    /// focused on `surface` reach it.
+    pub fn has_instance_for(&self, surface: &WlSurface) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .instances
+            .iter()
+            .any(|instance| instance.id().same_client_as(&surface.id()) && instance.upgrade().is_ok())
+    }
+
     /// Notify that this tool is focused on a certain surface.
     ///
     /// You provide the location of the tool, in the form of:

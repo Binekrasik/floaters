@@ -116,6 +116,7 @@ impl ApplicationHandler for Application {
                     .as_ref()
                     .is_some_and(|nested| nested.pointer_grabbed) =>
             {
+                state.reveal_pointer();
                 state.motion((position.x, position.y).into(), time);
             }
             WindowEvent::Focused(focused) => state.nested_focus_changed(focused, time),
@@ -132,6 +133,7 @@ impl ApplicationHandler for Application {
                     MouseButton::Forward => 0x114,
                     MouseButton::Other(code) => u32::from(code),
                 };
+                state.reveal_pointer();
                 state.button(
                     code,
                     if pressed == ElementState::Pressed {
@@ -164,6 +166,7 @@ impl ApplicationHandler for Application {
                     MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 15.0, f64::from(y) * 15.0),
                     MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
                 };
+                state.reveal_pointer();
                 if let Some(pointer) = state.seat.get_pointer() {
                     pointer.axis(
                         state,

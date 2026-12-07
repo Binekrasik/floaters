@@ -452,7 +452,7 @@ impl State {
     }
 }
 
-fn root_surface(surface: &WlSurface) -> WlSurface {
+pub(crate) fn root_surface(surface: &WlSurface) -> WlSurface {
     let mut root = surface.clone();
     while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
         root = parent;
