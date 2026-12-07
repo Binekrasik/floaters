@@ -60,7 +60,8 @@ struct DesktopFrame {
     damaged_at: Option<Duration>,
     /// Target refresh when the frame started without a pending flip.
     aim: Option<Duration>,
-    /// Whether late latching delayed the start of this frame.
+    /// Whether the schedule rather than readiness timed this frame: late latching delayed
+    /// its start, or it finished rendering early and waited for [`Schedule::commit_at`].
     latched: bool,
 }
 
@@ -82,9 +83,18 @@ const SLOW_WAITS: usize = 3;
 /// latch lead covers.
 const LATCH_COSTS: usize = 16;
 /// Time the latch lead keeps beyond the slowest recent frame cost, for the commit and
-/// wakeup jitter. Also used as the active-output hardware cursor allowance so cursor-only
-/// commits never fire ahead of a latched desktop frame.
+/// wakeup jitter.
 const LATCH_MARGIN: Duration = Duration::from_micros(1500);
+/// How long before its target refresh a commit goes to KMS when the schedule picks the
+/// moment: cursor-only flips, finished desktop frames that carry the hardware cursor, and
+/// frames still rendering, which go with their fence. Every refresh then samples the
+/// cursor position at the same phase, so its motion stays even whichever kind of commit
+/// shows it.
+const COMMIT_LEAD: Duration = Duration::from_micros(1500);
+/// How long the latest presentation predicts later refreshes. Display and CPU clocks drift
+/// apart by tens of parts per million, so the extrapolated phase stays well within the
+/// commit lead for this long; an older one could put a commit point after the real refresh.
+const PHASE_HORIZON: Duration = Duration::from_secs(1);
 /// Consecutive on-time desktop frames required before `latch_penalty` decays one step.
 const LATCH_DECAY_HITS: u32 = 60;
 /// Minimum step by which `latch_penalty` decays once [`LATCH_DECAY_HITS`] frames land on time.
@@ -143,9 +153,14 @@ impl Default for Schedule {
     }
 }
 impl Schedule {
+    /// The next refresh after `now`, extrapolated from the latest presentation. Absent
+    /// without one or once it is [`PHASE_HORIZON`] old.
     pub(crate) fn target(&self, now: Duration) -> Option<Duration> {
         let previous = self.presentation?;
         let elapsed = now.saturating_sub(previous);
+        if elapsed >= PHASE_HORIZON {
+            return None;
+        }
         let intervals =
             u32::try_from(elapsed.as_nanos() / self.interval.as_nanos()).unwrap_or(u32::MAX);
         Some(previous.saturating_add(self.interval.saturating_mul(intervals.saturating_add(1))))
@@ -261,6 +276,26 @@ impl Schedule {
         }
         self.target(now).map(|target| target.saturating_sub(lead))
     }
+    /// How long before its target refresh a scheduled commit goes to KMS: [`COMMIT_LEAD`] up
+    /// to a quarter refresh, plus any miss penalty, up to half a refresh in all.
+    pub(crate) fn commit_lead(&self) -> Duration {
+        COMMIT_LEAD
+            .min(self.interval / 4)
+            .saturating_add(self.latch_penalty)
+            .min(self.interval / 2)
+    }
+    /// When a commit for `target` goes to KMS: [`Self::commit_lead`] before it, or at `now`
+    /// without a target. A time before `now` means at once.
+    pub(crate) fn commit_at(&self, target: Option<Duration>, now: Duration) -> Duration {
+        target.map_or(now, |target| target.saturating_sub(self.commit_lead()))
+    }
+    /// Marks the prepared desktop frame as waiting for [`Self::commit_at`] after its rendering
+    /// finished, so missing its refresh counts like a latched miss.
+    pub(crate) fn held(&mut self) {
+        if let Some(prepared) = &mut self.rendering {
+            prepared.frame.latched = true;
+        }
+    }
     /// Records one desktop frame's CPU render, submission-to-fence readiness and KMS commit time.
     pub(crate) fn observe_frame_cost(&mut self, cost: Duration) {
         if let Some(slot) = self.costs.get_mut(self.next_cost) {
@@ -284,18 +319,10 @@ impl Schedule {
                 return None;
             }
         }
-        let active = self
-            .desktop_presentation
-            .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2));
-        Some(if active {
-            self.presentation.map_or(now, |previous| {
-                previous
-                    .saturating_add(self.interval)
-                    .saturating_sub(LATCH_MARGIN.min(self.interval / 2))
-            })
-        } else {
-            now
-        })
+        // The same phase whether or not the desktop has been presenting: switching between
+        // committing right after a refresh and shortly before the next one would show one
+        // refresh with most of a refresh less or more cursor motion than its neighbours.
+        Some(self.commit_at(self.target(now), now))
     }
     fn requested_deadline(&self, now: Duration) -> Option<Duration> {
         self.desktop_deadline(now)
@@ -661,6 +688,119 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_commits_go_shortly_before_their_target() {
+        let mut schedule = Schedule::default();
+        let now = Duration::from_millis(100);
+        let target = Duration::from_millis(105);
+        schedule.interval = Duration::from_nanos(1_000_000_000 / 165);
+        assert_eq!(
+            schedule.commit_at(Some(target), now),
+            target.saturating_sub(COMMIT_LEAD)
+        );
+        // At 240 Hz the lead shrinks to a quarter refresh, leaving most of the refresh to finish.
+        let hz240 = Duration::from_nanos(1_000_000_000 / 240);
+        schedule.interval = hz240;
+        assert_eq!(
+            schedule.commit_at(Some(target), now),
+            target.saturating_sub(hz240 / 4)
+        );
+        // A miss penalty moves the commit earlier, by at most half a refresh in all.
+        schedule.latch_penalty = Duration::from_micros(500);
+        assert_eq!(
+            schedule.commit_at(Some(target), now),
+            target.saturating_sub(hz240 / 4 + Duration::from_micros(500))
+        );
+        schedule.latch_penalty = hz240;
+        assert_eq!(
+            schedule.commit_at(Some(target), now),
+            target.saturating_sub(hz240 / 2)
+        );
+        // A commit without a target, or one already past it, goes at once.
+        assert_eq!(schedule.commit_at(None, now), now);
+        assert!(schedule.commit_at(Some(now), now) <= now);
+    }
+
+    /// Simulates a 165 Hz output with a hardware cursor moved by a 1000 Hz mouse while
+    /// sporadic desktop damage arrives every `damage_every`, and returns how long before
+    /// its refresh each presented cursor position was committed.
+    fn cursor_commit_leads(cost: Duration, damage_every: Duration) -> Vec<Duration> {
+        let (mut schedule, start) = latched(cost);
+        schedule.set_cursor_plane(true);
+        let interval = schedule.interval();
+        let step = Duration::from_micros(50);
+        let mouse = Duration::from_millis(1);
+        let mut leads = Vec::new();
+        // The pending commit's time and the refresh it lands on.
+        let mut pending: Option<(Duration, Duration)> = None;
+        // The prepared desktop frame's readiness and target.
+        let mut prepared: Option<(Duration, Option<Duration>)> = None;
+        let refresh_after = |at: Duration| {
+            let elapsed = at.saturating_sub(start).as_nanos() / interval.as_nanos();
+            start + interval * (u32::try_from(elapsed).unwrap() + 1)
+        };
+        let mut offset = Duration::ZERO;
+        while offset < Duration::from_millis(500) {
+            let now = start + offset;
+            if let Some((committed, vblank)) = pending
+                && now >= vblank
+            {
+                pending = None;
+                leads.push(vblank.saturating_sub(committed));
+                if schedule.completed(Some(vblank), None).is_some() {
+                    schedule.observe_frame_cost(cost);
+                }
+            }
+            if offset.as_nanos().is_multiple_of(mouse.as_nanos()) {
+                schedule.request_cursor();
+            }
+            if offset.as_nanos().is_multiple_of(damage_every.as_nanos()) {
+                schedule.request_damage();
+            }
+            if let Some((ready, target)) = prepared
+                && pending.is_none()
+                && now >= ready
+                && now >= schedule.commit_at(target, now)
+            {
+                prepared = None;
+                schedule.submitted();
+                pending = Some((now, refresh_after(now)));
+            }
+            if pending.is_none() && schedule.can_render(now) {
+                if schedule.cursor_due(now) && (!schedule.desktop_due(now) || prepared.is_some()) {
+                    schedule.cursor_submitted();
+                    pending = Some((now, refresh_after(now)));
+                } else if prepared.is_none() && schedule.desktop_due(now) {
+                    let target = schedule.target(now);
+                    schedule.render_started(now);
+                    prepared = Some((now + cost, target));
+                }
+            }
+            offset += step;
+        }
+        leads
+    }
+
+    #[test]
+    fn cursor_commits_keep_one_phase_with_sporadic_desktop_damage() {
+        for cost in [Duration::from_micros(300), Duration::from_micros(900)] {
+            for damage_every in [Duration::from_millis(50), Duration::from_millis(13)] {
+                let leads = cursor_commit_leads(cost, damage_every);
+                assert!(leads.len() > 70, "cursor shown on most refreshes");
+                let earliest = leads.iter().max().unwrap();
+                let latest = leads.iter().min().unwrap();
+                // Damage arriving just before the commit point renders at once and commits
+                // when ready, up to one frame cost later; everything else shares the phase
+                // within the simulation step.
+                assert!(
+                    earliest.saturating_sub(*latest) <= cost + Duration::from_micros(100),
+                    "cursor commit leads {latest:?}..{earliest:?} at {cost:?}, damage every {damage_every:?}"
+                );
+                assert!(*earliest <= COMMIT_LEAD);
+            }
+        }
+    }
+
+    #[test]
     fn prepared_desktop_frame_yields_to_cursor_only_when_stalled() {
         let (mut schedule, vblank) = latched(Duration::from_micros(600));
         schedule.set_cursor_plane(true);
@@ -673,8 +813,16 @@ mod tests {
             !schedule.cursor_due(latch + Duration::from_micros(100)),
             "fast prepared desktop frame owns this refresh"
         );
-        // Once the target refresh passes without committing, cursor-only flips resume.
-        assert!(schedule.cursor_due(vblank + interval));
+        // Once the target refresh passes without committing, cursor-only flips resume at the
+        // next refresh's commit point.
+        let resume = schedule
+            .deadline(vblank + interval)
+            .expect("cursor deadline after the missed target");
+        assert_eq!(
+            resume,
+            (vblank + interval * 2).saturating_sub(schedule.commit_lead())
+        );
+        assert!(schedule.cursor_due(resume));
 
         // Sustained slow render waits also let cursor-only flips proceed while prepared.
         let (mut stalled, vblank) = latched(Duration::from_micros(600));
@@ -1175,27 +1323,50 @@ mod idle_cursor_tests {
     #[test]
     fn cursor_on_an_idle_desktop_is_due_without_a_repaint_timer() {
         let (mut schedule, displayed, interval) = presented_desktop();
+        // Past the phase horizon the refresh phase is unknown, so the first motion goes at once.
         let now = displayed + Duration::from_secs(10);
         schedule.request_cursor();
         assert!(schedule.can_render(now));
         schedule.cursor_submitted();
         let next = now + interval;
         schedule.completed(Some(next), Some(interval));
+        // Its completion restores the phase, and later motion waits for the commit point.
         schedule.request_cursor();
-        assert!(schedule.can_render(next));
+        let at = schedule.deadline(next).expect("cursor deadline");
+        assert_eq!(at, (next + interval).saturating_sub(schedule.commit_lead()));
+        assert!(schedule.can_render(at));
         schedule.cursor_updated();
-        assert_eq!(schedule.deadline(next), None);
+        assert_eq!(schedule.deadline(at), None);
     }
 
     #[test]
-    fn overdue_cursor_work_does_not_move_to_a_later_refresh() {
+    fn cursor_commits_keep_their_phase_however_long_the_desktop_idles() {
+        let (mut schedule, displayed, interval) = presented_desktop();
+        let lead = schedule.commit_lead();
+        let mut vblank = displayed;
+        for _ in 0..20 {
+            schedule.request_cursor();
+            let at = schedule.deadline(vblank).expect("cursor deadline");
+            assert_eq!(at, (vblank + interval).saturating_sub(lead));
+            schedule.cursor_submitted();
+            vblank += interval;
+            schedule.completed(Some(vblank), None);
+        }
+    }
+
+    #[test]
+    fn overdue_cursor_work_keeps_its_phase_at_the_next_refresh() {
         let (mut schedule, displayed, interval) = presented_desktop();
         schedule.request_cursor();
         let deadline = schedule.deadline(displayed).unwrap();
-        let late = displayed + interval + Duration::from_millis(1);
-        assert!(deadline < late);
+        // Woken within the lead of the refresh, the cursor goes at once.
+        let late = deadline + Duration::from_micros(500);
         assert!(schedule.can_render(late));
         assert_eq!(schedule.deadline(late), Some(deadline));
+        // Woken after the refresh, committing at once would show no sooner than waiting.
+        let missed = displayed + interval + Duration::from_millis(1);
+        assert!(!schedule.can_render(missed));
+        assert_eq!(schedule.deadline(missed), Some(deadline + interval));
     }
 
     #[test]
@@ -1314,16 +1485,19 @@ mod long_stall_tests {
         schedule.render_started(Duration::ZERO);
         schedule.wait_for_capacity();
         let token = schedule.rendering.map(|prepared| prepared.token);
-        for frame in 1..=8 {
-            let now = Duration::from_millis(frame * 17);
+        let mut clock = Duration::from_millis(17);
+        for _ in 1..=8 {
             schedule.request_cursor_damage();
+            let now = schedule.deadline(clock).expect("cursor deadline");
+            assert!(now < clock + schedule.interval());
             assert!(schedule.cursor_due(now));
             schedule.cursor_submitted();
             schedule.flip_started(now);
             assert!(!schedule.cursor_due(now));
-            schedule.completed(Some(now), None);
+            clock = now + Duration::from_millis(1);
+            schedule.completed(Some(clock), None);
             assert_eq!(schedule.rendering.map(|prepared| prepared.token), token);
-            assert!(!schedule.desktop_due(now));
+            assert!(!schedule.desktop_due(clock));
         }
         schedule.submitted();
         assert!(schedule.pending());

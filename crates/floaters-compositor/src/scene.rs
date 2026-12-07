@@ -1027,7 +1027,7 @@ impl State {
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
-            output.retire_buffers_and_timing();
+            output.retire_buffers_and_timing(now);
             if self.drag_icon.is_some() && output.schedule.cursor_dirty() {
                 output.schedule.set_cursor_plane(false);
                 output.schedule.request();
@@ -1219,18 +1219,6 @@ impl State {
     }
 }
 
-/// When a frame still rendering for `target` is committed with its fence: [`FENCE_COMMIT_LEAD`]
-/// before the target, at most a quarter of the refresh `interval`, and at once without a target.
-pub(crate) fn fence_commit_at(
-    target: Option<Duration>,
-    interval: Duration,
-    now: Duration,
-) -> Duration {
-    target.map_or(now, |target| {
-        target.saturating_sub(FENCE_COMMIT_LEAD.min(interval / 4))
-    })
-}
-
 impl crate::backend::NativeBackend {
     fn retire_submissions(&mut self) -> Result<()> {
         self.renderer.reap().context("retire Vulkan submissions")?;
@@ -1267,39 +1255,34 @@ impl crate::backend::NativeBackend {
     }
 }
 
-/// How long before its target refresh a prepared frame whose rendering is still running is
-/// handed to KMS with its render fence. Until then the frame waits in userspace, so its
-/// hardware cursor can still be refreshed and cursor-only commits can still flip; after it, a
-/// userspace wakeup and commit could miss the refresh that the GPU itself would make. While
-/// frames take longer than a refresh, [`crate::scheduling::Schedule::hold_fenced_commit`] keeps them in
-/// userspace until they are ready.
-const FENCE_COMMIT_LEAD: Duration = Duration::from_micros(1500);
-
 impl NativeOutput {
-    /// When to queue the prepared frame: as soon as its rendering is complete or, when KMS
-    /// accepts render fences and the GPU keeps up, [`FENCE_COMMIT_LEAD`] before its target
-    /// refresh even if it is not. `None` while a flip is pending or no frame is prepared.
+    /// When to queue the prepared frame, `None` while a flip is pending or no frame is
+    /// prepared. A finished frame goes at once unless it carries the hardware cursor: going
+    /// early would not show it sooner, so it waits for
+    /// [`crate::scheduling::Schedule::commit_at`] and samples the cursor at the same phase as
+    /// cursor-only flips. An unfinished frame goes with its render fence at that same point
+    /// when KMS accepts fences. Until then it waits in userspace, where its hardware cursor can
+    /// still be refreshed; after it, a userspace wakeup and commit could miss the refresh the
+    /// GPU itself would make. While frames take longer than a refresh,
+    /// [`crate::scheduling::Schedule::hold_fenced_commit`] keeps them in userspace until they
+    /// are ready.
     pub(crate) fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
         let frame = self.prepared.as_ref()?;
         if self.schedule.pending() {
             return None;
         }
-        if frame
+        let ready = frame
             .timing
             .sync
             .as_ref()
-            .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached)
-        {
+            .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached);
+        if ready && !frame.hardware_cursor {
             return Some(now);
         }
-        if !self.scanout.supports_fencing() || self.schedule.hold_fenced_commit() {
+        if !ready && (!self.scanout.supports_fencing() || self.schedule.hold_fenced_commit()) {
             return None;
         }
-        Some(fence_commit_at(
-            frame.timing.target,
-            self.schedule.interval(),
-            now,
-        ))
+        Some(self.schedule.commit_at(frame.timing.target, now))
     }
 
     /// Feeds one frame's render wait to the overlap policy and to effect suspension.
@@ -1343,7 +1326,7 @@ impl NativeOutput {
                 .record(crate::latency::Metric::FenceReady, readiness);
         }
     }
-    fn retire_buffers_and_timing(&mut self) {
+    fn retire_buffers_and_timing(&mut self, now: Duration) {
         self.rendering_buffers
             .retain(|(sync, _)| !sync.is_reached());
         self.observe_committed_readiness();
@@ -1352,6 +1335,12 @@ impl NativeOutput {
             .as_mut()
             .and_then(|frame| frame.timing.ready());
         if let Some(readiness) = prepared {
+            if self
+                .prepared_commit_at(now)
+                .is_some_and(|commit_at| commit_at > now)
+            {
+                self.schedule.held();
+            }
             self.observe_render_wait(readiness);
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);

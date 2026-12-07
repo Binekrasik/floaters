@@ -10,7 +10,7 @@ use crate::{
     cli::{HeadlessOutputSpec, Options},
     latency::{Diagnostics, FrameTiming, Metric},
     protocol::{State, client_data},
-    scene::{Scene, fence_commit_at, partition_buffers, update_surface_outputs},
+    scene::{Scene, partition_buffers, update_surface_outputs},
     scheduling::{Schedule, admission_order},
 };
 use anyhow::{Context, Result};
@@ -208,11 +208,7 @@ impl HeadlessOutput {
         if frame.timing.sync.as_ref().is_none_or(SyncPoint::is_reached) {
             return Some(now);
         }
-        Some(fence_commit_at(
-            frame.timing.target,
-            self.schedule.interval(),
-            now,
-        ))
+        Some(self.schedule.commit_at(frame.timing.target, now))
     }
 
     fn next_wakeup(&self, now: Duration) -> Option<Duration> {

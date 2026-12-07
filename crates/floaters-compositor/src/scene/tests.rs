@@ -1204,26 +1204,6 @@ fn scoped_backdrop_aborts_before_submission_on_partial_damage() {
 }
 
 #[test]
-fn unfinished_frames_reach_kms_with_their_fence_shortly_before_their_target() {
-    let now = Duration::from_millis(100);
-    let target = Duration::from_millis(105);
-    let hz165 = Duration::from_nanos(1_000_000_000 / 165);
-    assert_eq!(
-        fence_commit_at(Some(target), hz165, now),
-        target.saturating_sub(FENCE_COMMIT_LEAD)
-    );
-    // At 240 Hz the lead shrinks to a quarter refresh, leaving most of the refresh to finish.
-    let hz240 = Duration::from_nanos(1_000_000_000 / 240);
-    assert_eq!(
-        fence_commit_at(Some(target), hz240, now),
-        target.saturating_sub(hz240 / 4)
-    );
-    // A frame without a target, or one already past it, is committed at once.
-    assert_eq!(fence_commit_at(None, hz165, now), now);
-    assert!(fence_commit_at(Some(now), hz165, now) <= now);
-}
-
-#[test]
 fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
     use crate::shell_surface::Blur;
     let location = (10, -20).into();
