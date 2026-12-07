@@ -26,7 +26,7 @@ use thornyui::{
 /// Namespace of the switcher surface, selected for backdrop blur by default.
 pub(crate) const NAMESPACE: &str = "floaters-layouts";
 const WIDTH: u32 = 280;
-const PADDING: u32 = 6;
+const PADDING: u32 = 8;
 const ROW_RADIUS: u32 = 5;
 const ROW_INSET: u32 = 12;
 
