@@ -1,49 +1,41 @@
 //! Shell state: the desktop snapshot, preferences, catalog, per-output panels and popups.
 //!
-//! Lives on the GPUI main thread as one entity. Views read it during render and call its methods
-//! from input handlers, which always decide from the current snapshot. Blocking work goes through
-//! [`service`](crate::service) workers or GPUI's background executor; results arrive on foreground
-//! tasks this entity owns, so dropping it cancels them.
+//! Lives on the main `calloop` thread as one owned struct. All input handlers decide from the
+//! current snapshot, and blocking work runs on [`service`](crate::service) workers or owned
+//! background tasks in [`runtime`](crate::runtime).
 pub(crate) mod taskbar_input;
 
 use crate::{
+    a11y::A11yTarget,
     catalog::{self, Catalog, DirectoryStamp},
     clock,
     groups::{self, GroupKey, TaskGroup},
     layout::{self, BarLayout, BarOptions},
+    layouts::{self, LayoutPopup},
     locale::{Locale, Strings},
     popup::{BarTooltip, MenuState, PickerState},
     preferences::{self, Preferences, TaskbarScope, TileGroup},
-    service::{Event, LaunchId, Request, Requests, ServiceChannels},
-    start::{StartState, StartView},
-    surface_protocols::{BlurRequest, EffectsOwner},
-    switcher::{self, Forecasts, OverlaySlot, SwitcherOverlay, icons},
-    taskbar::Taskbar,
-    wallpaper::{self, WallpaperImage, WallpaperView},
+    runtime::{
+        BackgroundResult, DisplayId, LayerAnchor, LayerKeyboard, LayerSpec, PaintOutput,
+        ShellContext, ShellLayer, SurfaceId, TimerAction, TimerId,
+        input::{KeyEvent, PointerEvent},
+    },
+    service::{Event, LaunchId, Request, Requests},
+    start::StartState,
+    surface_protocols::BlurRequest,
+    switcher::{self, Forecasts, OverlaySlot, icons},
+    taskbar::{self, TaskbarState},
+    wallpaper::{self, WallpaperImage},
 };
-use chrono::{DateTime, Local};
+use accesskit::Action as A11yAction;
+use chrono::Local;
 use floaters_ipc::{SHELL_CONTRACT, ShellShortcut, Snapshot, WindowAction};
-use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity, Global,
-    LinuxWindowBackground, RenderImage, Subscription, Task, TitlebarOptions, WindowBounds,
-    WindowHandle, WindowId, WindowKind, WindowOptions,
-    layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
-    point, px, size,
-};
 use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
-    rc::Rc,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
-use thornyui::{Rect, Theme, Transparency};
-
-/// Keeps the shell alive when no panel window holds it, such as with no outputs connected.
-struct ShellRoot {
-    _shell: Entity<Shell>,
-}
-impl Global for ShellRoot {}
+use thornyui::{Glyphs, Image, Rect, Scene, TextSystem, Theme, Transparency};
 
 const MAX_PANELS: usize = 16;
 /// Application icons kept in memory before the oldest are forgotten.
@@ -80,8 +72,21 @@ pub(crate) enum BarTarget {
     ShowDesktop,
 }
 
+/// Which kind of shell surface a [`SurfaceId`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceRole {
+    Taskbar(DisplayId),
+    Wallpaper(DisplayId),
+    Switcher(DisplayId, OverlaySlot),
+    Start(LaunchId),
+    Menu(u64),
+    Picker(u64),
+    BarTooltip(u64),
+    Layouts(u64),
+}
+
 pub(crate) struct Panel {
-    window: WindowHandle<Taskbar>,
+    pub(crate) surface: SurfaceId,
     /// Width from the panel's configure; zero until the compositor has sized it.
     pub(crate) width: u32,
     /// The layout last accepted by, or in flight to, the compositor.
@@ -92,16 +97,17 @@ pub(crate) struct Panel {
     pub(crate) keyboard: Option<BarTarget>,
     /// The output this panel serves, when known.
     output: Option<u32>,
-    /// Physical pixels per logical pixel from the last render.
+    /// Physical pixels per logical pixel from the last configure.
     pub(crate) scale: f32,
-    /// Width the clock's labels measured in the last render.
+    /// Width the clock's labels measured in the last update.
     pub(crate) clock_width: u32,
+    /// Pointer hover and pin-reorder state for this panel.
+    pub(crate) ui: TaskbarState,
 }
 
-impl Panel {
-    pub(crate) fn window(&self) -> WindowHandle<Taskbar> {
-        self.window
-    }
+pub(crate) struct SwitcherSurface {
+    pub(crate) surface: SurfaceId,
+    pub(crate) model: Option<switcher::Model>,
 }
 
 /// A launch still waiting for a window.
@@ -116,6 +122,7 @@ pub(crate) struct Shell {
     /// Empty until catalog discovery finishes.
     pub(crate) catalog: Arc<Catalog>,
     catalog_stamp: Option<DirectoryStamp>,
+    catalog_scanning: bool,
     pub(crate) preferences: Preferences,
     pub(crate) theme: Theme,
     pub(crate) locale: Locale,
@@ -127,13 +134,14 @@ pub(crate) struct Shell {
     pub(crate) bar_tooltip: Option<BarTooltip>,
     pub(crate) next_tooltip: u64,
     pub(crate) panels: HashMap<DisplayId, Panel>,
-    wallpapers: HashMap<DisplayId, WindowHandle<WallpaperView>>,
+    wallpapers: HashMap<DisplayId, SurfaceId>,
     /// Decoded wallpaper per display, keyed so a preference change can invalidate it.
     pub(crate) wallpaper_images: HashMap<DisplayId, WallpaperImage>,
     wallpaper_generation: u64,
-    wallpaper_jobs: HashMap<DisplayId, Task<()>>,
     /// One overlay surface per display and prepared opening direction.
-    switcher_overlays: HashMap<(DisplayId, OverlaySlot), WindowHandle<SwitcherOverlay>>,
+    switcher_overlays: HashMap<(DisplayId, OverlaySlot), SwitcherSurface>,
+    /// Fast lookup from any open [`SurfaceId`] to its role.
+    pub(crate) surface_roles: HashMap<SurfaceId, SurfaceRole>,
     /// Displays that already got their windows. A compositor-closed window is not reopened.
     served_displays: HashSet<DisplayId>,
     mode: Mode,
@@ -141,17 +149,16 @@ pub(crate) struct Shell {
     next_launcher_id: u64,
     pub(crate) next_preview_id: u64,
     pub(crate) next_menu_id: u64,
-    failure: Rc<RefCell<Option<anyhow::Error>>>,
-    switcher_icons: HashMap<(String, u32), Arc<RenderImage>>,
-    fallback_icon: Arc<RenderImage>,
+    switcher_icons: HashMap<(String, u32), Arc<Image>>,
+    fallback_icon: Arc<Image>,
     close_buttons: switcher::CloseButtons,
     /// Icons waiting for the running loader, or the next one.
     icons_to_load: HashMap<(String, u32), String>,
-    icon_loader: Option<Task<()>>,
+    icon_loading: bool,
     icon_generation: u64,
     /// The drawn contents for the sessions the next Alt+Tab and Alt+Shift+Tab would open.
     forecasts: Forecasts,
-    prerender_refresh: Option<Task<()>>,
+    prerender_timer: Option<TimerId>,
     last_prerender: Option<Instant>,
     pending_launches: HashMap<String, PendingLaunch>,
     /// A launch failure that happened after Start closed, shown when it reopens.
@@ -159,62 +166,22 @@ pub(crate) struct Shell {
     /// Newest shortcut sequence already handled.
     last_shortcut: Option<u64>,
     pub(crate) clock: clock::Display,
-    clock_task: Option<Task<()>>,
-    /// A pending popup-close timer or fallback destroy for a dismissed window.
-    close_timers: VecDeque<Task<()>>,
-    pub(crate) picker_hide_task: Option<Task<()>>,
+    clock_timer: Option<TimerId>,
+    pub(crate) picker_hide_timer: Option<TimerId>,
+    pub(crate) hover_timer: Option<TimerId>,
+    pub(crate) tooltip_timer: Option<TimerId>,
     /// The Super+Space keyboard layout switcher surface.
-    pub(crate) layout_popup: Option<crate::layouts::LayoutPopup>,
+    pub(crate) layout_popup: Option<LayoutPopup>,
     pub(crate) next_layout_popup: u64,
-    #[expect(dead_code, reason = "keeps the task alive; dropped with the entity")]
-    worker_tasks: [Task<()>; 4],
-    _subscriptions: [Subscription; 2],
 }
 
 impl Shell {
-    /// Creates the shell entity and opens a panel on every current display.
-    pub(crate) fn start(
-        cx: &mut App,
+    pub(crate) fn new(
         snapshot: Snapshot,
-        channels: ServiceChannels,
-        failure: Rc<RefCell<Option<anyhow::Error>>>,
+        requests: Requests,
         mode: Mode,
         preferences: Preferences,
-    ) {
-        if let Err(error) = thornyui::fonts::register(cx) {
-            eprintln!("floaters-shell: register the shell font: {error:#}");
-        }
-        let shell = cx.new(|cx| Self::new(snapshot, channels, failure, mode, preferences, cx));
-        shell.update(cx, |shell, cx| {
-            shell.queue_switcher_icons(cx);
-            shell.reconcile_displays(cx);
-            shell.schedule_clock(cx);
-        });
-        cx.set_global(ShellRoot { _shell: shell });
-    }
-
-    fn new(
-        snapshot: Snapshot,
-        channels: ServiceChannels,
-        failure: Rc<RefCell<Option<anyhow::Error>>>,
-        mode: Mode,
-        preferences: Preferences,
-        cx: &mut Context<'_, Self>,
     ) -> Self {
-        let ServiceChannels {
-            requests,
-            snapshots,
-            events,
-        } = channels;
-        let shell = cx.entity().downgrade();
-        let displays = cx.observe_displays(move |_, cx| {
-            // An error means the shell is gone and no display change matters anymore.
-            let _ = shell.update(cx, Self::reconcile_displays);
-        });
-        let shell = cx.entity().downgrade();
-        let closed_windows = cx.on_window_closed(move |cx, window| {
-            let _ = shell.update(cx, |shell, cx| shell.window_closed(window, cx));
-        });
         let locale = Locale::resolve(&preferences.language);
         let theme = Theme::new(preferences.theme_options(locale.direction));
         let last_shortcut = newest_shortcut(&snapshot);
@@ -222,6 +189,7 @@ impl Shell {
             snapshot,
             catalog: Arc::new(Catalog::default()),
             catalog_stamp: None,
+            catalog_scanning: false,
             preferences,
             theme,
             locale,
@@ -234,120 +202,167 @@ impl Shell {
             wallpapers: HashMap::new(),
             wallpaper_images: HashMap::new(),
             wallpaper_generation: 0,
-            wallpaper_jobs: HashMap::new(),
             switcher_overlays: HashMap::new(),
+            surface_roles: HashMap::new(),
             served_displays: HashSet::new(),
             mode,
             requests,
             next_launcher_id: 0,
             next_preview_id: 1,
             next_menu_id: 1,
-            failure,
             switcher_icons: HashMap::new(),
             fallback_icon: thornyui::images::fallback_icon(),
             close_buttons: switcher::CloseButtons::load(),
             icons_to_load: HashMap::new(),
-            icon_loader: None,
+            icon_loading: false,
             icon_generation: 0,
             forecasts: Forecasts::default(),
-            prerender_refresh: None,
+            prerender_timer: None,
             last_prerender: None,
             pending_launches: HashMap::new(),
             deferred_error: None,
             last_shortcut,
             clock: clock::Display::default(),
-            clock_task: None,
-            close_timers: VecDeque::new(),
-            picker_hide_task: None,
+            clock_timer: None,
+            picker_hide_timer: None,
+            hover_timer: None,
+            tooltip_timer: None,
             layout_popup: None,
             next_layout_popup: 0,
-            worker_tasks: [
-                Self::watch_catalog(cx, mode),
-                Self::receive_snapshots(snapshots, cx),
-                Self::receive_events(events, cx),
-                Self::retry_publishes(cx),
-            ],
-            _subscriptions: [displays, closed_windows],
         }
     }
 
-    /// Discovers applications once, then re-reads them when the directories change.
-    fn watch_catalog(cx: &Context<'_, Self>, mode: Mode) -> Task<()> {
-        let background = cx.background_executor().clone();
-        cx.spawn(async move |shell, cx| {
-            if mode == Mode::SwitcherOnly {
-                return;
+    /// Starts periodic timers, catalog discovery and clock updates once outputs are known.
+    pub(crate) fn start(&mut self, cx: &mut ShellContext<'_>) {
+        self.queue_switcher_icons(cx);
+        self.refresh_clock(cx);
+        if self.mode == Mode::Full {
+            self.poll_catalog(cx);
+        }
+        cx.schedule_after(PUBLISH_RETRY, TimerAction::PublishRetry);
+        self.schedule_prerender(cx);
+        self.refresh_panels(cx);
+        self.refresh_layout_switcher(cx);
+    }
+
+    fn poll_catalog(&mut self, cx: &mut ShellContext<'_>) {
+        if self.mode == Mode::SwitcherOnly || self.catalog_scanning {
+            return;
+        }
+        self.catalog_scanning = true;
+        let previous = self.catalog_stamp.clone();
+        cx.spawn_background(move || {
+            let stamp = DirectoryStamp::read();
+            let catalog = (previous.as_ref() != Some(&stamp)).then(catalog::discover);
+            BackgroundResult::CatalogStamp { stamp, catalog }
+        });
+    }
+
+    pub(crate) fn handle_background_result(
+        &mut self,
+        result: BackgroundResult,
+        cx: &mut ShellContext<'_>,
+    ) {
+        match result {
+            BackgroundResult::CatalogStamp { stamp, catalog } => {
+                self.catalog_scanning = false;
+                if let Some(discovered) = catalog {
+                    self.catalog = Arc::new(discovered);
+                    self.catalog_stamp = Some(stamp);
+                    self.refresh_panels(cx);
+                    cx.mark_all_dirty();
+                }
+                cx.schedule_after(CATALOG_POLL, TimerAction::CatalogPoll);
             }
-            loop {
-                let stamp = background.spawn(async { DirectoryStamp::read() }).await;
-                let changed = shell
-                    .read_with(cx, |shell, _| shell.catalog_stamp.as_ref() != Some(&stamp))
-                    .unwrap_or(false);
-                if changed {
-                    let discovered = background.spawn(async { catalog::discover() }).await;
-                    let updated = shell.update(cx, |shell, cx| {
-                        shell.catalog = Arc::new(discovered);
-                        shell.catalog_stamp = Some(stamp);
-                        shell.refresh_panels(cx);
-                        cx.notify();
-                    });
-                    if updated.is_err() {
-                        return;
+            BackgroundResult::Icons(loaded) => {
+                self.icon_loading = false;
+                self.store_icons(loaded, cx);
+                self.load_queued_icons(cx);
+            }
+            BackgroundResult::Wallpaper {
+                display,
+                generation,
+                image,
+            } => {
+                if self.wallpaper_generation != generation {
+                    return;
+                }
+                match image {
+                    Some(image) => {
+                        self.wallpaper_images.insert(display, image);
+                    }
+                    None => {
+                        self.wallpaper_images.remove(&display);
                     }
                 }
-                background.timer(CATALOG_POLL).await;
+                if let Some(&surface) = self.wallpapers.get(&display) {
+                    cx.mark_dirty(surface);
+                }
             }
-        })
+        }
     }
 
-    fn receive_snapshots(
-        snapshots: async_channel::Receiver<Snapshot>,
-        cx: &Context<'_, Self>,
-    ) -> Task<()> {
-        cx.spawn(async move |shell, cx| {
-            while let Ok(snapshot) = snapshots.recv().await {
-                if shell
-                    .update(cx, |shell, cx| shell.apply_snapshot(snapshot, cx))
-                    .is_err()
+    pub(crate) fn handle_timer(&mut self, action: TimerAction, cx: &mut ShellContext<'_>) {
+        match action {
+            TimerAction::CatalogPoll => self.poll_catalog(cx),
+            TimerAction::PublishRetry => {
+                if self.expire_pending_launches() {
+                    self.refresh_panels(cx);
+                }
+                self.publish_taskbars(cx);
+                cx.schedule_after(PUBLISH_RETRY, TimerAction::PublishRetry);
+            }
+            TimerAction::Prerender => {
+                self.prerender_timer = None;
+                self.refresh_prerender(cx);
+            }
+            TimerAction::ClockTick => {
+                self.clock_timer = None;
+                self.refresh_clock(cx);
+            }
+            TimerAction::HoverOpen { display, key } => {
+                self.hover_timer = None;
+                let has_windows = self
+                    .group(display, &key)
+                    .is_some_and(|group| !group.windows.is_empty());
+                let free = self.start.is_none()
+                    && self.menus.is_empty()
+                    && self.picker.as_ref().is_none_or(|picker| !picker.pinned);
+                if has_windows && free {
+                    self.open_picker(display, key, false, cx);
+                }
+            }
+            TimerAction::BarTooltip {
+                display,
+                text,
+                rect,
+            } => {
+                self.tooltip_timer = None;
+                let size = self.theme.text(thornyui::theme::TEXT_CAPTION);
+                let width = cx
+                    .text_mut()
+                    .measure(&text, size, thornyui::FontWeight::NORMAL);
+                let width = layout::whole_pixels(width).saturating_add(1);
+                self.show_bar_tooltip(display, text, rect, width, cx);
+            }
+            TimerAction::PickerHide => {
+                self.picker_hide_timer = None;
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| !picker.pinned && !picker.pointer_inside)
                 {
-                    break;
+                    self.close_picker(cx);
                 }
             }
-        })
-    }
-
-    fn receive_events(events: async_channel::Receiver<Event>, cx: &Context<'_, Self>) -> Task<()> {
-        cx.spawn(async move |shell, cx| {
-            while let Ok(event) = events.recv().await {
-                if shell
-                    .update(cx, |shell, cx| shell.handle_event(event, cx))
-                    .is_err()
-                {
-                    break;
-                }
+            TimerAction::DismissFallback(surface) => {
+                self.surface_roles.remove(&surface);
+                cx.close_layer(surface);
             }
-        })
+        }
     }
 
-    fn retry_publishes(cx: &Context<'_, Self>) -> Task<()> {
-        cx.spawn(async move |shell, cx| {
-            loop {
-                cx.background_executor().timer(PUBLISH_RETRY).await;
-                let updated = shell.update(cx, |shell, cx| {
-                    // A launch that never maps a window must not keep its indicator.
-                    if shell.expire_pending_launches() {
-                        shell.refresh_panels(cx);
-                    }
-                    shell.publish_taskbars(cx);
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-    }
-
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<'_, Self>) {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut ShellContext<'_>) {
         if snapshot == self.snapshot {
             return;
         }
@@ -357,19 +372,20 @@ impl Shell {
         if workspace_changed {
             self.dismiss_all_popups(cx);
         }
-        cx.notify();
         self.schedule_prerender(cx);
         self.queue_switcher_icons(cx);
         self.expire_pending_launches();
         self.refresh_panels(cx);
         self.refresh_picker(cx);
         self.refresh_layout_switcher(cx);
+        self.refresh_switcher_overlays(cx);
+        cx.mark_all_dirty();
         // Shortcuts run last, so a group shortcut sees the groups of this snapshot.
         self.handle_shortcuts(compositor_answered, cx);
     }
 
     /// Runs shortcuts newer than the last handled one, in order.
-    fn handle_shortcuts(&mut self, compositor_answered: bool, cx: &mut Context<'_, Self>) {
+    fn handle_shortcuts(&mut self, compositor_answered: bool, cx: &mut ShellContext<'_>) {
         let newest = newest_shortcut(&self.snapshot);
         let pending = new_shortcuts(&self.snapshot, self.last_shortcut, compositor_answered);
         self.last_shortcut = newest.max(self.last_shortcut);
@@ -389,7 +405,7 @@ impl Shell {
     }
 
     /// The icon named `name` at the size closest above `logical` pixels for `scale`.
-    pub(crate) fn app_icon(&self, name: &str, logical: u32, scale: f32) -> Arc<RenderImage> {
+    pub(crate) fn app_icon(&self, name: &str, logical: u32, scale: f32) -> Arc<Image> {
         Arc::clone(
             self.switcher_icons
                 .get(&(icons::key(name), icon_bucket(logical, scale)))
@@ -397,13 +413,13 @@ impl Shell {
         )
     }
 
-    /// Queues icons for `names` at `logical` pixels; arrival repaints through `cx.notify`.
+    /// Queues icons for `names` at `logical` pixels; arrival marks surfaces dirty.
     pub(crate) fn queue_icons(
         &mut self,
         names: impl IntoIterator<Item = String>,
         logical: u32,
         scale: f32,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let bucket = icon_bucket(logical, scale);
         for name in names {
@@ -416,24 +432,17 @@ impl Shell {
     }
 
     /// Refreshes the drawn next-session contents, at most once per [`PRERENDER_INTERVAL`].
-    fn schedule_prerender(&mut self, cx: &mut Context<'_, Self>) {
-        if self.prerender_refresh.is_some() {
+    fn schedule_prerender(&mut self, cx: &mut ShellContext<'_>) {
+        if self.prerender_timer.is_some() {
             return;
         }
         let delay = self.last_prerender.map_or(Duration::ZERO, |last| {
             PRERENDER_INTERVAL.saturating_sub(last.elapsed())
         });
-        self.prerender_refresh = Some(cx.spawn(async move |shell, cx| {
-            cx.background_executor().timer(delay).await;
-            // An error means the shell closed before the timer fired.
-            let _ = shell.update(cx, |shell, cx| {
-                shell.prerender_refresh = None;
-                shell.refresh_prerender(cx);
-            });
-        }));
+        self.prerender_timer = Some(cx.schedule_after(delay, TimerAction::Prerender));
     }
 
-    fn refresh_prerender(&mut self, cx: &mut Context<'_, Self>) {
+    fn refresh_prerender(&mut self, cx: &mut ShellContext<'_>) {
         self.last_prerender = Some(Instant::now());
         // Without a forecast, such as during animations, the last drawn sessions stay usable.
         let Some(forward) = &self.snapshot.next_switcher else {
@@ -448,12 +457,12 @@ impl Shell {
         );
         if forecasts != self.forecasts {
             self.forecasts = forecasts;
-            cx.notify();
+            self.refresh_switcher_overlays(cx);
         }
     }
 
     /// Queues the current windows' icons, so Alt+Tab finds them already loaded.
-    fn queue_switcher_icons(&mut self, cx: &mut Context<'_, Self>) {
+    fn queue_switcher_icons(&mut self, cx: &mut ShellContext<'_>) {
         let names: Vec<String> = self
             .snapshot
             .windows
@@ -464,51 +473,39 @@ impl Shell {
     }
 
     /// Runs one loader at a time; a completion starts the next batch.
-    fn load_queued_icons(&mut self, cx: &mut Context<'_, Self>) {
-        if self.icon_loader.is_some() || self.icons_to_load.is_empty() {
+    fn load_queued_icons(&mut self, cx: &mut ShellContext<'_>) {
+        if self.icon_loading || self.icons_to_load.is_empty() {
             return;
         }
+        self.icon_loading = true;
         let batch: Vec<_> = std::mem::take(&mut self.icons_to_load)
             .into_iter()
             .collect();
-        let loading = cx.background_spawn(async move {
-            batch
+        cx.spawn_background(move || {
+            let loaded = batch
                 .into_iter()
                 .map(|((key, bucket), name)| {
                     let icon = icons::load(&name, bucket);
                     ((key, bucket), icon)
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            BackgroundResult::Icons(loaded)
         });
-        self.icon_loader = Some(cx.spawn(async move |shell, cx| {
-            let loaded = loading.await;
-            // An error means the shell closed while the icons were loading.
-            let _ = shell.update(cx, |shell, cx| {
-                shell.icon_loader = None;
-                shell.store_icons(loaded, cx);
-                shell.load_queued_icons(cx);
-            });
-        }));
     }
 
-    fn store_icons(
-        &mut self,
-        loaded: Vec<((String, u32), Arc<RenderImage>)>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn store_icons(&mut self, loaded: Vec<((String, u32), Arc<Image>)>, cx: &mut ShellContext<'_>) {
         if loaded.is_empty() {
             return;
         }
         for (key, icon) in loaded {
             if self.switcher_icons.len() >= MAX_ICONS {
-                for (_, old) in self.switcher_icons.drain() {
-                    cx.drop_image(old, None);
-                }
+                self.switcher_icons.clear();
             }
             self.switcher_icons.insert(key, icon);
         }
         self.icon_generation = self.icon_generation.saturating_add(1);
-        cx.notify();
+        self.refresh_switcher_overlays(cx);
+        cx.mark_all_dirty();
     }
 
     /// The contents of the display's `slot` overlay surface.
@@ -516,7 +513,7 @@ impl Shell {
         &self,
         display: DisplayId,
         slot: OverlaySlot,
-        cx: &App,
+        cx: &ShellContext<'_>,
     ) -> Option<switcher::Model> {
         let output = Self::find_display_output(&self.snapshot, display, cx)?;
         let mut model =
@@ -530,12 +527,31 @@ impl Shell {
         self.snapshot.switcher.is_some()
     }
 
+    /// Updates cached switcher models and marks only overlays whose contents changed dirty.
+    fn refresh_switcher_overlays(&mut self, cx: &mut ShellContext<'_>) {
+        let open = self.session_open();
+        let keys: Vec<(DisplayId, OverlaySlot)> = self.switcher_overlays.keys().copied().collect();
+        for (display, slot) in keys {
+            // The compositor can still pick this forecast until the primary surface shows the session.
+            if slot == OverlaySlot::ReverseForecast && open {
+                continue;
+            }
+            let next = self.switcher_model(display, slot, cx);
+            if let Some(overlay) = self.switcher_overlays.get_mut(&(display, slot))
+                && overlay.model != next
+            {
+                overlay.model = next;
+                cx.mark_dirty(overlay.surface);
+            }
+        }
+    }
+
     /// The switcher card icon for `app_id`, or the fallback until it has loaded.
-    pub(crate) fn switcher_icon(&self, app_id: &str) -> Arc<RenderImage> {
+    pub(crate) fn switcher_icon(&self, app_id: &str) -> Arc<Image> {
         self.app_icon(app_id, switcher::ICON_SIZE, 1.0)
     }
 
-    pub(crate) fn switcher_close_button(&self, hovered: bool) -> Arc<RenderImage> {
+    pub(crate) fn switcher_close_button(&self, hovered: bool) -> Arc<Image> {
         self.close_buttons.image(hovered)
     }
 
@@ -543,24 +559,24 @@ impl Shell {
     pub(crate) fn find_display_output<'a>(
         snapshot: &'a Snapshot,
         display: DisplayId,
-        cx: &App,
+        cx: &ShellContext<'_>,
     ) -> Option<&'a floaters_ipc::Output> {
-        let origin = cx.find_display(display)?.bounds().origin;
-        let (x, y) = (
-            layout::origin_coordinate(origin.x),
-            layout::origin_coordinate(origin.y),
-        );
+        let origin = cx.display(display)?.origin;
         snapshot
             .outputs
             .iter()
-            .find(|output| output.geometry[0] == x && output.geometry[1] == y)
+            .find(|output| output.geometry[0] == origin.0 && output.geometry[1] == origin.1)
     }
 
     /// The display showing the snapshot `output`, when both are known.
-    pub(crate) fn display_of_output(&self, output: u32, cx: &App) -> Option<DisplayId> {
+    pub(crate) fn display_of_output(
+        &self,
+        output: u32,
+        cx: &ShellContext<'_>,
+    ) -> Option<DisplayId> {
         cx.displays()
             .iter()
-            .map(|display| display.id())
+            .map(|display| display.id)
             .find(|display| {
                 Self::find_display_output(&self.snapshot, *display, cx)
                     .is_some_and(|candidate| candidate.id == output)
@@ -568,7 +584,7 @@ impl Shell {
     }
 
     /// Output-local work area of `display`.
-    pub(crate) fn work_area(&self, display: DisplayId, cx: &App) -> Option<Rect> {
+    pub(crate) fn work_area(&self, display: DisplayId, cx: &ShellContext<'_>) -> Option<Rect> {
         let output = Self::find_display_output(&self.snapshot, display, cx)?;
         let [x, y, ox, oy] = [
             output.work_area[0] - output.geometry[0],
@@ -585,7 +601,11 @@ impl Shell {
     }
 
     /// Output size of `display`, in logical pixels.
-    pub(crate) fn output_size(&self, display: DisplayId, cx: &App) -> Option<(u32, u32)> {
+    pub(crate) fn output_size(
+        &self,
+        display: DisplayId,
+        cx: &ShellContext<'_>,
+    ) -> Option<(u32, u32)> {
         let output = Self::find_display_output(&self.snapshot, display, cx)?;
         Some((
             u32::try_from(output.geometry[2]).ok()?,
@@ -593,7 +613,7 @@ impl Shell {
         ))
     }
 
-    fn handle_event(&mut self, event: Event, cx: &mut Context<'_, Self>) {
+    pub(crate) fn handle_service_event(&mut self, event: Event, cx: &mut ShellContext<'_>) {
         match event {
             Event::Notice(message) => self.show_error(message, cx),
             Event::Launched(id) => self.launch_succeeded(id, cx),
@@ -604,35 +624,31 @@ impl Shell {
                 applied,
             } => {
                 if !applied
-                    && let Some(panel) = self.panels.get_mut(&DisplayId::new(panel))
+                    && let Ok(id) = u32::try_from(panel)
+                    && let Some(panel) = self.panels.get_mut(&DisplayId(id))
                     && panel.sent.as_ref() == Some(&layout)
                 {
                     panel.sent = None;
                 }
             }
             Event::Preferences(preferences) => self.replace_preferences(*preferences, cx),
-            Event::Fatal(error) => self.fail(error, cx),
+            Event::Fatal(error) => cx.quit(Some(error)),
         }
     }
 
-    fn fail(&mut self, error: anyhow::Error, cx: &mut Context<'_, Self>) {
-        *self.failure.borrow_mut() = Some(error);
-        cx.quit();
-    }
-
     /// Logs `message` and keeps it for the next Start session when none is open to show it.
-    pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
+    pub(crate) fn show_error(&mut self, message: String, cx: &mut ShellContext<'_>) {
         eprintln!("floaters-shell: {message}");
         if let Some(start) = &mut self.start {
             start.status = Some(message);
-            cx.notify();
+            cx.mark_dirty(start.surface);
         } else {
             self.deferred_error = Some(message);
         }
     }
 
     /// Adopts `preferences` from a valid outside edit, without writing them back.
-    fn replace_preferences(&mut self, preferences: Preferences, cx: &mut Context<'_, Self>) {
+    fn replace_preferences(&mut self, preferences: Preferences, cx: &mut ShellContext<'_>) {
         self.preferences = preferences;
         // Menus and tile edits hold positions in the old arrangement.
         self.dismiss_all_popups(cx);
@@ -644,7 +660,7 @@ impl Shell {
     pub(crate) fn edit_preferences(
         &mut self,
         edit: impl FnOnce(&mut Preferences),
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let mut edited = self.preferences.clone();
         edit(&mut edited);
@@ -663,22 +679,22 @@ impl Shell {
         self.after_preferences_change(cx);
     }
 
-    fn after_preferences_change(&mut self, cx: &mut Context<'_, Self>) {
+    fn after_preferences_change(&mut self, cx: &mut ShellContext<'_>) {
         if !self.locale.is_for(&self.preferences.language) {
             self.locale = Locale::resolve(&self.preferences.language);
         }
         self.theme = Theme::new(self.preferences.theme_options(self.locale.direction));
         self.wallpaper_generation = self.wallpaper_generation.saturating_add(1);
+        self.refresh_clock(cx);
         self.refresh_panels(cx);
-        self.schedule_clock(cx);
         self.refresh_wallpapers(cx);
-        cx.notify();
+        cx.mark_all_dirty();
     }
 
     /// Opens a panel on each display not served yet. New `DisplayId`s mean a new output.
-    fn reconcile_displays(&mut self, cx: &mut Context<'_, Self>) {
-        let displays = cx.displays();
-        let connected: HashSet<_> = displays.iter().map(|display| display.id()).collect();
+    pub(crate) fn reconcile_displays(&mut self, cx: &mut ShellContext<'_>) {
+        let displays: Vec<_> = cx.displays().to_vec();
+        let connected: HashSet<_> = displays.iter().map(|display| display.id).collect();
         let removed: Vec<_> = self
             .panels
             .keys()
@@ -687,21 +703,27 @@ impl Shell {
             .collect();
         for display in removed {
             if let Some(panel) = self.panels.remove(&display) {
-                remove_window_later(panel.window.into(), cx);
+                self.surface_roles.remove(&panel.surface);
+                cx.close_layer(panel.surface);
             }
             if let Some(wallpaper) = self.wallpapers.remove(&display) {
-                remove_window_later(wallpaper.into(), cx);
+                self.surface_roles.remove(&wallpaper);
+                cx.close_layer(wallpaper);
             }
             self.wallpaper_images.remove(&display);
-            self.wallpaper_jobs.remove(&display);
         }
-        self.switcher_overlays.retain(|(display, _), overlay| {
-            let keep = connected.contains(display);
-            if !keep {
-                remove_window_later((*overlay).into(), cx);
+        let removed_overlays: Vec<_> = self
+            .switcher_overlays
+            .keys()
+            .filter(|(display, _)| !connected.contains(display))
+            .copied()
+            .collect();
+        for key in removed_overlays {
+            if let Some(overlay) = self.switcher_overlays.remove(&key) {
+                self.surface_roles.remove(&overlay.surface);
+                cx.close_layer(overlay.surface);
             }
-            keep
-        });
+        }
         if self
             .start
             .as_ref()
@@ -714,107 +736,80 @@ impl Shell {
             self.dismiss_all_popups(cx);
         }
         self.served_displays
-            .retain(|served| displays.iter().any(|display| display.id() == *served));
+            .retain(|served| connected.contains(served));
         for display in displays {
-            let id = display.id();
+            let id = display.id;
             if self.served_displays.len() < MAX_PANELS && self.served_displays.insert(id) {
                 if self.mode == Mode::Full {
-                    Self::open_panel(id, cx);
-                    self.refresh_wallpaper(id, cx);
-                    Self::open_wallpaper(id, cx);
+                    self.open_panel(id, cx);
+                    self.open_wallpaper(id, cx);
                 }
-                Self::open_switcher_overlay(id, OverlaySlot::Primary, cx);
-                Self::open_switcher_overlay(id, OverlaySlot::ReverseForecast, cx);
+                self.open_switcher_overlay(id, OverlaySlot::Primary, cx);
+                self.open_switcher_overlay(id, OverlaySlot::ReverseForecast, cx);
             }
         }
     }
 
-    /// Opens from a deferred callback, because GPUI draws a new window before `open_window`
-    /// returns and its render reads this entity.
-    fn open_panel(display: DisplayId, cx: &mut Context<'_, Self>) {
-        let shell = cx.entity();
-        cx.defer(move |cx| {
-            if cx.find_display(display).is_none() {
-                return;
-            }
-            let options = WindowOptions {
-                kind: WindowKind::LayerShell(LayerShellOptions {
-                    namespace: "floaters-taskbar".to_owned(),
-                    layer: Layer::Top,
-                    anchor: Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                    exclusive_zone: Some(layout::pixels(layout::BAR_HEIGHT)),
-                    exclusive_edge: None,
-                    margin: None,
-                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                }),
-                // A width of zero makes the compositor stretch the surface between its anchors.
-                window_bounds: Some(layer_window_bounds(0, layout::BAR_HEIGHT)),
-                ..shell_window_options(display)
-            };
-            let view_shell = shell.clone();
-            let opened = cx.open_window(options, move |window, cx| {
-                cx.new(|cx| Taskbar::new(view_shell, display, window, cx))
-            });
-            shell.update(cx, |shell, cx| match opened {
-                Ok(window) => {
-                    shell.panels.insert(
-                        display,
-                        Panel {
-                            window,
-                            width: 0,
-                            sent: None,
-                            groups: Vec::new(),
-                            bar: layout::bar_layout(0, 0, BarOptions::default()),
-                            keyboard: None,
-                            output: None,
-                            scale: 1.0,
-                            clock_width: 0,
-                        },
-                    );
-                    shell.refresh_panels(cx);
-                }
-                Err(error) => shell.fail(error.context("open a taskbar panel"), cx),
-            });
+    fn open_panel(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let surface = cx.open_layer(LayerSpec {
+            display,
+            namespace: "floaters-taskbar".to_owned(),
+            layer: ShellLayer::Top,
+            anchor: LayerAnchor::BOTTOM | LayerAnchor::LEFT | LayerAnchor::RIGHT,
+            size: (0, layout::BAR_HEIGHT),
+            exclusive_zone: i32::try_from(layout::BAR_HEIGHT).unwrap_or(44),
+            margin: (0, 0, 0, 0),
+            keyboard: LayerKeyboard::OnDemand,
+            input_region: None,
+            title: self.strings().a11y_taskbar.clone(),
+            a11y: true,
+            has_effects: true,
+            has_session_name: false,
         });
+        self.surface_roles
+            .insert(surface, SurfaceRole::Taskbar(display));
+        self.panels.insert(
+            display,
+            Panel {
+                surface,
+                width: 0,
+                sent: None,
+                groups: Vec::new(),
+                bar: layout::bar_layout(0, 0, BarOptions::default()),
+                keyboard: None,
+                output: None,
+                scale: 1.0,
+                clock_width: 0,
+                ui: TaskbarState::default(),
+            },
+        );
+        self.refresh_panels(cx);
     }
 
-    fn open_wallpaper(display: DisplayId, cx: &mut Context<'_, Self>) {
-        let shell = cx.entity();
-        cx.defer(move |cx| {
-            if cx.find_display(display).is_none() {
-                return;
-            }
-            let options = WindowOptions {
-                kind: WindowKind::LayerShell(LayerShellOptions {
-                    namespace: "floaters-wallpaper".to_owned(),
-                    layer: Layer::Background,
-                    anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                    exclusive_zone: Some(px(-1.0)),
-                    exclusive_edge: None,
-                    margin: None,
-                    keyboard_interactivity: KeyboardInteractivity::None,
-                }),
-                window_bounds: Some(layer_window_bounds(0, 0)),
-                ..shell_window_options(display)
-            };
-            let view_shell = shell.clone();
-            let title = shell.read(cx).strings().a11y_desktop.clone();
-            let opened = cx.open_window(options, move |window, cx| {
-                window.set_window_title(&title);
-                cx.new(|cx| WallpaperView::new(view_shell, display, cx))
-            });
-            shell.update(cx, |shell, cx| match opened {
-                Ok(window) => {
-                    shell.wallpapers.insert(display, window);
-                    shell.refresh_wallpaper(display, cx);
-                }
-                Err(error) => shell.fail(error.context("open a wallpaper surface"), cx),
-            });
+    fn open_wallpaper(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let surface = cx.open_layer(LayerSpec {
+            display,
+            namespace: "floaters-wallpaper".to_owned(),
+            layer: ShellLayer::Background,
+            anchor: LayerAnchor::TOP | LayerAnchor::BOTTOM | LayerAnchor::LEFT | LayerAnchor::RIGHT,
+            size: (0, 0),
+            exclusive_zone: -1,
+            margin: (0, 0, 0, 0),
+            keyboard: LayerKeyboard::None,
+            input_region: Some(Vec::new()),
+            title: self.strings().a11y_desktop.clone(),
+            a11y: false,
+            has_effects: false,
+            has_session_name: false,
         });
+        self.surface_roles
+            .insert(surface, SurfaceRole::Wallpaper(display));
+        self.wallpapers.insert(display, surface);
+        self.refresh_wallpaper(display, cx);
     }
 
     /// Restarts the wallpaper decode for every display after a preference change.
-    fn refresh_wallpapers(&mut self, cx: &mut Context<'_, Self>) {
+    fn refresh_wallpapers(&mut self, cx: &mut ShellContext<'_>) {
         let displays: Vec<_> = self.wallpapers.keys().copied().collect();
         for display in displays {
             self.refresh_wallpaper(display, cx);
@@ -822,152 +817,142 @@ impl Shell {
     }
 
     /// The wallpaper spec `display` uses, by connector name when known.
-    pub(crate) fn wallpaper_spec(
-        &self,
-        display: DisplayId,
-        cx: &App,
-    ) -> preferences::WallpaperSpec {
-        Self::find_display_output(&self.snapshot, display, cx)
-            .and_then(|output| self.preferences.wallpaper_outputs.get(&output.name))
+    pub(crate) fn wallpaper_spec(&self, display: DisplayId) -> preferences::WallpaperSpec {
+        let output_name = self.panels.get(&display).and_then(|panel| {
+            let output_id = panel.output?;
+            self.snapshot
+                .outputs
+                .iter()
+                .find(|output| output.id == output_id)
+                .map(|output| output.name.as_str())
+        });
+        output_name
+            .and_then(|name| self.preferences.wallpaper_outputs.get(name))
             .unwrap_or(&self.preferences.wallpaper)
             .clone()
     }
 
     /// Decodes this display's image off-thread. Superseded results are dropped by generation.
-    fn refresh_wallpaper(&mut self, display: DisplayId, cx: &mut Context<'_, Self>) {
-        let spec = self.wallpaper_spec(display, cx);
+    fn refresh_wallpaper(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let output_name = Self::find_display_output(&self.snapshot, display, cx)
+            .map(|output| output.name.clone());
+        let spec = output_name
+            .as_deref()
+            .and_then(|name| self.preferences.wallpaper_outputs.get(name))
+            .unwrap_or(&self.preferences.wallpaper)
+            .clone();
         let generation = self.wallpaper_generation;
-        if let Some(path) = spec.image.clone() {
-            let size = cx
-                .find_display(display)
-                .map(|display| display.bounds().size);
-            let job = cx.background_spawn(async move { wallpaper::decode(&path, spec.fit, size) });
-            let task = cx.spawn(async move |shell, cx| {
-                let decoded = job.await;
-                let _ = shell.update(cx, |shell, cx| {
-                    if shell.wallpaper_generation != generation {
-                        return;
-                    }
-                    shell.store_wallpaper(display, decoded, cx);
-                });
+        if let Some(path) = spec.image {
+            let size = cx.display(display).map(|display| display.size);
+            cx.spawn_background(move || BackgroundResult::Wallpaper {
+                display,
+                generation,
+                image: wallpaper::decode(&path, spec.fit, size),
             });
-            self.wallpaper_jobs.insert(display, task);
         } else {
-            self.wallpaper_jobs.remove(&display);
-            self.store_wallpaper(display, None, cx);
+            self.wallpaper_images.remove(&display);
+            if let Some(&surface) = self.wallpapers.get(&display) {
+                cx.mark_dirty(surface);
+            }
         }
-        cx.notify();
     }
 
-    fn store_wallpaper(
+    fn open_switcher_overlay(
         &mut self,
         display: DisplayId,
-        image: Option<WallpaperImage>,
-        cx: &mut Context<'_, Self>,
+        slot: OverlaySlot,
+        cx: &mut ShellContext<'_>,
     ) {
-        match image {
-            Some(image) => {
-                if let Some(old) = self.wallpaper_images.insert(display, image) {
-                    cx.drop_image(old.into_image(), None);
-                }
-            }
-            None => {
-                if let Some(old) = self.wallpaper_images.remove(&display) {
-                    cx.drop_image(old.into_image(), None);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// Opens one of the display's transparent Alt+Tab overlays, deferred for the same reason as
-    /// panels.
-    ///
-    /// An overlay stays mapped while the compositor keeps it out of the scene, so a session only
-    /// repaints an existing surface.
-    fn open_switcher_overlay(display: DisplayId, slot: OverlaySlot, cx: &mut Context<'_, Self>) {
-        let shell = cx.entity();
-        cx.defer(move |cx| {
-            if cx.find_display(display).is_none() {
-                return;
-            }
-            let options = WindowOptions {
-                kind: WindowKind::LayerShell(LayerShellOptions {
-                    namespace: switcher::NAMESPACE.to_owned(),
-                    layer: Layer::Overlay,
-                    anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                    // -1 ignores other surfaces' reservations and covers the whole output.
-                    exclusive_zone: Some(px(-1.0)),
-                    exclusive_edge: None,
-                    margin: None,
-                    keyboard_interactivity: KeyboardInteractivity::None,
-                }),
-                // A zero size makes the compositor stretch the surface between its anchors.
-                window_bounds: Some(layer_window_bounds(0, 0)),
-                ..shell_window_options(display)
-            };
-            let view_shell = shell.clone();
-            let title = shell.read(cx).strings().a11y_switcher.clone();
-            let opened = cx.open_window(options, move |window, cx| {
-                window.set_window_title(&title);
-                cx.new(|cx| SwitcherOverlay::new(view_shell, display, slot, window, cx))
-            });
-            shell.update(cx, |shell, cx| match opened {
-                Ok(window) => {
-                    shell.switcher_overlays.insert((display, slot), window);
-                }
-                Err(error) => shell.fail(error.context("open an Alt+Tab overlay"), cx),
-            });
+        let surface = cx.open_layer(LayerSpec {
+            display,
+            namespace: switcher::NAMESPACE.to_owned(),
+            layer: ShellLayer::Overlay,
+            anchor: LayerAnchor::TOP | LayerAnchor::BOTTOM | LayerAnchor::LEFT | LayerAnchor::RIGHT,
+            size: (0, 0),
+            exclusive_zone: -1,
+            margin: (0, 0, 0, 0),
+            keyboard: LayerKeyboard::None,
+            input_region: Some(Vec::new()),
+            title: self.strings().a11y_switcher.clone(),
+            a11y: false,
+            has_effects: false,
+            has_session_name: true,
         });
+        let model = self.switcher_model(display, slot, cx);
+        self.surface_roles
+            .insert(surface, SurfaceRole::Switcher(display, slot));
+        self.switcher_overlays
+            .insert((display, slot), SwitcherSurface { surface, model });
     }
 
-    /// Records a panel's configured width, scale and clock width, and republishes its targets.
-    pub(crate) fn panel_resized(
+    /// Records a surface's configured size and scale, updating panels when relevant.
+    pub(crate) fn surface_configured(
         &mut self,
-        display: DisplayId,
+        surface: SurfaceId,
         width: u32,
+        _height: u32,
         scale: f32,
-        clock_width: u32,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
-        if let Some(panel) = self.panels.get_mut(&display)
-            && (panel.width != width
-                || !same_scale(panel.scale, scale)
-                || panel.clock_width != clock_width)
-        {
-            panel.width = width;
-            panel.scale = scale;
-            panel.clock_width = clock_width;
-            self.refresh_panels(cx);
+        if let Some(SurfaceRole::Taskbar(display)) = self.surface_roles.get(&surface).copied() {
+            let clock_width = self.measure_clock_width(cx);
+            if let Some(panel) = self.panels.get_mut(&display)
+                && (panel.width != width
+                    || !same_scale(panel.scale, scale)
+                    || panel.clock_width != clock_width)
+            {
+                panel.width = width;
+                panel.scale = scale;
+                panel.clock_width = clock_width;
+                self.refresh_panels(cx);
+            }
         }
+    }
+
+    pub(crate) fn measure_clock_width(&self, cx: &mut ShellContext<'_>) -> u32 {
+        let theme = &self.theme;
+        let text = cx.text_mut();
+        let time = text.measure(
+            &self.clock.time,
+            theme.text(thornyui::theme::TEXT_CONTROL),
+            thornyui::FontWeight::NORMAL,
+        );
+        let date = text.measure(
+            &self.clock.date,
+            theme.text(thornyui::theme::TEXT_CAPTION),
+            thornyui::FontWeight::NORMAL,
+        );
+        let widest = if theme.clock_fits_two_lines(layout::BAR_HEIGHT) {
+            time.max(date)
+        } else {
+            time
+        };
+        layout::whole_pixels(widest).saturating_add(16)
     }
 
     /// Recomputes every panel's groups and layout from the current state and republishes.
-    pub(crate) fn refresh_panels(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn refresh_panels(&mut self, cx: &mut ShellContext<'_>) {
         let pending: HashSet<String> = self.pending_launches.keys().cloned().collect();
+        let clock_width = self.measure_clock_width(cx);
         let mut icons: Vec<(String, f32)> = Vec::new();
         let displays: Vec<DisplayId> = self.panels.keys().copied().collect();
         for display in displays {
             let output_id =
                 Self::find_display_output(&self.snapshot, display, cx).map(|output| output.id);
-            let scope_output = output_id;
             let groups = groups::build(&groups::GroupSource {
                 snapshot: &self.snapshot,
                 catalog: &self.catalog,
                 pins: &self.preferences.taskbar_pins,
                 // An output not yet in the snapshot shows no windows rather than every window.
                 output: match self.preferences.taskbar_scope {
-                    TaskbarScope::Output => Some(scope_output.unwrap_or(u32::MAX)),
+                    TaskbarScope::Output => Some(output_id.unwrap_or(u32::MAX)),
                     TaskbarScope::All => None,
                 },
                 pending: &pending,
             });
             let options = BarOptions {
                 direction: self.locale.direction,
-                clock_width: self
-                    .panels
-                    .get(&display)
-                    .map_or(0, |panel| panel.clock_width),
+                clock_width,
             };
             let Some(panel) = self.panels.get_mut(&display) else {
                 continue;
@@ -976,18 +961,19 @@ impl Shell {
             icons.extend(groups.iter().map(|group| (group.icon.clone(), scale)));
             let bar = layout::bar_layout(panel.width, groups.len(), options);
             panel.output = output_id;
+            panel.clock_width = clock_width;
             panel.groups = groups;
             panel.bar = bar;
+            cx.mark_dirty(panel.surface);
         }
         for (name, scale) in icons {
             self.queue_icons([name], 24, scale, cx);
         }
-        cx.notify();
         self.publish_taskbars(cx);
     }
 
     /// Sends each mapped panel's layout when it differs from the one last sent.
-    fn publish_taskbars(&mut self, cx: &mut Context<'_, Self>) {
+    fn publish_taskbars(&mut self, cx: &mut ShellContext<'_>) {
         for (display, panel) in &mut self.panels {
             if panel.width == 0 {
                 continue;
@@ -1021,25 +1007,256 @@ impl Shell {
         }
     }
 
-    fn window_closed(&mut self, window: WindowId, cx: &mut Context<'_, Self>) {
-        self.panels
-            .retain(|_, panel| panel.window.window_id() != window);
-        self.wallpapers
-            .retain(|_, wallpaper| wallpaper.window_id() != window);
+    pub(crate) fn surface_closed(&mut self, surface: SurfaceId, cx: &mut ShellContext<'_>) {
+        self.surface_roles.remove(&surface);
+        self.panels.retain(|_, panel| panel.surface != surface);
+        self.wallpapers.retain(|_, &mut id| id != surface);
         self.switcher_overlays
-            .retain(|_, overlay| overlay.window_id() != window);
+            .retain(|_, overlay| overlay.surface != surface);
         if self
             .start
             .as_ref()
-            .and_then(|start| start.window)
-            .is_some_and(|start| start.window_id() == window)
+            .is_some_and(|start| start.surface == surface)
         {
             self.start = None;
             self.dismiss_all_popups(cx);
-            cx.notify();
+            cx.mark_all_dirty();
         }
-        self.popup_window_closed(window, cx);
-        self.layout_window_closed(window);
+        self.popup_window_closed(surface, cx);
+        self.layout_window_closed(surface);
+    }
+
+    pub(crate) fn surface_focused(
+        &mut self,
+        surface: SurfaceId,
+        focused: bool,
+        cx: &mut ShellContext<'_>,
+    ) {
+        if focused {
+            return;
+        }
+        let Some(role) = self.surface_roles.get(&surface).copied() else {
+            return;
+        };
+        match role {
+            SurfaceRole::Start(session) => {
+                let current = self.start.as_ref().is_some_and(|start| start.id == session);
+                if current && self.menus.is_empty() {
+                    self.close_start(cx);
+                }
+            }
+            SurfaceRole::Menu(id) => {
+                let leaf = self.menus.len().saturating_sub(1);
+                if self.menu_level(id) == Some(leaf) {
+                    self.close_menu_level(0, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_key(
+        &mut self,
+        surface: SurfaceId,
+        event: &KeyEvent,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(role) = self.surface_roles.get(&surface).copied() else {
+            return;
+        };
+        match role {
+            SurfaceRole::Taskbar(display) => self.taskbar_key_down(display, event, cx),
+            SurfaceRole::Start(session) => {
+                if self.start.as_ref().is_some_and(|s| s.id == session) {
+                    self.start_key(event, cx);
+                }
+            }
+            SurfaceRole::Menu(id) => {
+                if let Some(level) = self.menu_level(id) {
+                    self.menu_key(level, event, cx);
+                }
+            }
+            SurfaceRole::Picker(session)
+                if self.picker.as_ref().is_some_and(|p| p.session == session) =>
+            {
+                self.picker_key(event, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_pointer(
+        &mut self,
+        surface: SurfaceId,
+        event: PointerEvent,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(role) = self.surface_roles.get(&surface).copied() else {
+            return;
+        };
+        match role {
+            SurfaceRole::Taskbar(display) => self.taskbar_pointer(display, event, cx),
+            SurfaceRole::Start(session) => {
+                if self.start.as_ref().is_some_and(|s| s.id == session) {
+                    self.start_pointer(event, cx);
+                }
+            }
+            SurfaceRole::Menu(id) => {
+                if let Some(level) = self.menu_level(id) {
+                    self.menu_pointer(level, event, cx);
+                }
+            }
+            SurfaceRole::Picker(session)
+                if self.picker.as_ref().is_some_and(|p| p.session == session) =>
+            {
+                self.picker_pointer_event(event, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_a11y_action(
+        &mut self,
+        surface: SurfaceId,
+        target: A11yTarget,
+        action: A11yAction,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(role) = self.surface_roles.get(&surface).copied() else {
+            return;
+        };
+        match (role, target, action) {
+            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarStart, A11yAction::Click) => {
+                self.toggle_start(display, false, cx);
+            }
+            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarSearch, A11yAction::Click) => {
+                self.toggle_start(display, true, cx);
+            }
+            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarApp(key), A11yAction::Click) => {
+                self.group_click(display, &key, cx);
+            }
+            (
+                SurfaceRole::Taskbar(display),
+                A11yTarget::TaskbarApp(key),
+                A11yAction::ShowContextMenu,
+            ) => {
+                self.open_group_menu(display, &key, cx);
+            }
+            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarOverflow, A11yAction::Click) => {
+                self.open_overflow_menu(display, cx);
+            }
+            (SurfaceRole::Taskbar(_), A11yTarget::TaskbarShowDesktop, A11yAction::Click) => {
+                self.close_start(cx);
+                self.dismiss_all_popups(cx);
+                self.window_action(WindowAction::ShowDesktop, None, cx);
+            }
+            (SurfaceRole::Menu(_), A11yTarget::MenuRow { menu_id, index }, A11yAction::Click) => {
+                if let Some(level) = self.menu_level(menu_id) {
+                    self.menu_activate(level, index, cx);
+                }
+            }
+            (SurfaceRole::Menu(_), A11yTarget::MenuRow { menu_id, index }, A11yAction::Expand) => {
+                if let Some(level) = self.menu_level(menu_id) {
+                    self.menu_open_submenu(level, index, cx);
+                }
+            }
+            (SurfaceRole::Picker(_), A11yTarget::PickerCard(index), A11yAction::Click) => {
+                self.picker_activate(index, cx);
+            }
+            (SurfaceRole::Picker(_), A11yTarget::PickerClose(index), A11yAction::Click) => {
+                self.picker_close_window(index, cx);
+            }
+            (SurfaceRole::Start(_), A11yTarget::StartSearch, A11yAction::Click) => {
+                self.start_focus_search(cx);
+            }
+            (SurfaceRole::Start(_), A11yTarget::StartClearQuery, A11yAction::Click) => {
+                self.start_clear_query(cx);
+            }
+            (SurfaceRole::Start(_), A11yTarget::StartTab(tab), A11yAction::Click) => {
+                self.start_tab(tab, cx);
+            }
+            (
+                SurfaceRole::Start(_),
+                A11yTarget::StartApp { index, selection },
+                A11yAction::Click,
+            ) => {
+                self.start_click_app(index, selection, cx);
+            }
+            (
+                SurfaceRole::Start(_),
+                A11yTarget::StartApp { index, .. },
+                A11yAction::ShowContextMenu,
+            ) => {
+                self.start_a11y_app_menu(index, cx);
+            }
+            (
+                SurfaceRole::Start(_),
+                A11yTarget::StartTile { desktop_id, .. },
+                A11yAction::Click,
+            ) => {
+                self.launch_from_start(&desktop_id, cx);
+            }
+            (
+                SurfaceRole::Start(_),
+                A11yTarget::StartTile { tile, .. },
+                A11yAction::ShowContextMenu,
+            ) => {
+                self.start_a11y_tile_menu(tile, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn paint_surface(
+        &mut self,
+        surface: SurfaceId,
+        logical_size: (u32, u32),
+        scale: f32,
+        scene: &mut Scene,
+        text: &mut TextSystem,
+        glyphs: &mut Glyphs,
+    ) -> PaintOutput {
+        let Some(role) = self.surface_roles.get(&surface).copied() else {
+            return PaintOutput::default();
+        };
+        match role {
+            SurfaceRole::Taskbar(display) => {
+                taskbar::paint(self, display, logical_size, scale, scene, text, glyphs)
+            }
+            SurfaceRole::Wallpaper(display) => {
+                let spec = self.wallpaper_spec(display);
+                let clear = wallpaper::paint(
+                    scene,
+                    &spec,
+                    self.wallpaper_images.get(&display),
+                    logical_size,
+                );
+                PaintOutput {
+                    clear,
+                    ..PaintOutput::default()
+                }
+            }
+            SurfaceRole::Switcher(display, slot) => {
+                let model = self
+                    .switcher_overlays
+                    .get(&(display, slot))
+                    .and_then(|overlay| overlay.model.as_ref());
+                switcher::paint(self, model, scene, text)
+            }
+            SurfaceRole::Start(session) => {
+                self.paint_start(session, logical_size, scale, scene, text, glyphs)
+            }
+            SurfaceRole::Menu(id) => self.paint_menu(id, logical_size, scale, scene, text, glyphs),
+            SurfaceRole::Picker(session) => {
+                self.paint_picker(session, logical_size, scale, scene, text, glyphs)
+            }
+            SurfaceRole::BarTooltip(generation) => {
+                self.paint_bar_tooltip(generation, logical_size, scene, text)
+            }
+            SurfaceRole::Layouts(generation) => {
+                layouts::paint(self, generation, logical_size, scene, text)
+            }
+        }
     }
 
     /// Records a new launch of `desktop_id` and marks its button pending.
@@ -1084,7 +1301,7 @@ impl Shell {
         !finished.is_empty()
     }
 
-    pub(crate) fn clear_pending_launch(&mut self, desktop_id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn clear_pending_launch(&mut self, desktop_id: &str, cx: &mut ShellContext<'_>) {
         self.pending_launches.remove(desktop_id);
         self.refresh_panels(cx);
     }
@@ -1094,8 +1311,12 @@ impl Shell {
         self.snapshot.shell.contract >= SHELL_CONTRACT
     }
 
-    /// The material supported on this output for this panel's namespace.
-    pub(crate) fn surface_theme(&self, display: DisplayId, namespace: &str, cx: &App) -> Theme {
+    /// The material supported on `display` for `namespace`.
+    pub(crate) fn surface_theme_for_output(
+        &self,
+        output_id: Option<u32>,
+        namespace: &str,
+    ) -> Theme {
         let available = self.has_contract()
             && self.snapshot.shell.blur_enabled
             && self
@@ -1104,9 +1325,29 @@ impl Shell {
                 .blur_namespaces
                 .iter()
                 .any(|selected| selected == namespace)
-            && Self::find_display_output(&self.snapshot, display, cx)
-                .is_some_and(|output| !output.blur_suspended);
+            && output_id.is_some_and(|id| {
+                self.snapshot
+                    .outputs
+                    .iter()
+                    .find(|output| output.id == id)
+                    .is_some_and(|output| !output.blur_suspended)
+            });
         self.theme.with_blur_available(available)
+    }
+
+    pub(crate) fn surface_theme_for_display(&self, display: DisplayId, namespace: &str) -> Theme {
+        let output_id = self.panels.get(&display).and_then(|panel| panel.output);
+        self.surface_theme_for_output(output_id, namespace)
+    }
+
+    pub(crate) fn surface_theme(
+        &self,
+        display: DisplayId,
+        namespace: &str,
+        cx: &ShellContext<'_>,
+    ) -> Theme {
+        let output_id = Self::find_display_output(&self.snapshot, display, cx).map(|o| o.id);
+        self.surface_theme_for_output(output_id, namespace)
     }
 
     /// Runs a window action once; a reply timeout does not replay it.
@@ -1114,7 +1355,7 @@ impl Shell {
         &mut self,
         action: WindowAction,
         window: Option<u64>,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         if self
             .requests
@@ -1126,39 +1367,15 @@ impl Shell {
         }
     }
 
-    /// Starts the close transition of exactly this window, destroying it after
-    /// [`DISMISS_FALLBACK`] at the latest.
-    pub(crate) fn dismiss_window<V: EffectsOwner>(
-        &mut self,
-        window: WindowHandle<V>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if !self.has_contract() || self.preferences.reduced_motion {
-            remove_window_later(window.into(), cx);
+    /// Starts the close transition of `surface`, destroying it after [`DISMISS_FALLBACK`] at the
+    /// latest.
+    pub(crate) fn dismiss_surface(&mut self, surface: SurfaceId, cx: &mut ShellContext<'_>) {
+        if !self.has_contract() || self.preferences.reduced_motion || !cx.dismiss_layer(surface) {
+            self.surface_roles.remove(&surface);
+            cx.close_layer(surface);
             return;
         }
-        let handle: AnyWindowHandle = window.into();
-        cx.defer(move |cx| {
-            let sent = window
-                .update(cx, |view, window, _| {
-                    view.surface_effects()
-                        .is_some_and(|effects| effects.dismiss(window))
-                })
-                .unwrap_or(false);
-            if !sent {
-                // An error means the window already closed, which is the state we want.
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-        });
-        let task = cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(DISMISS_FALLBACK).await;
-            // An error means the window already closed, which is the state we want.
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        });
-        if self.close_timers.len() >= 16 {
-            self.close_timers.pop_front();
-        }
-        self.close_timers.push_back(task);
+        cx.schedule_after(DISMISS_FALLBACK, TimerAction::DismissFallback(surface));
     }
 
     /// The blur request for a popup surface given whether shaped regions are in effect.
@@ -1183,32 +1400,27 @@ impl Shell {
         self.has_contract() && self.snapshot.shell.shaped_regions
     }
 
-    /// Reads the time off-thread, updates the display and rearms for its next visible change.
-    pub(crate) fn schedule_clock(&mut self, cx: &mut Context<'_, Self>) {
+    /// Updates the formatted clock and arms the next tick timer.
+    pub(crate) fn refresh_clock(&mut self, cx: &mut ShellContext<'_>) {
         if self.mode == Mode::SwitcherOnly {
             return;
         }
-        let seconds = self.preferences.show_seconds;
-        let cycle = self.preferences.hour_cycle;
-        let locale = self.locale.time;
-        self.clock_task = Some(cx.spawn(async move |shell, cx| {
-            loop {
-                let now: DateTime<Local> =
-                    cx.background_executor().spawn(async { Local::now() }).await;
-                let display = clock::format(now, cycle, seconds, locale);
-                let wait = clock::until_next_tick(now, seconds);
-                let updated = shell.update(cx, |shell, cx| {
-                    if shell.clock != display {
-                        shell.clock = display.clone();
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    return;
-                }
-                cx.background_executor().timer(wait).await;
-            }
-        }));
+        if let Some(timer) = self.clock_timer.take() {
+            cx.cancel_timer(timer);
+        }
+        let now = Local::now();
+        let display = clock::format(
+            now,
+            self.preferences.hour_cycle,
+            self.preferences.show_seconds,
+            self.locale.time,
+        );
+        let wait = clock::until_next_tick(now, self.preferences.show_seconds);
+        if self.clock != display {
+            self.clock = display;
+            self.refresh_panels(cx);
+        }
+        self.clock_timer = Some(cx.schedule_after(wait, TimerAction::ClockTick));
     }
 
     /// A launch-target new ID for a Start session or taskbar launch.
@@ -1217,43 +1429,21 @@ impl Shell {
         Some(LaunchId(self.next_launcher_id))
     }
 
-    /// Opens a Start window, deferred like every other surface.
-    pub(crate) fn open_start_window(
-        options: WindowOptions,
-        id: LaunchId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let shell = cx.entity();
-        cx.defer(move |cx| {
-            if !shell
-                .read(cx)
-                .start
-                .as_ref()
-                .is_some_and(|start| start.id == id && start.window.is_none())
-            {
-                return;
-            }
-            let view_shell = shell.clone();
-            let opened = cx.open_window(options, move |window, cx| {
-                cx.new(|cx| StartView::new(view_shell, id, window, cx))
-            });
-            shell.update(cx, |shell, cx| match opened {
-                Ok(window) => {
-                    if let Some(start) = &mut shell.start {
-                        start.window = Some(window);
-                    }
-                }
-                Err(error) => {
-                    shell.start = None;
-                    shell.show_error(format!("Could not open Start: {error:#}"), cx);
-                }
-            });
-        });
+    /// Replaces the tile groups, saving through [`Self::edit_preferences`].
+    pub(crate) fn set_tile_groups(&mut self, groups: Vec<TileGroup>, cx: &mut ShellContext<'_>) {
+        self.edit_preferences(move |preferences| preferences.tile_groups = groups, cx);
     }
 
-    /// Replaces the tile groups, saving through [`Self::edit_preferences`].
-    pub(crate) fn set_tile_groups(&mut self, groups: Vec<TileGroup>, cx: &mut Context<'_, Self>) {
-        self.edit_preferences(move |preferences| preferences.tile_groups = groups, cx);
+    pub(crate) fn cancel_hover_timer(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(timer) = self.hover_timer.take() {
+            cx.cancel_timer(timer);
+        }
+    }
+
+    pub(crate) fn cancel_tooltip_timer(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(timer) = self.tooltip_timer.take() {
+            cx.cancel_timer(timer);
+        }
     }
 }
 
@@ -1305,33 +1495,6 @@ fn icon_bucket(logical: u32, scale: f32) -> u32 {
         .copied()
         .find(|bucket| *bucket >= physical)
         .unwrap_or(ICON_BUCKETS[ICON_BUCKETS.len() - 1])
-}
-
-/// Destroys `window` from a deferred callback, so a view can close itself from its handler.
-pub(crate) fn remove_window_later(window: AnyWindowHandle, cx: &mut Context<'_, Shell>) {
-    cx.defer(move |cx| {
-        // An error means the window already closed, which is the state we want.
-        let _ = window.update(cx, |_, window, _| window.remove_window());
-    });
-}
-
-pub(crate) fn layer_window_bounds(width: u32, height: u32) -> WindowBounds {
-    WindowBounds::Windowed(Bounds::new(
-        point(px(0.0), px(0.0)),
-        size(layout::pixels(width), layout::pixels(height)),
-    ))
-}
-
-pub(crate) fn shell_window_options(display: DisplayId) -> WindowOptions {
-    WindowOptions {
-        titlebar: None::<TitlebarOptions>,
-        focus: false,
-        show: true,
-        display_id: Some(display),
-        linux_window_background: LinuxWindowBackground::Transparent,
-        app_id: Some("floaters-shell".to_owned()),
-        ..WindowOptions::default()
-    }
 }
 
 #[cfg(test)]

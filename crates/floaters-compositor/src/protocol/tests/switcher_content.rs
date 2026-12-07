@@ -139,7 +139,7 @@ fn a_commit_without_a_buffer_leaves_the_name_waiting_for_the_next_buffer() -> an
     commit_buffer(&mut wire, BUFFER)?;
     display.dispatch_clients(&mut state)?;
 
-    // A failed present leaves the name pending; GPUI's later commit only asks for a frame callback.
+    // A failed present leaves the name pending; a later commit may only ask for a frame callback.
     name(&mut wire, 2, 8)?;
     wire.write_all(&words(&[SURFACE, (12 << 16) | 3, FRAME_CALLBACK]))?;
     wire.write_all(&words(&COMMIT))?;

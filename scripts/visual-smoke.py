@@ -292,9 +292,9 @@ class Session:
             return [image.crop((x - 20, bar_top + 4, x + 20, bar_top + 40)) for x in (START_X, SEARCH_X)]
 
     def check_hover_leave(self, bar_top):
-        # Hover needs the pointer inside the taskbar. GPUI's placeholder position at the origin,
-        # over Start, must not light it before the pointer enters, and Wayland's pointer leave
-        # carries no final position, so the last one inside must not keep Search lit.
+        # Hover needs the pointer inside the taskbar. An unentered surface must not light Start at
+        # the origin, and Wayland's pointer leave carries no final position, so the last position
+        # inside must not keep Search lit.
         def difference(first, second):
             return max(ImageStat.Stat(ImageChops.difference(first, second)).mean)
 

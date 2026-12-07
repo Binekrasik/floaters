@@ -4,15 +4,22 @@
 //! The compositor owns the session and its keys and publishes it as
 //! [`floaters_ipc::KeyboardLayouts::switcher`]; this surface only draws it. The surface opens
 //! while a session is open and closes with it, and takes no input.
-use crate::shell::{self, Shell};
-use floaters_ipc::{KeyboardLayout, KeyboardLayouts};
-use gpui::{
-    AnyElement, Context, DisplayId, Entity, Role, SharedString, Subscription, Window, WindowHandle,
-    div, layer_shell::KeyboardInteractivity, prelude::*, px,
+use crate::{
+    a11y::{self, TreeBuilder},
+    runtime::{
+        DisplayId, LayerAnchor, LayerKeyboard, LayerSpec, PaintOutput, ShellContext, ShellLayer,
+        SurfaceId,
+    },
+    shell::{Shell, SurfaceRole},
+    surface_protocols::BlurRequest,
 };
+use accesskit::Role;
+use floaters_ipc::{KeyboardLayout, KeyboardLayouts};
 use thornyui::{
-    Rect, Theme,
+    Bounds, FontWeight, Quad, Rect, Scene, TextSystem, Theme,
     controls::{label, panel_surface},
+    geometry::coordinate,
+    text::single_line,
     theme::{PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
@@ -23,18 +30,18 @@ const PADDING: u32 = 6;
 const ROW_RADIUS: u32 = 5;
 const ROW_INSET: u32 = 12;
 
-/// The open switcher surface, or one waiting for its deferred open.
+/// The open switcher surface.
 pub(crate) struct LayoutPopup {
-    generation: u64,
-    display: DisplayId,
-    panel: Rect,
-    window: Option<WindowHandle<LayoutSwitcherView>>,
+    pub(crate) generation: u64,
+    pub(crate) display: DisplayId,
+    pub(crate) panel: Rect,
+    pub(crate) surface: SurfaceId,
 }
 
 /// One row as drawn.
 struct Row {
-    name: SharedString,
-    code: SharedString,
+    name: String,
+    code: String,
     selected: bool,
 }
 
@@ -49,8 +56,8 @@ fn rows(keyboard: &KeyboardLayouts) -> Vec<Row> {
         .filter_map(|&index| {
             let layout = keyboard.layouts.get(usize::try_from(index).ok()?)?;
             Some(Row {
-                name: thornyui::text::single_line(&layout.name),
-                code: code(layout).into(),
+                name: single_line(&layout.name),
+                code: code(layout),
                 selected: index == switcher.selected,
             })
         })
@@ -82,203 +89,188 @@ fn panel(work_area: Rect, theme: &Theme, rows: usize) -> Rect {
 
 impl Shell {
     /// Opens, resizes or closes the switcher surface to match the snapshot's session.
-    pub(crate) fn refresh_layout_switcher(&mut self, cx: &mut Context<'_, Self>) {
-        let rows = rows(&self.snapshot.keyboard).len();
+    pub(crate) fn refresh_layout_switcher(&mut self, cx: &mut ShellContext<'_>) {
+        let count = rows(&self.snapshot.keyboard).len();
         let target = self
             .snapshot
             .keyboard
             .switcher
             .as_ref()
-            .filter(|_| rows > 0)
+            .filter(|_| count > 0)
             .and_then(|switcher| {
                 let display = switcher
                     .output
                     .and_then(|output| self.display_of_output(output, cx))
-                    .or_else(|| cx.displays().first().map(|display| display.id()))?;
+                    .or_else(|| cx.displays().first().map(|display| display.id))?;
                 let work_area = self.work_area(display, cx)?;
                 let theme = self.surface_theme(display, NAMESPACE, cx);
-                Some((display, panel(work_area, &theme, rows)))
+                Some((display, panel(work_area, &theme, count)))
             });
         match (&self.layout_popup, target) {
-            (Some(popup), Some((display, panel)))
-                if popup.display == display && popup.panel == panel =>
+            (Some(popup), Some((display, rect)))
+                if popup.display == display && popup.panel == rect =>
             {
-                cx.notify();
+                cx.mark_dirty(popup.surface);
             }
-            (_, Some((display, panel))) => {
+            (_, Some((display, rect))) => {
                 self.close_layout_switcher(cx);
-                self.open_layout_switcher(display, panel, cx);
+                self.open_layout_switcher(display, rect, cx);
             }
             (Some(_), None) => self.close_layout_switcher(cx),
             (None, None) => {}
         }
     }
 
-    fn close_layout_switcher(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(popup) = self.layout_popup.take()
-            && let Some(window) = popup.window
-        {
-            shell::remove_window_later(window.into(), cx);
+    fn close_layout_switcher(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(popup) = self.layout_popup.take() {
+            self.surface_roles.remove(&popup.surface);
+            cx.close_layer(popup.surface);
         }
     }
 
-    /// Opens from a deferred callback, because GPUI draws a new window before `open_window`
-    /// returns and its render reads this entity.
-    fn open_layout_switcher(
-        &mut self,
-        display: DisplayId,
-        panel: Rect,
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn open_layout_switcher(&mut self, display: DisplayId, rect: Rect, cx: &mut ShellContext<'_>) {
         self.next_layout_popup = self.next_layout_popup.wrapping_add(1);
         let generation = self.next_layout_popup;
+        let surface = cx.open_layer(LayerSpec {
+            display,
+            namespace: NAMESPACE.to_owned(),
+            layer: ShellLayer::Overlay,
+            anchor: LayerAnchor::TOP | LayerAnchor::LEFT,
+            size: (rect.width, rect.height),
+            exclusive_zone: 0,
+            margin: (
+                i32::try_from(rect.y).unwrap_or(0),
+                0,
+                0,
+                i32::try_from(rect.x).unwrap_or(0),
+            ),
+            keyboard: LayerKeyboard::None,
+            input_region: Some(Vec::new()),
+            title: self.strings().a11y_layouts.clone(),
+            a11y: true,
+            has_effects: true,
+            has_session_name: false,
+        });
+        self.surface_roles
+            .insert(surface, SurfaceRole::Layouts(generation));
         self.layout_popup = Some(LayoutPopup {
             generation,
             display,
-            panel,
-            window: None,
-        });
-        let shell = cx.entity();
-        cx.defer(move |cx| {
-            let waiting = shell
-                .read(cx)
-                .layout_popup
-                .as_ref()
-                .is_some_and(|popup| popup.generation == generation);
-            if !waiting || cx.find_display(display).is_none() {
-                return;
-            }
-            let options =
-                crate::popup::layer_options(display, NAMESPACE, panel, KeyboardInteractivity::None);
-            let view_shell = shell.clone();
-            let opened = cx.open_window(options, move |window, cx| {
-                window.set_input_region(Some(&[]));
-                window.set_window_title(&view_shell.read(cx).strings().a11y_layouts);
-                cx.new(|cx| LayoutSwitcherView::new(view_shell, window, cx))
-            });
-            shell.update(cx, |shell, cx| match opened {
-                Ok(window) => match &mut shell.layout_popup {
-                    Some(popup) if popup.generation == generation => popup.window = Some(window),
-                    _ => shell::remove_window_later(window.into(), cx),
-                },
-                Err(error) => {
-                    shell.layout_popup = None;
-                    eprintln!("floaters-shell: open the keyboard layout switcher: {error:#}");
-                }
-            });
+            panel: rect,
+            surface,
         });
     }
 
     /// Forgets the switcher surface when the compositor closed it.
-    pub(crate) fn layout_window_closed(&mut self, window: gpui::WindowId) {
+    pub(crate) fn layout_window_closed(&mut self, surface: SurfaceId) {
         if self
             .layout_popup
             .as_ref()
-            .and_then(|popup| popup.window)
-            .is_some_and(|handle| handle.window_id() == window)
+            .is_some_and(|popup| popup.surface == surface)
         {
             self.layout_popup = None;
         }
     }
 }
 
-pub(crate) struct LayoutSwitcherView {
-    shell: Entity<Shell>,
-    effects: Option<crate::surface_protocols::SurfaceEffects>,
-    _shell_changes: Subscription,
-}
-
-impl LayoutSwitcherView {
-    fn new(shell: Entity<Shell>, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        let shell_changes = cx.observe(&shell, |_, _, cx| cx.notify());
-        Self {
-            effects: crate::surface_protocols::effects_for_window(window, cx),
-            shell,
-            _shell_changes: shell_changes,
+/// Paints the keyboard layout switcher popup into `scene`.
+pub(crate) fn paint(
+    shell: &Shell,
+    generation: u64,
+    logical_size: (u32, u32),
+    scene: &mut Scene,
+    text: &mut TextSystem,
+) -> PaintOutput {
+    let Some(popup) = shell
+        .layout_popup
+        .as_ref()
+        .filter(|popup| popup.generation == generation)
+    else {
+        return PaintOutput::default();
+    };
+    let theme = shell.surface_theme_for_display(popup.display, NAMESPACE);
+    let rows = rows(&shell.snapshot.keyboard);
+    let blur = if theme.transparency == Transparency::Opaque {
+        BlurRequest::Off
+    } else {
+        BlurRequest::Region {
+            x: 0,
+            y: 0,
+            width: popup.panel.width,
+            height: popup.panel.height,
+            radius: PANEL_RADIUS,
         }
-    }
-}
+    };
+    let full = Rect::new(0, 0, logical_size.0, logical_size.1);
+    panel_surface(scene, full, &theme, theme.menu_fill, PANEL_RADIUS);
 
-impl crate::surface_protocols::EffectsOwner for LayoutSwitcherView {
-    fn surface_effects(&self) -> Option<&crate::surface_protocols::SurfaceEffects> {
-        self.effects.as_ref()
-    }
-}
+    let row_height = theme.control_height();
+    let row_width = logical_size.0.saturating_sub(PADDING * 2);
+    let inset = coordinate(ROW_INSET);
+    let mut tree = TreeBuilder::new(shell.strings().a11y_layouts.clone(), logical_size);
+    let list_id = tree.alloc();
+    tree.add_root_child(list_id);
+    let mut list_children = Vec::with_capacity(rows.len());
 
-impl Render for LayoutSwitcherView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let shell = self.shell.read(cx);
-        let Some(popup) = &shell.layout_popup else {
-            return div().size_full().into_any_element();
-        };
-        let theme = shell.surface_theme(popup.display, NAMESPACE, cx);
-        let name = shell.strings().a11y_layouts.clone();
-        let rows = rows(&shell.snapshot.keyboard);
-        let blur = if theme.transparency == Transparency::Opaque {
-            crate::surface_protocols::BlurRequest::Off
-        } else {
-            crate::surface_protocols::BlurRequest::Region {
-                x: 0,
-                y: 0,
-                width: popup.panel.width,
-                height: popup.panel.height,
-                radius: PANEL_RADIUS,
-            }
-        };
-        let reduced = shell.preferences.reduced_motion;
-        if let Some(effects) = &mut self.effects {
-            effects.apply(window, blur, reduced);
+    for (index, row) in rows.iter().enumerate() {
+        let y = PADDING + u32::try_from(index).unwrap_or(0) * row_height;
+        let rect = Rect::new(PADDING, y, row_width, row_height);
+        if row.selected {
+            scene.quad(Quad::filled(rect, theme.selected).rounded(coordinate(ROW_RADIUS)));
         }
-        let row_height = theme.control_height();
-        let children: Vec<AnyElement> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| row_element(&theme, index, row, row_height))
-            .collect();
-        div()
-            .id("keyboard-layouts")
-            .role(Role::List)
-            .aria_label(name)
-            .relative()
-            .size_full()
-            .when(theme.is_rtl(), gpui::Styled::rtl)
-            .child(panel_surface(&theme, theme.menu_fill, PANEL_RADIUS))
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .p(px(thornyui::geometry::coordinate(PADDING)))
-                    .flex()
-                    .flex_col()
-                    .children(children),
+        let code_size = theme.text(TEXT_CAPTION);
+        let code_w = text
+            .measure(&row.code, code_size, FontWeight::NORMAL)
+            .ceil();
+        let inner = Bounds::from(rect).inset(inset, 0.0);
+        let name_w = (inner.width - code_w - inset).max(0.0);
+        let (name_bounds, code_bounds) = if theme.is_rtl() {
+            (
+                Bounds::new(inner.x + code_w + inset, inner.y, name_w, inner.height),
+                Bounds::new(inner.x, inner.y, code_w, inner.height),
             )
-            .into_any_element()
-    }
-}
+        } else {
+            (
+                Bounds::new(inner.x, inner.y, name_w, inner.height),
+                Bounds::new(inner.right() - code_w, inner.y, code_w, inner.height),
+            )
+        };
+        label(
+            scene,
+            text,
+            &theme,
+            name_bounds,
+            &row.name,
+            TEXT_CONTROL,
+            theme.text_primary,
+        );
+        label(
+            scene,
+            text,
+            &theme,
+            code_bounds,
+            &row.code,
+            TEXT_CAPTION,
+            theme.text_secondary,
+        );
 
-fn row_element(theme: &Theme, index: usize, row: Row, height: u32) -> AnyElement {
-    let inset = px(thornyui::geometry::coordinate(ROW_INSET));
-    div()
-        .id(("keyboard-layout", index))
-        .role(Role::ListItem)
-        .aria_label(row.name.clone())
-        .aria_selected(row.selected)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(inset)
-        .px(inset)
-        .h(px(thornyui::geometry::coordinate(height)))
-        .flex_shrink_0()
-        .rounded(px(thornyui::geometry::coordinate(ROW_RADIUS)))
-        .when(row.selected, |this| this.bg(theme.selected))
-        .child(
-            label(theme, row.name, TEXT_CONTROL, theme.text_primary)
-                .flex_1()
-                .min_w(px(0.0)),
-        )
-        .child(label(theme, row.code, TEXT_CAPTION, theme.text_secondary).flex_shrink_0())
-        .into_any_element()
+        let item_id = tree.alloc();
+        let mut item = a11y::node(Role::ListItem, row.name.clone(), rect);
+        item.set_selected(row.selected);
+        tree.push(item_id, item);
+        list_children.push(item_id);
+    }
+
+    let mut list_node = a11y::node(Role::List, shell.strings().a11y_layouts.clone(), full);
+    list_node.set_children(list_children);
+    tree.push(list_id, list_node);
+
+    PaintOutput {
+        blur: Some(blur),
+        reduced_motion: shell.preferences.reduced_motion,
+        a11y: Some(tree.finish()),
+        ..PaintOutput::default()
+    }
 }
 
 #[cfg(test)]
@@ -313,7 +305,7 @@ mod tests {
         let rows = rows(&keyboard);
         assert_eq!(
             rows.iter()
-                .map(|row| (row.name.as_ref(), row.code.as_ref(), row.selected))
+                .map(|row| (row.name.as_str(), row.code.as_str(), row.selected))
                 .collect::<Vec<_>>(),
             [
                 ("Czech (QWERTY)", "CZ qwerty", false),

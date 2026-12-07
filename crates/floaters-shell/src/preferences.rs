@@ -179,6 +179,7 @@ impl Preferences {
             large_targets: self.large_targets,
             text_percent: self.text_percent,
             direction,
+            ..ThemeOptions::default()
         }
     }
 }

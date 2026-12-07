@@ -2,25 +2,26 @@
 //!
 //! Children are positioned from the panel's [`BarLayout`], the same rectangles the compositor
 //! receives as minimize targets. Clicks and keys resolve their target from the current snapshot.
-use crate::locale::Strings;
 use crate::{
+    a11y::{self, A11yTarget, TreeBuilder},
     groups::{GroupKey, TaskGroup},
     layout::{self, AppSlot, BarLayout},
+    locale::Strings,
     popup::{HOVER_OPEN, TOOLTIP_DELAY},
+    runtime::{
+        DisplayId, PaintOutput, ShellContext, TimerAction,
+        input::{KeyEvent, PointerButton, PointerEvent},
+    },
     shell::{BarTarget, Shell},
-    surface_protocols::{self, BlurRequest, EffectsOwner, SurfaceEffects},
+    surface_protocols::BlurRequest,
 };
+use accesskit::{Action, Role};
 use floaters_ipc::WindowAction;
-use gpui::{
-    AccessibleAction, AnyElement, ClickEvent, Context, DisplayId, Entity, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, SharedString,
-    Subscription, Task, Window, accesskit::Live, div, prelude::*, px,
-};
 use thornyui::{
-    Glyph, Rect, Theme,
-    controls::{app_icon, flat_control, focus_ring, glyph, label, place, tooltip},
-    text::{measure, single_line},
-    theme::{TEXT_CAPTION, TEXT_CONTROL, Transparency},
+    Bounds, FontWeight, Glyph, Glyphs, Rect, Scene, TextSystem, Theme,
+    controls::{ControlState, app_icon, flat_control, focus_ring, glyph},
+    text::single_line,
+    theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
 const APP_ICON: u32 = 24;
@@ -33,6 +34,17 @@ const MULTI_MARK: u32 = 3;
 /// Pointer travel before a press on a pinned button becomes a reorder.
 const DRAG_THRESHOLD: f32 = 8.0;
 
+/// Which taskbar control sits under the pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BarHit {
+    Start,
+    Search,
+    App(GroupKey),
+    Overflow,
+    Clock,
+    ShowDesktop,
+}
+
 /// A pointer press on a pinned button that may become a reorder.
 struct PinPress {
     key: GroupKey,
@@ -42,162 +54,90 @@ struct PinPress {
     target: usize,
 }
 
-pub(crate) struct Taskbar {
-    shell: Entity<Shell>,
-    display: DisplayId,
-    focus: FocusHandle,
-    effects: Option<SurfaceEffects>,
-    hover_task: Option<Task<()>>,
-    tooltip_task: Option<Task<()>>,
-    press: Option<PinPress>,
-    _shell_changes: Subscription,
+/// Per-panel pointer hover and press state.
+#[derive(Default)]
+pub(crate) struct TaskbarState {
+    hovered: Option<BarHit>,
+    pressed: Option<(PointerButton, BarHit)>,
+    pin_press: Option<PinPress>,
 }
 
-impl Taskbar {
-    pub(crate) fn new(
-        shell: Entity<Shell>,
-        display: DisplayId,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Self {
-        let shell_changes = cx.observe(&shell, |_, _, cx| cx.notify());
-        window.set_window_title(&shell.read(cx).strings().a11y_taskbar);
-        let effects = surface_protocols::effects_for_window(window, cx);
-        Self {
-            shell,
-            display,
-            focus: cx.focus_handle(),
-            effects,
-            hover_task: None,
-            tooltip_task: None,
-            press: None,
-            _shell_changes: shell_changes,
-        }
-    }
-
-    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<'_, Self>) {
-        let display = self.display;
-        let keystroke = &event.keystroke;
-        let shift = keystroke.modifiers.shift;
-        // Controls run in reading order, so the physical arrows follow it.
-        let forward = if self.shell.read(cx).theme.is_rtl() {
-            "left"
-        } else {
-            "right"
-        };
-        self.shell
-            .update(cx, |shell, cx| match keystroke.key.as_str() {
-                "escape" => shell.leave_taskbar_navigation(display, cx),
-                arrow @ ("left" | "right") => {
-                    let delta = if arrow == forward { 1 } else { -1 };
-                    shell.taskbar_move_focus(display, delta, cx);
-                }
-                "up" => shell.taskbar_move_focus(display, -1, cx),
-                "down" => shell.taskbar_move_focus(display, 1, cx),
-                "tab" if !shift => shell.taskbar_move_focus(display, 1, cx),
-                "tab" if shift => shell.taskbar_move_focus(display, -1, cx),
-                "home" => shell.taskbar_focus_edge(display, false, cx),
-                "end" => shell.taskbar_focus_edge(display, true, cx),
-                "enter" | "kp_enter" | "space" => shell.taskbar_activate(display, cx),
-                "f10" if shift => {
-                    if let Some(BarTarget::App(key)) = shell
-                        .panels
-                        .get(&display)
-                        .and_then(|panel| panel.keyboard.clone())
-                    {
-                        shell.open_group_menu(display, &key, cx);
-                    }
-                }
-                _ => {}
-            });
-    }
-
-    fn hover_enter(&mut self, key: GroupKey, cx: &mut Context<'_, Self>) {
-        let display = self.display;
-        let shell = self.shell.clone();
-        self.hover_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(HOVER_OPEN).await;
-            let () = shell.update(cx, |shell, cx| {
-                let has_windows = shell
-                    .group(display, &key)
-                    .is_some_and(|group| !group.windows.is_empty());
-                // A clicked picker, a menu and Start all keep the interaction they started.
-                let free = shell.start.is_none()
-                    && shell.menus.is_empty()
-                    && shell.picker.as_ref().is_none_or(|picker| !picker.pinned);
-                if has_windows && free {
-                    shell.open_picker(display, key.clone(), false, cx);
-                }
-            });
-        }));
-        self.shell
-            .update(cx, |shell, _| shell.picker_hide_task = None);
-    }
-
-    /// Starts or cancels the delayed tooltip for the control at `rect`.
-    fn hover_tooltip(
+impl Shell {
+    pub(crate) fn taskbar_key_down(
         &mut self,
-        hovered: bool,
-        text: SharedString,
-        rect: Rect,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
+        display: DisplayId,
+        event: &KeyEvent,
+        cx: &mut ShellContext<'_>,
     ) {
-        self.tooltip_task = None;
-        self.shell.update(cx, Shell::hide_bar_tooltip);
-        if !hovered {
-            return;
+        let shift = event.modifiers.shift;
+        // Controls run in reading order, so the physical arrows follow it.
+        let forward = if self.theme.is_rtl() { "left" } else { "right" };
+        match event.key {
+            "escape" => self.leave_taskbar_navigation(display, cx),
+            arrow @ ("left" | "right") => {
+                let delta = if arrow == forward { 1 } else { -1 };
+                self.taskbar_move_focus(display, delta, cx);
+            }
+            "up" => self.taskbar_move_focus(display, -1, cx),
+            "down" => self.taskbar_move_focus(display, 1, cx),
+            "tab" if !shift => self.taskbar_move_focus(display, 1, cx),
+            "tab" if shift => self.taskbar_move_focus(display, -1, cx),
+            "home" => self.taskbar_focus_edge(display, false, cx),
+            "end" => self.taskbar_focus_edge(display, true, cx),
+            "enter" | "space" => self.taskbar_activate(display, cx),
+            "f10" if shift => {
+                if let Some(BarTarget::App(key)) = self
+                    .panels
+                    .get(&display)
+                    .and_then(|panel| panel.keyboard.clone())
+                {
+                    self.open_group_menu(display, &key, cx);
+                }
+            }
+            _ => {}
         }
-        let display = self.display;
-        self.tooltip_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(TOOLTIP_DELAY).await;
-            // An error means the taskbar closed while waiting.
-            let _ = this.update_in(cx, |this, window, cx| {
-                let size = px(this.shell.read(cx).theme.text(TEXT_CAPTION));
-                let width = measure(&text, size, FontWeight::NORMAL, window);
-                let width = layout::whole_pixels(width).saturating_add(1);
-                this.shell.update(cx, |shell, cx| {
-                    shell.show_bar_tooltip(display, text, rect, width, cx);
-                });
-            });
-        }));
     }
 
-    fn cancel_tooltip(&mut self, cx: &mut Context<'_, Self>) {
-        self.tooltip_task = None;
-        self.shell.update(cx, Shell::hide_bar_tooltip);
-    }
-
-    fn hover_leave(&mut self, cx: &mut Context<'_, Self>) {
-        self.hover_task = None;
-        self.shell.update(cx, Shell::picker_schedule_hide);
-    }
-
-    fn begin_press(&mut self, key: GroupKey, event: &MouseDownEvent, _cx: &mut Context<'_, Self>) {
-        self.press = Some(PinPress {
-            key,
-            start_x: f32::from(event.position.x),
-            dragging: false,
-            target: 0,
-        });
-    }
-
-    /// Converts a press into a reorder after the threshold, tracking the pin under the pointer.
-    fn pointer_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<'_, Self>) {
-        if event.pressed_button != Some(MouseButton::Left) {
-            return;
+    pub(crate) fn taskbar_pointer(
+        &mut self,
+        display: DisplayId,
+        event: PointerEvent,
+        cx: &mut ShellContext<'_>,
+    ) {
+        match event {
+            PointerEvent::Enter { x, y } | PointerEvent::Motion { x, y } => {
+                self.taskbar_pointer_move(display, x, y, cx);
+            }
+            PointerEvent::Leave => {
+                self.taskbar_pointer_leave(display, cx);
+            }
+            PointerEvent::Press { button, x, y } => {
+                self.taskbar_pointer_press(display, button, x, y, cx);
+            }
+            PointerEvent::Release { button, x, y } => {
+                self.taskbar_pointer_release(display, button, x, y, cx);
+            }
+            PointerEvent::Scroll { .. } => {}
         }
-        let Some(press) = &mut self.press else {
-            return;
-        };
-        let x = f32::from(event.position.x);
-        if !press.dragging && (x - press.start_x).abs() >= DRAG_THRESHOLD {
-            press.dragging = true;
-        }
-        if press.dragging {
-            let display = self.display;
-            let shell = self.shell.read(cx);
-            if let Some(panel) = shell.panels.get(&display) {
+    }
+
+    fn taskbar_pointer_move(
+        &mut self,
+        display: DisplayId,
+        x: f32,
+        y: f32,
+        cx: &mut ShellContext<'_>,
+    ) {
+        // Handle pin drag reorder if left button is dragging a pinned app.
+        let mut dragging_changed = false;
+        let rtl = self.theme.is_rtl();
+        if let Some(panel) = self.panels.get_mut(&display)
+            && let Some(press) = &mut panel.ui.pin_press
+        {
+            if !press.dragging && (x - press.start_x).abs() >= DRAG_THRESHOLD {
+                press.dragging = true;
+            }
+            if press.dragging {
                 let pinned: Vec<&AppSlot> = panel
                     .bar
                     .apps
@@ -211,352 +151,472 @@ impl Taskbar {
                     .collect();
                 press.target = pinned
                     .iter()
-                    .position(|slot| shell.pin_before(x, slot))
+                    .position(|slot| crate::shell::taskbar_input::pin_before(rtl, x, slot))
                     .unwrap_or_else(|| pinned.len().saturating_sub(1));
+                dragging_changed = true;
             }
-            cx.notify();
         }
-    }
-
-    /// Ends a press. Returns whether it was a reorder, which must not also click the button.
-    fn end_press(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        let Some(press) = self.press.take() else {
-            return false;
-        };
-        if !press.dragging {
-            return false;
-        }
-        if let GroupKey::Desktop(desktop_id) = press.key {
-            let target = press.target;
-            self.shell
-                .update(cx, |shell, cx| shell.move_pin(desktop_id, target, cx));
-        }
-        cx.notify();
-        true
-    }
-}
-
-/// Everything a render needs, copied out of the shell so the rest of render can borrow `cx`.
-struct BarModel {
-    theme: Theme,
-    bar: BarLayout,
-    groups: Vec<TaskGroup>,
-    keyboard: Option<BarTarget>,
-    start_open: bool,
-    clock: crate::clock::Display,
-    reduced_motion: bool,
-    strings: std::sync::Arc<Strings>,
-}
-
-impl Render for Taskbar {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one frame of the bar, in layout order"
-    )]
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let width = layout::whole_pixels(window.viewport_size().width);
-        let scale = window.scale_factor();
-        let shell = self.shell.read(cx);
-        let Some(panel) = shell.panels.get(&self.display) else {
-            return div().size_full().into_any_element();
-        };
-        let resized =
-            width != 0 && (panel.width != width || (panel.scale - scale).abs() > f32::EPSILON);
-        let model = BarModel {
-            theme: shell.surface_theme(self.display, "floaters-taskbar", cx),
-            bar: panel.bar.clone(),
-            groups: panel.groups.clone(),
-            keyboard: panel.keyboard.clone(),
-            start_open: shell.start.is_some(),
-            clock: shell.clock.clone(),
-            reduced_motion: shell.preferences.reduced_motion,
-            strings: std::sync::Arc::clone(&shell.locale.strings),
-        };
-        let clock_width = measured_clock_width(&model, window);
-        let resized = resized || panel.clock_width != clock_width;
-        let icons: Vec<_> = model
-            .groups
-            .iter()
-            .map(|group| shell.app_icon(&group.icon, APP_ICON, scale))
-            .collect();
-        let tooltips: Vec<SharedString> = model
-            .groups
-            .iter()
-            .map(|group| group_tooltip(shell, group))
-            .collect();
-        // The render sees every configure, so the published targets follow the drawn width.
-        if resized {
-            let (shell, display) = (self.shell.clone(), self.display);
-            cx.defer(move |cx| {
-                shell.update(cx, |shell, cx| {
-                    shell.panel_resized(display, width, scale, clock_width, cx);
-                });
-            });
-        }
-        let is_opaque = model.theme.transparency == Transparency::Opaque;
-        if let Some(effects) = &mut self.effects {
-            let blur = if is_opaque {
-                BlurRequest::Off
-            } else {
-                BlurRequest::Surface
-            };
-            effects.apply(window, blur, model.reduced_motion);
-        }
-        if model.keyboard.is_some() && !self.focus.is_focused(window) {
-            self.focus.focus(window, cx);
+        if dragging_changed && let Some(panel) = self.panels.get(&display) {
+            cx.mark_dirty(panel.surface);
         }
 
-        let mut children: Vec<AnyElement> = Vec::new();
-        if let Some(rect) = model.bar.start {
-            children.push(self.chrome_button(
-                &model,
-                "start",
-                rect,
-                Glyph::Start,
-                model.strings.start.clone().into(),
-                &BarTarget::Start,
-                model.start_open,
-                scale,
-                cx,
+        let hit = self.taskbar_hit(display, x, y);
+        let hit_kind = hit.as_ref().map(|(kind, _)| kind.clone());
+        let previous = self
+            .panels
+            .get(&display)
+            .and_then(|panel| panel.ui.hovered.clone());
+        if hit_kind == previous {
+            return;
+        }
+        if let Some(panel) = self.panels.get_mut(&display) {
+            panel.ui.hovered.clone_from(&hit_kind);
+            cx.mark_dirty(panel.surface);
+        }
+
+        // Update hover-picker timers.
+        self.cancel_hover_timer(cx);
+        if matches!(previous, Some(BarHit::App(_))) {
+            self.picker_schedule_hide(cx);
+        }
+        if let Some(BarHit::App(key)) = &hit_kind {
+            if let Some(timer) = self.picker_hide_timer.take() {
+                cx.cancel_timer(timer);
+            }
+            self.hover_timer = Some(cx.schedule_after(
+                HOVER_OPEN,
+                TimerAction::HoverOpen {
+                    display,
+                    key: key.clone(),
+                },
             ));
         }
-        if let Some(rect) = model.bar.search {
-            children.push(self.chrome_button(
-                &model,
-                "search",
-                rect,
-                Glyph::Search,
-                model.strings.search.clone().into(),
-                &BarTarget::Search,
-                false,
-                scale,
-                cx,
+
+        // Update bar tooltip timers.
+        self.cancel_tooltip_timer(cx);
+        self.hide_bar_tooltip(cx);
+        if let Some((kind, rect)) = hit
+            && let Some(text) = self.taskbar_tooltip_text(display, &kind)
+        {
+            self.tooltip_timer = Some(cx.schedule_after(
+                TOOLTIP_DELAY,
+                TimerAction::BarTooltip {
+                    display,
+                    text,
+                    rect,
+                },
             ));
         }
-        for slot in &model.bar.apps {
-            let Some(group) = model.groups.get(slot.group) else {
-                continue;
-            };
-            let icon = std::sync::Arc::clone(&icons[slot.group]);
-            let tooltip = tooltips[slot.group].clone();
-            children.push(self.app_button(&model, slot.rect, group, icon, tooltip, cx));
+    }
+
+    fn taskbar_pointer_leave(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let was_hovered = self
+            .panels
+            .get_mut(&display)
+            .and_then(|panel| panel.ui.hovered.take());
+        self.cancel_hover_timer(cx);
+        self.cancel_tooltip_timer(cx);
+        self.hide_bar_tooltip(cx);
+        if matches!(was_hovered, Some(BarHit::App(_))) {
+            self.picker_schedule_hide(cx);
         }
-        if let Some(rect) = model.bar.overflow {
-            children.push(self.overflow_button(&model, rect, scale, cx));
+        if let Some(panel) = self.panels.get(&display) {
+            cx.mark_dirty(panel.surface);
         }
-        if let Some(rect) = model.bar.clock {
-            children.push(clock_element(&model, rect));
+    }
+
+    fn taskbar_pointer_press(
+        &mut self,
+        display: DisplayId,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        cx: &mut ShellContext<'_>,
+    ) {
+        self.cancel_tooltip_timer(cx);
+        self.hide_bar_tooltip(cx);
+        let hit = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
+        if let Some(panel) = self.panels.get_mut(&display) {
+            panel.ui.pressed = hit.clone().map(|h| (button, h));
+            if button == PointerButton::Left
+                && let Some(BarHit::App(key)) = &hit
+                && panel
+                    .groups
+                    .iter()
+                    .find(|group| group.key == *key)
+                    .is_some_and(|group| group.pinned)
+            {
+                panel.ui.pin_press = Some(PinPress {
+                    key: key.clone(),
+                    start_x: x,
+                    dragging: false,
+                    target: 0,
+                });
+            }
         }
-        if let Some(rect) = model.bar.desktop {
-            children.push(Self::desktop_button(&model, rect, cx));
+    }
+
+    fn taskbar_pointer_release(
+        &mut self,
+        display: DisplayId,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let pin_press = if button == PointerButton::Left {
+            self.panels
+                .get_mut(&display)
+                .and_then(|panel| panel.ui.pin_press.take())
+        } else {
+            None
+        };
+        if let Some(press) = pin_press
+            && press.dragging
+        {
+            if let Some(panel) = self.panels.get_mut(&display) {
+                panel.ui.pressed = None;
+            }
+            if let GroupKey::Desktop(desktop_id) = press.key {
+                self.move_pin(desktop_id, press.target, cx);
+            }
+            return;
         }
 
-        div()
-            .id("taskbar")
-            .role(Role::Toolbar)
-            .aria_label(model.strings.a11y_taskbar.clone())
-            .relative()
-            .size_full()
-            .when(model.theme.is_rtl(), gpui::Styled::rtl)
-            .track_focus(&self.focus)
-            .bg(model.theme.strip_fill)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key_down(event, cx)))
-            .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.cancel_tooltip(cx);
-            }))
-            .on_mouse_move(
-                cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event, cx)),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.end_press(cx);
-                }),
-            )
-            .children(children)
-            .into_any_element()
+        let pressed = self
+            .panels
+            .get_mut(&display)
+            .and_then(|panel| panel.ui.pressed.take());
+        let Some((pressed_button, target)) = pressed else {
+            return;
+        };
+        if pressed_button != button {
+            return;
+        }
+        let current = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
+        if current.as_ref() != Some(&target) {
+            return;
+        }
+        match (button, target) {
+            (PointerButton::Left, BarHit::Start) => self.toggle_start(display, false, cx),
+            (PointerButton::Left, BarHit::Search) => self.toggle_start(display, true, cx),
+            (PointerButton::Left, BarHit::App(key)) => self.group_click(display, &key, cx),
+            (PointerButton::Right, BarHit::App(key)) => self.open_group_menu(display, &key, cx),
+            (PointerButton::Middle, BarHit::App(key)) => self.group_new_instance(display, &key, cx),
+            (PointerButton::Left, BarHit::Overflow) => self.open_overflow_menu(display, cx),
+            (PointerButton::Left, BarHit::ShowDesktop) => {
+                self.close_start(cx);
+                self.dismiss_all_popups(cx);
+                self.window_action(WindowAction::ShowDesktop, None, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn taskbar_hit(&self, display: DisplayId, x: f32, y: f32) -> Option<(BarHit, Rect)> {
+        let panel = self.panels.get(&display)?;
+        let contains = |rect: Rect| Bounds::from(rect).contains(x, y);
+        if let Some(rect) = panel.bar.start
+            && contains(rect)
+        {
+            return Some((BarHit::Start, rect));
+        }
+        if let Some(rect) = panel.bar.search
+            && contains(rect)
+        {
+            return Some((BarHit::Search, rect));
+        }
+        for slot in &panel.bar.apps {
+            if contains(slot.rect)
+                && let Some(group) = panel.groups.get(slot.group)
+            {
+                return Some((BarHit::App(group.key.clone()), slot.rect));
+            }
+        }
+        if let Some(rect) = panel.bar.overflow
+            && contains(rect)
+        {
+            return Some((BarHit::Overflow, rect));
+        }
+        if let Some(rect) = panel.bar.clock
+            && contains(rect)
+        {
+            return Some((BarHit::Clock, rect));
+        }
+        if let Some(rect) = panel.bar.desktop
+            && contains(rect)
+        {
+            return Some((BarHit::ShowDesktop, rect));
+        }
+        None
+    }
+
+    fn taskbar_tooltip_text(&self, display: DisplayId, hit: &BarHit) -> Option<String> {
+        match hit {
+            BarHit::Start => Some(self.strings().start.clone()),
+            BarHit::Search => Some(self.strings().search.clone()),
+            BarHit::App(key) => self
+                .group(display, key)
+                .map(|group| group_tooltip(self, group)),
+            BarHit::Overflow => Some(self.strings().more_applications.clone()),
+            BarHit::ShowDesktop => Some(self.strings().show_desktop.clone()),
+            BarHit::Clock => (!self.theme.clock_fits_two_lines(layout::BAR_HEIGHT))
+                .then(|| self.clock.date.clone()),
+        }
     }
 }
 
-impl Taskbar {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one control of already-resolved inputs"
-    )]
-    fn chrome_button(
-        &self,
-        model: &BarModel,
-        id: &'static str,
-        rect: Rect,
-        icon: Glyph,
-        name: SharedString,
-        target: &BarTarget,
-        active: bool,
-        scale: f32,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let focused = model.keyboard.as_ref() == Some(target);
-        let display = self.display;
-        let search = id == "search";
-        let theme = &model.theme;
-        let tooltip_name = name.clone();
-        let control = flat_control(id, theme)
-            .role(Role::Button)
-            .aria_label(name)
-            .aria_expanded(active)
-            .when(
-                focused,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .justify_center()
-            .when(active, |this| this.bg(theme.selected))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.shell
-                    .update(cx, |shell, cx| shell.toggle_start(display, search, cx));
-            }))
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                this.hover_tooltip(*hovered, tooltip_name.clone(), rect, window, cx);
-            }))
-            .child(glyph(icon, 18, scale, theme.text_primary, cx));
-        with_focus(place(control, rect), focused, theme)
+/// Paints the taskbar on `display` into `scene` and builds its accessibility tree.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one frame of the taskbar in layout order"
+)]
+pub(crate) fn paint(
+    shell: &Shell,
+    display: DisplayId,
+    logical_size: (u32, u32),
+    scale: f32,
+    scene: &mut Scene,
+    text: &mut TextSystem,
+    glyphs: &mut Glyphs,
+) -> PaintOutput {
+    let Some(panel) = shell.panels.get(&display) else {
+        return PaintOutput::default();
+    };
+    let theme = shell.surface_theme_for_display(display, "floaters-taskbar");
+    let full = Rect::new(0, 0, logical_size.0, logical_size.1);
+    scene.fill(full, theme.strip_fill);
+
+    let blur = if theme.transparency == Transparency::Opaque {
+        BlurRequest::Off
+    } else {
+        BlurRequest::Surface
+    };
+
+    let mut tree = TreeBuilder::new(shell.strings().a11y_taskbar.clone(), logical_size);
+    let toolbar_id = tree.alloc();
+    tree.add_root_child(toolbar_id);
+    let mut toolbar_children = Vec::new();
+
+    let bar: &BarLayout = &panel.bar;
+    let hovered = panel.ui.hovered.as_ref();
+    let keyboard = panel.keyboard.as_ref();
+
+    if let Some(rect) = bar.start {
+        let state = ControlState {
+            hovered: hovered == Some(&BarHit::Start),
+            selected: shell.start.is_some(),
+            focused: keyboard == Some(&BarTarget::Start),
+        };
+        flat_control(scene, rect, &theme, state);
+        glyph(scene, glyphs, Glyph::Start, rect, 18, theme.text_primary);
+        if state.focused {
+            focus_ring(scene, rect, &theme);
+        }
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Button, shell.strings().start.clone(), rect);
+        node.set_expanded(shell.start.is_some());
+        a11y::clickable(&mut node);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TaskbarStart);
+        if state.focused {
+            tree.set_focus(id);
+        }
+        toolbar_children.push(id);
     }
 
-    fn app_button(
-        &self,
-        model: &BarModel,
-        rect: Rect,
-        group: &TaskGroup,
-        icon: std::sync::Arc<gpui::RenderImage>,
-        tooltip: SharedString,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let theme = &model.theme;
-        let key = group.key.clone();
-        let focused = model.keyboard.as_ref() == Some(&BarTarget::App(key.clone()));
-        let display = self.display;
-        let id = gpui::ElementId::Name(gpui::SharedString::from(format!("app-{:?}", group.key)));
-        let (click_key, aux_key, hover_key, press_key) =
-            (key.clone(), key.clone(), key.clone(), key);
-        let pinned = group.pinned;
-        let shell_for_menu = self.shell.clone();
-        let menu_key = group.key.clone();
-        let mut control = flat_control(id, theme)
-            .role(Role::Button)
-            .aria_label(group.name.clone())
-            .aria_selected(group.focused)
-            .aria_description(group_state(&model.strings, group))
-            .when(
-                focused,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
-                shell_for_menu.update(cx, |shell, cx| {
-                    shell.open_group_menu(display, &menu_key, cx);
-                });
-            })
-            .justify_center()
-            .when(group.focused, |this| this.bg(theme.selected))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if pinned {
-                        this.begin_press(press_key.clone(), event, cx);
-                    }
-                }),
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.end_press(cx) {
-                    return;
-                }
-                let key = click_key.clone();
-                this.shell
-                    .update(cx, |shell, cx| shell.group_click(display, &key, cx));
-            }))
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                let key = aux_key.clone();
-                if event.is_right_click() {
-                    this.shell
-                        .update(cx, |shell, cx| shell.open_group_menu(display, &key, cx));
-                } else if event.is_middle_click() {
-                    this.shell
-                        .update(cx, |shell, cx| shell.group_new_instance(display, &key, cx));
-                }
-            }))
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                if *hovered {
-                    this.hover_enter(hover_key.clone(), cx);
-                } else {
-                    this.hover_leave(cx);
-                }
-                this.hover_tooltip(*hovered, tooltip.clone(), rect, window, cx);
-            }));
-        control = control.child(app_icon(icon, APP_ICON));
+    if let Some(rect) = bar.search {
+        let state = ControlState {
+            hovered: hovered == Some(&BarHit::Search),
+            selected: false,
+            focused: keyboard == Some(&BarTarget::Search),
+        };
+        flat_control(scene, rect, &theme, state);
+        glyph(scene, glyphs, Glyph::Search, rect, 18, theme.text_primary);
+        if state.focused {
+            focus_ring(scene, rect, &theme);
+        }
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Button, shell.strings().search.clone(), rect);
+        node.set_expanded(false);
+        a11y::clickable(&mut node);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TaskbarSearch);
+        if state.focused {
+            tree.set_focus(id);
+        }
+        toolbar_children.push(id);
+    }
+
+    for slot in &bar.apps {
+        let Some(group) = panel.groups.get(slot.group) else {
+            continue;
+        };
+        let state = ControlState {
+            hovered: hovered == Some(&BarHit::App(group.key.clone())),
+            selected: group.focused,
+            focused: keyboard == Some(&BarTarget::App(group.key.clone())),
+        };
+        flat_control(scene, slot.rect, &theme, state);
+        let icon = shell.app_icon(&group.icon, APP_ICON, scale);
+        app_icon(scene, &icon, slot.rect, APP_ICON);
         if !group.windows.is_empty() {
-            control = control.child(running_marks(group, theme, rect.width));
+            paint_running_marks(scene, group, &theme, slot.rect);
         }
         if group.pending {
-            control = control.child(pending_mark(theme, rect.width));
+            paint_pending_mark(scene, &theme, slot.rect);
         }
-        with_focus(place(control, rect), focused, theme)
+        if state.focused {
+            focus_ring(scene, slot.rect, &theme);
+        }
+
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Button, group.name.clone(), slot.rect);
+        node.set_selected(group.focused);
+        let desc = group_state(shell.strings(), group);
+        if !desc.is_empty() {
+            node.set_description(desc);
+        }
+        a11y::clickable(&mut node);
+        node.add_action(Action::ShowContextMenu);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TaskbarApp(group.key.clone()));
+        if state.focused {
+            tree.set_focus(id);
+        }
+        toolbar_children.push(id);
     }
 
-    fn overflow_button(
-        &self,
-        model: &BarModel,
-        rect: Rect,
-        scale: f32,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let display = self.display;
-        let theme = &model.theme;
-        let focused = model.keyboard.as_ref() == Some(&BarTarget::Overflow);
-        let name: SharedString = model.strings.more_applications.clone().into();
-        let control = flat_control("overflow", theme)
-            .role(Role::Button)
-            .aria_label(name.clone())
-            .when(
-                focused,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .justify_center()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.shell
-                    .update(cx, |shell, cx| shell.open_overflow_menu(display, cx));
-            }))
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                this.hover_tooltip(*hovered, name.clone(), rect, window, cx);
-            }))
-            .child(glyph(Glyph::More, 18, scale, theme.text_primary, cx));
-        with_focus(place(control, rect), focused, theme)
+    if let Some(rect) = bar.overflow {
+        let state = ControlState {
+            hovered: hovered == Some(&BarHit::Overflow),
+            selected: false,
+            focused: keyboard == Some(&BarTarget::Overflow),
+        };
+        flat_control(scene, rect, &theme, state);
+        glyph(scene, glyphs, Glyph::More, rect, 18, theme.text_primary);
+        if state.focused {
+            focus_ring(scene, rect, &theme);
+        }
+        let id = tree.alloc();
+        let mut node = a11y::node(
+            Role::Button,
+            shell.strings().more_applications.clone(),
+            rect,
+        );
+        a11y::clickable(&mut node);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TaskbarOverflow);
+        if state.focused {
+            tree.set_focus(id);
+        }
+        toolbar_children.push(id);
     }
 
-    fn desktop_button(model: &BarModel, rect: Rect, cx: &mut Context<'_, Self>) -> AnyElement {
-        let theme = &model.theme;
-        let focused = model.keyboard.as_ref() == Some(&BarTarget::ShowDesktop);
-        let name: SharedString = model.strings.show_desktop.clone().into();
-        let control = flat_control("show-desktop", theme)
-            .role(Role::Button)
-            .aria_label(name.clone())
-            .when(
-                focused,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.shell.update(cx, |shell, cx| {
-                    shell.close_start(cx);
-                    shell.dismiss_all_popups(cx);
-                    shell.window_action(WindowAction::ShowDesktop, None, cx);
-                });
-            }))
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                this.hover_tooltip(*hovered, name.clone(), rect, window, cx);
-            }));
-        with_focus(place(control, rect), focused, theme)
+    if let Some(rect) = bar.clock {
+        paint_clock(scene, text, &theme, &shell.clock, rect);
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Label, shell.strings().a11y_clock.clone(), rect);
+        node.set_value(format!("{} {}", shell.clock.time, shell.clock.date));
+        node.set_description(shell.strings().a11y_clock.clone());
+        a11y::set_live_polite(&mut node);
+        tree.push(id, node);
+        toolbar_children.push(id);
     }
+
+    if let Some(rect) = bar.desktop {
+        let state = ControlState {
+            hovered: hovered == Some(&BarHit::ShowDesktop),
+            selected: false,
+            focused: keyboard == Some(&BarTarget::ShowDesktop),
+        };
+        flat_control(scene, rect, &theme, state);
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Button, shell.strings().show_desktop.clone(), rect);
+        a11y::clickable(&mut node);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TaskbarShowDesktop);
+        if state.focused {
+            tree.set_focus(id);
+        }
+        toolbar_children.push(id);
+    }
+
+    let mut toolbar_node = a11y::node(Role::Toolbar, shell.strings().a11y_taskbar.clone(), full);
+    toolbar_node.set_children(toolbar_children);
+    tree.push(toolbar_id, toolbar_node);
+
+    PaintOutput {
+        blur: Some(blur),
+        reduced_motion: shell.preferences.reduced_motion,
+        a11y: Some(tree.finish()),
+        ..PaintOutput::default()
+    }
+}
+
+fn paint_running_marks(scene: &mut Scene, group: &TaskGroup, theme: &Theme, rect: Rect) {
+    let (color, height) = if group.focused {
+        (theme.accent, UNDERLINE_ACTIVE_HEIGHT)
+    } else {
+        (theme.running_mark, UNDERLINE_INACTIVE_HEIGHT)
+    };
+    let x = rect.x + rect.width.saturating_sub(UNDERLINE_SHORT) / 2;
+    let y = rect.y + layout::BAR_HEIGHT.saturating_sub(height);
+    scene.fill(Rect::new(x, y, UNDERLINE_SHORT, height), color);
+    if group.windows.len() > 1 {
+        scene.fill(
+            Rect::new(x + UNDERLINE_SHORT + 2, y, MULTI_MARK, height),
+            color,
+        );
+    }
+}
+
+fn paint_pending_mark(scene: &mut Scene, theme: &Theme, rect: Rect) {
+    scene.fill(
+        Rect::new(
+            rect.x + ICON_INSET,
+            rect.y + 2,
+            rect.width.saturating_sub(ICON_INSET * 2),
+            2,
+        ),
+        theme.accent,
+    );
+}
+
+fn paint_clock(
+    scene: &mut Scene,
+    text: &mut TextSystem,
+    theme: &Theme,
+    clock: &crate::clock::Display,
+    rect: Rect,
+) {
+    let bounds = Bounds::from(rect);
+    let time_size = theme.text(TEXT_CONTROL);
+    let date_size = theme.text(TEXT_CAPTION);
+    let time_h = time_size * LINE_HEIGHT;
+    let date_h = date_size * LINE_HEIGHT;
+    let two_lines = theme.clock_fits_two_lines(layout::BAR_HEIGHT);
+    scene.push_clip(bounds);
+    if two_lines {
+        let total = time_h + date_h;
+        let top = bounds.y + (bounds.height - total) / 2.0;
+        let time_line = text.shape(&clock.time, time_size, FontWeight::NORMAL, scene.scale());
+        let date_line = text.shape(&clock.date, date_size, FontWeight::NORMAL, scene.scale());
+        let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
+        let date_x = bounds.x + (bounds.width - date_line.width()) / 2.0;
+        scene.text(&time_line, time_x, top, theme.text_primary);
+        scene.text(&date_line, date_x, top + time_h, theme.text_secondary);
+    } else {
+        let top = bounds.y + (bounds.height - time_h) / 2.0;
+        let time_line = text.shape(&clock.time, time_size, FontWeight::NORMAL, scene.scale());
+        let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
+        scene.text(&time_line, time_x, top, theme.text_primary);
+    }
+    scene.pop_clip();
 }
 
 /// A group's full window title when it has one window, otherwise its application name.
-fn group_tooltip(shell: &Shell, group: &TaskGroup) -> SharedString {
+fn group_tooltip(shell: &Shell, group: &TaskGroup) -> String {
     let title = match group.windows.as_slice() {
         [window] => shell
             .window(*window)
@@ -565,78 +625,6 @@ fn group_tooltip(shell: &Shell, group: &TaskGroup) -> SharedString {
         _ => None,
     };
     single_line(title.unwrap_or(&group.name))
-}
-
-fn with_focus<E: IntoElement + ParentElement>(
-    element: E,
-    focused: bool,
-    theme: &Theme,
-) -> AnyElement {
-    if focused {
-        element.child(focus_ring(theme)).into_any_element()
-    } else {
-        element.into_any_element()
-    }
-}
-
-/// The short running underline, thicker and accented for the focused group, with a second mark
-/// when the group holds several windows.
-fn running_marks(group: &TaskGroup, theme: &Theme, button_width: u32) -> AnyElement {
-    let (color, height) = if group.focused {
-        (theme.accent, UNDERLINE_ACTIVE_HEIGHT)
-    } else {
-        (theme.running_mark, UNDERLINE_INACTIVE_HEIGHT)
-    };
-    let x = (button_width - UNDERLINE_SHORT) / 2;
-    let y = layout::BAR_HEIGHT - height;
-    let mut marks = div()
-        .absolute()
-        .left(px(0.0))
-        .top(px(0.0))
-        .size_full()
-        .child(place(
-            div().bg(color),
-            Rect::new(x, y, UNDERLINE_SHORT, height),
-        ));
-    if group.windows.len() > 1 {
-        marks = marks.child(place(
-            div().bg(color),
-            Rect::new(x + UNDERLINE_SHORT + 2, y, MULTI_MARK, height),
-        ));
-    }
-    marks.into_any_element()
-}
-
-/// A bounded launch indicator along the top edge of the button.
-fn pending_mark(theme: &Theme, button_width: u32) -> AnyElement {
-    place(
-        div().bg(theme.accent),
-        Rect::new(ICON_INSET, 2, button_width - ICON_INSET * 2, 2),
-    )
-    .into_any_element()
-}
-
-/// The width the clock's visible labels need, wider than the default for long locale dates.
-fn measured_clock_width(model: &BarModel, window: &Window) -> u32 {
-    let theme = &model.theme;
-    let time = measure(
-        &model.clock.time,
-        px(theme.text(TEXT_CONTROL)),
-        FontWeight::NORMAL,
-        window,
-    );
-    let date = measure(
-        &model.clock.date,
-        px(theme.text(TEXT_CAPTION)),
-        FontWeight::NORMAL,
-        window,
-    );
-    let widest = if theme.clock_fits_two_lines(layout::BAR_HEIGHT) {
-        time.max(date)
-    } else {
-        time
-    };
-    layout::whole_pixels(widest).saturating_add(16)
 }
 
 /// What assistive technology announces after a group's name.
@@ -655,44 +643,4 @@ fn group_state(strings: &Strings, group: &TaskGroup) -> String {
         state.push(strings.a11y_launching.clone());
     }
     state.join(", ")
-}
-
-fn clock_element(model: &BarModel, rect: Rect) -> AnyElement {
-    let theme = &model.theme;
-    let name = format!("{} {}", model.clock.time, model.clock.date);
-    let two_lines = theme.clock_fits_two_lines(layout::BAR_HEIGHT);
-    let body = div()
-        .id("clock")
-        .role(Role::Label)
-        .aria_value(name.clone())
-        .aria_description(model.strings.a11y_clock.clone())
-        .aria_live(Live::Polite)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .child(label(
-            theme,
-            model.clock.time.clone(),
-            TEXT_CONTROL,
-            theme.text_primary,
-        ))
-        .when(two_lines, |this| {
-            this.child(label(
-                theme,
-                model.clock.date.clone(),
-                TEXT_CAPTION,
-                theme.text_secondary,
-            ))
-        })
-        .when(!two_lines, |this| {
-            this.tooltip(tooltip(model.clock.date.clone(), theme))
-        });
-    place(body, rect).into_any_element()
-}
-
-impl EffectsOwner for Taskbar {
-    fn surface_effects(&self) -> Option<&SurfaceEffects> {
-        self.effects.as_ref()
-    }
 }

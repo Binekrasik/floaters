@@ -4,27 +4,24 @@
 //! [`OverlaySlot`]. The compositor owns the session, input and live previews, and draws one of them
 //! between its blurred backdrop and the previews. While no session is open the surfaces hold the
 //! sessions the next Alt+Tab and Alt+Shift+Tab would open, so the compositor can show either on the
-//! first frame. Each render names the session its buffer shows through [`surface_protocols`], so the
-//! compositor never mixes chrome with other previews. Only the compositor's session state decides
-//! what a key or click does.
+//! first frame. Each render names the session its buffer shows through [`crate::surface_protocols`],
+//! so the compositor never mixes chrome with other previews. Only the compositor's session state
+//! decides what a key or click does.
 pub(crate) mod icons;
 
 use crate::{
-    layout,
+    runtime::{PaintOutput, SessionNameUpdate},
     shell::Shell,
-    surface_protocols::{self, SessionName},
 };
 use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
-use gpui::{
-    AnyElement, App, Context, DisplayId, Entity, FontWeight, Img, ObjectFit, RenderImage,
-    SharedString, StyledImage as _, Subscription, Window, div, img, prelude::*, px, rgb, rgba,
-};
 use std::sync::Arc;
 use thornyui::{
-    FONT_FAMILY,
-    images::premultiplied_rgba_image,
-    shadow::Shadows,
-    text::{fit_text, measure, single_line},
+    Bounds, FontWeight, Image, Quad, Scene, TextSystem,
+    controls::drop_shadow,
+    geometry::coordinate,
+    rgba,
+    text::{fit_text, single_line},
+    theme::LINE_HEIGHT,
 };
 
 /// Namespace of the overlay surface; the compositor recognizes it by this name.
@@ -48,22 +45,10 @@ const PAGE_WIDTH: u32 = 100;
 const PAGE_HEIGHT: u32 = 32;
 const PADDING: u32 = 5;
 const TEXT_SIZE: f32 = 13.0;
-/// GPUI floors the baseline to whole pixels, which lands a 32 px slot's text 1 px above centered caps.
-const TITLE_BASELINE_NUDGE: u32 = 1;
-const PANEL_SHADOW: Shadow = Shadow {
-    blur: 40,
-    corners: 10,
-};
-const PREVIEW_SHADOW: Shadow = Shadow {
-    blur: 5,
-    corners: 4,
-};
-
-#[derive(Clone, Copy)]
-struct Shadow {
-    blur: u16,
-    corners: u16,
-}
+const PANEL_SHADOW_BLUR: f32 = 40.0;
+const PANEL_SHADOW_RADIUS: f32 = 10.0;
+const PREVIEW_SHADOW_BLUR: f32 = 5.0;
+const PREVIEW_SHADOW_RADIUS: f32 = 4.0;
 
 /// One card, with its title resolved from the desktop snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +56,7 @@ struct Card {
     geometry: [u32; 4],
     close: [u32; 4],
     preview: [u32; 4],
-    title: SharedString,
+    title: String,
     app_id: String,
     selected: bool,
     close_hovered: bool,
@@ -82,10 +67,10 @@ struct Card {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Model {
     output: u32,
-    chrome: u64,
-    selected: u64,
+    pub(crate) chrome: u64,
+    pub(crate) selected: u64,
     panel: [u32; 4],
-    page: Option<SharedString>,
+    page: Option<String>,
     cards: Vec<Card>,
     /// Increases whenever a loaded icon can change a card's image.
     pub(crate) icon_generation: u64,
@@ -98,7 +83,7 @@ pub(crate) fn model(snapshot: &Snapshot, switcher: &Switcher) -> Model {
         chrome: switcher.chrome,
         selected: switcher.selected,
         panel: switcher.panel,
-        page: switcher.page.clone().map(SharedString::from),
+        page: switcher.page.clone(),
         cards: switcher
             .cards
             .iter()
@@ -169,7 +154,7 @@ fn card_model(snapshot: &Snapshot, switcher: &Switcher, card: &SwitcherCard) -> 
     }
 }
 
-fn card_title(window: Option<&DesktopWindow>) -> SharedString {
+fn card_title(window: Option<&DesktopWindow>) -> String {
     let title = window.map_or("", |window| {
         if window.title.is_empty() {
             &window.app_id
@@ -178,261 +163,159 @@ fn card_title(window: Option<&DesktopWindow>) -> SharedString {
         }
     });
     if title.is_empty() {
-        SharedString::new_static("Untitled window")
+        "Untitled window".to_owned()
     } else {
         single_line(title)
     }
 }
 
-/// The overlay view for one output and slot.
-pub(crate) struct SwitcherOverlay {
-    shell: Entity<Shell>,
-    display: DisplayId,
-    slot: OverlaySlot,
-    model: Option<Model>,
-    /// Absent when the compositor offers no session-name protocol; the overlay then stays unnamed.
-    session_name: Option<SessionName>,
-    /// Scoped to this window because GPUI's sprite atlas is per window.
-    shadows: Shadows,
-    _shell_changes: Subscription,
-}
-
-impl SwitcherOverlay {
-    pub(crate) fn new(
-        shell: Entity<Shell>,
-        display: DisplayId,
-        slot: OverlaySlot,
-        window: &Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Self {
-        let shell_changes = cx.observe(&shell, |this, _, cx| this.refresh(cx));
-        let session_name = surface_protocols::for_window(window, cx);
-        let mut overlay = Self {
-            shell,
-            display,
-            slot,
-            model: None,
-            session_name,
-            shadows: Shadows::default(),
-            _shell_changes: shell_changes,
-        };
-        overlay.model = overlay.current_model(cx);
-        overlay
-    }
-
-    fn current_model(&self, cx: &App) -> Option<Model> {
-        self.shell
-            .read(cx)
-            .switcher_model(self.display, self.slot, cx)
-    }
-
-    /// Repaints only when this surface's contents changed.
-    fn refresh(&mut self, cx: &mut Context<'_, Self>) {
-        // The compositor can still pick this forecast until the primary surface shows the session.
-        if self.slot == OverlaySlot::ReverseForecast && self.shell.read(cx).session_open() {
-            return;
+/// Paints the Alt+Tab overlay for `model` into `scene` and names the session for the commit.
+pub(crate) fn paint(
+    shell: &Shell,
+    model: Option<&Model>,
+    scene: &mut Scene,
+    text: &mut TextSystem,
+) -> PaintOutput {
+    let session_name = match model {
+        Some(model) => SessionNameUpdate::Set(model.chrome, model.selected),
+        None => SessionNameUpdate::Clear,
+    };
+    if let Some(model) = model {
+        let panel_bounds = rect_bounds(model.panel);
+        drop_shadow(scene, panel_bounds, PANEL_SHADOW_RADIUS, PANEL_SHADOW_BLUR);
+        scene.quad(
+            Quad::filled(panel_bounds, rgba(PANEL_FILL))
+                .border(1.0, rgba(PANEL_BORDER))
+                .rounded(PANEL_RADIUS),
+        );
+        for card in &model.cards {
+            paint_card(card, shell, scene, text);
         }
-        let model = self.current_model(cx);
-        if model != self.model {
-            self.model = model;
-            cx.notify();
-        }
-    }
-}
-
-impl Render for SwitcherOverlay {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        self.name_session(window);
-        let mut root = div().relative().size_full();
-        if let Some(model) = self.model.clone() {
-            let panel_shadow = self.shadow_image(model.panel, PANEL_SHADOW, window, cx);
-            let preview_shadows: Vec<_> = model
-                .cards
-                .iter()
-                .map(|card| self.shadow_image(card.preview, PREVIEW_SHADOW, window, cx))
-                .collect();
-            let shell = self.shell.read(cx);
-            let mut children = vec![panel_shadow, panel(model.panel)];
-            children.extend(
-                model
-                    .cards
-                    .iter()
-                    .map(|card| card_element(card, shell, window)),
+        for card in &model.cards {
+            drop_shadow(
+                scene,
+                rect_bounds(card.preview),
+                PREVIEW_SHADOW_RADIUS,
+                PREVIEW_SHADOW_BLUR,
             );
-            children.extend(preview_shadows);
-            if let Some(page) = model.page {
-                children.push(page_counter(model.panel, page));
-            }
-            root = root.children(children);
         }
-        root
-    }
-}
-
-impl SwitcherOverlay {
-    /// Names what this render draws, before GPUI presents it, so the name applies to its buffer.
-    fn name_session(&self, window: &Window) {
-        let Some(session_name) = &self.session_name else {
-            return;
-        };
-        match &self.model {
-            Some(model) => session_name.set(window, model.chrome, model.selected),
-            None => session_name.clear(window),
+        if let Some(page) = &model.page {
+            let [x, y, width, height] = model.panel;
+            let bounds = rect_bounds([
+                x + width.saturating_sub(PAGE_WIDTH) / 2,
+                (y + height).saturating_sub(PADDING + PAGE_HEIGHT),
+                PAGE_WIDTH,
+                PAGE_HEIGHT,
+            ]);
+            paint_title(scene, text, page, bounds, true);
         }
     }
-
-    fn shadow_image(
-        &mut self,
-        bounds: [u32; 4],
-        shadow: Shadow,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
-        let [x, y, width, height] = bounds;
-        let image = self
-            .shadows
-            .get(width, height, shadow.blur, shadow.corners, window, cx);
-        let margin = u32::from(shadow.blur);
-        // A shadow can extend past the output edge, so its origin may be negative.
-        let margin_pixels = layout::pixels(margin);
-        image_element(image)
-            .absolute()
-            .left(layout::pixels(x) - margin_pixels)
-            .top(layout::pixels(y) - margin_pixels)
-            .w(layout::pixels(width + margin * 2))
-            .h(layout::pixels(height + margin * 2))
-            .into_any_element()
+    PaintOutput {
+        session_name,
+        ..PaintOutput::default()
     }
 }
 
-fn panel(rect: [u32; 4]) -> AnyElement {
-    place(
-        div()
-            .bg(rgba(PANEL_FILL))
-            .border_1()
-            .border_color(rgba(PANEL_BORDER))
-            .rounded(px(PANEL_RADIUS)),
-        rect,
-    )
-    .into_any_element()
-}
-
-fn card_element(card: &Card, shell: &Shell, window: &Window) -> AnyElement {
+fn paint_card(card: &Card, shell: &Shell, scene: &mut Scene, text: &mut TextSystem) {
     let [x, y, width, height] = card.geometry;
     let [close_x, close_y, _, _] = card.close;
     let title_x = x + CARD_PADDING + TITLE_LEFT;
     let title_width = close_x
         .saturating_sub(title_x + CLOSE_CLEARANCE)
         .min(TITLE_WIDTH);
-    let icon = shell.switcher_icon(&card.app_id);
-    let close = shell.switcher_close_button(card.close_hovered);
-    let mut root = div();
     if card.selected {
-        root = root.child(
-            place(
-                div().bg(rgba(SELECTED_FILL)).rounded(px(CARD_RADIUS)),
-                [x, y, width, height],
-            )
-            .into_any_element(),
+        scene.quad(
+            Quad::filled(rect_bounds([x, y, width, height]), rgba(SELECTED_FILL))
+                .rounded(CARD_RADIUS),
         );
     }
-    root.child(place(
-        image_element(icon),
-        [
+    let icon = shell.switcher_icon(&card.app_id);
+    scene.image(
+        rect_bounds([
             x + CARD_PADDING + ICON_INSET,
             y + CARD_PADDING + ICON_INSET,
             ICON_SIZE,
             ICON_SIZE,
-        ],
-    ))
-    .child(title(
-        fit_text(&card.title, layout::pixels(title_width), |text| {
-            measure(text, px(TEXT_SIZE), FontWeight::MEDIUM, window)
-        }),
-        [title_x, y + CARD_PADDING, title_width, TITLE_HEIGHT],
-    ))
-    .child(place(
-        image_element(close),
-        [close_x, close_y, CLOSE_SIZE, CLOSE_SIZE],
-    ))
-    .into_any_element()
-}
-
-fn page_counter(panel: [u32; 4], page: SharedString) -> AnyElement {
-    let [x, y, width, height] = panel;
-    title(
-        page,
-        [
-            x + width.saturating_sub(PAGE_WIDTH) / 2,
-            (y + height).saturating_sub(PADDING + PAGE_HEIGHT),
-            PAGE_WIDTH,
-            PAGE_HEIGHT,
-        ],
-    )
-    .into_any_element()
-}
-
-/// A single line of 13 px text in `rect`, with its cap height centered in the slot. A caller with
-/// text that might not fit shortens it with [`fit_text`] first.
-fn title(text: SharedString, [x, y, width, height]: [u32; 4]) -> impl IntoElement {
-    place(
-        div()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .font_family(FONT_FAMILY)
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(TEXT_SIZE))
-            .text_color(rgb(0xff_ffff))
-            .child(div().w_full().whitespace_nowrap().child(text)),
-        [x, y + TITLE_BASELINE_NUDGE, width, height],
-    )
-}
-
-fn place<E: Styled>(element: E, [x, y, width, height]: [u32; 4]) -> E {
-    element
-        .absolute()
-        .left(layout::pixels(x))
-        .top(layout::pixels(y))
-        .w(layout::pixels(width))
-        .h(layout::pixels(height))
-}
-
-fn image_element(image: Arc<RenderImage>) -> Img {
-    img(image).object_fit(ObjectFit::Fill)
-}
-
-/// Rasterizes a bundled 32 px SVG to straight-alpha BGRA, the format GPUI images use.
-fn svg_image(bytes: &[u8], size: u32) -> Arc<RenderImage> {
-    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
-        .expect("bundled SVG parses");
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("fixed image size");
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::identity(),
-        &mut pixmap.as_mut(),
+        ]),
+        &icon,
+        1.0,
     );
-    Arc::new(premultiplied_rgba_image(pixmap.take(), size, size))
+    let fitted = fit_text(&card.title, coordinate(title_width), |candidate| {
+        text.measure(candidate, TEXT_SIZE, FontWeight::MEDIUM)
+    });
+    paint_title(
+        scene,
+        text,
+        &fitted,
+        rect_bounds([title_x, y + CARD_PADDING, title_width, TITLE_HEIGHT]),
+        false,
+    );
+    let close = shell.switcher_close_button(card.close_hovered);
+    scene.image(
+        rect_bounds([close_x, close_y, CLOSE_SIZE, CLOSE_SIZE]),
+        &close,
+        1.0,
+    );
+}
+
+fn paint_title(
+    scene: &mut Scene,
+    text: &mut TextSystem,
+    content: &str,
+    bounds: Bounds,
+    centered: bool,
+) {
+    if content.is_empty() {
+        return;
+    }
+    let shaped = text.shape(content, TEXT_SIZE, FontWeight::MEDIUM, scene.scale());
+    let x = if centered {
+        bounds.x + (bounds.width - shaped.width()) / 2.0
+    } else {
+        bounds.x
+    };
+    let y = bounds.y + (bounds.height - TEXT_SIZE * LINE_HEIGHT) / 2.0;
+    scene.push_clip(bounds);
+    scene.text(&shaped, x, y, rgba(0xffff_ffff));
+    scene.pop_clip();
+}
+
+fn rect_bounds([x, y, width, height]: [u32; 4]) -> Bounds {
+    Bounds::new(
+        coordinate(x),
+        coordinate(y),
+        coordinate(width),
+        coordinate(height),
+    )
 }
 
 /// The bundled close-button images.
 pub(crate) struct CloseButtons {
-    normal: Arc<RenderImage>,
-    hovered: Arc<RenderImage>,
+    normal: Arc<Image>,
+    hovered: Arc<Image>,
 }
 
 impl CloseButtons {
     pub(crate) fn load() -> Self {
         Self {
-            normal: svg_image(include_bytes!("../assets/switcher/close.svg"), CLOSE_SIZE),
-            hovered: svg_image(
-                include_bytes!("../assets/switcher/close-hovered.svg"),
-                CLOSE_SIZE,
+            normal: Arc::new(
+                thornyui::images::svg_image(
+                    include_bytes!("../assets/switcher/close.svg"),
+                    CLOSE_SIZE,
+                )
+                .expect("bundled close SVG parses"),
+            ),
+            hovered: Arc::new(
+                thornyui::images::svg_image(
+                    include_bytes!("../assets/switcher/close-hovered.svg"),
+                    CLOSE_SIZE,
+                )
+                .expect("bundled close-hovered SVG parses"),
             ),
         }
     }
 
-    pub(crate) fn image(&self, hovered: bool) -> Arc<RenderImage> {
+    pub(crate) fn image(&self, hovered: bool) -> Arc<Image> {
         Arc::clone(if hovered { &self.hovered } else { &self.normal })
     }
 }
@@ -472,10 +355,10 @@ mod tests {
     fn card_titles_fall_back_and_flags_track_the_session() {
         let snapshot = snapshot();
         let model = model(&snapshot, snapshot.switcher.as_ref().expect("test session"));
-        assert_eq!(model.cards[0].title.as_ref(), "Long title");
+        assert_eq!(model.cards[0].title, "Long title");
         assert_eq!(model.cards[0].app_id, "app.one");
-        assert_eq!(model.cards[1].title.as_ref(), "app.two");
-        assert_eq!(model.cards[2].title.as_ref(), "Untitled window");
+        assert_eq!(model.cards[1].title, "app.two");
+        assert_eq!(model.cards[2].title, "Untitled window");
         assert!(model.cards[1].selected);
         assert!(!model.cards[0].selected);
         assert!(model.cards[2].close_hovered);
@@ -558,17 +441,16 @@ mod tests {
             minimized: false,
             placement: "floating".to_owned(),
         };
-        assert_eq!(card_title(Some(&window)).as_ref(), "");
+        assert_eq!(card_title(Some(&window)), "");
         let mut untitled = window;
         untitled.title.clear();
-        assert_eq!(card_title(Some(&untitled)).as_ref(), "app.one");
+        assert_eq!(card_title(Some(&untitled)), "app.one");
     }
 
     #[test]
     fn close_buttons_match_their_fixed_size() {
         let buttons = CloseButtons::load();
-        let size = buttons.image(false).size(0);
-        assert_eq!(size.width.0, 32);
-        assert_eq!(size.height.0, 32);
+        let image = buttons.image(false);
+        assert_eq!((image.width(), image.height()), (32, 32));
     }
 }

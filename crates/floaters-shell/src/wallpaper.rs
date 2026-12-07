@@ -1,16 +1,8 @@
 //! Static wallpaper: a solid color or a decoded image on a background layer surface per output.
-use crate::{
-    layout,
-    preferences::{self, WallpaperFit},
-    shell::Shell,
-};
-use gpui::{
-    Context, DisplayId, Entity, ObjectFit, Pixels, RenderImage, Size, StyledImage as _,
-    Subscription, Window, div, img, prelude::*, rgb,
-};
+use crate::preferences::{self, WallpaperFit, WallpaperSpec};
 use image::imageops::FilterType;
 use std::{path::Path, sync::Arc};
-use thornyui::images::bgra_image;
+use thornyui::{Bounds, Image, Rgba, Scene, geometry::coordinate, rgba};
 
 /// Largest wallpaper file read, in bytes.
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -19,24 +11,18 @@ const MAX_DIMENSION: u32 = 16_384;
 
 /// A decoded wallpaper and how to draw it.
 pub(crate) struct WallpaperImage {
-    image: Arc<RenderImage>,
-    fit: WallpaperFit,
-}
-
-impl WallpaperImage {
-    pub(crate) fn into_image(self) -> Arc<RenderImage> {
-        self.image
-    }
+    pub(crate) image: Arc<Image>,
+    pub(crate) fit: WallpaperFit,
 }
 
 /// Decodes `path` scaled to `size`, or `None` on any failure so the solid color shows.
 ///
-/// Blocks on file I/O and image decoding; call from a background executor. The result is scaled
-/// no larger than the display, so the GPU never holds a full-resolution source image.
+/// Blocks on file I/O and image decoding; call from a background worker. The result is scaled no
+/// larger than the display, so the GPU never holds a full-resolution source image.
 pub(crate) fn decode(
     path: &Path,
     fit: WallpaperFit,
-    size: Option<Size<Pixels>>,
+    size: Option<(u32, u32)>,
 ) -> Option<WallpaperImage> {
     let bytes = thornyui::images::read_bounded(path, FILE_LIMIT)?;
     let decoded = image::ImageReader::new(std::io::Cursor::new(&bytes))
@@ -47,71 +33,54 @@ pub(crate) fn decode(
         return None;
     }
     let image = image::load_from_memory(&bytes).ok()?;
-    let target = size.map_or((1920, 1080), |size| {
-        (
-            layout::whole_pixels(size.width),
-            layout::whole_pixels(size.height),
-        )
-    });
+    let target = size.unwrap_or((1920, 1080));
     let scaled = match fit {
         WallpaperFit::Fill => {
             image.resize_to_fill(target.0.max(1), target.1.max(1), FilterType::Triangle)
         }
         WallpaperFit::Fit => image.resize(target.0.max(1), target.1.max(1), FilterType::Triangle),
     };
-    let rgba = scaled.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let mut pixels = rgba.into_raw();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    let rgba_img = scaled.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
+    let decoded_image = Image::from_rgba(width, height, rgba_img.into_raw())?;
     Some(WallpaperImage {
-        image: Arc::new(bgra_image(pixels, width, height)),
+        image: Arc::new(decoded_image),
         fit,
     })
 }
 
-/// The wallpaper layer for one output.
-pub(crate) struct WallpaperView {
-    shell: Entity<Shell>,
-    display: DisplayId,
-    _shell_changes: Subscription,
-}
-
-impl WallpaperView {
-    pub(crate) fn new(
-        shell: Entity<Shell>,
-        display: DisplayId,
-        cx: &mut Context<'_, Self>,
-    ) -> Self {
-        let shell_changes = cx.observe(&shell, |_, _, cx| cx.notify());
-        Self {
-            shell,
-            display,
-            _shell_changes: shell_changes,
-        }
+/// Paints the wallpaper for a surface of `logical_size` into `scene` and returns its clear color.
+pub(crate) fn paint(
+    scene: &mut Scene,
+    spec: &WallpaperSpec,
+    wallpaper: Option<&WallpaperImage>,
+    logical_size: (u32, u32),
+) -> Rgba {
+    let rgb = preferences::parse_color(&spec.color).unwrap_or(0x10_1828);
+    let clear = rgba((rgb << 8) | 0xff);
+    let Some(wallpaper) = wallpaper else {
+        return clear;
+    };
+    let (w, h) = (coordinate(logical_size.0), coordinate(logical_size.1));
+    let (iw, ih) = (
+        coordinate(wallpaper.image.width()),
+        coordinate(wallpaper.image.height()),
+    );
+    if w <= 0.0 || h <= 0.0 || iw <= 0.0 || ih <= 0.0 {
+        return clear;
     }
-}
-
-impl Render for WallpaperView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let shell = self.shell.read(cx);
-        let spec = shell.wallpaper_spec(self.display, cx);
-        let color = preferences::parse_color(&spec.color).unwrap_or(0x10_1828);
-        let mut root = div().relative().size_full().bg(rgb(color));
-        if let Some(wallpaper) = shell.wallpaper_images.get(&self.display) {
-            let fit = match wallpaper.fit {
-                WallpaperFit::Fill => ObjectFit::Cover,
-                WallpaperFit::Fit => ObjectFit::Contain,
-            };
-            root = root.child(
-                img(Arc::clone(&wallpaper.image))
-                    .size_full()
-                    .object_fit(fit),
-            );
-        }
-        root
-    }
+    let scale = match wallpaper.fit {
+        WallpaperFit::Fill => (w / iw).max(h / ih),
+        WallpaperFit::Fit => (w / iw).min(h / ih),
+    };
+    let draw_w = iw * scale;
+    let draw_h = ih * scale;
+    let x = (w - draw_w) / 2.0;
+    let y = (h - draw_h) / 2.0;
+    scene.push_clip(Bounds::new(0.0, 0.0, w, h));
+    scene.image(Bounds::new(x, y, draw_w, draw_h), &wallpaper.image, 1.0);
+    scene.pop_clip();
+    clear
 }
 
 #[cfg(test)]
@@ -138,10 +107,11 @@ mod tests {
         let path = directory.join("ok.png");
         let source = image::RgbaImage::from_pixel(100, 50, image::Rgba([10, 20, 30, 255]));
         source.save(&path).expect("save test image");
-        let size = gpui::size(gpui::px(20.0), gpui::px(20.0));
-        let wallpaper = decode(&path, WallpaperFit::Fill, Some(size)).expect("decodes");
-        let frame = wallpaper.image.size(0);
-        assert_eq!((frame.width.0, frame.height.0), (20, 20));
+        let wallpaper = decode(&path, WallpaperFit::Fill, Some((20, 20))).expect("decodes");
+        assert_eq!(
+            (wallpaper.image.width(), wallpaper.image.height()),
+            (20, 20)
+        );
         std::fs::remove_dir_all(directory).expect("cleanup");
     }
 }

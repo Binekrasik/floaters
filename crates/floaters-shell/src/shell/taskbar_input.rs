@@ -2,11 +2,10 @@
 use super::{BarTarget, Shell};
 use crate::{
     groups::{GroupKey, TaskGroup},
+    runtime::{DisplayId, ShellContext},
     service::Request,
-    surface_protocols,
 };
 use floaters_ipc::{ShellShortcut, Snapshot, WindowAction};
-use gpui::{Context, DisplayId};
 
 /// What clicking a group does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +36,15 @@ pub(crate) fn click_outcome(group: &TaskGroup, snapshot: &Snapshot) -> ClickOutc
     }
 }
 
+/// The first group a pointer `x` sits before, in reading order.
+///
+/// Taskbar pins flow right to left in a right-to-left language, so the side that counts as
+/// "before" a button's midpoint flips with the direction.
+pub(crate) fn pin_before(rtl: bool, x: f32, slot: &crate::layout::AppSlot) -> bool {
+    let midpoint = thornyui::geometry::coordinate(slot.rect.x + slot.rect.width / 2);
+    if rtl { x > midpoint } else { x < midpoint }
+}
+
 impl Shell {
     /// The group with `key` on `display`, if its panel still shows one.
     pub(crate) fn group(&self, display: DisplayId, key: &GroupKey) -> Option<&TaskGroup> {
@@ -52,7 +60,7 @@ impl Shell {
         &mut self,
         display: DisplayId,
         key: &GroupKey,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let Some(group) = self.group(display, key).cloned() else {
             return;
@@ -78,7 +86,7 @@ impl Shell {
     }
 
     /// Launches `desktop_id`, showing a bounded pending indicator on its button.
-    pub(crate) fn launch_desktop(&mut self, desktop_id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn launch_desktop(&mut self, desktop_id: &str, cx: &mut ShellContext<'_>) {
         self.dismiss_all_popups(cx);
         let Some(application) = self.catalog.find(desktop_id) else {
             let message = self.strings().no_longer_installed.clone();
@@ -112,7 +120,7 @@ impl Shell {
         &mut self,
         display: DisplayId,
         key: &GroupKey,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let Some(desktop_id) = self
             .group(display, key)
@@ -129,7 +137,7 @@ impl Shell {
         }
     }
 
-    pub(crate) fn toggle_taskbar_pin(&mut self, desktop_id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn toggle_taskbar_pin(&mut self, desktop_id: &str, cx: &mut ShellContext<'_>) {
         let desktop_id = desktop_id.to_owned();
         self.edit_preferences(
             move |preferences| {
@@ -153,7 +161,7 @@ impl Shell {
         &mut self,
         missing: String,
         replacement: String,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         self.edit_preferences(
             move |preferences| {
@@ -184,7 +192,7 @@ impl Shell {
         &mut self,
         desktop_id: String,
         target: usize,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         self.edit_preferences(
             move |preferences| {
@@ -208,7 +216,7 @@ impl Shell {
         &mut self,
         shortcut: ShellShortcut,
         output: Option<u32>,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let display = output
             .and_then(|output| self.display_of_output(output, cx))
@@ -236,7 +244,7 @@ impl Shell {
     pub(crate) fn enter_taskbar_navigation(
         &mut self,
         display: DisplayId,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         if self
             .panels
@@ -251,25 +259,27 @@ impl Shell {
             return;
         };
         panel.keyboard = Some(BarTarget::Start);
-        surface_protocols::request_focus(panel.window(), true, cx);
-        cx.notify();
+        let surface = panel.surface;
+        cx.set_keyboard_focus(surface, true);
+        cx.mark_dirty(surface);
     }
 
     /// Ends taskbar navigation and returns focus to the previously active application.
     pub(crate) fn leave_taskbar_navigation(
         &mut self,
         display: DisplayId,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         if let Some(panel) = self.panels.get_mut(&display) {
             panel.keyboard = None;
-            surface_protocols::request_focus(panel.window(), false, cx);
+            let surface = panel.surface;
+            cx.set_keyboard_focus(surface, false);
+            cx.mark_dirty(surface);
         }
-        cx.notify();
     }
 
     /// Runs the button that holds keyboard focus.
-    pub(crate) fn taskbar_activate(&mut self, display: DisplayId, cx: &mut Context<'_, Self>) {
+    pub(crate) fn taskbar_activate(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
         let Some(target) = self
             .panels
             .get(&display)
@@ -289,25 +299,12 @@ impl Shell {
         }
     }
 
-    /// The first group a pointer `x` sits before, in reading order.
-    ///
-    /// Taskbar pins flow right to left in a right-to-left language, so the side that counts as
-    /// "before" a button's midpoint flips with the direction.
-    pub(crate) fn pin_before(&self, x: f32, slot: &crate::layout::AppSlot) -> bool {
-        let midpoint = thornyui::geometry::coordinate(slot.rect.x + slot.rect.width / 2);
-        if self.theme.is_rtl() {
-            x > midpoint
-        } else {
-            x < midpoint
-        }
-    }
-
     /// Moves taskbar keyboard focus `delta` controls, staying within the bar.
     pub(crate) fn taskbar_move_focus(
         &mut self,
         display: DisplayId,
         delta: i32,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let Some(panel) = self.panels.get_mut(&display) else {
             return;
@@ -319,14 +316,14 @@ impl Shell {
             .and_then(|target| targets.iter().position(|candidate| candidate == target))
         else {
             panel.keyboard = targets.first().cloned();
-            cx.notify();
+            cx.mark_dirty(panel.surface);
             return;
         };
         let moved = current
             .saturating_add_signed(isize::try_from(delta).unwrap_or(0))
             .min(targets.len().saturating_sub(1));
         panel.keyboard = targets.get(moved).cloned();
-        cx.notify();
+        cx.mark_dirty(panel.surface);
     }
 
     /// Moves taskbar keyboard focus to the first or last control.
@@ -334,7 +331,7 @@ impl Shell {
         &mut self,
         display: DisplayId,
         end: bool,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         if let Some(panel) = self.panels.get_mut(&display) {
             let targets = bar_targets(panel);
@@ -343,7 +340,7 @@ impl Shell {
             } else {
                 targets.first().cloned()
             };
-            cx.notify();
+            cx.mark_dirty(panel.surface);
         }
     }
 }

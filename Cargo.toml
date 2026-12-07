@@ -1,14 +1,12 @@
 [workspace]
 members = ["crates/floaters-core", "crates/floaters-render", "crates/floaters-vulkan", "crates/floaters-compositor", "crates/floaters-ipc", "crates/floaters-protocols", "crates/floaters-shell", "crates/floaters-latency"]
 resolver = "3"
-exclude = ["vendor/smithay-0.7.0", "vendor/wayland-backend-0.3.17", "vendor/gpui-ce-0.3.0"]
+exclude = ["vendor/smithay-0.7.0", "vendor/wayland-backend-0.3.17", "vendor/naga-30.0.2"]
 
 [patch.crates-io]
-gpui-ce = { path = "vendor/gpui-ce-0.3.0" }
-gpui_ce_render = { path = "vendor/gpui_ce_render-0.3.0" }
-naga = { path = "vendor/naga-29.0.4" }
 smithay = { path = "vendor/smithay-0.7.0" }
 wayland-backend = { path = "vendor/wayland-backend-0.3.17" }
+naga = { path = "vendor/naga-30.0.2" }
 
 [workspace.package]
 version = "0.1.0"

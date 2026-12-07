@@ -5,42 +5,32 @@
 //! and sends every input back through the shell, which resolves it against current data.
 mod view;
 
-pub(crate) use view::StartView;
-
 use crate::{
     catalog::{Application, Catalog},
     layout::{self, PopupSurface, SHADOW_MARGIN, StartLayout, StartMetrics, StartTab},
     locale::Strings,
-    popup::{MenuAction, MenuEntry, rounded_rect_region},
+    popup::{MenuAction, MenuEntry, popup_layer_spec, rounded_rect_region},
     preferences::{
         MAX_NAME_LENGTH, MAX_TILE_GROUPS, MAX_TILES_PER_GROUP, Tile, TileGroup, TileSize,
     },
+    runtime::{
+        DisplayId, LayerKeyboard, ShellContext, SurfaceId,
+        input::{KeyEvent, PointerButton, PointerEvent},
+    },
     service::{LaunchId, Request},
-    shell::Shell,
-    surface_protocols::{self, EffectsOwner, SurfaceEffects},
-};
-use gpui::{
-    AccessibleAction, AnyElement, Context, DisplayId, Entity, FocusHandle, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, Role,
-    ScrollWheelEvent, SharedString, StyledImage as _, Subscription, Window, WindowHandle,
-    accesskit::Live, div, img, layer_shell::KeyboardInteractivity, prelude::*, px,
+    shell::{Shell, SurfaceRole},
 };
 use std::sync::Arc;
 use thornyui::{
-    Glyph, Rect, Theme,
-    controls::{
-        app_icon, flat_control, focus_ring, heading, label, panel_surface, place, place_scrolled,
-        search_field, tooltip,
-    },
-    shadow::Shadows,
-    text::single_line,
-    theme::{PANEL_RADIUS, TEXT_CONTROL, TEXT_GROUP, Transparency},
+    Bounds, Glyph, Rect,
+    geometry::coordinate,
+    theme::{PANEL_RADIUS, Transparency},
 };
 
 const MAX_QUERY_CHARS: usize = 128;
-const APP_ICON: u32 = 24;
-const TILE_ICON_LARGE: u32 = 48;
-const TILE_ICON_SMALL: u32 = 32;
+pub(super) const APP_ICON: u32 = 24;
+pub(super) const TILE_ICON_LARGE: u32 = 48;
+pub(super) const TILE_ICON_SMALL: u32 = 32;
 const GROUP_GAP: u32 = 16;
 /// Pointer travel before a tile press becomes a drag.
 const DRAG_THRESHOLD: f32 = 8.0;
@@ -57,7 +47,7 @@ pub(crate) enum Region {
 
 /// A row of the application list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppRow {
+pub(super) enum AppRow {
     /// A heading for applications starting with this letter.
     Heading(char),
     /// An index into [`Catalog::applications`].
@@ -73,10 +63,10 @@ pub(crate) struct TileRef {
 
 /// A keyboard or pointer rearrangement in progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Rearrangement {
+pub(super) struct Rearrangement {
     /// Working copy, committed on Enter or drop and discarded on Escape.
-    groups: Vec<TileGroup>,
-    tile: TileRef,
+    pub(super) groups: Vec<TileGroup>,
+    pub(super) tile: TileRef,
 }
 
 /// A tile rearrangement or edit requested from a menu.
@@ -100,45 +90,58 @@ struct TilePress {
     dragging: bool,
 }
 
+/// Interactive control under the pointer in Start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StartHit {
+    Search,
+    SearchClear,
+    Tab(StartTab),
+    ClearEmptyQuery,
+    App { index: usize, selection: usize },
+    GroupTitle(usize),
+    Tile { id: TileRef, desktop_id: String },
+}
+
 /// One Start session.
 pub(crate) struct StartState {
     pub(crate) id: LaunchId,
     pub(crate) display: DisplayId,
-    /// `None` between the request and the deferred window creation.
-    pub(crate) window: Option<WindowHandle<StartView>>,
-    query: String,
-    tab: StartTab,
-    region: Region,
+    pub(crate) surface: SurfaceId,
+    pub(super) query: String,
+    pub(super) tab: StartTab,
+    pub(super) region: Region,
     /// Selected application index in the current list; the list's filter depends on the query.
-    selected_app: usize,
-    selected_tile: Option<TileRef>,
-    apps_scroll: u32,
-    tiles_scroll: u32,
+    pub(super) selected_app: usize,
+    pub(super) selected_tile: Option<TileRef>,
+    pub(super) apps_scroll: u32,
+    pub(super) tiles_scroll: u32,
     /// Error from launching the app with this desktop ID, shown next to it.
-    launch_error: Option<(String, String)>,
+    pub(super) launch_error: Option<(String, String)>,
     /// A launch request in flight, guarding against a double launch.
     launching: Option<String>,
     /// General status text, such as IPC failures.
     pub(crate) status: Option<String>,
-    rearrangement: Option<Rearrangement>,
+    pub(super) rearrangement: Option<Rearrangement>,
     /// Group index and text of an inline rename.
-    rename: Option<(usize, String)>,
+    pub(super) rename: Option<(usize, String)>,
     press: Option<TilePress>,
     /// The tile whose application the next app choice replaces.
     replacing: Option<TileRef>,
     pub(crate) work_area: Rect,
     /// The surface and panel, fixed when the window opened.
-    placement: PopupSurface,
+    pub(super) placement: PopupSurface,
     /// Whether this surface has a shadow margin and shaped blur; fixed when the window opened.
-    shaped: bool,
+    pub(super) shaped: bool,
     /// Theme sizes and language direction, fixed when the window opened.
-    metrics: StartMetrics,
+    pub(super) metrics: StartMetrics,
     /// Title row height of a tile group in the theme this session opened with.
-    group_title_height: u32,
+    pub(super) group_title_height: u32,
+    pub(super) hovered: Option<StartHit>,
+    pressed: Option<(PointerButton, StartHit)>,
 }
 
 /// The tile groups the view should draw: the rearrangement's or the saved ones.
-fn visible_groups<'a>(start: &'a StartState, saved: &'a [TileGroup]) -> &'a [TileGroup] {
+pub(super) fn visible_groups<'a>(start: &'a StartState, saved: &'a [TileGroup]) -> &'a [TileGroup] {
     start
         .rearrangement
         .as_ref()
@@ -146,7 +149,7 @@ fn visible_groups<'a>(start: &'a StartState, saved: &'a [TileGroup]) -> &'a [Til
 }
 
 impl StartState {
-    fn search_mode(&self) -> bool {
+    pub(super) fn search_mode(&self) -> bool {
         !self.query.is_empty()
     }
 
@@ -182,7 +185,7 @@ impl StartState {
 }
 
 /// Alphabetical application rows with letter headings.
-fn app_rows(catalog: &Catalog) -> Vec<AppRow> {
+pub(super) fn app_rows(catalog: &Catalog) -> Vec<AppRow> {
     let mut rows = Vec::with_capacity(catalog.applications().len() + 26);
     let mut last_letter = None;
     for (index, application) in catalog.applications().iter().enumerate() {
@@ -209,17 +212,17 @@ fn app_row_position(rows: &[AppRow], index: usize, row_height: u32, heading_heig
 }
 
 /// The groups as Start should show them, with their placements and heights.
-struct TileGroupLayout {
-    placements: Vec<layout::TilePlacement>,
+pub(super) struct TileGroupLayout {
+    pub(super) placements: Vec<layout::TilePlacement>,
     /// Top of the group's title, region-local before scrolling.
-    title_y: u32,
+    pub(super) title_y: u32,
     /// Top of the group's tile grid, region-local before scrolling.
-    content_y: u32,
+    pub(super) content_y: u32,
     /// Group's total height including the bottom gap.
-    height: u32,
+    pub(super) height: u32,
 }
 
-fn tile_group_layouts(
+pub(super) fn tile_group_layouts(
     groups: &[TileGroup],
     columns: u32,
     title_height: u32,
@@ -348,7 +351,7 @@ impl Shell {
         &mut self,
         display: DisplayId,
         focus_search: bool,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         self.dismiss_all_popups(cx);
         if self.start.is_some() {
@@ -382,10 +385,22 @@ impl Shell {
         let panel = layout::start_layout(work_area, StartTab::default(), false, metrics).panel;
         let margin = if shaped { SHADOW_MARGIN } else { 0 };
         let placement = layout::popup_surface(panel, margin, output_width, output_height);
+        let radius = if shaped { PANEL_RADIUS } else { 0 };
+        let surface = cx.open_layer(popup_layer_spec(
+            display,
+            "floaters-launcher",
+            placement.surface,
+            LayerKeyboard::Exclusive,
+            Some(rounded_rect_region(placement.panel, radius)),
+            self.strings().a11y_start.clone(),
+            true,
+            true,
+        ));
+        self.surface_roles.insert(surface, SurfaceRole::Start(id));
         let state = StartState {
             id,
             display,
-            window: None,
+            surface,
             query: String::new(),
             tab: StartTab::default(),
             region,
@@ -405,16 +420,41 @@ impl Shell {
             shaped,
             metrics,
             group_title_height: self.theme.group_title_height(),
+            hovered: None,
+            pressed: None,
         };
         self.start = Some(state);
-        let options = crate::popup::layer_options(
-            display,
-            "floaters-launcher",
-            placement.surface,
-            KeyboardInteractivity::Exclusive,
-        );
-        Self::open_start_window(options, id, cx);
-        cx.notify();
+        self.queue_start_icons(cx);
+        cx.mark_all_dirty();
+    }
+
+    /// Queues icons for the applications and tiles currently visible in Start.
+    fn queue_start_icons(&mut self, cx: &mut ShellContext<'_>) {
+        let Some(start) = &self.start else {
+            return;
+        };
+        let scale = self
+            .panels
+            .get(&start.display)
+            .map_or(1.0, |panel| panel.scale);
+        let app_names: Vec<String> = self
+            .catalog
+            .applications()
+            .iter()
+            .map(|app| app.icon.clone().unwrap_or_else(|| app.id.clone()))
+            .collect();
+        let tile_names: Vec<String> = visible_groups(start, &self.preferences.tile_groups)
+            .iter()
+            .flat_map(|group| group.tiles.iter())
+            .map(|tile| {
+                self.catalog
+                    .find(&tile.desktop_id)
+                    .and_then(|app| app.icon.clone())
+                    .unwrap_or_else(|| tile.desktop_id.clone())
+            })
+            .collect();
+        self.queue_icons(app_names, APP_ICON, scale, cx);
+        self.queue_icons(tile_names, TILE_ICON_LARGE, scale, cx);
     }
 
     /// Forgets positions that refer to an arrangement an outside edit replaced.
@@ -428,23 +468,52 @@ impl Shell {
         }
     }
 
-    pub(crate) fn close_start(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn close_start(&mut self, cx: &mut ShellContext<'_>) {
         let Some(start) = self.start.take() else {
             return;
         };
         self.dismiss_all_popups(cx);
-        cx.notify();
-        if let Some(window) = start.window {
-            self.dismiss_window(window, cx);
-        }
+        self.dismiss_surface(start.surface, cx);
+        cx.mark_all_dirty();
     }
 
     /// Search results or the whole list, as indices into the catalog.
-    fn start_apps(&self, query: &str) -> Vec<usize> {
+    pub(super) fn start_apps(&self, query: &str) -> Vec<usize> {
         self.catalog.search(query)
     }
 
-    fn start_launch(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+    pub(crate) fn start_click_app(
+        &mut self,
+        index: usize,
+        selection: usize,
+        cx: &mut ShellContext<'_>,
+    ) {
+        self.edit_start(|start| start.selected_app = selection, cx);
+        self.start_launch(index, cx);
+    }
+
+    pub(crate) fn start_a11y_app_menu(&mut self, index: usize, cx: &mut ShellContext<'_>) {
+        let at = self.start_context_origin();
+        let desktop_id = self.catalog.application(index).map(|app| app.id.clone());
+        if let Some(desktop_id) = desktop_id {
+            self.open_app_menu(desktop_id, at, cx);
+        }
+    }
+
+    pub(crate) fn start_a11y_tile_menu(&mut self, tile: TileRef, cx: &mut ShellContext<'_>) {
+        let at = self.start_context_origin();
+        self.open_tile_menu(tile, at, cx);
+    }
+
+    pub(crate) fn start_focus_search(&mut self, cx: &mut ShellContext<'_>) {
+        self.edit_start(|start| start.region = Region::Search, cx);
+    }
+
+    pub(crate) fn start_clear_query(&mut self, cx: &mut ShellContext<'_>) {
+        self.edit_query(String::clear, cx);
+    }
+
+    fn start_launch(&mut self, index: usize, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -469,13 +538,14 @@ impl Shell {
             let message = self.strings().busy.clone();
             if let Some(start) = &mut self.start {
                 start.launch_error = Some((desktop_id, message));
-                cx.notify();
+                cx.mark_dirty(start.surface);
             }
             return;
         }
         if let Some(start) = &mut self.start {
             start.launching = Some(desktop_id.clone());
             start.launch_error = None;
+            cx.mark_dirty(start.surface);
         }
         self.note_launch(desktop_id);
         self.refresh_panels(cx);
@@ -483,7 +553,7 @@ impl Shell {
 
     /// Points the tile at the application at catalog `index`; an already-pinned choice just
     /// removes the tile, since an application has one tile.
-    fn start_finish_replace(&mut self, tile: TileRef, index: usize, cx: &mut Context<'_, Self>) {
+    fn start_finish_replace(&mut self, tile: TileRef, index: usize, cx: &mut ShellContext<'_>) {
         let Some(desktop_id) = self.catalog.application(index).map(|app| app.id.clone()) else {
             return;
         };
@@ -513,7 +583,7 @@ impl Shell {
     }
 
     /// Records a successful launch; Start closes once the request has succeeded.
-    pub(crate) fn launch_succeeded(&mut self, id: LaunchId, cx: &mut Context<'_, Self>) {
+    pub(crate) fn launch_succeeded(&mut self, id: LaunchId, cx: &mut ShellContext<'_>) {
         if self.start.as_ref().is_some_and(|start| start.id == id) {
             if let Some(start) = &mut self.start {
                 start.launching = None;
@@ -527,13 +597,14 @@ impl Shell {
         &mut self,
         id: LaunchId,
         message: String,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         eprintln!("floaters-shell: {message}");
         let Some(start) = self.start.as_mut().filter(|start| start.id == id) else {
             self.deferred_error = Some(message);
             return;
         };
+        let surface = start.surface;
         if let Some(desktop_id) = start.launching.take() {
             self.clear_pending_launch(&desktop_id, cx);
             if let Some(start) = &mut self.start {
@@ -542,17 +613,17 @@ impl Shell {
         } else {
             start.status = Some(message);
         }
-        cx.notify();
+        cx.mark_dirty(surface);
     }
 
-    fn edit_start(&mut self, edit: impl FnOnce(&mut StartState), cx: &mut Context<'_, Self>) {
+    fn edit_start(&mut self, edit: impl FnOnce(&mut StartState), cx: &mut ShellContext<'_>) {
         if let Some(start) = &mut self.start {
             edit(start);
-            cx.notify();
+            cx.mark_dirty(start.surface);
         }
     }
 
-    fn edit_query(&mut self, edit: impl FnOnce(&mut String), cx: &mut Context<'_, Self>) {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String), cx: &mut ShellContext<'_>) {
         self.edit_start(
             |start| {
                 let mut query = start.query.clone();
@@ -564,7 +635,7 @@ impl Shell {
         );
     }
 
-    fn start_tab(&mut self, tab: StartTab, cx: &mut Context<'_, Self>) {
+    pub(crate) fn start_tab(&mut self, tab: StartTab, cx: &mut ShellContext<'_>) {
         self.edit_start(
             |start| {
                 start.tab = tab;
@@ -578,7 +649,7 @@ impl Shell {
     }
 
     /// Adds `desktop_id` as a medium tile in the first group with room, creating one if needed.
-    pub(crate) fn pin_to_start(&mut self, desktop_id: String, cx: &mut Context<'_, Self>) {
+    pub(crate) fn pin_to_start(&mut self, desktop_id: String, cx: &mut ShellContext<'_>) {
         let default_group = self.strings().default_group.clone();
         self.edit_preferences(
             move |preferences| {
@@ -607,9 +678,10 @@ impl Shell {
             },
             cx,
         );
+        self.queue_start_icons(cx);
     }
 
-    pub(crate) fn remove_from_start(&mut self, desktop_id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn remove_from_start(&mut self, desktop_id: &str, cx: &mut ShellContext<'_>) {
         let desktop_id = desktop_id.to_owned();
         self.edit_preferences(
             move |preferences| {
@@ -625,7 +697,7 @@ impl Shell {
     }
 
     /// Runs a Start tile menu action.
-    pub(crate) fn tile_action(&mut self, action: TileAction, cx: &mut Context<'_, Self>) {
+    pub(crate) fn tile_action(&mut self, action: TileAction, cx: &mut ShellContext<'_>) {
         let saved = self.preferences.tile_groups.clone();
         let new_group_label = self.strings().new_group.clone();
         let choose_for_tile = self.strings().choose_for_tile.clone();
@@ -710,14 +782,14 @@ impl Shell {
     fn mutate_tile_groups(
         &mut self,
         mut groups: Vec<TileGroup>,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
         edit: impl FnOnce(&mut Vec<TileGroup>),
     ) {
         edit(&mut groups);
         self.set_tile_groups(groups, cx);
     }
 
-    fn open_app_menu(&mut self, desktop_id: String, at: (u32, u32), cx: &mut Context<'_, Self>) {
+    fn open_app_menu(&mut self, desktop_id: String, at: (u32, u32), cx: &mut ShellContext<'_>) {
         let Some(display) = self.start.as_ref().map(|start| start.display) else {
             return;
         };
@@ -762,7 +834,7 @@ impl Shell {
         self.open_start_menu(display, rows, at, cx);
     }
 
-    fn open_tile_menu(&mut self, tile: TileRef, at: (u32, u32), cx: &mut Context<'_, Self>) {
+    fn open_tile_menu(&mut self, tile: TileRef, at: (u32, u32), cx: &mut ShellContext<'_>) {
         let Some(display) = self.start.as_ref().map(|start| start.display) else {
             return;
         };
@@ -846,7 +918,7 @@ impl Shell {
     }
 
     /// The point a context menu opened through assistive technology uses: the panel's start corner.
-    fn start_context_origin(&self, _cx: &gpui::App) -> (u32, u32) {
+    fn start_context_origin(&self) -> (u32, u32) {
         self.start_panel_point(8, 8)
     }
 
@@ -869,7 +941,7 @@ impl Shell {
     }
 
     /// Scrollable heights of the application list and tile column for the current state.
-    fn start_content_heights(&self) -> Option<(u32, u32)> {
+    pub(super) fn start_content_heights(&self) -> Option<(u32, u32)> {
         let start = self.start.as_ref()?;
         let row_height = self.theme.app_row_height();
         let apps = if start.search_mode() {
@@ -910,7 +982,7 @@ impl Shell {
         }
     }
 
-    fn start_commit_rearrangement(&mut self, cx: &mut Context<'_, Self>) {
+    fn start_commit_rearrangement(&mut self, cx: &mut ShellContext<'_>) {
         let Some(start) = &mut self.start else {
             return;
         };
@@ -918,13 +990,14 @@ impl Shell {
             return;
         };
         start.press = None;
+        let surface = start.surface;
         let mut groups = arrangement.groups;
         groups.retain(|group| !group.tiles.is_empty());
         self.set_tile_groups(groups, cx);
-        cx.notify();
+        cx.mark_dirty(surface);
     }
 
-    fn start_cancel_rearrangement(&mut self, cx: &mut Context<'_, Self>) {
+    fn start_cancel_rearrangement(&mut self, cx: &mut ShellContext<'_>) {
         self.edit_start(
             |start| {
                 start.rearrangement = None;
@@ -935,19 +1008,18 @@ impl Shell {
     }
 
     /// Dispatches a key to Start. Typing, selection and editing all land here.
-    fn start_key(&mut self, keystroke: &Keystroke, cx: &mut Context<'_, Self>) {
+    pub(crate) fn start_key(&mut self, event: &KeyEvent, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
         if start.rename.is_some() {
-            self.rename_key(keystroke, cx);
+            self.rename_key(event, cx);
             return;
         }
-        let key = keystroke.key.as_str();
-        let shift = keystroke.modifiers.shift;
-        let ctrl = keystroke.modifiers.control;
+        let shift = event.modifiers.shift;
+        let ctrl = event.modifiers.control;
         let moving = start.rearrangement.is_some();
-        match key {
+        match event.key {
             "escape" => {
                 if start.replacing.is_some() {
                     self.edit_start(
@@ -966,7 +1038,7 @@ impl Shell {
                 }
             }
             "tab" => self.start_cycle_region(shift, cx),
-            "enter" | "kp_enter" => {
+            "enter" => {
                 if moving {
                     self.start_commit_rearrangement(cx);
                 } else {
@@ -978,7 +1050,7 @@ impl Shell {
             "down" => self.start_step(1, ctrl, cx),
             "left" | "right" => {
                 // Tiles and tabs run in reading order, so the physical arrows follow it.
-                let forward = (key == "right") != self.theme.is_rtl();
+                let forward = (event.key == "right") != self.theme.is_rtl();
                 if forward {
                     self.start_step_horizontal(StartTab::Pinned, 1, cx);
                 } else {
@@ -998,10 +1070,10 @@ impl Shell {
                 );
             }
             _ => {
-                if ctrl || keystroke.modifiers.alt || keystroke.modifiers.platform {
+                if ctrl || event.modifiers.alt || event.modifiers.logo {
                     return;
                 }
-                if let Some(text) = keystroke.key_char.clone().filter(|text| !text.is_empty()) {
+                if let Some(text) = event.text.clone().filter(|text| !text.is_empty()) {
                     let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !filtered.is_empty() {
                         self.edit_query(move |query| query.push_str(&filtered), cx);
@@ -1011,13 +1083,13 @@ impl Shell {
         }
     }
 
-    fn rename_key(&mut self, keystroke: &Keystroke, cx: &mut Context<'_, Self>) {
+    fn rename_key(&mut self, event: &KeyEvent, cx: &mut ShellContext<'_>) {
         let Some((group, name)) = self.start.as_ref().and_then(|start| start.rename.clone()) else {
             return;
         };
-        match keystroke.key.as_str() {
+        match event.key {
             "escape" => self.edit_start(|start| start.rename = None, cx),
-            "enter" | "kp_enter" => {
+            "enter" => {
                 self.edit_start(|start| start.rename = None, cx);
                 let name = name.trim().to_owned();
                 self.edit_preferences(
@@ -1040,7 +1112,7 @@ impl Shell {
                 cx,
             ),
             _ => {
-                if let Some(text) = keystroke.key_char.clone() {
+                if let Some(text) = event.text.clone() {
                     self.edit_start(
                         |start| {
                             if let Some((_, name)) = &mut start.rename
@@ -1056,7 +1128,233 @@ impl Shell {
         }
     }
 
-    fn start_cycle_region(&mut self, backward: bool, cx: &mut Context<'_, Self>) {
+    pub(crate) fn start_pointer(&mut self, event: PointerEvent, cx: &mut ShellContext<'_>) {
+        match event {
+            PointerEvent::Enter { x, y } | PointerEvent::Motion { x, y } => {
+                let dragging = self
+                    .start
+                    .as_ref()
+                    .is_some_and(|start| start.press.is_some());
+                if dragging {
+                    self.start_tile_drag((x, y), cx);
+                }
+                let hit = self.start_hit(x, y);
+                if let Some(start) = &mut self.start
+                    && start.hovered != hit
+                {
+                    start.hovered = hit;
+                    cx.mark_dirty(start.surface);
+                }
+            }
+            PointerEvent::Leave => {
+                if let Some(start) = &mut self.start
+                    && start.hovered.take().is_some()
+                {
+                    cx.mark_dirty(start.surface);
+                }
+            }
+            PointerEvent::Press { button, x, y } => {
+                let hit = self.start_hit(x, y);
+                if let Some(start) = &mut self.start {
+                    start.pressed = hit.clone().map(|h| (button, h));
+                }
+                if button == PointerButton::Left
+                    && let Some(StartHit::Tile { id, .. }) = hit
+                {
+                    self.start_tile_press(id, (x, y), cx);
+                }
+            }
+            PointerEvent::Release { button, x, y } => {
+                if button == PointerButton::Left && self.start_tile_release(cx) {
+                    if let Some(start) = &mut self.start {
+                        start.pressed = None;
+                    }
+                    return;
+                }
+                let pressed = self.start.as_mut().and_then(|start| start.pressed.take());
+                let Some((pressed_button, target)) = pressed else {
+                    return;
+                };
+                if pressed_button != button {
+                    return;
+                }
+                let current = self.start_hit(x, y);
+                if current.as_ref() != Some(&target) {
+                    return;
+                }
+                match (button, target) {
+                    (PointerButton::Left, StartHit::Search) => self.start_focus_search(cx),
+                    (PointerButton::Left, StartHit::SearchClear | StartHit::ClearEmptyQuery) => {
+                        self.start_clear_query(cx);
+                    }
+                    (PointerButton::Left, StartHit::Tab(tab)) => self.start_tab(tab, cx),
+                    (PointerButton::Left, StartHit::App { index, selection }) => {
+                        self.start_click_app(index, selection, cx);
+                    }
+                    (PointerButton::Right, StartHit::App { index, .. }) => {
+                        let desktop_id = self.catalog.application(index).map(|app| app.id.clone());
+                        if let Some(desktop_id) = desktop_id {
+                            let at =
+                                self.start_point(layout::whole_pixels(x), layout::whole_pixels(y));
+                            self.open_app_menu(desktop_id, at, cx);
+                        }
+                    }
+                    (PointerButton::Right, StartHit::GroupTitle(group_index)) => {
+                        self.tile_action(TileAction::RenameGroup(group_index), cx);
+                    }
+                    (PointerButton::Left, StartHit::Tile { desktop_id, .. }) => {
+                        self.launch_from_start(&desktop_id, cx);
+                    }
+                    (PointerButton::Right, StartHit::Tile { id, .. }) => {
+                        let at = self.start_point(layout::whole_pixels(x), layout::whole_pixels(y));
+                        self.open_tile_menu(id, at, cx);
+                    }
+                    _ => {}
+                }
+            }
+            PointerEvent::Scroll { x, down, .. } => {
+                let direction = if down { 1 } else { -1 };
+                self.start_scroll(layout::whole_pixels(x), direction, cx);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hit-tests Start regions in visual order"
+    )]
+    fn start_hit(&self, x: f32, y: f32) -> Option<StartHit> {
+        let start = self.start.as_ref()?;
+        let panel = start.placement.panel;
+        if !Bounds::from(panel).contains(x, y) {
+            return None;
+        }
+        let px = x - coordinate(panel.x);
+        let py = y - coordinate(panel.y);
+        let layout = start.layout();
+        let rtl = self.theme.is_rtl();
+
+        // Search box & clear button
+        if Bounds::from(layout.search).contains(px, py) {
+            if !start.query.is_empty() {
+                let clear_x = if rtl {
+                    layout.search.x + 4
+                } else {
+                    layout.search.x + layout.search.width.saturating_sub(36)
+                };
+                let clear_rect = Rect::new(clear_x, layout.search.y + 4, 32, 32);
+                if Bounds::from(clear_rect).contains(px, py) {
+                    return Some(StartHit::SearchClear);
+                }
+            }
+            return Some(StartHit::Search);
+        }
+
+        // Tabs
+        if let Some((apps_tab, pinned_tab)) = layout.tabs {
+            if Bounds::from(apps_tab).contains(px, py) {
+                return Some(StartHit::Tab(StartTab::Apps));
+            }
+            if Bounds::from(pinned_tab).contains(px, py) {
+                return Some(StartHit::Tab(StartTab::Pinned));
+            }
+        }
+
+        // Apps region
+        if !layout.apps.is_empty() && Bounds::from(layout.apps).contains(px, py) {
+            let matches = self.start_apps(&start.query);
+            if start.search_mode() && matches.is_empty() {
+                let btn = view::clear_query_button_rect(layout.apps);
+                if Bounds::from(btn).contains(px, py) {
+                    return Some(StartHit::ClearEmptyQuery);
+                }
+                return None;
+            }
+            let (apps_content, _) = self.start_content_heights()?;
+            let scroll = start
+                .apps_scroll
+                .min(apps_content.saturating_sub(layout.apps.height));
+            let local_y = py - coordinate(layout.apps.y) + coordinate(scroll);
+            let row_height = self.theme.app_row_height();
+            let heading_height = self.theme.heading_height();
+            if start.search_mode() {
+                for (position, &index) in matches.iter().enumerate() {
+                    let top = coordinate(u32::try_from(position).unwrap_or(0) * row_height);
+                    if local_y >= top && local_y < top + coordinate(row_height) {
+                        return Some(StartHit::App {
+                            index,
+                            selection: position,
+                        });
+                    }
+                }
+            } else {
+                let mut cur_y = 0u32;
+                for row in app_rows(&self.catalog) {
+                    let h = match row {
+                        AppRow::Heading(_) => heading_height,
+                        AppRow::App(_) => row_height,
+                    };
+                    let top = coordinate(cur_y);
+                    cur_y += h;
+                    if local_y >= top && local_y < top + coordinate(h) {
+                        return match row {
+                            AppRow::App(index) => Some(StartHit::App {
+                                index,
+                                selection: index,
+                            }),
+                            AppRow::Heading(_) => None,
+                        };
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Tiles region
+        if !layout.tiles.is_empty() && Bounds::from(layout.tiles).contains(px, py) {
+            let (_, tiles_content) = self.start_content_heights()?;
+            let scroll = start
+                .tiles_scroll
+                .min(tiles_content.saturating_sub(layout.tiles.height));
+            let local_x = px - coordinate(layout.tiles.x);
+            let local_y = py - coordinate(layout.tiles.y) + coordinate(scroll);
+            let groups = visible_groups(start, &self.preferences.tile_groups);
+            let columns = layout::tile_columns(layout.tiles.width);
+            let group_layouts = tile_group_layouts(groups, columns, start.group_title_height);
+            for (group_index, (group, positions)) in groups.iter().zip(&group_layouts).enumerate() {
+                let title_rect = Rect::new(
+                    0,
+                    positions.title_y,
+                    layout.tiles.width,
+                    start.group_title_height,
+                );
+                if Bounds::from(title_rect).contains(local_x, local_y) {
+                    return Some(StartHit::GroupTitle(group_index));
+                }
+                let content_y = i32::try_from(positions.content_y).unwrap_or(0);
+                for (tile_index, (tile, placement)) in
+                    group.tiles.iter().zip(&positions.placements).enumerate()
+                {
+                    let mut rect = placement.rect().offset(0, content_y);
+                    if rtl {
+                        rect = rect.mirrored(layout.tiles.width);
+                    }
+                    if Bounds::from(rect).contains(local_x, local_y) {
+                        return Some(StartHit::Tile {
+                            id: TileRef {
+                                group: group_index,
+                                tile: tile_index,
+                            },
+                            desktop_id: tile.desktop_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn start_cycle_region(&mut self, backward: bool, cx: &mut ShellContext<'_>) {
         self.edit_start(
             |start| {
                 let regions = start.regions();
@@ -1077,7 +1375,7 @@ impl Shell {
     }
 
     /// Gives the tile region a selection when focus arrives in it.
-    fn start_enter_tiles(&mut self, cx: &mut Context<'_, Self>) {
+    fn start_enter_tiles(&mut self, cx: &mut ShellContext<'_>) {
         let needs_selection = self
             .start
             .as_ref()
@@ -1087,7 +1385,7 @@ impl Shell {
         }
     }
 
-    fn start_activate(&mut self, cx: &mut Context<'_, Self>) {
+    fn start_activate(&mut self, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1117,7 +1415,7 @@ impl Shell {
         }
     }
 
-    pub(crate) fn launch_from_start(&mut self, desktop_id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn launch_from_start(&mut self, desktop_id: &str, cx: &mut ShellContext<'_>) {
         let index = self
             .catalog
             .applications()
@@ -1134,7 +1432,7 @@ impl Shell {
         }
     }
 
-    fn start_keyboard_menu(&mut self, cx: &mut Context<'_, Self>) {
+    fn start_keyboard_menu(&mut self, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1163,7 +1461,7 @@ impl Shell {
     }
 
     /// Up and Down: step the application or jump between letters with Control, or move a tile.
-    fn start_step(&mut self, delta: i32, jump: bool, cx: &mut Context<'_, Self>) {
+    fn start_step(&mut self, delta: i32, jump: bool, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1185,7 +1483,7 @@ impl Shell {
         }
     }
 
-    fn start_jump_letter(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
+    fn start_jump_letter(&mut self, delta: i32, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1230,7 +1528,7 @@ impl Shell {
         self.scroll_selected_app_into_view(cx);
     }
 
-    fn start_move_app(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
+    fn start_move_app(&mut self, delta: i32, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1254,7 +1552,7 @@ impl Shell {
     }
 
     /// Keeps the selected row inside the visible list.
-    fn scroll_selected_app_into_view(&mut self, cx: &mut Context<'_, Self>) {
+    fn scroll_selected_app_into_view(&mut self, cx: &mut ShellContext<'_>) {
         let row_height = self.theme.app_row_height();
         let heading = self.theme.heading_height();
         let rows = app_rows(&self.catalog);
@@ -1276,7 +1574,7 @@ impl Shell {
         );
     }
 
-    fn start_step_horizontal(&mut self, tab: StartTab, delta: i32, cx: &mut Context<'_, Self>) {
+    fn start_step_horizontal(&mut self, tab: StartTab, delta: i32, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1301,12 +1599,10 @@ impl Shell {
     }
 
     /// Selects the tile `pick` chooses, or moves the tile there during a rearrangement.
-    ///
-    /// `pick` receives the arrangement's layouts, the selection and every tile in order.
     fn start_pick_tile(
         &mut self,
         pick: impl FnOnce(&[TileGroupLayout], Option<TileRef>, &[TileRef]) -> Option<TileRef>,
-        cx: &mut Context<'_, Self>,
+        cx: &mut ShellContext<'_>,
     ) {
         let saved = self.preferences.tile_groups.clone();
         let Some(start) = self.start.as_mut() else {
@@ -1336,8 +1632,9 @@ impl Shell {
         } else {
             start.selected_tile = Some(target);
         }
+        let surface = start.surface;
         self.scroll_selected_tile_into_view();
-        cx.notify();
+        cx.mark_dirty(surface);
     }
 
     /// Keeps the selected tile inside the visible column.
@@ -1363,7 +1660,7 @@ impl Shell {
         }
     }
 
-    fn start_edge(&mut self, end: bool, cx: &mut Context<'_, Self>) {
+    fn start_edge(&mut self, end: bool, cx: &mut ShellContext<'_>) {
         let Some(start) = &self.start else {
             return;
         };
@@ -1390,7 +1687,7 @@ impl Shell {
         }
     }
 
-    fn start_page(&mut self, direction: i32, cx: &mut Context<'_, Self>) {
+    fn start_page(&mut self, direction: i32, cx: &mut ShellContext<'_>) {
         let row_height = self.theme.app_row_height();
         self.edit_start(
             |start| {
@@ -1398,7 +1695,6 @@ impl Shell {
                 match start.region {
                     Region::Tiles => {
                         let step = layout.tiles.height.max(1);
-                        // Clamped below, so paging past the end does not leave a dead zone.
                         start.tiles_scroll = scroll_by(start.tiles_scroll, step, direction);
                     }
                     Region::Search | Region::Apps | Region::Tabs => {
@@ -1428,7 +1724,7 @@ impl Shell {
     }
 
     /// Scrolls the column under surface-local `x`, keeping focus on its item.
-    fn start_scroll(&mut self, x: u32, delta: i32, cx: &mut Context<'_, Self>) {
+    fn start_scroll(&mut self, x: u32, delta: i32, cx: &mut ShellContext<'_>) {
         self.edit_start(
             |start| {
                 let layout = start.layout();
@@ -1444,12 +1740,7 @@ impl Shell {
         self.clamp_start_scroll();
     }
 
-    fn start_tile_press(
-        &mut self,
-        tile: TileRef,
-        position: (f32, f32),
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn start_tile_press(&mut self, tile: TileRef, position: (f32, f32), cx: &mut ShellContext<'_>) {
         self.edit_start(
             |start| {
                 start.press = Some(TilePress {
@@ -1464,7 +1755,7 @@ impl Shell {
         );
     }
 
-    fn start_tile_drag(&mut self, position: (f32, f32), cx: &mut Context<'_, Self>) {
+    fn start_tile_drag(&mut self, position: (f32, f32), cx: &mut ShellContext<'_>) {
         let saved = self.preferences.tile_groups.clone();
         let Some(start) = &mut self.start else {
             return;
@@ -1512,11 +1803,11 @@ impl Shell {
             arrangement.tile = moving;
             start.selected_tile = Some(moving);
         }
-        cx.notify();
+        cx.mark_dirty(start.surface);
     }
 
     /// Ends a tile press. Returns whether it was a drag, which must not also launch the tile.
-    fn start_tile_release(&mut self, cx: &mut Context<'_, Self>) -> bool {
+    fn start_tile_release(&mut self, cx: &mut ShellContext<'_>) -> bool {
         let Some(start) = &mut self.start else {
             return false;
         };

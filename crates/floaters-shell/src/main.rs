@@ -1,9 +1,11 @@
-//! A layer-shell taskbar, Metro Start, window picker, wallpaper and Alt+Tab overlay on GPUI.
+//! A layer-shell taskbar, Metro Start, window picker, wallpaper and Alt+Tab overlay on `ThornyUI`.
 //!
-//! GPUI owns the event loop, windows, input and rendering. Blocking work runs on the worker
-//! threads in [`service`]: a snapshot subscription keeps the taskbar current, and against a
-//! compositor without one the shell polls snapshots every 250 ms. Application discovery runs on
-//! GPUI's background executor. GIO launches apps, which outlive shell shutdown.
+//! [`runtime`] owns the `calloop` event loop, Wayland layer surfaces, input routing and wgpu/CPU
+//! presentation. Blocking work runs on owned worker threads in [`service`] and background workers
+//! in [`runtime`]: a snapshot subscription keeps the taskbar current, and against a compositor
+//! without one the shell polls snapshots every 250 ms. GIO launches apps, which outlive shell
+//! shutdown.
+mod a11y;
 mod catalog;
 mod clock;
 mod groups;
@@ -14,6 +16,7 @@ mod layouts;
 mod locale;
 mod popup;
 mod preferences;
+mod runtime;
 mod service;
 mod shell;
 mod start;
@@ -24,11 +27,10 @@ mod wallpaper;
 
 use anyhow::{Context as _, Result};
 use floaters_ipc::Snapshot;
-use gpui::{Application, QuitMode};
 use preferences::Preferences;
 use service::Service;
 use shell::{Mode, Shell};
-use std::{cell::RefCell, rc::Rc};
+use smithay_client_toolkit::reexports::calloop::ping::make_ping;
 
 fn main() -> Result<()> {
     if std::env::args()
@@ -78,22 +80,10 @@ fn main() -> Result<()> {
                 Preferences::default()
             }
         });
-    let (service, channels) = Service::start(socket, settings_path)?;
-    let failure = Rc::new(RefCell::new(None));
-    let shell_failure = Rc::clone(&failure);
-    // Panels come and go with outputs, so the last window closing must not end the shell.
-    Application::with_platform(gpui_linux::current_platform(false))
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            Shell::start(
-                cx,
-                snapshot,
-                channels,
-                shell_failure,
-                mode,
-                initial_preferences,
-            );
-        });
+    let (ping, ping_source) = make_ping().context("create event loop wakeup")?;
+    let (service, requests, channels) = Service::start(socket, settings_path, &ping)?;
+    let shell = Shell::new(snapshot, requests, mode, initial_preferences);
+    let outcome = runtime::run(shell, channels, ping, ping_source);
     drop(service);
-    failure.take().map_or(Ok(()), Err)
+    outcome
 }

@@ -1,11 +1,10 @@
 //! Layout shared by rendering, input and the published minimize targets.
 //!
-//! Every rectangle comes from one deterministic function, so what GPUI draws, what the pointer
-//! hits and what the compositor animates toward cannot disagree. All values are logical pixels
-//! and pure functions of the sizes passed in.
+//! Every rectangle comes from one deterministic function, so what `ThornyUI` draws, what the
+//! pointer hits and what the compositor animates toward cannot disagree. All values are logical
+//! pixels and pure functions of the sizes passed in.
 use crate::preferences::TileSize;
 use floaters_ipc::{TaskbarButton, TaskbarLayout};
-use gpui::{Pixels, px};
 use thornyui::{Direction, Rect};
 
 pub(crate) const BAR_HEIGHT: u32 = 44;
@@ -193,28 +192,14 @@ pub(crate) fn published_layout(
     TaskbarLayout { workspace, buttons }
 }
 
-/// Converts a layout value to GPUI pixels.
-pub(crate) fn pixels(value: u32) -> Pixels {
-    px(thornyui::geometry::coordinate(value))
-}
-
-/// Whole logical pixels of a non-negative viewport length.
+/// Whole logical pixels of a non-negative floating-point length.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "viewport lengths are non-negative and bounded by the output size; `as` saturates"
 )]
-pub(crate) fn whole_pixels(length: Pixels) -> u32 {
-    f32::from(length).round() as u32
-}
-
-/// Rounds a GPUI display origin coordinate to the integer the compositor reports.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "output origins are small integers carried in f32; `as` saturates"
-)]
-pub(crate) fn origin_coordinate(position: Pixels) -> i64 {
-    f32::from(position).round() as i64
+pub(crate) fn whole_pixels(length: f32) -> u32 {
+    length.max(0.0).round() as u32
 }
 
 // ---------------------------------------------------------------------------- Start panel --

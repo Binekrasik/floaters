@@ -1,9 +1,10 @@
 //! Owned worker threads for the blocking work behind the UI: compositor IPC and process spawns.
 //!
 //! Threading: [`Service::start`] runs one request worker and one snapshot watcher. Neither touches
-//! GPUI; results reach the UI through bounded channels. Snapshot updates replace older snapshots; action
-//! and launch completions wait for queue space without blocking the UI. Dropping [`Service`] stops
-//! both threads and joins them. Channel waits check for shutdown, and IPC exchanges have timeouts.
+//! the UI; results reach the main `calloop` loop through bounded channels and latest-value slots,
+//! waking it through a [`Ping`]. Snapshot updates replace older snapshots; action and launch
+//! completions wait for queue space without blocking the UI. Dropping [`Service`] stops all
+//! threads and joins them. Channel waits check for shutdown, and IPC exchanges have timeouts.
 //!
 //! Requests: window actions run once and are never replayed after a timeout, because the
 //! compositor may already have applied them. Taskbar layouts report whether they applied, and the
@@ -16,14 +17,14 @@ use crate::{
     preferences::{self, FileStamp, Preferences},
 };
 use anyhow::Error;
-use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender};
 use floaters_ipc::{Command, Snapshot, TaskbarLayout, WindowAction};
+use smithay_client_toolkit::reexports::calloop::ping::Ping;
 use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Child,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -43,19 +44,44 @@ const SETTINGS_POLL: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchId(pub(crate) u64);
 
+/// Holds only the newest undelivered value, replacing any older unread value.
+#[derive(Clone)]
+struct Latest<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Latest<T> {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+    }
+
+    fn take(&self) -> Option<T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// Completion delivery waits for queue space but never prevents worker shutdown.
 #[derive(Clone)]
 struct Events {
-    sender: AsyncSender<Event>,
+    sender: SyncSender<Event>,
     stop: Arc<AtomicBool>,
+    ping: Option<Ping>,
 }
 
 impl Events {
     fn send(&self, mut event: Event) {
         while !self.stop.load(Ordering::Relaxed) {
             match self.sender.try_send(event) {
-                Ok(()) | Err(async_channel::TrySendError::Closed(_)) => return,
-                Err(async_channel::TrySendError::Full(pending)) => event = pending,
+                Ok(()) => {
+                    if let Some(ping) = &self.ping {
+                        ping.ping();
+                    }
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(pending)) => event = pending,
             }
             thread::sleep(DELIVERY_RETRY);
         }
@@ -103,7 +129,7 @@ pub(crate) enum Event {
 pub(crate) struct Requests {
     requests: SyncSender<Request>,
     /// Holds only the newest unsaved preferences text.
-    saves: AsyncSender<String>,
+    saves: Latest<String>,
 }
 
 impl Requests {
@@ -120,17 +146,29 @@ impl Requests {
 
     /// Queues `text` for an atomic save, replacing any save not yet written.
     pub(crate) fn save_preferences(&self, text: String) {
-        // An error means the settings worker stopped during shutdown; the file keeps its last save.
-        let _ = self.saves.force_send(text);
+        self.saves.set(text);
     }
 }
 
 /// Worker results for the UI to drain.
 pub(crate) struct ServiceChannels {
-    pub(crate) requests: Requests,
     /// Holds only the newest undelivered snapshot.
-    pub(crate) snapshots: AsyncReceiver<Snapshot>,
-    pub(crate) events: AsyncReceiver<Event>,
+    snapshots: Latest<Snapshot>,
+    events: Receiver<Event>,
+}
+
+impl ServiceChannels {
+    pub(crate) fn take_snapshot(&self) -> Option<Snapshot> {
+        self.snapshots.take()
+    }
+
+    pub(crate) fn drain_events(&self) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            out.push(event);
+        }
+        out
+    }
 }
 
 /// The running workers. Dropping this stops and joins them.
@@ -145,15 +183,17 @@ impl Service {
     pub(crate) fn start(
         socket: PathBuf,
         preferences_path: Option<PathBuf>,
-    ) -> anyhow::Result<(Self, ServiceChannels)> {
+        ping: &Ping,
+    ) -> anyhow::Result<(Self, Requests, ServiceChannels)> {
         let (request_sender, request_receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
-        let (snapshot_sender, snapshots) = async_channel::bounded(1);
-        let (event_sender, events) = async_channel::bounded(EVENT_CAPACITY);
-        let (saves, save_receiver) = async_channel::bounded(1);
+        let snapshots = Latest::new();
+        let (event_sender, events) = mpsc::sync_channel(EVENT_CAPACITY);
+        let saves = Latest::new();
         let stop = Arc::new(AtomicBool::new(false));
         let event_sender = Events {
             sender: event_sender,
             stop: Arc::clone(&stop),
+            ping: Some(ping.clone()),
         };
         let settings_events = event_sender.clone();
         let mut service = Self {
@@ -172,36 +212,36 @@ impl Service {
             .threads
             .push(thread::Builder::new().name("shell-watch".into()).spawn({
                 let stop = Arc::clone(&stop);
+                let snapshots = snapshots.clone();
+                let ping = ping.clone();
                 move || {
                     let watcher = Watcher {
                         socket: &socket,
                         stop: &stop,
-                        snapshots: &snapshot_sender,
+                        snapshots: &snapshots,
+                        ping: &ping,
                         events: &event_sender,
                     };
                     watcher.run();
                 }
             })?);
-        // Without a settings path the receiver drops here, and saves are discarded.
         if let Some(path) = preferences_path {
             let stop = Arc::clone(&stop);
+            let saves = saves.clone();
             let events = settings_events;
             service.threads.push(
                 thread::Builder::new()
                     .name("shell-settings".into())
-                    .spawn(move || run_settings(&path, &save_receiver, &stop, &events))?,
+                    .spawn(move || run_settings(&path, &saves, &stop, &events))?,
             );
         }
         Ok((
             service,
-            ServiceChannels {
-                requests: Requests {
-                    requests: request_sender,
-                    saves,
-                },
-                snapshots,
-                events,
+            Requests {
+                requests: request_sender,
+                saves,
             },
+            ServiceChannels { snapshots, events },
         ))
     }
 }
@@ -237,11 +277,11 @@ fn run_requests(socket: &Path, requests: &Receiver<Request>, stop: &AtomicBool, 
 /// Saves the newest preferences and reports valid outside edits.
 ///
 /// Malformed files change nothing: the shell keeps its last valid state and logs a notice.
-fn run_settings(path: &Path, saves: &AsyncReceiver<String>, stop: &AtomicBool, events: &Events) {
+fn run_settings(path: &Path, saves: &Latest<String>, stop: &AtomicBool, events: &Events) {
     let mut seen = FileStamp::read(path);
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(SETTINGS_POLL);
-        if let Ok(text) = saves.try_recv() {
+        if let Some(text) = saves.take() {
             match preferences::save_atomically(path, &text) {
                 Ok(()) => seen = FileStamp::read(path),
                 Err(error) => {
@@ -263,10 +303,10 @@ fn run_settings(path: &Path, saves: &AsyncReceiver<String>, stop: &AtomicBool, e
             ))),
         }
     }
-    while let Ok(text) = saves.try_recv() {
-        if let Err(error) = preferences::save_atomically(path, &text) {
-            eprintln!("floaters-shell: save settings on exit: {error:#}");
-        }
+    if let Some(text) = saves.take()
+        && let Err(error) = preferences::save_atomically(path, &text)
+    {
+        eprintln!("floaters-shell: save settings on exit: {error:#}");
     }
 }
 
@@ -365,7 +405,8 @@ enum Subscription {
 struct Watcher<'a> {
     socket: &'a Path,
     stop: &'a AtomicBool,
-    snapshots: &'a AsyncSender<Snapshot>,
+    snapshots: &'a Latest<Snapshot>,
+    ping: &'a Ping,
     events: &'a Events,
 }
 
@@ -433,8 +474,8 @@ impl Watcher<'_> {
     }
 
     fn publish(&self, snapshot: Snapshot) {
-        // An error means the UI is gone; the stop flag ends this loop shortly.
-        let _ = self.snapshots.force_send(snapshot);
+        self.snapshots.set(snapshot);
+        self.ping.ping();
     }
 }
 
@@ -452,11 +493,12 @@ mod tests {
 
     #[test]
     fn a_full_completion_queue_preserves_order() {
-        let (sender, receiver) = async_channel::bounded(1);
+        let (sender, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let events = Events {
             sender,
             stop: Arc::clone(&stop),
+            ping: None,
         };
         events.send(Event::Launched(LaunchId(1)));
         thread::scope(|scope| {
@@ -490,11 +532,12 @@ mod tests {
 
     #[test]
     fn shutdown_cancels_delivery_to_a_full_completion_queue() {
-        let (sender, receiver) = async_channel::bounded(1);
+        let (sender, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let events = Events {
             sender,
             stop: Arc::clone(&stop),
+            ping: None,
         };
         events.send(Event::Launched(LaunchId(1)));
         thread::scope(|scope| {

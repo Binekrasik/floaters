@@ -2,7 +2,7 @@
 """Run the session-name window lifecycle test against a real floaters compositor in headless Cage.
 
 The test binary is `cargo test -p floaters-shell --no-run`'s output; an AddressSanitizer build covers
-the shell's Wayland foreign-display path. Miri cannot run it, because it calls into libwayland.
+the shell's live Wayland connection path. Miri cannot run it, because it calls into libwayland.
 """
 import argparse
 import importlib.util

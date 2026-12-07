@@ -332,9 +332,9 @@ impl State {
 
     /// Answers frame callbacks on switcher overlays the last frame did not draw.
     ///
-    /// GPUI waits for the callback of its last presentation before drawing again, and the renderer
-    /// only sends callbacks for surfaces in the scene. Without this, a hidden, fallback or
-    /// unchosen overlay could never draw its next contents.
+    /// A client may wait for the callback of its last presentation before drawing again, and the
+    /// renderer only sends callbacks for surfaces in the scene. Without this, a hidden, fallback or
+    /// unchosen overlay could stall waiting to draw its next contents.
     pub(crate) fn release_hidden_switcher_frames(&self) {
         let drawn = self.switcher.drawn_overlay();
         let now = self.clock.now();

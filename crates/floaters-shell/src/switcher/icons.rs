@@ -1,14 +1,16 @@
-//! Desktop-entry aliases and application icons as GPUI images, with a built-in fallback.
+//! Desktop-entry aliases and application icons as `ThornyUI` images, with a built-in fallback.
 //!
-//! Loading reads files and rasterizes, so it runs on GPUI's background executor. Files are bounded
+//! Loading reads files and rasterizes, so it runs on a background worker thread. Files are bounded
 //! in size and SVG references to other files are ignored.
-use gpui::RenderImage;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-use thornyui::images::{fallback_icon as fallback, load_icon, read_bounded};
+use thornyui::{
+    Image,
+    images::{fallback_icon as fallback, load_icon, read_bounded},
+};
 
 /// The cache key for `app_id`; lookups ignore case like the desktop-entry aliases.
 pub(crate) fn key(app_id: &str) -> String {
@@ -17,7 +19,7 @@ pub(crate) fn key(app_id: &str) -> String {
 
 /// Finds and decodes the icon named `name`, a window app ID or desktop icon name, at
 /// `physical_size`, or the fallback. Blocks on file I/O.
-pub(crate) fn load(name: &str, physical_size: u32) -> Arc<RenderImage> {
+pub(crate) fn load(name: &str, physical_size: u32) -> Arc<Image> {
     icon_path(name, physical_size)
         .and_then(|path| load_icon(&path, physical_size))
         .map_or_else(fallback, Arc::new)

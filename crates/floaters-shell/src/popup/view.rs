@@ -1,585 +1,366 @@
-//! The menu, tooltip and window picker surfaces.
-//!
-//! Views draw the state in [`popup`](super) and send every input back through the shell.
-use super::*;
-use gpui::{ObjectFit, StyledImage as _, img};
+//! Painting and accessibility trees for context menus, window pickers and taskbar tooltips.
+use super::{GAP, Glyph, MENU_NAMESPACE, PICKER_NAMESPACE, PickerHit, Shell, layout};
+use crate::{
+    a11y::{self, A11yTarget, TreeBuilder},
+    runtime::{InputRegionUpdate, PaintOutput},
+    surface_protocols::BlurRequest,
+};
+use accesskit::{Action, Role};
 use thornyui::{
+    Bounds, FontWeight, Glyphs, Quad, Rect, Scene, TextSystem,
     controls::{
-        app_icon, destructive_control, flat_control, focus_ring, glyph, label, panel_surface,
-        place, tooltip,
+        ControlState, app_icon, destructive_control, drop_shadow, flat_control, focus_ring, glyph,
+        label, panel_surface,
     },
-    shadow::Shadows,
-    theme::{PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL},
+    geometry::coordinate,
+    text::single_line,
+    theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
-/// One menu surface; submenus are separate surfaces with the same view.
-pub(crate) struct MenuView {
-    shell: Entity<Shell>,
-    /// Which menu this surface draws; identity survives submenu and replacement churn.
-    id: u64,
-    focus: FocusHandle,
-    effects: Option<SurfaceEffects>,
-    _shell_changes: Subscription,
-    _activation: Subscription,
-}
+const SHADOW_BLUR: f32 = 24.0;
 
-impl MenuView {
-    pub(super) fn new(
-        shell: Entity<Shell>,
+impl Shell {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one frame of a context menu with its accessibility tree"
+    )]
+    pub(crate) fn paint_menu(
+        &self,
         id: u64,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Self {
-        // A closing surface keeps its last frame; it must not repaint with its replacement's rows.
-        let shell_changes = cx.observe(&shell, |this, shell, cx| {
-            if shell.read(cx).menu_level(this.id).is_some() {
-                cx.notify();
-            }
-        });
-        let activation = cx.observe_window_activation(window, move |this, window, cx| {
-            if !window.is_window_active() {
-                let shell = this.shell.read(cx);
-                let leaf = shell.menus.len().saturating_sub(1);
-                if shell.menu_level(this.id) == Some(leaf) {
-                    this.shell.update(cx, |shell, cx| {
-                        shell.close_menu_level(0, cx);
-                    });
-                }
-            }
-        });
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        window.set_window_title(&shell.read(cx).strings().a11y_menu);
-        let effects = surface_protocols::effects_for_window(window, cx);
-        Self {
-            shell,
-            id,
-            focus,
-            effects,
-            _shell_changes: shell_changes,
-            _activation: activation,
-        }
-    }
-
-    /// This surface's depth in the menu chain, or `None` once it has been closed.
-    fn level(&self, cx: &App) -> Option<usize> {
-        self.shell.read(cx).menu_level(self.id)
-    }
-}
-
-impl EffectsOwner for MenuView {
-    fn surface_effects(&self) -> Option<&SurfaceEffects> {
-        self.effects.as_ref()
-    }
-}
-
-impl Render for MenuView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let scale = window.scale_factor();
-        let shell = self.shell.read(cx);
-        let menu_name = shell.strings().a11y_menu.clone();
-        let Some(menu) = shell.menus.iter().find(|menu| menu.id == self.id) else {
-            return div().size_full().into_any_element();
+        logical_size: (u32, u32),
+        _scale: f32,
+        scene: &mut Scene,
+        text: &mut TextSystem,
+        glyphs: &mut Glyphs,
+    ) -> PaintOutput {
+        let Some(menu) = self.menus.iter().find(|menu| menu.id == id) else {
+            return PaintOutput::default();
         };
-        let theme = shell.surface_theme(menu.display, MENU_NAMESPACE, cx);
-        let row_height_for_view = theme.control_height();
-        let rows = menu.rows.clone();
-        let selected = menu.selected;
-        let keyboard = menu.keyboard;
-        let scroll = menu.scroll.min(menu.max_scroll(row_height_for_view));
-        let visible = menu.visible_rows(row_height_for_view);
-        let viewport = (
-            layout::whole_pixels(window.viewport_size().width),
-            layout::whole_pixels(window.viewport_size().height),
-        );
-        let blur = if theme.transparency == Transparency::Opaque {
-            surface_protocols::BlurRequest::Off
-        } else {
-            surface_protocols::BlurRequest::Surface
-        };
-        let reduced = shell.preferences.reduced_motion;
-        if let Some(effects) = &mut self.effects {
-            effects.apply(window, blur, reduced);
-        }
+        let theme = self.surface_theme_for_display(menu.display, MENU_NAMESPACE);
         let row_height = theme.control_height();
-        let width = viewport.0;
-        let size_of_set = rows.len();
-        let children: Vec<AnyElement> = rows
+        let scroll = menu.scroll.min(menu.max_scroll(row_height));
+        let visible = menu.visible_rows(row_height);
+        let full = Rect::new(0, 0, logical_size.0, logical_size.1);
+        panel_surface(scene, full, &theme, theme.menu_fill, 0);
+
+        let blur = if theme.transparency == Transparency::Opaque {
+            BlurRequest::Off
+        } else {
+            BlurRequest::Surface
+        };
+
+        let mut tree = TreeBuilder::new(self.strings().a11y_menu.clone(), logical_size);
+        let menu_node_id = tree.alloc();
+        tree.add_root_child(menu_node_id);
+        let mut children = Vec::new();
+        let set_size = menu.rows.len();
+
+        for (position, (index, row)) in menu
+            .rows
             .iter()
             .enumerate()
             .skip(scroll)
             .take(visible)
-            .map(|(index, row)| {
-                let position = index - scroll;
-                let shown = RowPosition {
-                    index,
-                    position,
-                    selected,
-                    keyboard,
-                    size_of_set,
-                };
-                self.row(
-                    &theme,
-                    shown,
-                    row,
-                    (width, viewport.1),
-                    row_height,
-                    scale,
-                    cx,
-                )
-            })
-            .collect();
-        div()
-            .id("menu")
-            .role(Role::Menu)
-            .aria_label(menu_name)
-            .relative()
-            .size_full()
-            .when(theme.is_rtl(), gpui::Styled::rtl)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if let Some(level) = this.level(cx) {
-                    this.shell
-                        .update(cx, |shell, cx| shell.menu_key(level, event, cx));
-                }
-            }))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                let delta = event.delta.pixel_delta(px(16.0)).y;
-                if delta != px(0.0)
-                    && let Some(level) = this.level(cx)
-                {
-                    let down = delta < px(0.0);
-                    this.shell
-                        .update(cx, |shell, cx| shell.menu_scroll(level, down, cx));
-                }
-            }))
-            .child(panel_surface(&theme, theme.menu_fill, 0))
-            .children(children)
-            .into_any_element()
-    }
-}
+            .enumerate()
+        {
+            let y = GAP / 2 + u32::try_from(position).unwrap_or(0) * row_height;
+            let rect = Rect::new(0, y, logical_size.0, row_height).clamped_to(full);
+            let is_selected = menu.selected == Some(index);
+            let is_hovered = menu.hovered == Some(index);
+            let focused = is_selected && menu.keyboard;
+            let has_submenu = !row.submenu.is_empty();
 
-/// Where one row sits in its menu, and the menu's selection state.
-#[derive(Clone, Copy)]
-struct RowPosition {
-    /// Index in the menu's rows.
-    index: usize,
-    /// Rows above it on screen, after scrolling.
-    position: usize,
-    selected: Option<usize>,
-    keyboard: bool,
-    size_of_set: usize,
-}
-
-impl MenuView {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one row of already-resolved styling inputs"
-    )]
-    fn row(
-        &self,
-        theme: &Theme,
-        shown: RowPosition,
-        row: &MenuEntry,
-        (width, height): (u32, u32),
-        row_height: u32,
-        scale: f32,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let index = shown.index;
-        let y = GAP / 2 + u32::try_from(shown.position).unwrap_or(0) * row_height;
-        let rect = Rect::new(0, y, width, row_height).clamped_to(Rect::new(0, 0, width, height));
-        let is_selected = shown.selected == Some(index);
-        let focused = is_selected && shown.keyboard;
-        let has_submenu = !row.submenu.is_empty();
-        let base = if row.destructive {
-            destructive_control(("menu-row", index), theme)
-        } else {
-            flat_control(("menu-row", index), theme)
-        };
-        let shell_for_expand = self.shell.clone();
-        let menu_id = self.id;
-        let mut control = base
-            .role(Role::MenuItem)
-            .aria_label(row.label.clone())
-            .aria_selected(is_selected)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(shown.size_of_set)
-            .when(
-                is_selected,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .when(has_submenu, |this| {
-                this.aria_expanded(false).on_a11y_action(
-                    AccessibleAction::Expand,
-                    move |_, _, cx| {
-                        shell_for_expand.update(cx, |shell, cx| {
-                            if let Some(level) = shell.menu_level(menu_id) {
-                                shell.menu_open_submenu(level, index, cx);
-                            }
-                        });
-                    },
-                )
-            })
-            .px(px(12.0))
-            .gap(px(8.0))
-            .when(is_selected, |this| this.bg(theme.hover))
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                // GPUI hit-tests the first frame at (0, 0) before any pointer has entered.
-                if *hovered && window.is_window_hovered() {
-                    let id = this.id;
-                    this.shell.update(cx, |shell, cx| {
-                        if let Some(menu) = shell.menus.iter_mut().find(|menu| menu.id == id) {
-                            menu.selected = Some(index);
-                            menu.keyboard = false;
-                            cx.notify();
-                        }
-                    });
-                }
-            }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if let Some(level) = this.level(cx) {
-                    this.shell
-                        .update(cx, |shell, cx| shell.menu_activate(level, index, cx));
-                }
-            }))
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.is_right_click()
-                    && let Some(level) = this.level(cx)
-                {
-                    this.shell
-                        .update(cx, |shell, cx| shell.menu_open_submenu(level, index, cx));
-                }
-            }));
-        if let Some(row_glyph) = row.glyph {
-            control = control.child(glyph(row_glyph, 16, scale, theme.text_secondary, cx));
-        }
-        control = control.child(
-            label(theme, row.label.clone(), TEXT_CONTROL, theme.text_primary)
-                .flex_1()
-                .min_w(px(0.0)),
-        );
-        if has_submenu {
-            let chevron = if theme.is_rtl() {
-                Glyph::ChevronLeft
-            } else {
-                Glyph::ChevronRight
+            let state = ControlState {
+                hovered: is_hovered || is_selected,
+                selected: false,
+                focused,
             };
-            control = control.child(glyph(chevron, 14, scale, theme.text_secondary, cx));
-        }
-        place(control, rect)
-            .when(focused, |this| this.child(focus_ring(theme)))
-            .into_any_element()
-    }
-}
-
-/// The window picker surface: panel chrome and selection. Live images are the compositor's.
-pub(crate) struct PickerView {
-    shell: Entity<Shell>,
-    /// Which picker this surface draws, so a closing surface keeps its own cards.
-    session: u64,
-    focus: FocusHandle,
-    effects: Option<SurfaceEffects>,
-    shadows: Shadows,
-    input_region_for: Option<Rect>,
-    _shell_changes: Subscription,
-}
-
-impl PickerView {
-    pub(super) fn new(
-        shell: Entity<Shell>,
-        session: u64,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Self {
-        let shell_changes = cx.observe(&shell, |this, shell, cx| {
-            if this.is_current(shell.read(cx)) {
-                cx.notify();
+            if row.destructive {
+                destructive_control(scene, rect, &theme, state);
+            } else {
+                flat_control(scene, rect, &theme, state);
             }
-        });
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        window.set_window_title(&shell.read(cx).strings().a11y_picker);
-        let effects = surface_protocols::effects_for_window(window, cx);
-        Self {
-            shell,
-            session,
-            focus,
-            effects,
-            shadows: Shadows::default(),
-            input_region_for: None,
-            _shell_changes: shell_changes,
+
+            let inset = 12.0_f32;
+            let gap = 8.0_f32;
+            let bounds = Bounds::from(rect);
+            let mut left = bounds.x + inset;
+            let mut right = bounds.right() - inset;
+
+            if let Some(row_glyph) = row.glyph {
+                let g = if theme.is_rtl() {
+                    right -= 16.0;
+                    let b = Bounds::new(right, bounds.y, 16.0, bounds.height);
+                    right -= gap;
+                    b
+                } else {
+                    let b = Bounds::new(left, bounds.y, 16.0, bounds.height);
+                    left += 16.0 + gap;
+                    b
+                };
+                glyph(scene, glyphs, row_glyph, g, 16, theme.text_secondary);
+            }
+
+            if has_submenu {
+                let chevron = if theme.is_rtl() {
+                    Glyph::ChevronLeft
+                } else {
+                    Glyph::ChevronRight
+                };
+                let c = if theme.is_rtl() {
+                    let b = Bounds::new(left, bounds.y, 14.0, bounds.height);
+                    left += 14.0 + gap;
+                    b
+                } else {
+                    right -= 14.0;
+                    let b = Bounds::new(right, bounds.y, 14.0, bounds.height);
+                    right -= gap;
+                    b
+                };
+                glyph(scene, glyphs, chevron, c, 14, theme.text_secondary);
+            }
+
+            let label_bounds = Bounds::new(left, bounds.y, (right - left).max(0.0), bounds.height);
+            label(
+                scene,
+                text,
+                &theme,
+                label_bounds,
+                &row.label,
+                TEXT_CONTROL,
+                theme.text_primary,
+            );
+            if focused {
+                focus_ring(scene, rect, &theme);
+            }
+
+            let item_id = tree.alloc();
+            let mut node = a11y::node(Role::MenuItem, row.label.clone(), rect);
+            node.set_selected(is_selected);
+            node.set_position_in_set(index + 1);
+            node.set_size_of_set(set_size);
+            a11y::clickable(&mut node);
+            if has_submenu {
+                node.set_expanded(false);
+                node.add_action(Action::Expand);
+            }
+            tree.push(item_id, node);
+            tree.bind_target(item_id, A11yTarget::MenuRow { menu_id: id, index });
+            if is_selected {
+                tree.set_focus(item_id);
+            }
+            children.push(item_id);
+        }
+
+        let mut menu_node = a11y::node(Role::Menu, self.strings().a11y_menu.clone(), full);
+        menu_node.set_children(children);
+        tree.push(menu_node_id, menu_node);
+
+        PaintOutput {
+            blur: Some(blur),
+            reduced_motion: self.preferences.reduced_motion,
+            a11y: Some(tree.finish()),
+            ..PaintOutput::default()
         }
     }
 
-    /// Whether the shell still shows this surface's picker, rather than a replacement or nothing.
-    fn is_current(&self, shell: &Shell) -> bool {
-        shell
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.session == self.session)
-    }
-}
-
-impl EffectsOwner for PickerView {
-    fn surface_effects(&self) -> Option<&SurfaceEffects> {
-        self.effects.as_ref()
-    }
-}
-
-impl Render for PickerView {
     #[expect(
         clippy::too_many_lines,
-        reason = "one frame of the picker, top to bottom"
+        reason = "one frame of the window picker, top to bottom"
     )]
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let scale = window.scale_factor();
-        let shell = self.shell.read(cx);
-        let Some(picker) = shell
+    pub(crate) fn paint_picker(
+        &self,
+        session: u64,
+        logical_size: (u32, u32),
+        scale: f32,
+        scene: &mut Scene,
+        text: &mut TextSystem,
+        glyphs: &mut Glyphs,
+    ) -> PaintOutput {
+        let Some(picker) = self
             .picker
             .as_ref()
-            .filter(|picker| picker.session == self.session)
+            .filter(|picker| picker.session == session)
         else {
-            return div().size_full().into_any_element();
+            return PaintOutput::default();
         };
-        let theme = shell.surface_theme(picker.display, PICKER_NAMESPACE, cx);
+        let theme = self.surface_theme_for_display(picker.display, PICKER_NAMESPACE);
         let panel = picker.placement.panel;
-        let previews = Shell::picker_previews(picker);
-        let strings = std::sync::Arc::clone(&shell.locale.strings);
-        let set_size = picker.windows.len();
-        let selected = picker.selected;
-        let first_visible = picker.first_visible;
-        let shaped = picker.shaped;
-        let radius = if shaped { PANEL_RADIUS } else { 0 };
+        let radius = if picker.shaped { PANEL_RADIUS } else { 0 };
         let blur = if theme.transparency == Transparency::Opaque {
-            surface_protocols::BlurRequest::Off
+            BlurRequest::Off
         } else {
-            shell.popup_blur(panel, radius, shaped)
+            self.popup_blur(panel, radius, picker.shaped)
         };
-        let reduced = shell.preferences.reduced_motion;
-        let cards: Vec<(usize, CardLayout, SharedString, String)> = picker
-            .cards
-            .iter()
-            .enumerate()
-            .map(|(index, card)| {
-                let target = shell.window(card.window);
-                let title = target.map_or_else(
-                    || SharedString::from(strings.unavailable_window.clone()),
-                    |target| {
-                        thornyui::text::single_line(if target.title.is_empty() {
-                            &target.app_id
-                        } else {
-                            &target.title
-                        })
-                    },
-                );
-                let icon = target.map_or_else(String::new, |target| target.app_id.clone());
-                (first_visible + index, *card, title, icon)
-            })
-            .collect();
-        let shell_handle = self.shell.clone();
-        if let Some(effects) = &mut self.effects {
-            effects.apply(window, blur, reduced);
-            effects.set_previews(window, &previews);
+        let previews = Self::picker_previews(picker);
+
+        if picker.shaped {
+            drop_shadow(scene, panel, coordinate(radius), SHADOW_BLUR);
         }
-        if self.input_region_for != Some(panel) {
-            window.set_input_region(Some(&rounded_rect_region(panel, radius)));
-            self.input_region_for = Some(panel);
-        }
-        let shadow = shaped.then(|| {
-            let margin = u32::from(SHADOW_BLUR);
-            let image = self
-                .shadows
-                .get(panel.width, panel.height, SHADOW_BLUR, 10, window, cx);
-            place(
-                img(image).object_fit(ObjectFit::Fill),
-                Rect::new(
-                    panel.x.saturating_sub(margin),
-                    panel.y.saturating_sub(margin),
-                    panel.width + margin * 2,
-                    panel.height + margin * 2,
-                ),
-            )
-        });
-        let mut panel_element = div()
-            .absolute()
-            .left(layout::pixels(panel.x))
-            .top(layout::pixels(panel.y))
-            .w(layout::pixels(panel.width))
-            .h(layout::pixels(panel.height))
-            .child(panel_surface(&theme, theme.panel_fill, radius));
-        for (index, card, title, icon) in cards {
-            panel_element = panel_element.child(Self::card(
-                &theme,
-                &shell_handle,
-                CardPlace {
-                    index,
-                    set_size,
-                    selected: selected == index,
-                    close_label: SharedString::from(strings.close_window.clone()),
+        panel_surface(scene, panel, &theme, theme.panel_fill, radius);
+
+        let mut tree = TreeBuilder::new(self.strings().a11y_picker.clone(), logical_size);
+        let list_id = tree.alloc();
+        tree.add_root_child(list_id);
+        let mut list_children = Vec::new();
+        let set_size = picker.windows.len();
+
+        for (offset, card) in picker.cards.iter().enumerate() {
+            let index = picker.first_visible + offset;
+            let selected = picker.selected == index;
+            let card_rect = Rect::new(
+                panel.x + card.card.x,
+                panel.y + card.card.y,
+                card.card.width,
+                card.card.height,
+            );
+            let icon_rect = Rect::new(
+                panel.x + card.icon.x,
+                panel.y + card.icon.y,
+                card.icon.width,
+                card.icon.height,
+            );
+            let title_rect = Rect::new(
+                panel.x + card.title.x,
+                panel.y + card.title.y,
+                card.title.width,
+                card.title.height,
+            );
+            let close_rect = Rect::new(
+                panel.x + card.close.x,
+                panel.y + card.close.y,
+                card.close.width,
+                card.close.height,
+            );
+            let preview_rect = Rect::new(
+                panel.x + card.preview.x,
+                panel.y + card.preview.y,
+                card.preview.width,
+                card.preview.height,
+            );
+
+            if selected {
+                scene.quad(Quad::filled(card_rect, theme.selected).rounded(5.0));
+            }
+            let target = self.window(card.window);
+            let title = target.map_or_else(
+                || self.strings().unavailable_window.clone(),
+                |target| {
+                    single_line(if target.title.is_empty() {
+                        &target.app_id
+                    } else {
+                        &target.title
+                    })
                 },
-                card,
-                title,
-                &icon,
-                scale,
-                cx,
-            ));
-        }
-        div()
-            .id("picker")
-            .role(Role::List)
-            .aria_label(strings.a11y_picker.clone())
-            .relative()
-            .size_full()
-            .when(theme.is_rtl(), gpui::Styled::rtl)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let shell = this.shell.clone();
-                if this.is_current(shell.read(cx)) {
-                    shell.update(cx, |shell, cx| shell.picker_key(event, cx));
-                }
-            }))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                let delta = event.delta.pixel_delta(px(16.0)).y;
-                if delta != px(0.0) && this.is_current(this.shell.read(cx)) {
-                    let down = delta < px(0.0);
-                    this.shell
-                        .update(cx, |shell, cx| shell.picker_scroll(down, cx));
-                }
-            }))
-            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
-                // GPUI hit-tests the first frame at (0, 0) before any pointer has entered.
-                let inside = *hovered && window.is_window_hovered();
-                if this.is_current(this.shell.read(cx)) {
-                    this.shell
-                        .update(cx, |shell, cx| shell.picker_pointer(inside, cx));
-                }
-            }))
-            .children(shadow)
-            .child(panel_element)
-            .into_any_element()
-    }
-}
-
-const SHADOW_BLUR: u16 = 24;
-
-/// A card's place in the picker and the labels drawn from the shell's language.
-struct CardPlace {
-    index: usize,
-    set_size: usize,
-    selected: bool,
-    close_label: SharedString,
-}
-
-impl PickerView {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one card of already-resolved inputs"
-    )]
-    fn card(
-        theme: &Theme,
-        shell: &Entity<Shell>,
-        place_in_set: CardPlace,
-        card: CardLayout,
-        title: SharedString,
-        icon_name: &str,
-        scale: f32,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let CardPlace {
-            index,
-            set_size,
-            selected,
-            close_label,
-        } = place_in_set;
-        let icon = shell
-            .read(cx)
-            .app_icon(icon_name, layout::PICKER_ICON, scale);
-        let close_rect = Rect::new(
-            card.close.x - card.card.x,
-            card.close.y - card.card.y,
-            card.close.width,
-            card.close.height,
-        );
-        let icon_rect = Rect::new(
-            card.icon.x - card.card.x,
-            card.icon.y - card.card.y,
-            card.icon.width,
-            card.icon.height,
-        );
-        let title_rect = Rect::new(
-            card.title.x - card.card.x,
-            card.title.y - card.card.y,
-            card.title.width,
-            card.title.height,
-        );
-        let preview_rect = Rect::new(
-            card.preview.x - card.card.x,
-            card.preview.y - card.card.y,
-            card.preview.width,
-            card.preview.height,
-        );
-        let close_control = destructive_control(("picker-close", index), theme)
-            .role(Role::Button)
-            .aria_label(close_label.clone())
-            .justify_center()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                // The card underneath must not activate the window being closed.
-                cx.stop_propagation();
-                this.shell
-                    .update(cx, |shell, cx| shell.picker_close_window(index, cx));
-            }))
-            .tooltip(tooltip(close_label, theme))
-            .child(glyph(Glyph::Close, 16, scale, theme.text_primary, cx));
-        let close_control = place(close_control, close_rect);
-        let body = div()
-            .id(("picker-card", index))
-            .role(Role::ListItem)
-            .aria_label(title.clone())
-            .aria_selected(selected)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(set_size)
-            .when(
-                selected,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .relative()
-            .size_full()
-            .rounded(px(5.0))
-            .when(selected, |this| this.bg(theme.selected))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.shell
-                        .update(cx, |shell, cx| shell.picker_select(index, cx));
-                }
-            }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.shell
-                    .update(cx, |shell, cx| shell.picker_activate(index, cx));
-            }))
-            .child(place(app_icon(icon, card.icon.width), icon_rect))
-            .child(place(
-                div().flex().items_center().child(
-                    label(theme, title.clone(), TEXT_CAPTION, theme.text_primary)
-                        .flex_1()
-                        .min_w(px(0.0)),
-                ),
+            );
+            let icon_name = target.map_or("", |target| target.app_id.as_str());
+            let icon = self.app_icon(icon_name, layout::PICKER_ICON, scale);
+            app_icon(scene, &icon, icon_rect, card.icon.width);
+            label(
+                scene,
+                text,
+                &theme,
                 title_rect,
-            ))
-            .tooltip(tooltip(title, theme))
-            .child(close_control)
-            .child(place(
-                div().bg(theme.tile_fill).rounded(px(4.0)),
-                preview_rect,
-            ));
-        place(body, card.card).into_any_element()
+                &title,
+                TEXT_CAPTION,
+                theme.text_primary,
+            );
+            let close_hovered = picker.hovered == Some(PickerHit::Close(index));
+            destructive_control(
+                scene,
+                close_rect,
+                &theme,
+                ControlState {
+                    hovered: close_hovered,
+                    selected: false,
+                    focused: false,
+                },
+            );
+            glyph(
+                scene,
+                glyphs,
+                Glyph::Close,
+                close_rect,
+                16,
+                theme.text_primary,
+            );
+            scene.quad(Quad::filled(preview_rect, theme.tile_fill).rounded(4.0));
+
+            let item_id = tree.alloc();
+            let close_id = tree.alloc();
+            let mut close_node = a11y::node(
+                Role::Button,
+                self.strings().close_window.clone(),
+                close_rect,
+            );
+            a11y::clickable(&mut close_node);
+            tree.push(close_id, close_node);
+            tree.bind_target(close_id, A11yTarget::PickerClose(index));
+
+            let mut item_node = a11y::node(Role::ListItem, title, card_rect);
+            item_node.set_selected(selected);
+            item_node.set_position_in_set(index + 1);
+            item_node.set_size_of_set(set_size);
+            item_node.set_children(vec![close_id]);
+            a11y::clickable(&mut item_node);
+            tree.push(item_id, item_node);
+            tree.bind_target(item_id, A11yTarget::PickerCard(index));
+            if selected {
+                tree.set_focus(item_id);
+            }
+            list_children.push(item_id);
+        }
+
+        let mut list_node = a11y::node(Role::List, self.strings().a11y_picker.clone(), panel);
+        list_node.set_children(list_children);
+        tree.push(list_id, list_node);
+
+        PaintOutput {
+            blur: Some(blur),
+            reduced_motion: self.preferences.reduced_motion,
+            previews: Some(previews),
+            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
+            a11y: Some(tree.finish()),
+            ..PaintOutput::default()
+        }
+    }
+
+    pub(crate) fn paint_bar_tooltip(
+        &self,
+        generation: u64,
+        logical_size: (u32, u32),
+        scene: &mut Scene,
+        text: &mut TextSystem,
+    ) -> PaintOutput {
+        let Some(tooltip) = self
+            .bar_tooltip
+            .as_ref()
+            .filter(|tooltip| tooltip.generation == generation)
+        else {
+            return PaintOutput::default();
+        };
+        let theme = &self.theme;
+        // Tooltips have no blur namespace, so their fill must not depend on the backdrop.
+        let mut fill = theme.menu_fill;
+        fill.alpha = 1.0;
+        let surface_rect = Rect::new(0, 0, logical_size.0, logical_size.1);
+        panel_surface(scene, surface_rect, theme, fill, 0);
+        let size = theme.text(TEXT_CAPTION);
+        let shaped = text.shape(&tooltip.text, size, FontWeight::NORMAL, scene.scale());
+        let bounds = Bounds::from(surface_rect);
+        let x = bounds.x + (bounds.width - shaped.width()) / 2.0;
+        let y = bounds.y + (bounds.height - size * LINE_HEIGHT) / 2.0;
+        scene.push_clip(bounds);
+        scene.text(&shaped, x, y, theme.text_primary);
+        scene.pop_clip();
+        PaintOutput::default()
     }
 }
 
 /// Row-wise rectangles covering a rounded panel, inset at the corners, for the input region.
-pub(crate) fn rounded_rect_region(panel: Rect, radius: u32) -> Vec<gpui::Bounds<gpui::Pixels>> {
+pub(crate) fn rounded_rect_region(panel: Rect, radius: u32) -> Vec<Rect> {
     if radius == 0 {
-        return vec![panel.to_bounds()];
+        return vec![panel];
     }
     let radius = radius.min(panel.width / 2).min(panel.height / 2);
     let mut region = Vec::with_capacity(usize::try_from(radius * 2 + 1).unwrap_or(1));
@@ -591,51 +372,19 @@ pub(crate) fn rounded_rect_region(panel: Rect, radius: u32) -> Vec<gpui::Bounds<
         let inset = radius - u32::try_from(extent / 2).unwrap_or(radius).min(radius);
         let rows = [panel.y + row, panel.bottom() - 1 - row];
         for y in rows {
-            region.push(
-                Rect::new(panel.x + inset, y, panel.width.saturating_sub(inset * 2), 1).to_bounds(),
-            );
+            region.push(Rect::new(
+                panel.x + inset,
+                y,
+                panel.width.saturating_sub(inset * 2),
+                1,
+            ));
         }
     }
-    region.push(
-        Rect::new(
-            panel.x,
-            panel.y + radius,
-            panel.width,
-            panel.height.saturating_sub(radius * 2),
-        )
-        .to_bounds(),
-    );
+    region.push(Rect::new(
+        panel.x,
+        panel.y + radius,
+        panel.width,
+        panel.height.saturating_sub(radius * 2),
+    ));
     region
-}
-
-/// A taskbar control's tooltip; pointer input passes through to the bar beneath it.
-pub(crate) struct BarTooltipView {
-    pub(super) shell: Entity<Shell>,
-}
-
-impl Render for BarTooltipView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let shell = self.shell.read(cx);
-        let theme = &shell.theme;
-        let text = shell
-            .bar_tooltip
-            .as_ref()
-            .map_or_else(SharedString::default, |tooltip| tooltip.text.clone());
-        // Tooltips have no blur namespace, so their fill must not depend on the backdrop.
-        let mut fill = theme.menu_fill;
-        fill.alpha = 1.0;
-        div()
-            .relative()
-            .size_full()
-            .child(panel_surface(theme, fill, 0))
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(label(theme, text, TEXT_CAPTION, theme.text_primary)),
-            )
-    }
 }
