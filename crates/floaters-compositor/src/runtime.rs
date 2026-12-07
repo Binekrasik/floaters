@@ -293,6 +293,8 @@ fn register_native_sources(
                     backend.active = false;
                     backend.device.pause();
                     state.cancel_pointer_input();
+                    state.touch_cancel();
+                    state.cancel_stylus_input();
                     state.release_keyboard_input();
                 }
                 Event::ActivateSession => {

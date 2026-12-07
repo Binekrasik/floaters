@@ -175,6 +175,7 @@ impl ApplicationHandler for Application {
                     pointer.frame(state);
                 }
             }
+            WindowEvent::Touch(touch) => state.nested_touch(touch, time),
             WindowEvent::RedrawRequested => {
                 if let Some(nested) = &mut state.nested {
                     nested.dirty = true;
@@ -389,11 +390,33 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 
 impl State {
+    fn nested_touch(&mut self, touch: winit::event::Touch, time: u32) {
+        let slot = smithay::backend::input::TouchSlot::from(u32::try_from(touch.id).ok());
+        let position = (touch.location.x, touch.location.y).into();
+        match touch.phase {
+            winit::event::TouchPhase::Started => {
+                self.touch_down(slot, position, time);
+                self.touch_frame();
+            }
+            winit::event::TouchPhase::Moved => {
+                self.touch_motion(slot, position, time);
+                self.touch_frame();
+            }
+            winit::event::TouchPhase::Ended => {
+                self.touch_up(slot, time);
+                self.touch_frame();
+            }
+            winit::event::TouchPhase::Cancelled => self.touch_cancel(),
+        }
+    }
+
     fn nested_focus_changed(&mut self, focused: bool, time: u32) {
         if focused {
             self.motion(self.pointer_location, time);
         } else {
             self.cancel_pointer_input();
+            self.touch_cancel();
+            self.cancel_stylus_input();
         }
         self.sync_pointer_constraint();
     }
@@ -485,6 +508,9 @@ impl State {
             cursor_theme: &mut self.cursor_theme,
             drag_icon: self.drag_icon.as_ref(),
             pointer_location: self.pointer_location,
+            touch: &mut self.touch,
+            stylus: &mut self.stylus,
+            blur_suspended: false,
         };
         let (elements, surfaces, guards) = scene.elements(
             &mut nested.renderer,

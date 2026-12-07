@@ -58,6 +58,8 @@ render_elements! {
     Solid=SolidColorRenderElement,
     Texture=TextureRenderElement<floaters_vulkan::VulkanTexture>,
     Cursor=crate::cursor::MemoryCursorElement,
+    StylusCursor=crate::stylus::StylusCursorElement,
+    TouchDisc=crate::touch::TrailDiscElement,
     Motion=crate::animations::MotionElement,
     Crop=CropRenderElement<crate::animations::MotionElement>,
     Preview=crate::switcher::thumbnail::RoundedPreview,
@@ -624,10 +626,17 @@ pub(crate) struct Scene<'a> {
     pub(crate) cursor_theme: &'a mut crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<&'a crate::cursor::DragIcon>,
     pub(crate) pointer_location: Point<f64, Logical>,
+    pub(crate) touch: &'a mut crate::touch::TouchState,
+    pub(crate) stylus: &'a mut crate::stylus::StylusState,
+    pub(crate) blur_suspended: bool,
 }
 impl Scene<'_> {
     /// Front-to-back elements of `output_id`, with backdrop damage and occlusion applied
     /// through the output's `backdrops`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "assembles the complete front-to-back render element stack for one output"
+    )]
     pub(crate) fn elements(
         self,
         renderer: &mut VulkanRenderer,
@@ -636,6 +645,16 @@ impl Scene<'_> {
         backdrops: &mut blur::Backdrops,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
         let mut scene = self;
+        let now = std::time::Instant::now();
+        let output = scene.policy.output_bounds(output_id).and_then(|bounds| {
+            Some(Rectangle::from_size(
+                (
+                    i32::try_from(bounds.width()).ok()?,
+                    i32::try_from(bounds.height()).ok()?,
+                )
+                    .into(),
+            ))
+        });
         let mut elements = Vec::<SceneElement>::new();
         let mut surfaces = Vec::new();
         let mut guards = Vec::new();
@@ -653,6 +672,9 @@ impl Scene<'_> {
         }
         elements.extend(cursor_elements);
         guards.extend(cursor_guards);
+        if let Some(stylus_cursor) = scene.stylus.element(renderer, origin, now)? {
+            elements.push(stylus_cursor);
+        }
         if let Some(icon) = scene.drag_icon
             && let Some(location) = icon.location(scene.pointer_location, origin)
             && icon.bounds(scene.pointer_location).is_some()
@@ -667,6 +689,15 @@ impl Scene<'_> {
             retain_buffers(&icon.surface, &mut guards);
             surfaces.push(icon.surface.clone());
         }
+        // Moving touch trails sit on the top-most layer directly behind the cursor.
+        elements.extend(scene.touch.elements(
+            renderer,
+            origin,
+            output,
+            !scene.blur_suspended,
+            backdrops,
+            now,
+        ));
         let (window_elements, window_surfaces, window_guards) =
             scene.window_elements(renderer, output_id, origin, backdrops);
         scene.switcher_elements(
@@ -717,15 +748,6 @@ impl Scene<'_> {
         elements.extend(layer_elements);
         surfaces.extend(layer_surfaces);
         guards.extend(layer_guards);
-        let output = scene.policy.output_bounds(output_id).and_then(|bounds| {
-            Some(Rectangle::from_size(
-                (
-                    i32::try_from(bounds.width()).ok()?,
-                    i32::try_from(bounds.height()).ok()?,
-                )
-                    .into(),
-            ))
-        });
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
@@ -976,6 +998,10 @@ pub(crate) fn update_surface_outputs(
     }
 }
 impl State {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates per-output scheduling, cursor-plane fast paths and scene submission"
+    )]
     pub(crate) fn render(&mut self) -> Result<()> {
         let caption_hover = self.caption_hover();
         let Some(backend) = &mut self.backend else {
@@ -1064,6 +1090,9 @@ impl State {
                     cursor_theme: &mut self.cursor_theme,
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
+                    touch: &mut self.touch,
+                    stylus: &mut self.stylus,
+                    blur_suspended: output.effects.suspended(),
                 },
                 self.pointer_sample,
                 now,

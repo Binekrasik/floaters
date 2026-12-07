@@ -513,8 +513,9 @@ impl State {
         self.layers.iter().any(|entry| entry.transition.is_some())
     }
 
-    pub(crate) fn layer_pointer_focus(
+    pub(crate) fn layer_focus_at(
         &self,
+        position: Point<f64, Logical>,
         foreground: bool,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         for kind in layer_kinds(foreground) {
@@ -524,10 +525,10 @@ impl State {
                     && entry.is_interactive()
             }) {
                 let location = entry.visual_location(self.animations.settings(), Instant::now());
-                if let Some((surface, origin)) = entry.surface.surface_under(
-                    self.pointer_location - location.to_f64(),
-                    WindowSurfaceType::ALL,
-                ) {
+                if let Some((surface, origin)) = entry
+                    .surface
+                    .surface_under(position - location.to_f64(), WindowSurfaceType::ALL)
+                {
                     return Some((surface, (location + origin).to_f64()));
                 }
             }
@@ -535,19 +536,36 @@ impl State {
         None
     }
 
-    /// Handles a press that lands outside every shell popup. Returns whether a popup closed.
+    pub(crate) fn layer_surface_origin(&self, target: &WlSurface) -> Option<Point<f64, Logical>> {
+        let mut root = target.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        self.layers.iter().find_map(|entry| {
+            (entry.surface.wl_surface() == &root
+                && layer_visible(entry, &self.policy)
+                && entry.is_interactive())
+            .then(|| {
+                entry
+                    .visual_location(self.animations.settings(), Instant::now())
+                    .to_f64()
+            })
+        })
+    }
+
+    /// Handles a press at `position` outside every shell popup. Returns whether a popup closed.
     ///
     /// Presses on any shell surface leave popups to the shell, so the taskbar can toggle Start or
     /// retarget a preview. Elsewhere every popup starts closing, and the caller consumes the press
     /// so the click does not reach what lies beneath the popup.
-    pub(crate) fn dismiss_popups_outside(&mut self) -> bool {
+    pub(crate) fn dismiss_popups_outside_at(&mut self, position: Point<f64, Logical>) -> bool {
         let over_shell_surface = self.layers.iter().any(|entry| {
             entry.is_interactive()
                 && (entry.is_popup() || entry.surface.namespace() == TASKBAR_NAMESPACE)
                 && entry
                     .surface
                     .surface_under(
-                        self.pointer_location
+                        position
                             - entry
                                 .visual_location(self.animations.settings(), Instant::now())
                                 .to_f64(),
@@ -572,6 +590,10 @@ impl State {
         self.sync_layer_transitions();
         self.request_redraw();
         true
+    }
+
+    pub(crate) fn dismiss_popups_outside(&mut self) -> bool {
+        self.dismiss_popups_outside_at(self.pointer_location)
     }
 
     pub(crate) fn refresh_layers(&mut self) -> anyhow::Result<()> {
@@ -680,6 +702,8 @@ impl WlrLayerShellHandler for State {
             return;
         };
         let entry = self.layers.remove(index);
+        self.cancel_surface_touch(entry.surface.wl_surface());
+        self.cancel_surface_stylus(entry.surface.wl_surface());
         if self.shell_focus.as_ref() == Some(entry.surface.wl_surface()) {
             self.shell_focus = None;
         }

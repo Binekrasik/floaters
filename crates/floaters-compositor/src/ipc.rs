@@ -447,6 +447,117 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
             },
             time,
         ),
+        TestInput::TouchDown { slot, x, y } if slot <= 64 && x.is_finite() && y.is_finite() => {
+            state.touch_down(
+                smithay::backend::input::TouchSlot::from(Some(slot)),
+                (x, y).into(),
+                time,
+            );
+        }
+        TestInput::TouchMotion { slot, x, y } if slot <= 64 && x.is_finite() && y.is_finite() => {
+            state.touch_motion(
+                smithay::backend::input::TouchSlot::from(Some(slot)),
+                (x, y).into(),
+                time,
+            );
+        }
+        TestInput::TouchUp { slot } if slot <= 64 => {
+            state.touch_up(smithay::backend::input::TouchSlot::from(Some(slot)), time);
+        }
+        TestInput::TouchFrame => state.touch_frame(),
+        TestInput::TouchCancel => state.touch_cancel(),
+        TestInput::StylusProximity { .. }
+        | TestInput::StylusMotion { .. }
+        | TestInput::StylusTip { .. }
+        | TestInput::StylusButton { .. } => inject_stylus_test_input(state, event, time)?,
+        _ => return Err("invalid test input code"),
+    }
+    let _ = state.display.flush_clients();
+    Ok(())
+}
+
+fn inject_stylus_test_input(
+    state: &mut State,
+    event: &TestInput,
+    time: u32,
+) -> Result<(), &'static str> {
+    match *event {
+        TestInput::StylusProximity { x, y, in_proximity } if x.is_finite() && y.is_finite() => {
+            state.stylus_proximity(
+                crate::stylus::synthetic_tablet(),
+                crate::stylus::synthetic_tool(),
+                (x, y).into(),
+                in_proximity,
+                crate::stylus::StylusAxes::default(),
+                time,
+            );
+        }
+        TestInput::StylusMotion {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
+            distance,
+        } if x.is_finite()
+            && y.is_finite()
+            && pressure.is_none_or(f64::is_finite)
+            && tilt_x.is_none_or(f64::is_finite)
+            && tilt_y.is_none_or(f64::is_finite)
+            && distance.is_none_or(f64::is_finite) =>
+        {
+            let tilt = match (tilt_x, tilt_y) {
+                (Some(tx), Some(ty)) => Some((tx, ty)),
+                (Some(tx), None) => Some((tx, 0.0)),
+                (None, Some(ty)) => Some((0.0, ty)),
+                (None, None) => None,
+            };
+            state.stylus_motion(
+                crate::stylus::synthetic_tablet(),
+                crate::stylus::synthetic_tool(),
+                (x, y).into(),
+                crate::stylus::StylusAxes {
+                    pressure,
+                    distance,
+                    tilt,
+                    ..crate::stylus::StylusAxes::default()
+                },
+                time,
+            );
+        }
+        TestInput::StylusTip {
+            x,
+            y,
+            down,
+            pressure,
+        } if x.is_finite() && y.is_finite() && pressure.is_none_or(f64::is_finite) => {
+            state.stylus_tip(
+                crate::stylus::synthetic_tablet(),
+                crate::stylus::synthetic_tool(),
+                (x, y).into(),
+                down,
+                crate::stylus::StylusAxes {
+                    pressure,
+                    ..crate::stylus::StylusAxes::default()
+                },
+                time,
+            );
+        }
+        TestInput::StylusButton { code, pressed }
+            if (0x140..=0x14f).contains(&code) || (0x110..=0x117).contains(&code) =>
+        {
+            state.stylus_button(
+                crate::stylus::synthetic_tablet(),
+                crate::stylus::synthetic_tool(),
+                code,
+                if pressed {
+                    smithay::backend::input::ButtonState::Pressed
+                } else {
+                    smithay::backend::input::ButtonState::Released
+                },
+                time,
+            );
+        }
         _ => return Err("invalid test input code"),
     }
     Ok(())

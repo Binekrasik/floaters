@@ -14,6 +14,8 @@ use smithay::{
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputEvent, KeyState,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
+            TabletToolTipEvent, TabletToolTipState, TouchEvent,
         },
         libinput::LibinputInputBackend,
     },
@@ -27,6 +29,7 @@ use smithay::{
         wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
+    wayland::tablet_manager::TabletDescriptor,
 };
 
 const RESTORE_DRAG_THRESHOLD: f64 = 8.0;
@@ -70,7 +73,7 @@ impl InteractionSource {
     }
 }
 
-enum PointerTarget {
+pub(crate) enum SurfaceTarget {
     Surface {
         focus: (WlSurface, Point<f64, Logical>),
         window: Option<WindowId>,
@@ -93,6 +96,10 @@ pub(crate) fn resize_edge(edge: xdg_toplevel::ResizeEdge) -> Option<ResizeEdge> 
 }
 
 impl State {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "libinput event dispatch covers keyboard, pointer, touch and stylus devices"
+    )]
     pub(crate) fn process_input(&mut self, event: InputEvent<LibinputInputBackend>) {
         if !self.backend.as_ref().is_some_and(|backend| backend.active) && self.nested.is_none() {
             return;
@@ -100,6 +107,9 @@ impl State {
         match event {
             InputEvent::DeviceAdded { device } => self.configure_device(device),
             InputEvent::DeviceRemoved { device } => {
+                if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
+                    self.remove_tablet(&TabletDescriptor::from(&device));
+                }
                 tracing::info!(
                     device = device.name(),
                     sysname = device.sysname(),
@@ -126,27 +136,9 @@ impl State {
                 self.motion(self.pointer_location + delta, event.time_msec());
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let now = std::time::Duration::from_micros(self.clock.now().as_micros());
-                self.pointer_sample = Some(std::time::Duration::from_micros(event.time()));
-                self.latency.record(
-                    crate::latency::Metric::InputDispatch,
-                    now.saturating_sub(self.pointer_sample.expect("input timestamp set")),
-                );
-                if let Some((_, area)) = self.output_areas().into_iter().next() {
-                    self.motion(
-                        (
-                            f64::from(area.x())
-                                + event.x_transformed(
-                                    i32::try_from(area.width()).expect("validated width"),
-                                ),
-                            f64::from(area.y())
-                                + event.y_transformed(
-                                    i32::try_from(area.height()).expect("validated height"),
-                                ),
-                        )
-                            .into(),
-                        event.time_msec(),
-                    );
+                self.record_input_dispatch(event.time());
+                if let Some(position) = self.absolute_event_position(&event) {
+                    self.motion(position, event.time_msec());
                 }
             }
             InputEvent::PointerButton { event } => {
@@ -178,8 +170,127 @@ impl State {
                     pointer.frame(self);
                 }
             }
+            InputEvent::TouchDown { event } => {
+                self.record_input_dispatch(event.time());
+                if let Some(position) = self.absolute_event_position(&event) {
+                    self.touch_down(event.slot(), position, event.time_msec());
+                }
+            }
+            InputEvent::TouchMotion { event } => {
+                self.record_input_dispatch(event.time());
+                if let Some(position) = self.absolute_event_position(&event) {
+                    self.touch_motion(event.slot(), position, event.time_msec());
+                }
+            }
+            InputEvent::TouchUp { event } => {
+                self.record_input_dispatch(event.time());
+                self.touch_up(event.slot(), event.time_msec());
+            }
+            InputEvent::TouchCancel { event } => {
+                self.record_input_dispatch(event.time());
+                self.touch_cancel();
+            }
+            InputEvent::TouchFrame { .. } => {
+                self.touch_frame();
+            }
+            InputEvent::TabletToolProximity { event } => {
+                self.record_input_dispatch(event.time());
+                let tablet = TabletDescriptor::from(&event.device());
+                let tool = event.tool();
+                let in_proximity = event.state() == ProximityState::In;
+                let position = self
+                    .absolute_event_position(&event)
+                    .unwrap_or(self.pointer_location);
+                let axes = extract_stylus_axes(&event);
+                self.stylus_proximity(
+                    tablet,
+                    tool,
+                    position,
+                    in_proximity,
+                    axes,
+                    event.time_msec(),
+                );
+            }
+            InputEvent::TabletToolAxis { event } => {
+                self.record_input_dispatch(event.time());
+                if let Some(position) = self.absolute_event_position(&event) {
+                    let tablet = TabletDescriptor::from(&event.device());
+                    let tool = event.tool();
+                    let axes = extract_stylus_axes(&event);
+                    self.stylus_motion(tablet, tool, position, axes, event.time_msec());
+                }
+            }
+            InputEvent::TabletToolTip { event } => {
+                self.record_input_dispatch(event.time());
+                if let Some(position) = self.absolute_event_position(&event) {
+                    let tablet = TabletDescriptor::from(&event.device());
+                    let tool = event.tool();
+                    let down = TabletToolTipEvent::tip_state(&event) == TabletToolTipState::Down;
+                    let axes = extract_stylus_axes(&event);
+                    self.stylus_tip(tablet, tool, position, down, axes, event.time_msec());
+                }
+            }
+            InputEvent::TabletToolButton { event } => {
+                self.record_input_dispatch(event.time());
+                let tablet = TabletDescriptor::from(&event.device());
+                let tool = event.tool();
+                self.stylus_button(
+                    tablet,
+                    tool,
+                    TabletToolButtonEvent::button(&event),
+                    TabletToolButtonEvent::button_state(&event),
+                    event.time_msec(),
+                );
+            }
             _ => {}
         }
+    }
+
+    fn record_input_dispatch(&mut self, event_time_usec: u64) {
+        let now = std::time::Duration::from_micros(self.clock.now().as_micros());
+        let sample = std::time::Duration::from_micros(event_time_usec);
+        self.pointer_sample = Some(sample);
+        self.latency.record(
+            crate::latency::Metric::InputDispatch,
+            now.saturating_sub(sample),
+        );
+    }
+
+    fn output_area_for_device(&self, device: &smithay::reexports::input::Device) -> Option<Rect> {
+        if let Some(target_name) = device.output_name()
+            && let Some(backend) = &self.backend
+            && let Some(area) = backend
+                .outputs
+                .iter()
+                .find(|output| output.output.name() == target_name)
+                .and_then(|output| {
+                    let mode = output.output.current_mode()?;
+                    Rect::new(
+                        output.origin.0,
+                        output.origin.1,
+                        u32::try_from(mode.size.w).ok()?,
+                        u32::try_from(mode.size.h).ok()?,
+                    )
+                    .ok()
+                })
+        {
+            return Some(area);
+        }
+        self.output_areas().into_iter().next().map(|(_, area)| area)
+    }
+
+    fn absolute_event_position<E: AbsolutePositionEvent<LibinputInputBackend>>(
+        &self,
+        event: &E,
+    ) -> Option<Point<f64, Logical>> {
+        let area = self.output_area_for_device(&event.device())?;
+        let width = i32::try_from(area.width()).ok()?;
+        let height = i32::try_from(area.height()).ok()?;
+        let position = Point::from((
+            f64::from(area.x()) + event.x_transformed(width),
+            f64::from(area.y()) + event.y_transformed(height),
+        ));
+        (position.x.is_finite() && position.y.is_finite()).then_some(position)
     }
 
     fn configure_device(&self, mut device: smithay::reexports::input::Device) {
@@ -226,11 +337,16 @@ impl State {
                 tracing::warn!(?error, "set pointer speed");
             }
         }
+        if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
+            self.register_tablet(&TabletDescriptor::from(&device));
+        }
         tracing::info!(
             device = device.name(),
             sysname = device.sysname(),
             pointer = device.has_capability(smithay::reexports::input::DeviceCapability::Pointer),
             keyboard = device.has_capability(smithay::reexports::input::DeviceCapability::Keyboard),
+            touch = device.has_capability(smithay::reexports::input::DeviceCapability::Touch),
+            tablet_tool = device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool),
             acceleration = ?device.config_accel_profile(),
             speed = device.config_accel_speed(),
             tap_fingers,
@@ -421,7 +537,7 @@ impl State {
     }
     pub(crate) fn caption_hover(&self) -> Option<(WindowId, Action)> {
         match self.pointer_target() {
-            Some(PointerTarget::Decoration(id, crate::decorations::Hit::Caption(action))) => {
+            Some(SurfaceTarget::Decoration(id, crate::decorations::Hit::Caption(action))) => {
                 Some((id, action))
             }
             _ => None,
@@ -429,23 +545,27 @@ impl State {
     }
     fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self.pointer_target()? {
-            PointerTarget::Surface { focus, .. } => Some(focus),
-            PointerTarget::Decoration(..) => None,
+            SurfaceTarget::Surface { focus, .. } => Some(focus),
+            SurfaceTarget::Decoration(..) => None,
         }
     }
 
-    fn pointer_target(&self) -> Option<PointerTarget> {
+    fn pointer_target(&self) -> Option<SurfaceTarget> {
+        self.target_at(self.pointer_location)
+    }
+
+    pub(crate) fn target_at(&self, position: Point<f64, Logical>) -> Option<SurfaceTarget> {
         if self.recovery_prompt.is_some() || self.switcher.is_open() {
             return None;
         }
-        if let Some(focus) = self.layer_pointer_focus(true) {
-            return Some(PointerTarget::Surface {
+        if let Some(focus) = self.layer_focus_at(position, true) {
+            return Some(SurfaceTarget::Surface {
                 focus,
                 window: None,
             });
         }
-        if let Some(focus) = self.x11_popup_pointer_focus() {
-            return Some(PointerTarget::Surface {
+        if let Some(focus) = self.x11_popup_focus_at(position) {
+            return Some(SurfaceTarget::Surface {
                 focus,
                 window: None,
             });
@@ -465,11 +585,11 @@ impl State {
             for (popup, offset) in PopupManager::popups_for_surface(managed.surface.wl_surface()) {
                 if let Some((surface, location)) = under_from_surface_tree(
                     popup.wl_surface(),
-                    self.pointer_location,
+                    position,
                     origin + offset - popup.geometry().loc,
                     WindowSurfaceType::ALL,
                 ) {
-                    return Some(PointerTarget::Surface {
+                    return Some(SurfaceTarget::Surface {
                         focus: (surface, location.to_f64()),
                         window: Some(window.id()),
                     });
@@ -477,12 +597,9 @@ impl State {
             }
             let now = std::time::Instant::now();
             let viewport = window_content_viewport(&self.animations, managed, window, now);
-            let (rect, window_point) = self.animations.input_coordinates(
-                window.id(),
-                window.geometry(),
-                self.pointer_location,
-                now,
-            );
+            let (rect, window_point) =
+                self.animations
+                    .input_coordinates(window.id(), window.geometry(), position, now);
             if window.placement() == floaters_core::Placement::Maximized
                 && !rect.contains(window_point.x, window_point.y)
             {
@@ -498,7 +615,7 @@ impl State {
                     window_point.y,
                 )
             {
-                return Some(PointerTarget::Decoration(window.id(), hit));
+                return Some(SurfaceTarget::Decoration(window.id(), hit));
             }
             if viewport.is_some()
                 || window.placement() == floaters_core::Placement::Maximized
@@ -518,11 +635,8 @@ impl State {
                 origin,
                 WindowSurfaceType::ALL,
             ) {
-                return Some(PointerTarget::Surface {
-                    focus: (
-                        surface,
-                        self.pointer_location - (window_point - location.to_f64()),
-                    ),
+                return Some(SurfaceTarget::Surface {
+                    focus: (surface, position - (window_point - location.to_f64())),
                     window: Some(window.id()),
                 });
             }
@@ -530,14 +644,72 @@ impl State {
                 return None;
             }
         }
-        self.layer_pointer_focus(false)
-            .map(|focus| PointerTarget::Surface {
+        self.layer_focus_at(position, false)
+            .map(|focus| SurfaceTarget::Surface {
                 focus,
                 window: None,
             })
     }
 
-    fn x11_popup_pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+    pub(crate) fn surface_origin_for(&self, target: &WlSurface) -> Option<Point<f64, Logical>> {
+        let mut offset: Point<i32, Logical> = (0, 0).into();
+        let mut root = target.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            let delta = smithay::wayland::compositor::with_states(&root, |states| {
+                states
+                    .cached_state
+                    .get::<smithay::wayland::compositor::SubsurfaceCachedState>()
+                    .current()
+                    .location
+            });
+            offset += delta;
+            root = parent;
+        }
+        if let Some(origin) = self.layer_surface_origin(&root) {
+            return Some(origin + offset.to_f64());
+        }
+        if let Some(popup) = self
+            .xwayland
+            .popups
+            .iter()
+            .find(|popup| popup.surface == root && popup.visible(&self.policy, &self.windows))
+        {
+            return Some((popup.window.geometry().loc + offset).to_f64());
+        }
+        for window in self
+            .policy
+            .windows()
+            .filter(|window| self.policy.is_visible(window.id()))
+        {
+            let Some(managed) = self.windows.get(&window.id()) else {
+                continue;
+            };
+            let now = std::time::Instant::now();
+            let (rect, _) = self.animations.input_coordinates(
+                window.id(),
+                window.geometry(),
+                (0.0, 0.0).into(),
+                now,
+            );
+            let origin = content_origin(managed, rect, window.placement());
+            if managed.surface.wl_surface() == &root {
+                return Some((origin + offset).to_f64());
+            }
+            for (popup, popup_offset) in
+                PopupManager::popups_for_surface(managed.surface.wl_surface())
+            {
+                if popup.wl_surface() == &root {
+                    return Some((origin + popup_offset - popup.geometry().loc + offset).to_f64());
+                }
+            }
+        }
+        None
+    }
+
+    fn x11_popup_focus_at(
+        &self,
+        position: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
         self.xwayland
             .popups
             .iter()
@@ -546,7 +718,7 @@ impl State {
             .find_map(|popup| {
                 under_from_surface_tree(
                     &popup.surface,
-                    self.pointer_location,
+                    position,
                     popup.window.geometry().loc,
                     WindowSurfaceType::ALL,
                 )
@@ -679,8 +851,8 @@ impl State {
             return None;
         }
         match self.pointer_target() {
-            Some(PointerTarget::Decoration(_, hit)) => Some(hit.cursor()),
-            Some(PointerTarget::Surface { .. }) => None,
+            Some(SurfaceTarget::Decoration(_, hit)) => Some(hit.cursor()),
+            Some(SurfaceTarget::Surface { .. }) => None,
             None => Some(CursorIcon::Default),
         }
     }
@@ -830,7 +1002,7 @@ impl State {
             && state == ButtonState::Released
             && let Some((id, action)) = self.caption_grab.take()
         {
-            if matches!(self.pointer_target(), Some(PointerTarget::Decoration(target, crate::decorations::Hit::Caption(hit))) if target == id && hit == action)
+            if matches!(self.pointer_target(), Some(SurfaceTarget::Decoration(target, crate::decorations::Hit::Caption(hit))) if target == id && hit == action)
             {
                 self.apply_action(action, Some(id));
             }
@@ -908,7 +1080,7 @@ impl State {
             return true;
         }
         match self.pointer_target() {
-            Some(PointerTarget::Decoration(id, hit)) => {
+            Some(SurfaceTarget::Decoration(id, hit)) => {
                 self.focus(id);
                 if button != 0x110 {
                     return false;
@@ -932,13 +1104,13 @@ impl State {
                 self.update_pointer_cursor();
                 true
             }
-            Some(PointerTarget::Surface {
+            Some(SurfaceTarget::Surface {
                 window: Some(id), ..
             }) => {
                 self.focus(id);
                 false
             }
-            Some(PointerTarget::Surface { window: None, .. }) | None => false,
+            Some(SurfaceTarget::Surface { window: None, .. }) | None => false,
         }
     }
 
@@ -953,12 +1125,12 @@ impl State {
         }
         let id = match self.pointer_target() {
             Some(
-                PointerTarget::Decoration(id, _)
-                | PointerTarget::Surface {
+                SurfaceTarget::Decoration(id, _)
+                | SurfaceTarget::Surface {
                     window: Some(id), ..
                 },
             ) => id,
-            Some(PointerTarget::Surface { window: None, .. }) | None => return false,
+            Some(SurfaceTarget::Surface { window: None, .. }) | None => return false,
         };
         let Some(window) = self.policy.window(id) else {
             return false;
@@ -1005,17 +1177,25 @@ impl State {
     }
 
     fn snap_at_pointer(&mut self, id: WindowId) {
-        if let Some((action, _)) = self.tiling_zone() {
+        self.snap_at_position(id, self.pointer_location);
+    }
+
+    pub(crate) fn snap_at_position(&mut self, id: WindowId, position: Point<f64, Logical>) {
+        if let Some((action, _)) = self.tiling_zone_at(position) {
             self.apply_action(action, Some(id));
         }
     }
 
     fn tiling_zone(&self) -> Option<(Action, Rect)> {
+        self.tiling_zone_at(self.pointer_location)
+    }
+
+    fn tiling_zone_at(&self, position: Point<f64, Logical>) -> Option<(Action, Rect)> {
         let (output, area) = self
             .output_areas()
             .into_iter()
-            .find(|(_, area)| area.contains(self.pointer_location.x, self.pointer_location.y))?;
-        let action = tiling_action(area, self.pointer_location)?;
+            .find(|(_, area)| area.contains(position.x, position.y))?;
+        let action = tiling_action(area, position)?;
         let work_area = self.policy.work_area(output)?;
         let target = match action {
             Action::Snap(snap) => snap.geometry(work_area),
@@ -1137,7 +1317,7 @@ impl State {
         self.motion(self.pointer_location, self.clock.now().as_millis());
     }
 
-    fn set_resizing(&self, id: WindowId, resizing: bool) {
+    pub(crate) fn set_resizing(&self, id: WindowId, resizing: bool) {
         if let Some(window) = self.windows.get(&id)
             && let crate::window::WindowSurface::Wayland(surface) = &window.surface
         {
@@ -1244,11 +1424,26 @@ fn tiling_action(area: Rect, pointer: Point<f64, Logical>) -> Option<Action> {
     }
 }
 
+fn extract_stylus_axes<E: TabletToolEvent<LibinputInputBackend>>(
+    event: &E,
+) -> crate::stylus::StylusAxes {
+    crate::stylus::StylusAxes {
+        pressure: event.pressure_has_changed().then(|| event.pressure()),
+        distance: event.distance_has_changed().then(|| event.distance()),
+        tilt: event.tilt_has_changed().then(|| event.tilt()),
+        rotation: event.rotation_has_changed().then(|| event.rotation()),
+        slider: event.slider_has_changed().then(|| event.slider_position()),
+        wheel: event
+            .wheel_has_changed()
+            .then(|| (event.wheel_delta(), event.wheel_delta_discrete())),
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "rounded finite value is checked against the i32 range"
 )]
-fn rounded_i32(value: f64) -> Option<i32> {
+pub(crate) fn rounded_i32(value: f64) -> Option<i32> {
     let rounded = value.round();
     if rounded.is_finite() && rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX) {
         Some(rounded as i32)
@@ -1269,7 +1464,12 @@ fn distance(point: Point<f64, Logical>, area: Rect) -> f64 {
     (point.x - x).hypot(point.y - y)
 }
 
-fn interaction_geometry(rect: Rect, dx: i32, dy: i32, edge: Option<ResizeEdge>) -> Option<Rect> {
+pub(crate) fn interaction_geometry(
+    rect: Rect,
+    dx: i32,
+    dy: i32,
+    edge: Option<ResizeEdge>,
+) -> Option<Rect> {
     let Some(edge) = edge else {
         return Rect::new(
             rect.x().checked_add(dx)?,
@@ -1316,7 +1516,7 @@ fn interaction_geometry(rect: Rect, dx: i32, dy: i32, edge: Option<ResizeEdge>) 
     .ok()
 }
 
-fn restored_drag_geometry(
+pub(crate) fn restored_drag_geometry(
     geometry: Rect,
     restored: Rect,
     pointer: Point<f64, Logical>,

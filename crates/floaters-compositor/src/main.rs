@@ -24,9 +24,11 @@ mod runtime;
 mod scene;
 mod scheduling;
 mod shell_surface;
+mod stylus;
 mod switcher;
 mod text;
 mod toplevel_drag;
+mod touch;
 mod window;
 mod xwayland;
 

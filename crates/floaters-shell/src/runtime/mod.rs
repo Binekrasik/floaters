@@ -32,7 +32,7 @@ use floaters_protocols::client::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region as WlRegion},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm,
+    delegate_registry, delegate_seat, delegate_shm, delegate_touch,
     output::{OutputHandler, OutputInfo, OutputState},
     reexports::{
         calloop::{EventLoop, LoopHandle, ping::Ping},
@@ -47,6 +47,7 @@ use smithay_client_toolkit::{
             RawModifiers, RepeatInfo,
         },
         pointer::{PointerEvent as SctkPointerEvent, PointerEventKind, PointerHandler},
+        touch::TouchHandler,
     },
     shell::{
         WaylandSurface,
@@ -74,7 +75,7 @@ use wayland_client::{
     globals::registry_queue_init,
     protocol::{
         wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_seat::WlSeat,
-        wl_surface::WlSurface,
+        wl_surface::WlSurface, wl_touch::WlTouch,
     },
 };
 use wayland_protocols::wp::{
@@ -268,8 +269,10 @@ struct SeatEntry {
     seat: WlSeat,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
+    touch: Option<WlTouch>,
     keyboard_focus: Option<SurfaceId>,
     pointer_focus: Option<SurfaceId>,
+    touch_points: HashMap<i32, (SurfaceId, (f32, f32))>,
     modifiers: Modifiers,
 }
 
@@ -279,8 +282,10 @@ impl SeatEntry {
             seat,
             keyboard: None,
             pointer: None,
+            touch: None,
             keyboard_focus: None,
             pointer_focus: None,
+            touch_points: HashMap::new(),
             modifiers: Modifiers::default(),
         }
     }
@@ -292,6 +297,7 @@ impl SeatEntry {
         if self.pointer_focus == Some(id) {
             self.pointer_focus = None;
         }
+        self.touch_points.retain(|_, (surface, _)| *surface != id);
     }
 }
 
@@ -1281,6 +1287,12 @@ impl SeatHandler for RuntimeState {
                     Err(error) => eprintln!("floaters-shell: bind pointer: {error}"),
                 }
             }
+            Capability::Touch if self.inner.seats[index].touch.is_none() => {
+                match self.inner.globals.seats.get_touch(qh, &seat) {
+                    Ok(touch) => self.inner.seats[index].touch = Some(touch),
+                    Err(error) => eprintln!("floaters-shell: bind touch: {error}"),
+                }
+            }
             _ => {}
         }
     }
@@ -1316,6 +1328,23 @@ impl SeatHandler for RuntimeState {
                         .handle_pointer(previous, PointerEvent::Leave, &mut cx);
                 }
             }
+            Capability::Touch => {
+                if let Some(touch) = self.inner.seats[index].touch.take() {
+                    touch.release();
+                }
+                let surfaces: Vec<SurfaceId> = self.inner.seats[index]
+                    .touch_points
+                    .drain()
+                    .map(|(_, (id, _))| id)
+                    .collect();
+                for previous in surfaces {
+                    let mut cx = ShellContext {
+                        inner: &mut self.inner,
+                    };
+                    self.shell
+                        .handle_pointer(previous, PointerEvent::Leave, &mut cx);
+                }
+            }
             _ => {}
         }
     }
@@ -1328,6 +1357,9 @@ impl SeatHandler for RuntimeState {
             }
             if let Some(pointer) = entry.pointer {
                 pointer.release();
+            }
+            if let Some(touch) = entry.touch {
+                touch.release();
             }
             if let Some(previous) = entry.keyboard_focus {
                 self.refocus(previous);
@@ -1532,6 +1564,178 @@ impl PointerHandler for RuntimeState {
     }
 }
 
+impl TouchHandler for RuntimeState {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        touch: &WlTouch,
+        _: u32,
+        _: u32,
+        surface: WlSurface,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        let Some(seat_idx) = self
+            .inner
+            .seats
+            .iter()
+            .position(|seat| seat.touch.as_ref() == Some(touch))
+        else {
+            return;
+        };
+        let Some(surface_id) = self.surface_for(&surface) else {
+            return;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "surface touch coordinates are small logical positions"
+        )]
+        let (x, y) = (position.0 as f32, position.1 as f32);
+        let first_on_surface = !self.inner.seats[seat_idx]
+            .touch_points
+            .values()
+            .any(|(existing, _)| *existing == surface_id);
+        self.inner.seats[seat_idx]
+            .touch_points
+            .insert(id, (surface_id, (x, y)));
+        if first_on_surface {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell
+                .handle_pointer(surface_id, PointerEvent::Enter { x, y }, &mut cx);
+            self.shell.handle_pointer(
+                surface_id,
+                PointerEvent::Press {
+                    button: PointerButton::Left,
+                    x,
+                    y,
+                },
+                &mut cx,
+            );
+        }
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        touch: &WlTouch,
+        _: u32,
+        _: u32,
+        id: i32,
+    ) {
+        let Some(seat_idx) = self
+            .inner
+            .seats
+            .iter()
+            .position(|seat| seat.touch.as_ref() == Some(touch))
+        else {
+            return;
+        };
+        let Some((surface_id, (x, y))) = self.inner.seats[seat_idx].touch_points.remove(&id) else {
+            return;
+        };
+        let remaining = self.inner.seats[seat_idx]
+            .touch_points
+            .values()
+            .any(|(existing, _)| *existing == surface_id);
+        if !remaining {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell.handle_pointer(
+                surface_id,
+                PointerEvent::Release {
+                    button: PointerButton::Left,
+                    x,
+                    y,
+                },
+                &mut cx,
+            );
+            self.shell
+                .handle_pointer(surface_id, PointerEvent::Leave, &mut cx);
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        touch: &WlTouch,
+        _: u32,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        let Some(seat_idx) = self
+            .inner
+            .seats
+            .iter()
+            .position(|seat| seat.touch.as_ref() == Some(touch))
+        else {
+            return;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "surface touch coordinates are small logical positions"
+        )]
+        let (x, y) = (position.0 as f32, position.1 as f32);
+        let Some(surface_id) =
+            self.inner.seats[seat_idx]
+                .touch_points
+                .get_mut(&id)
+                .map(|(surface_id, pos)| {
+                    *pos = (x, y);
+                    *surface_id
+                })
+        else {
+            return;
+        };
+        let mut cx = ShellContext {
+            inner: &mut self.inner,
+        };
+        self.shell
+            .handle_pointer(surface_id, PointerEvent::Motion { x, y }, &mut cx);
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: i32, _: f64) {}
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &WlTouch) {
+        let Some(seat_idx) = self
+            .inner
+            .seats
+            .iter()
+            .position(|seat| seat.touch.as_ref() == Some(touch))
+        else {
+            return;
+        };
+        let surfaces: Vec<SurfaceId> = self.inner.seats[seat_idx]
+            .touch_points
+            .drain()
+            .map(|(_, (id, _))| id)
+            .collect();
+        for surface_id in surfaces {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell
+                .handle_pointer(surface_id, PointerEvent::Leave, &mut cx);
+        }
+    }
+}
+
 impl ShmHandler for RuntimeState {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.inner.globals.shm
@@ -1561,6 +1765,7 @@ delegate_shm!(RuntimeState);
 delegate_seat!(RuntimeState);
 delegate_keyboard!(RuntimeState);
 delegate_pointer!(RuntimeState);
+delegate_touch!(RuntimeState);
 delegate_layer!(RuntimeState);
 delegate_registry!(RuntimeState);
 

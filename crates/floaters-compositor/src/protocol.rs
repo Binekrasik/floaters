@@ -62,6 +62,7 @@ use smithay::{
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
         shm::{ShmHandler, ShmState},
+        tablet_manager::TabletManagerState,
         viewporter::ViewporterState,
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -193,6 +194,10 @@ pub(crate) struct State {
     pub(crate) popup_workspace: floaters_core::WorkspaceId,
     pub(crate) input_serials: VecDeque<(Serial, ClientId, Instant)>,
     pub(crate) keyboard_layouts: crate::keyboard_layouts::Layouts,
+    pub(crate) touch: crate::touch::TouchState,
+    pub(crate) touch_trail_timer: Option<RegistrationToken>,
+    pub(crate) stylus: crate::stylus::StylusState,
+    pub(crate) stylus_cursor_timer: Option<RegistrationToken>,
 }
 impl State {
     #[cfg(test)]
@@ -203,6 +208,10 @@ impl State {
     ) -> anyhow::Result<Self> {
         Self::new_with_safe_mode(display, seat_name, handle, false)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initializes every Wayland global and compositor state field"
+    )]
     pub(crate) fn new_with_safe_mode(
         display: DisplayHandle,
         seat_name: &str,
@@ -213,6 +222,8 @@ impl State {
         let mut seat = seat_state.new_wl_seat(&display, seat_name);
         seat.add_keyboard(smithay::input::keyboard::XkbConfig::default(), 600, 25)?;
         seat.add_pointer();
+        seat.add_touch();
+        TabletManagerState::new::<Self>(&display);
         XdgDecorationState::new::<Self>(&display);
         ViewporterState::new::<Self>(&display);
         RelativePointerManagerState::new::<Self>(&display);
@@ -304,6 +315,10 @@ impl State {
             popup_workspace: floaters_core::WorkspaceId(0),
             input_serials: VecDeque::with_capacity(64),
             keyboard_layouts: crate::keyboard_layouts::Layouts::default(),
+            touch: crate::touch::TouchState::default(),
+            touch_trail_timer: None,
+            stylus: crate::stylus::StylusState::default(),
+            stylus_cursor_timer: None,
         };
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;
@@ -610,6 +625,8 @@ impl State {
                 if !self.toplevel_drags.is_active() {
                     self.cancel_window_pointer_input(id);
                 }
+                self.cancel_window_touch(id);
+                self.cancel_surface_stylus(surface);
                 self.retire_window(id);
                 let window = self.windows.remove(&id).expect("mapped window");
                 if let Err(error) = self.policy.remove_window(window.id) {
@@ -938,6 +955,8 @@ impl CompositorHandler for State {
     }
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surface_count = self.surface_count.saturating_sub(1);
+        self.cancel_surface_touch(surface);
+        self.cancel_surface_stylus(surface);
         if self
             .drag_icon
             .as_ref()
@@ -1349,6 +1368,8 @@ impl XdgShellHandler for State {
             if !self.toplevel_drags.is_active() {
                 self.cancel_window_pointer_input(id);
             }
+            self.cancel_window_touch(id);
+            self.cancel_surface_stylus(surface.wl_surface());
             self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
@@ -1434,6 +1455,7 @@ smithay::delegate_relative_pointer!(State);
 smithay::delegate_pointer_constraints!(State);
 smithay::delegate_xdg_activation!(State);
 smithay::delegate_presentation!(State);
+smithay::delegate_tablet_manager!(State);
 
 #[cfg(test)]
 mod policy_scene_tests {

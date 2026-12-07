@@ -145,6 +145,80 @@ pub enum TestInput {
         /// True for press, false for release.
         pressed: bool,
     },
+    /// Multi-touch contact start in nested logical pixels.
+    TouchDown {
+        /// Multi-touch slot identifier.
+        slot: u32,
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+    },
+    /// Multi-touch contact movement in nested logical pixels.
+    TouchMotion {
+        /// Multi-touch slot identifier.
+        slot: u32,
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+    },
+    /// Multi-touch contact lift.
+    TouchUp {
+        /// Multi-touch slot identifier.
+        slot: u32,
+    },
+    /// End of a logically grouped set of touch events.
+    TouchFrame,
+    /// Cancel all active touch points.
+    TouchCancel,
+    /// Stylus proximity enter or leave in nested logical pixels.
+    StylusProximity {
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+        /// True when entering proximity, false when leaving.
+        in_proximity: bool,
+    },
+    /// Stylus movement and optional artist-mode axes in nested logical pixels.
+    StylusMotion {
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+        /// Normalized contact pressure in `0.0..=1.0`.
+        #[serde(default)]
+        pressure: Option<f64>,
+        /// X tilt angle in degrees (`-90.0..=90.0`).
+        #[serde(default)]
+        tilt_x: Option<f64>,
+        /// Y tilt angle in degrees (`-90.0..=90.0`).
+        #[serde(default)]
+        tilt_y: Option<f64>,
+        /// Normalized hover distance in `0.0..=1.0`.
+        #[serde(default)]
+        distance: Option<f64>,
+    },
+    /// Stylus tip contact state change in nested logical pixels.
+    StylusTip {
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+        /// True when the tip lands on the screen, false when lifted.
+        down: bool,
+        /// Optional normalized pressure on tip contact or release.
+        #[serde(default)]
+        pressure: Option<f64>,
+    },
+    /// Stylus barrel or tool button state change.
+    StylusButton {
+        /// Linux `BTN_STYLUS` or button code.
+        code: u32,
+        /// True for press, false for release.
+        pressed: bool,
+    },
 }
 /// Response shared by all commands.
 #[derive(Debug, Serialize, Deserialize)]
@@ -431,5 +505,28 @@ mod tests {
             panic!("taskbar request")
         };
         assert_eq!(layout.buttons.len(), 512);
+    }
+
+    #[test]
+    fn touch_and_stylus_test_input_events_round_trip() {
+        for json in [
+            r#"{"type":"touch_down","slot":0,"x":120.5,"y":240.0}"#,
+            r#"{"type":"touch_motion","slot":1,"x":140.0,"y":250.0}"#,
+            r#"{"type":"touch_up","slot":0}"#,
+            r#"{"type":"touch_frame"}"#,
+            r#"{"type":"touch_cancel"}"#,
+            r#"{"type":"stylus_proximity","x":300.0,"y":200.0,"in_proximity":true}"#,
+            r#"{"type":"stylus_motion","x":310.0,"y":210.0,"pressure":0.5,"tilt_x":10.0,"tilt_y":-5.0}"#,
+            r#"{"type":"stylus_tip","x":310.0,"y":210.0,"down":true,"pressure":0.75}"#,
+            r#"{"type":"stylus_button","code":331,"pressed":true}"#,
+        ] {
+            let parsed: TestInput = serde_json::from_str(json).expect(json);
+            let encoded = serde_json::to_string(&parsed).expect(json);
+            let reparsed: TestInput = serde_json::from_str(&encoded).expect(json);
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                serde_json::to_value(&reparsed).unwrap()
+            );
+        }
     }
 }
