@@ -83,10 +83,45 @@ During the 1000 Hz continuous pointer sweeps:
 - Under load, `compute` cursor intervals degrade to **30.30 ms** median / **48.48 to 90.91 ms** p95 (worst **96.97 ms**; gaps >= 100 ms are excluded as pointer stops by `latency.rs`).
 - Under load, `graphics` cursor intervals stay at **6.06 ms** median and **12.12 ms** p95 / worst.
 
-## Ranked optimization targets exposed by this baseline
+## Results after adaptive composition and late latching
 
-1. **Async compute composition collapse under concurrent compute load (`compute`: 7.3 Hz, 296 ms median / 735 ms worst).** When an application submits heavy async compute work to queue family 1 alongside rasterization, Floaters' `compose.comp` shares that normal-priority compute ring and CU/VRAM bandwidth. Its GPU timestamp duration jumps from 0.42 ms to 60 to 70 ms median (234 ms worst), and fence readiness hits 123 ms median / 435 ms worst. By contrast, `graphics` composition stays at 0.10 to 0.11 ms GPU execution under the exact same workload. Adaptive queue selection, elevated GPU priority (`CAP_SYS_NICE`), or lowering `compose.comp` bandwidth/wavefront footprint is the single largest lever.
-2. **Graphics-ring queueing under saturation (`graphics`: 127 to 130 Hz, 14.5 ms median / 26.3 ms worst).** Even when GPU execution is only 0.11 ms, `ready_ms` averages 7.4 to 7.8 ms (p95 10.7 ms, worst 16.3 ms) waiting behind application draws in the normal-priority graphics ring. That exceeds the 6.06 ms refresh budget and forces continuous 12.12 ms double-frame stutters.
-3. **Eager post-vblank rendering adds ~5.1 to 5.5 ms of unloaded input latency.** In unloaded baseline, both pipelines lock at 165.0 Hz, yet `end_to_end_ms` is 8.84 to 8.95 ms median (12.15 ms worst) because continuous client damage consumes the next refresh slot immediately after vblank (`gpu_ready_to_present_ms` is a constant 5.06 to 5.53 ms). Any mouse input arriving after that eager commit waits for the following refresh. Dynamic render pacing (late-latching when GPU completion is consistently fast) could cut unloaded input delay by up to ~4 ms without sacrificing contention headroom if it backs off on slow frames.
-4. **CPU contention tail under 100% 16-thread saturation.** With `nice=-10` on the compositor thread, median CPU render time stays under 1.4 ms, but p99 CPU render time reaches 3.1 to 4.1 ms, vblank wakeup jitter hits 3.3 to 4.6 ms, and `input_to_client_ms` hits 2.8 to 11.2 ms worst. Reducing per-frame CPU allocation and tile-binning cost (notice `compute` CPU `render_ms` is 1.6x `graphics` even unloaded: 0.31 ms vs 0.20 ms) and evaluating realtime scheduling (`SCHED_FIFO` / `SCHED_RR`) for the compositor loop are clear targets.
-5. **Unloaded `compose.comp` shader cost.** Unloaded GPU execution on RX 5500 XT is 0.41 to 0.42 ms for `compose.comp` vs 0.14 to 0.15 ms for `graphics` (nearly 3x slower on GPU, 16% vs 12% GPU busy for dual 1080p@165Hz).
+Captured on 2026-12-07 on the same machine, workload and seed after the changes the baseline motivated: adaptive composition (the default; see the README), per-output submission slots, the latch lead in `Schedule`, a rectangle-only `compose.comp` variant, shadow suspension under slow composition, and `VK_EXT_memory_priority`. Every run again achieved 200/200 pixel-verified responses per phase with no Vulkan validation errors or panics. Raw artifacts are in `.notes/baseline-165hz/optimized-{adaptive,compute,graphics}/`.
+
+```sh
+python3 -I scripts/baseline-165hz.py --composition adaptive --samples 200 --sweep-seconds 5.0 --warmup 2.5 --seed 1 --artifacts .notes/baseline-165hz/optimized-adaptive
+```
+
+### End-to-end input-to-rendered-image latency (ms, med / p95 / p99 / worst)
+
+| Pipeline | Baseline phase | Load phase | Recovery phase |
+| --- | ---: | ---: | ---: |
+| **Adaptive (default)** | **5.38 / 8.08 / 8.29 / 8.34** | **14.46 / 22.50 / 26.94 / 30.22** | **5.64 / 8.16 / 8.34 / 8.43** |
+| Compute only | 5.89 / 8.63 / 8.86 / 9.12 | 206.90 / 326.80 / 360.52 / 369.29 | 5.92 / 8.56 / 8.67 / 8.77 |
+| Graphics only | 5.29 / 8.04 / 8.27 / 8.34 | 15.26 / 22.24 / 24.15 / 30.02 | 6.62 / 12.90 / 17.33 / 19.70 |
+| Earlier default (compute) | 8.95 / 11.84 / 12.04 / 12.15 | 296.14 / 589.26 / 681.81 / 735.41 | 9.18 / 12.14 / 15.59 / 18.78 |
+
+### Cadence under load (Headless-1 / Headless-2)
+
+| Pipeline | Effective Hz, probes | Effective Hz, sweep | Stutters >1.5x, probes | Fence ready med (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **Adaptive (default)** | **132.0 / 148.0** | **139.4 / 144.2** | 231 / 125 | 7.18 / 7.22 |
+| Compute only | 13.2 / 13.2 | 12.2 / 12.0 | 593 / 591 | 145.8 / 147.8 |
+| Graphics only | 129.9 / 146.1 | 141.8 / 147.0 | 247 / 141 | 7.51 / 7.48 |
+| Earlier default (compute) | 7.3 / 7.3 | 15.4 / 15.4 | 439 / 439 | 122.4 / 123.0 |
+
+Unloaded, both outputs keep 165 Hz with no missed refresh in every pipeline. The adaptive renderer stays on the graphics lane, which costs 0.14 to 0.15 ms of GPU time per frame against 0.40 to 0.41 ms for `compose.comp`.
+
+### Observations
+
+- The latch lead cut unloaded end-to-end latency from 8.8 to 9.0 ms median to 5.3 to 5.9 ms, and the worst case from 12.2 ms to 8.3 to 9.1 ms, without missed refreshes.
+- Under the combined load, adaptive composition matches graphics composition instead of collapsing like compute composition. The run logged two lane switches when the load started: a compute probe taken while the load ramped up predicted 5.4 ms against 9.9 ms on graphics, so frames went to the compute lane for 250 ms before returning.
+- A graphics-only variant of the load (`--compute-groups 64 --compute-passes 1`) also starves compute composition (18.4 ms fence ready, 30.4 ms median end to end) while graphics composition waits 7.3 ms, so the adaptive renderer correctly stays on graphics there too. Compute composition wins only when the graphics queue is busy with work that leaves compute units idle; `.notes/probes/qprobe` measured 0.05 ms compute against 4.78 ms graphics for such a load on 2026-11-05.
+- Two submissions per output per queue raised loaded cadence from 127 to 130 Hz to 130 to 148 Hz on the graphics path.
+
+## Remaining targets
+
+1. **Graphics-queue wait under saturation.** Graphics composition executes in 0.1 ms but waits 7.2 to 7.8 ms behind application submissions on the normal-priority graphics queue, which exceeds the 6.06 ms refresh and leaves 96 to 99% of loaded frames a refresh late. Without elevated GPU priority no queue avoids both this wait and compute-unit starvation on this GPU.
+2. **Adaptive switching at load onset.** A probe taken while a load ramps up can predict the wrong lane for one 250 ms hold. Requiring two consecutive probe estimates below the threshold would avoid it, at the cost of reacting 100 ms later.
+3. **CPU contention tail.** With 16 busy threads, p99 CPU render time stays at 2.0 to 2.9 ms and input-to-client p99 at about 3 ms. Real-time scheduling of the event loop, through RealtimeKit or `RLIMIT_RTPRIO`, is still unexplored.
+4. **Hardware cursor, direct scanout and overlay planes.** The headless harness models none of them. Holding fenced commits while frames take longer than a refresh keeps cursor-only commits available, but that, scanout eligibility under these workloads and Navi 14 overlay planes need a native DRM run.
+

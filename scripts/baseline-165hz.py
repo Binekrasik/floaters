@@ -607,7 +607,7 @@ def summarize_samples(rows, telemetry):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--composition", choices=("compute", "graphics"), default="compute")
+    parser.add_argument("--composition", choices=("adaptive", "compute", "graphics"), default="adaptive")
     parser.add_argument("--samples", type=int, default=200, help="Measured mouse probes per phase")
     parser.add_argument("--interval", type=float, default=0.02, help="Mean dwell between probes, seconds")
     parser.add_argument("--sweep-seconds", type=float, default=5.0, help="Continuous 1000Hz motion sweep per phase")
@@ -876,7 +876,7 @@ def main():
         compositor_log = (artifacts / "compositor.log").read_text(errors="replace")
         comp_clean = strip_ansi(compositor_log)
         metadata["compositor_priority"] = re.findall(
-            r"[^\n]*(?:GPU priority|GPU scheduling|CPU scheduling|CPU priority|composition queue|simulated headless output ready)[^\n]*",
+            r"[^\n]*(?:GPU priority|GPU scheduling|CPU scheduling|CPU priority|composition queue|adaptive composition switched lanes|simulated headless output ready)[^\n]*",
             comp_clean,
         )
         all_logs = "\n".join(path.read_text(errors="replace") for path in artifacts.glob("*.log"))
