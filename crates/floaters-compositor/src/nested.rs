@@ -504,20 +504,19 @@ impl State {
                 [0.035, 0.045, 0.065, 1.0],
             );
             // An exhausted command budget and a backdrop drawn over partial damage both
-            // render correctly when the buffer is repainted in full.
-            let retry = match &result {
+            // abort before GPU submission and render cleanly when repainted in full.
+            let retry = matches!(
+                &result,
                 Err(smithay::backend::renderer::damage::Error::Rendering(
-                    floaters_vulkan::Error::CommandCapacity,
-                )) => true,
-                Ok(_) => nested.backdrops.take_partial(),
-                Err(_) => false,
-            };
+                    floaters_vulkan::Error::CommandCapacity
+                        | floaters_vulkan::Error::PartialBackdrop,
+                ))
+            );
             if !retry || retried {
                 break result;
             }
             tracing::debug!("repainting nested frame in full");
             retried = true;
-            nested.backdrops.take_partial();
             age = 0;
         }?;
         crate::runtime::watch_sync(&self.handle, &result.sync)?;

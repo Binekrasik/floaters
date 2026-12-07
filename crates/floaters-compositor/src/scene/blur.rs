@@ -17,11 +17,10 @@
 //!   occlusion, for a renderer whose blur needs the complete frame.
 //!
 //! Some damage cannot be predicted from the scene: smithay's damage shaping merges nearby
-//! rectangles, the tracker damages elements whose z-index shifts when an element elsewhere
-//! becomes hidden, and DRM plane reassignment damages the reassigned element. When such damage
-//! reaches only part of a sample area, the backdrop skips its blur and raises
-//! [`Backdrops::take_partial`], and the caller renders the frame again with full damage before
-//! presenting it.
+//! rectangles, and DRM plane reassignment damages the reassigned element. When such damage
+//! reaches only part of a sample area, [`BackdropElement::draw`] aborts the frame with
+//! [`Error::PartialBackdrop`] before submission, so the caller resets buffer ages and renders
+//! the frame once with full damage without consuming a GPU flight or presenting a broken frame.
 //!
 //! A backdrop whose region opaque elements in front cover completely contributes nothing, so
 //! [`Backdrops::finish`] leaves it out of the frame. Its filter cost and its hold on scanout end
@@ -41,7 +40,7 @@ use smithay::{
     reexports::wayland_server::backend::ObjectId,
     utils::{Buffer, Physical, Rectangle, Scale, Size, Transform},
 };
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 /// Scoped mode tracks at most this many backdrops per frame, one bit each in a
 /// [`ScopedElement`]'s mask; a frame with more uses full damage.
@@ -91,9 +90,7 @@ pub(crate) struct Backdrops {
     entries: Vec<Entry>,
     /// Number of finished frames; entries requested in the current frame hold this value.
     frame: u64,
-    /// Raised by a scoped backdrop drawn with damage that misses part of its sample area.
-    partial: Rc<Cell<bool>>,
-    /// Scratch: geometry and on-output z-index of every element in the current frame.
+    /// Scratch: geometry and visible z-index of every element in the current frame.
     layout: Vec<Placement>,
     /// Scratch: element indices of the current frame's backdrops, front to back.
     indices: Vec<usize>,
@@ -142,7 +139,12 @@ struct Input {
 #[derive(Clone, Copy, Debug)]
 struct Placement {
     geometry: Rectangle<i32, Physical>,
-    z: usize,
+    /// Visible z-index matching `OutputDamageTracker`, or `None` when off-output or occluded.
+    z: Option<usize>,
+    /// Bit `i` set: this element is in front of the backdrop owning `samples[i]` and overlaps it.
+    uncover: u64,
+    /// Whether this non-backdrop element overlaps any backdrop's sample area.
+    touches: bool,
 }
 
 impl Backdrops {
@@ -188,13 +190,12 @@ impl Backdrops {
             radius,
             settings,
             geometry: region,
-            partial: None,
+            scoped: false,
         })
     }
 
     /// Ends the frame: drops keys it did not request and applies `mode` to `elements`, which are
-    /// front to back in `output`-local coordinates. Without `output` the elements stay as they
-    /// are, and the partial-damage check still protects scoped backdrops.
+    /// front to back in `output`-local coordinates. Without `output` the elements stay as they are.
     pub(crate) fn finish(
         &mut self,
         elements: Vec<SceneElement>,
@@ -205,7 +206,6 @@ impl Backdrops {
         self.frame = self.frame.wrapping_add(1);
         let elements = self.drop_covered_backdrops(elements);
         self.entries.retain(|entry| entry.frame == Some(frame));
-        self.partial.set(false);
         self.indices.clear();
         self.indices.extend(
             elements
@@ -218,7 +218,7 @@ impl Backdrops {
             return elements;
         }
         let Some(output) = output else {
-            return self.attach_partial(elements);
+            return elements;
         };
         match mode {
             BackdropMode::FullDamage => preserve_backdrop(elements, output),
@@ -261,13 +261,6 @@ impl Backdrops {
             .collect()
     }
 
-    /// Whether a backdrop was drawn with damage that missed part of its sample area since the
-    /// last [`Backdrops::finish`]; such a frame must be rendered again with full damage.
-    /// Clears the flag.
-    pub(crate) fn take_partial(&self) -> bool {
-        self.partial.replace(false)
-    }
-
     #[cfg(test)]
     pub(super) fn tracked(&self) -> usize {
         self.entries.len()
@@ -290,6 +283,9 @@ impl Backdrops {
             self.inputs.clear();
             let mut self_damaged = false;
             for (other, (element, placement)) in elements.iter().zip(&self.layout).enumerate() {
+                let Some(z) = placement.z else {
+                    continue;
+                };
                 if other == index || !placement.geometry.overlaps(sample) {
                     continue;
                 }
@@ -309,7 +305,7 @@ impl Backdrops {
                     src: element.src(),
                     transform: element.transform(),
                     alpha: element.alpha(),
-                    z: placement.z,
+                    z,
                 });
             }
             let SceneElement::Backdrop(backdrop) = &elements[index] else {
@@ -371,15 +367,6 @@ impl Backdrops {
         }
     }
 
-    fn attach_partial(&self, mut elements: Vec<SceneElement>) -> Vec<SceneElement> {
-        for &index in &self.indices {
-            if let Some(SceneElement::Backdrop(backdrop)) = elements.get_mut(index) {
-                backdrop.partial = Some(Rc::clone(&self.partial));
-            }
-        }
-        elements
-    }
-
     fn scope(
         &mut self,
         mut elements: Vec<SceneElement>,
@@ -392,32 +379,18 @@ impl Backdrops {
             };
             let sample = backdrop.sample_area(output);
             backdrop.geometry = sample.unwrap_or(backdrop.region);
-            backdrop.partial = Some(Rc::clone(&self.partial));
+            backdrop.scoped = true;
             samples.push(sample);
         }
         self.layout.clear();
-        let mut z = 0;
-        for element in &elements {
+        let mut opaque: Vec<Rectangle<i32, Physical>> = Vec::new();
+        let mut next_z = 0;
+        for (index, element) in elements.iter().enumerate() {
             let geometry = element.geometry(scale());
-            self.layout.push(Placement { geometry, z });
-            if geometry.overlaps(output) {
-                z += 1;
-            }
-        }
-        self.sign(&mut elements, &samples);
-        let samples: Rc<[Option<Rectangle<i32, Physical>>]> = samples.into();
-        let (layout, indices) = (&self.layout, &self.indices);
-        elements
-            .into_iter()
-            .enumerate()
-            .map(|(index, element)| {
-                if matches!(element, SceneElement::Backdrop(_)) {
-                    return element;
-                }
-                let geometry = layout[index].geometry;
-                let mut touches = false;
-                let mut uncover = 0_u64;
-                for (slot, (&backdrop, sample)) in indices.iter().zip(samples.iter()).enumerate() {
+            let mut touches = false;
+            let mut uncover = 0_u64;
+            if !matches!(element, SceneElement::Backdrop(_)) {
+                for (slot, (&backdrop, sample)) in self.indices.iter().zip(&samples).enumerate() {
                     if sample.is_some_and(|sample| sample.overlaps(geometry)) {
                         touches = true;
                         if index < backdrop {
@@ -425,16 +398,63 @@ impl Backdrops {
                         }
                     }
                 }
-                if !touches {
+            }
+            // Mirror OutputDamageTracker's occlusion skip so z-index shifts from uncovering an
+            // occluded element elsewhere dirty affected backdrops instead of causing partial damage.
+            let z = geometry.intersection(output).and_then(|clipped| {
+                let visible =
+                    !Rectangle::subtract_rects_many([clipped], opaque.iter().copied()).is_empty();
+                if !visible {
+                    return None;
+                }
+                let regions = element.opaque_regions(scale());
+                if !regions.is_empty() {
+                    let origin = geometry.loc;
+                    let shifted = regions.iter().filter_map(|region| {
+                        let mut region = *region;
+                        region.loc += origin;
+                        region.intersection(output)
+                    });
+                    if uncover == 0 {
+                        opaque.extend(shifted);
+                    } else {
+                        let uncovered = samples
+                            .iter()
+                            .enumerate()
+                            .filter(|(slot, _)| uncover & (1 << slot) != 0)
+                            .filter_map(|(_, sample)| *sample);
+                        opaque.extend(Rectangle::subtract_rects_many(shifted, uncovered));
+                    }
+                }
+                let assigned = next_z;
+                next_z += 1;
+                Some(assigned)
+            });
+            self.layout.push(Placement {
+                geometry,
+                z,
+                uncover,
+                touches,
+            });
+        }
+        self.sign(&mut elements, &samples);
+        let samples: Rc<[Option<Rectangle<i32, Physical>>]> = samples.into();
+        let layout = &self.layout;
+        elements
+            .into_iter()
+            .enumerate()
+            .map(|(index, element)| {
+                let placement = layout[index];
+                if !placement.touches {
                     return element;
                 }
                 // Cursors stay on their plane; a plane change that damages part of a sample area
-                // is caught by the partial-damage check.
+                // aborts before submission via Error::PartialBackdrop and retries in full.
                 let scanout = element.kind() == Kind::Cursor;
                 ScopedElement {
                     inner: Box::new(element),
                     samples: Rc::clone(&samples),
-                    uncover,
+                    uncover: placement.uncover,
                     scanout,
                 }
                 .into()
@@ -457,8 +477,8 @@ pub(crate) struct BackdropElement {
     radius: f32,
     settings: BlurSettings,
     geometry: Rectangle<i32, Physical>,
-    /// Scoped mode: raised when a draw's damage misses part of the geometry.
-    partial: Option<Rc<Cell<bool>>>,
+    /// Scoped mode: reject draws whose damage misses part of the sample area.
+    scoped: bool,
 }
 impl BackdropElement {
     /// The region expanded by the filter's reach and clipped to `output`; `None` off the output.
@@ -504,13 +524,11 @@ impl RenderElement<VulkanRenderer> for BackdropElement {
         damage: &[Rectangle<i32, Physical>],
         _opaque: &[Rectangle<i32, Physical>],
     ) -> Result<(), Error> {
-        if let Some(partial) = &self.partial
-            && !covers(dst.size, damage)
-        {
+        if self.scoped && !covers(dst.size, damage) {
             // Pixels outside the damage already hold this backdrop's previous output and the
             // elements in front of it, so blurring them would smear both into the result.
-            partial.set(true);
-            return Ok(());
+            // Abort before submission so the caller retries cleanly with full damage.
+            return Err(Error::PartialBackdrop);
         }
         if self.radius > 0.0 {
             frame.blur_rounded_backdrop(self.region, self.radius, self.settings)

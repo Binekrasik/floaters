@@ -545,4 +545,159 @@ mod tests {
         }
         assert!(verified > 0, "no scanout modifier could be sampled back");
     }
+
+    fn draw_blurred_test_scene<T>(
+        renderer: &mut VulkanRenderer,
+        target: &mut T,
+        size: (i32, i32),
+        blur_on: bool,
+        settings: floaters_vulkan::BlurSettings,
+    ) -> smithay::backend::renderer::sync::SyncPoint
+    where
+        VulkanRenderer: Bind<T>,
+    {
+        use smithay::backend::renderer::{Frame, Renderer};
+        use smithay::utils::Rectangle;
+        let full = Rectangle::from_size(size.into());
+        let mut fb = renderer.bind(target).unwrap();
+        let mut frame = renderer
+            .render(&mut fb, size.into(), Transform::Normal)
+            .unwrap();
+        frame.clear([0.1, 0.1, 0.1, 1.0].into(), &[full]).unwrap();
+        frame
+            .draw_solid(
+                Rectangle::new((0, 0).into(), (64, 96).into()),
+                &[Rectangle::from_size((64, 96).into())],
+                [0.9, 0.2, 0.1, 1.0].into(),
+            )
+            .unwrap();
+        if blur_on {
+            frame
+                .blur_rounded_backdrop(
+                    Rectangle::new((24, 16).into(), (80, 64).into()),
+                    10.0,
+                    settings,
+                )
+                .unwrap();
+            frame
+                .draw_solid(
+                    Rectangle::new((24, 16).into(), (80, 64).into()),
+                    &[Rectangle::from_size((80, 64).into())],
+                    [0.0, 0.0, 0.0, 0.25].into(),
+                )
+                .unwrap();
+        }
+        frame.finish().unwrap()
+    }
+
+    fn render_node() -> PathBuf {
+        std::fs::read_dir("/dev/dri")
+            .expect("list DRM nodes")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .min()
+            .expect("render node")
+    }
+
+    #[test]
+    #[ignore = "requires a GPU render node with GBM and Vulkan DMA-BUF support"]
+    fn backdrop_blur_writes_every_scanout_modifier() {
+        use smithay::backend::{
+            allocator::{Allocator, dmabuf::AsDmabuf},
+            renderer::{Frame, ImportDma, Offscreen, Renderer},
+        };
+        use smithay::utils::Rectangle;
+        let node = render_node();
+        let size = (128, 96);
+        let full = Rectangle::from_size(size.into());
+        let settings = floaters_vulkan::BlurSettings::new(8.0, 3, 1.0, 1.0, [0.0; 3]).unwrap();
+        for composition in [
+            floaters_vulkan::Composition::Compute,
+            floaters_vulkan::Composition::Graphics,
+        ] {
+            let mut renderer = VulkanRenderer::new_with_options(
+                &node,
+                floaters_vulkan::GpuPriority::Normal,
+                composition,
+            )
+            .unwrap();
+            let file = File::options().read(true).write(true).open(&node).unwrap();
+            let gbm =
+                GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)))).unwrap();
+            let mut allocator =
+                GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+            let sampled = renderer.dmabuf_formats();
+            let targets: Vec<_> =
+                Bind::<smithay::backend::allocator::dmabuf::Dmabuf>::supported_formats(&renderer)
+                    .unwrap()
+                    .iter()
+                    .filter(|format| format.code == Fourcc::Argb8888)
+                    .copied()
+                    .collect();
+            let mut reference_buf: floaters_vulkan::OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, size.into())
+                .unwrap();
+            draw_blurred_test_scene(&mut renderer, &mut reference_buf, size, true, settings)
+                .wait()
+                .unwrap();
+            let reference = renderer.readback(&reference_buf).unwrap();
+            for format in targets {
+                if !sampled.contains(&format) {
+                    continue;
+                }
+                let buffer = allocator
+                    .create_buffer(128, 96, Fourcc::Argb8888, &[format.modifier])
+                    .unwrap();
+                let mut dmabuf = buffer.export().unwrap();
+                for step in 0..8 {
+                    let sync = draw_blurred_test_scene(
+                        &mut renderer,
+                        &mut dmabuf,
+                        size,
+                        step % 2 == 1,
+                        settings,
+                    );
+                    if step == 7 {
+                        sync.wait().unwrap();
+                    }
+                    renderer.reap().unwrap();
+                    while !renderer.has_submission_capacity() {
+                        std::thread::yield_now();
+                        renderer.reap().unwrap();
+                    }
+                }
+                let texture = renderer.import_dmabuf(&dmabuf, None).unwrap();
+                let mut out: floaters_vulkan::OffscreenBuffer = renderer
+                    .create_buffer(Fourcc::Argb8888, size.into())
+                    .unwrap();
+                let mut fb = renderer.bind(&mut out).unwrap();
+                let mut frame = renderer
+                    .render(&mut fb, size.into(), Transform::Normal)
+                    .unwrap();
+                frame
+                    .render_texture_from_to(
+                        &texture,
+                        Rectangle::from_size((128.0, 96.0).into()),
+                        full,
+                        &[full],
+                        &[],
+                        Transform::Normal,
+                        1.0,
+                    )
+                    .unwrap();
+                frame.finish().unwrap().wait().unwrap();
+                drop(fb);
+                assert_eq!(
+                    renderer.readback(&out).unwrap(),
+                    reference,
+                    "{composition:?} modifier {format:?} differed"
+                );
+            }
+        }
+    }
 }

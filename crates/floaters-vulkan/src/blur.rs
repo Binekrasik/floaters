@@ -50,11 +50,16 @@ impl Plan {
 }
 
 impl BlurSettings {
-    /// Returns these settings at `strength`, in 0 to 1, of their radius, at least 1 pixel.
+    /// Returns these settings scaled by `strength` in 0 to 1, blending radius toward 1 px and
+    /// color adjustments toward neutral.
     #[must_use]
     pub fn at_strength(self, strength: f32) -> Self {
+        let strength = strength.clamp(0.0, 1.0);
         Self {
-            size: (self.size * strength.clamp(0.0, 1.0)).max(1.0),
+            size: (self.size * strength).max(1.0),
+            saturation: 1.0 + (self.saturation - 1.0) * strength,
+            contrast: 1.0 + (self.contrast - 1.0) * strength,
+            color_bias: self.color_bias.map(|bias| bias * strength),
             ..self
         }
     }

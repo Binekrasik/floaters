@@ -947,7 +947,6 @@ fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes(
                 )
                 .unwrap();
             assert!(result.damage.is_some());
-            assert!(!backdrops.take_partial());
             let pixels = renderer.readback(&target).unwrap();
             samples.push(pixels[(12 * 32 + 17) * 4..(12 * 32 + 17) * 4 + 4].to_vec());
         }
@@ -1014,7 +1013,6 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
                     [0.0, 0.0, 0.0, 1.0],
                 )
                 .unwrap();
-            assert!(!backdrops.take_partial());
             let pixels = renderer.readback(&target).unwrap();
             assert_eq!(
                 &pixels[(12 * 32 + 10) * 4..(12 * 32 + 10) * 4 + 4],
@@ -1114,7 +1112,6 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
             }
             drop(result);
             drop(framebuffer);
-            assert!(!backdrops.take_partial(), "{composition:?} step {step}");
             let incremental = renderer.readback(&target).unwrap();
             let mut reference: OffscreenBuffer = renderer
                 .create_buffer(Fourcc::Argb8888, size.into())
@@ -1140,7 +1137,7 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
 
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
-fn scoped_backdrop_reports_partial_damage_instead_of_blurring() {
+fn scoped_backdrop_aborts_before_submission_on_partial_damage() {
     let mut renderer = VulkanRenderer::new_offscreen().unwrap();
     let mut backdrops = Backdrops::default();
     let elements: Vec<SceneElement> = backdrops
@@ -1160,6 +1157,31 @@ fn scoped_backdrop_reports_partial_damage_instead_of_blurring() {
     let mut target: OffscreenBuffer = renderer
         .create_buffer(Fourcc::Argb8888, (32, 24).into())
         .unwrap();
+    let before = renderer.submission_id();
+    {
+        let mut framebuffer = renderer.bind(&mut target).unwrap();
+        let mut frame = renderer
+            .render(&mut framebuffer, (32, 24).into(), Transform::Normal)
+            .unwrap();
+        frame
+            .clear([0.0, 0.0, 0.0, 1.0].into(), &[rect(0, 0, 32, 24)])
+            .unwrap();
+        let err = backdrop
+            .draw(
+                &mut frame,
+                backdrop.src(),
+                geometry,
+                &[rect(0, 0, 4, 4)],
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(err, floaters_vulkan::Error::PartialBackdrop));
+    }
+    assert_eq!(
+        renderer.submission_id(),
+        before,
+        "partial backdrop aborts before submitting to the GPU"
+    );
     let mut framebuffer = renderer.bind(&mut target).unwrap();
     let mut frame = renderer
         .render(&mut framebuffer, (32, 24).into(), Transform::Normal)
@@ -1172,22 +1194,12 @@ fn scoped_backdrop_reports_partial_damage_instead_of_blurring() {
             &mut frame,
             backdrop.src(),
             geometry,
-            &[rect(0, 0, 4, 4)],
-            &[],
-        )
-        .unwrap();
-    assert!(backdrops.take_partial());
-    backdrop
-        .draw(
-            &mut frame,
-            backdrop.src(),
-            geometry,
             &[Rectangle::from_size(geometry.size)],
             &[],
         )
         .unwrap();
-    assert!(!backdrops.take_partial());
     let _sync = frame.finish().unwrap();
+    assert_eq!(renderer.submission_id(), before + 1);
 }
 
 #[test]
@@ -1239,4 +1251,335 @@ fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
         assert!(super::blur_region(blur, location, size).is_none());
     }
     assert!(super::blur_region(Blur::Surface, (i32::MAX, 0).into(), size).is_none());
+}
+
+#[derive(Clone, Copy)]
+struct ToggleStep {
+    popup_blur: f32,
+    popup_y: i32,
+    menu: bool,
+    taskbar_blur: bool,
+    cover_taskbar: bool,
+    window_a_pos: (i32, i32),
+    tiling: Option<Rectangle<i32, Physical>>,
+}
+
+struct ToggleScene {
+    bg_left: SolidColorBuffer,
+    bg_right: SolidColorBuffer,
+    taskbar: SolidColorBuffer,
+    popup: SolidColorBuffer,
+    menu: SolidColorBuffer,
+    window_a: SolidColorBuffer,
+    window_b: SolidColorBuffer,
+    blur: floaters_vulkan::BlurSettings,
+}
+
+impl ToggleScene {
+    fn new() -> Self {
+        Self {
+            bg_left: SolidColorBuffer::new((160, 200), [0.9, 0.1, 0.1, 1.0]),
+            bg_right: SolidColorBuffer::new((160, 200), [0.1, 0.1, 0.9, 1.0]),
+            taskbar: SolidColorBuffer::new((320, 24), [0.1, 0.1, 0.1, 0.35]),
+            popup: SolidColorBuffer::new((120, 80), [0.15, 0.15, 0.15, 0.45]),
+            menu: SolidColorBuffer::new((90, 50), [0.2, 0.2, 0.2, 0.5]),
+            window_a: SolidColorBuffer::new((140, 100), [0.1, 0.8, 0.2, 1.0]),
+            window_b: SolidColorBuffer::new((100, 80), [0.8, 0.8, 0.1, 1.0]),
+            blur: floaters_vulkan::BlurSettings::new(8.0, 3, 1.0, 1.0, [0.0; 3]).unwrap(),
+        }
+    }
+
+    fn build(
+        &self,
+        step: ToggleStep,
+        backdrops: &mut Backdrops,
+        mode: BackdropMode,
+        output: Rectangle<i32, Physical>,
+    ) -> Vec<SceneElement> {
+        let mut elements: Vec<SceneElement> = Vec::new();
+        if step.cover_taskbar {
+            elements.push(solid(&self.window_b, (0, 150), Kind::Unspecified));
+            elements.push(solid(&self.bg_left, (0, 176), Kind::Unspecified));
+            elements.push(solid(&self.bg_right, (160, 176), Kind::Unspecified));
+        }
+        if step.menu {
+            elements.push(solid(&self.menu, (90, 110), Kind::Unspecified));
+            elements.extend(
+                backdrops
+                    .element(BackdropKey::Switcher, rect(90, 110, 90, 50), 8.0, self.blur)
+                    .map(SceneElement::from),
+            );
+        }
+        if step.popup_blur > 0.0 {
+            elements.push(solid(&self.popup, (10, step.popup_y), Kind::Unspecified));
+            if step.popup_blur > 0.02 {
+                elements.extend(
+                    backdrops
+                        .element(
+                            BackdropKey::Layer(
+                                smithay::reexports::wayland_server::backend::ObjectId::null(),
+                            ),
+                            rect(10, step.popup_y, 120, 80),
+                            10.0,
+                            self.blur.at_strength(step.popup_blur),
+                        )
+                        .map(SceneElement::from),
+                );
+            }
+        }
+        elements.push(solid(&self.taskbar, (0, 176), Kind::Unspecified));
+        if step.taskbar_blur {
+            elements.extend(
+                backdrops
+                    .element(
+                        BackdropKey::TilingPreview,
+                        rect(0, 176, 320, 24),
+                        0.0,
+                        self.blur,
+                    )
+                    .map(SceneElement::from),
+            );
+        }
+        elements.push(solid(&self.window_a, step.window_a_pos, Kind::Unspecified));
+        if let Some(tiling) = step.tiling {
+            elements.extend(
+                backdrops
+                    .element(BackdropKey::Switcher, tiling, 0.0, self.blur)
+                    .map(SceneElement::from),
+            );
+        }
+        elements.push(solid(&self.bg_left, (0, 0), Kind::Unspecified));
+        elements.push(solid(&self.bg_right, (160, 0), Kind::Unspecified));
+        backdrops.finish(elements, mode, Some(output))
+    }
+}
+
+fn toggle_steps() -> Vec<ToggleStep> {
+    let base = ToggleStep {
+        popup_blur: 0.0,
+        popup_y: 96,
+        menu: false,
+        taskbar_blur: true,
+        cover_taskbar: false,
+        window_a_pos: (20, 20),
+        tiling: None,
+    };
+    vec![
+        base,
+        base,
+        base,
+        ToggleStep {
+            popup_blur: 0.01,
+            popup_y: 104,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 0.2,
+            popup_y: 102,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 1.0,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 1.0,
+            menu: true,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 1.0,
+            menu: true,
+            taskbar_blur: false,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 1.0,
+            menu: true,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 0.4,
+            popup_y: 100,
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 0.01,
+            popup_y: 104,
+            ..base
+        },
+        base,
+        ToggleStep {
+            cover_taskbar: true,
+            ..base
+        },
+        base,
+        ToggleStep {
+            menu: true,
+            window_a_pos: (80, 40),
+            tiling: Some(rect(0, 0, 160, 176)),
+            ..base
+        },
+        ToggleStep {
+            window_a_pos: (80, 40),
+            ..base
+        },
+        ToggleStep {
+            popup_blur: 1.0,
+            window_a_pos: (80, 40),
+            ..base
+        },
+        ToggleStep {
+            window_a_pos: (80, 40),
+            ..base
+        },
+    ]
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn toggling_blurred_layers_across_multiple_buffers_matches_full_repaints() {
+    let steps = toggle_steps();
+    let size = (320, 200);
+    let output = rect(0, 0, size.0, size.1);
+    for composition in [
+        floaters_vulkan::Composition::Compute,
+        floaters_vulkan::Composition::Graphics,
+    ] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mode = BackdropMode::of(&renderer);
+        let mut buffers: [OffscreenBuffer; 3] = std::array::from_fn(|_| {
+            renderer
+                .create_buffer(Fourcc::Argb8888, size.into())
+                .unwrap()
+        });
+        let mut ages = [0usize; 3];
+        let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+        let mut backdrops = Backdrops::default();
+        let scene = ToggleScene::new();
+
+        for (i, &step) in steps.iter().enumerate() {
+            let elements = scene.build(step, &mut backdrops, mode, output);
+            let slot = i % 3;
+            let mut age = ages[slot];
+            let mut fb = renderer.bind(&mut buffers[slot]).unwrap();
+            let before_sub = renderer.submission_id();
+            let had_damage = loop {
+                match tracker.render_output(
+                    &mut renderer,
+                    &mut fb,
+                    age,
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                ) {
+                    Ok(result) => break result.damage.is_some(),
+                    Err(smithay::backend::renderer::damage::Error::Rendering(
+                        floaters_vulkan::Error::PartialBackdrop,
+                    )) if age > 0 => {
+                        assert_eq!(renderer.submission_id(), before_sub);
+                        age = 0;
+                    }
+                    Err(err) => panic!("{composition:?} step {i}: {err:?}"),
+                }
+            };
+            drop(fb);
+            if had_damage {
+                for slot_age in &mut ages {
+                    if *slot_age > 0 {
+                        *slot_age += 1;
+                    }
+                }
+                ages[slot] = 1;
+            }
+            let actual = renderer.readback(&buffers[slot]).unwrap();
+            let mut reference_buf: OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, size.into())
+                .unwrap();
+            let mut fb = renderer.bind(&mut reference_buf).unwrap();
+            OutputDamageTracker::new(size, 1.0, Transform::Normal)
+                .render_output(&mut renderer, &mut fb, 0, &elements, [0.0, 0.0, 0.0, 1.0])
+                .unwrap();
+            drop(fb);
+            assert!(
+                actual == renderer.readback(&reference_buf).unwrap(),
+                "{composition:?} step {i}: incremental mismatch (age={age})"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn uncovering_occluded_elements_does_not_corrupt_or_re_submit_backdrops() {
+    for composition in [
+        floaters_vulkan::Composition::Compute,
+        floaters_vulkan::Composition::Graphics,
+    ] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let mode = BackdropMode::of(&renderer);
+        let size = (320, 200);
+        let output = rect(0, 0, size.0, size.1);
+        let mut target: OffscreenBuffer = renderer
+            .create_buffer(Fourcc::Argb8888, size.into())
+            .unwrap();
+        let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+        let mut backdrops = Backdrops::default();
+
+        let taskbar = SolidColorBuffer::new((320, 24), [0.1, 0.1, 0.1, 0.35]);
+        // Overlaps left portion of both taskbar sample area and taskbar region.
+        let left_window = SolidColorBuffer::new((100, 200), [0.9, 0.1, 0.1, 1.0]);
+        let cover = SolidColorBuffer::new((40, 40), [0.1, 0.9, 0.1, 1.0]);
+        let hidden = SolidColorBuffer::new((40, 40), [0.1, 0.1, 0.9, 1.0]);
+        let blur = floaters_vulkan::BlurSettings::new(8.0, 3, 1.0, 1.0, [0.4, 0.0, 0.0]).unwrap();
+
+        for step in 0..2 {
+            let mut elements: Vec<SceneElement> = Vec::new();
+            elements.push(solid(&taskbar, (0, 176), Kind::Unspecified));
+            elements.extend(
+                backdrops
+                    .element(BackdropKey::TilingPreview, rect(0, 176, 320, 24), 0.0, blur)
+                    .map(SceneElement::from),
+            );
+            elements.push(solid(
+                &cover,
+                if step == 0 { (200, 10) } else { (250, 10) },
+                Kind::Unspecified,
+            ));
+            elements.push(solid(&hidden, (200, 10), Kind::Unspecified));
+            elements.push(solid(&left_window, (0, 0), Kind::Unspecified));
+
+            let elements = backdrops.finish(elements, mode, Some(output));
+            let before_sub = renderer.submission_id();
+            let mut fb = renderer.bind(&mut target).unwrap();
+            let result = tracker
+                .render_output(
+                    &mut renderer,
+                    &mut fb,
+                    usize::from(step > 0),
+                    &elements,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                .unwrap();
+            drop(result);
+            drop(fb);
+            assert_eq!(
+                renderer.submission_id(),
+                before_sub + 1,
+                "{composition:?} step {step}: occlusion-aware z avoids partial-damage retry"
+            );
+            let actual = renderer.readback(&target).unwrap();
+            let mut ref_buf: OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, size.into())
+                .unwrap();
+            let mut fb = renderer.bind(&mut ref_buf).unwrap();
+            OutputDamageTracker::new(size, 1.0, Transform::Normal)
+                .render_output(&mut renderer, &mut fb, 0, &elements, [0.0, 0.0, 0.0, 1.0])
+                .unwrap();
+            drop(fb);
+            assert!(
+                actual == renderer.readback(&ref_buf).unwrap(),
+                "{composition:?} step {step}: blurred pixels differ from full repaint"
+            );
+        }
+    }
 }

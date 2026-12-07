@@ -1513,22 +1513,23 @@ impl NativeOutput {
         let result = loop {
             let result = self.scanout.render_frame(renderer, &elements, clear, flags);
             // An exhausted command budget and a backdrop drawn over partial damage both
-            // render correctly when every buffer is repainted in full.
-            let retry = match &result {
-                Err(smithay::backend::drm::compositor::RenderFrameError::RenderFrame(
-                    smithay::backend::renderer::damage::Error::Rendering(
-                        floaters_vulkan::Error::CommandCapacity,
-                    ),
-                )) => true,
-                Ok(_) => self.backdrops.take_partial(),
-                Err(_) => false,
-            };
+            // abort before GPU submission and render cleanly when repainted in full.
+            let retry = matches!(
+                &result,
+                Err(
+                    smithay::backend::drm::compositor::RenderFrameError::RenderFrame(
+                        smithay::backend::renderer::damage::Error::Rendering(
+                            floaters_vulkan::Error::CommandCapacity
+                                | floaters_vulkan::Error::PartialBackdrop,
+                        ),
+                    )
+                )
+            );
             if !retry || retried {
                 break result;
             }
             tracing::debug!(output = %self.output.name(), "repainting frame in full");
             retried = true;
-            self.backdrops.take_partial();
             self.scanout.reset_buffer_ages();
         }
         .context("render output")?;

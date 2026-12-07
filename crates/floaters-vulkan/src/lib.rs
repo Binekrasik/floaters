@@ -78,6 +78,9 @@ pub enum Error {
     /// Frame damage exceeds the bounded command budget; retry with full-output damage.
     #[error("frame damage exceeds the renderer command budget")]
     CommandCapacity,
+    /// A scoped backdrop received partial damage; retry the frame with full-output damage.
+    #[error("scoped backdrop received partial damage")]
+    PartialBackdrop,
     /// A resource belongs to another renderer.
     #[error("resource belongs to another Vulkan device")]
     WrongDevice,
