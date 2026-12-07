@@ -648,6 +648,36 @@
      }
 
      fn relative_motion(
+--- a/src/input/touch/grab.rs
++++ b/src/input/touch/grab.rs
+@@ -245,11 +245,11 @@
+         &mut self,
+         data: &mut D,
+         handle: &mut TouchInnerHandle<'_, D>,
+-        _focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
++        focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+         event: &DownEvent,
+         seq: Serial,
+     ) {
+-        handle.down(data, self.start_data.focus.clone(), event, seq);
++        handle.down(data, focus, event, seq);
+         self.touch_points += 1;
+     }
+
+--- a/src/input/touch/mod.rs
++++ b/src/input/touch/mod.rs
+@@ -621,10 +621,8 @@
+
+     fn cancel(&mut self, data: &mut D, seat: &Seat<D>, seq: Serial) {
+         for state in self.focus.values_mut() {
+-            if state.current.map(|c| c >= state.pending).unwrap_or(false) {
+-                continue;
+-            }
+             state.current = Some(seq);
++            state.frame_pending = None;
+             if let Some((focus, _)) = state.focus.take() {
+                 focus.cancel(seat, data, seq);
+             }
 --- a/src/wayland/seat/pointer.rs
 +++ b/src/wayland/seat/pointer.rs
 @@ -249,7 +249,7 @@
