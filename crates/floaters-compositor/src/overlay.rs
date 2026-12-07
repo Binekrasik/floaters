@@ -21,10 +21,10 @@ use smithay::{
         allocator::Fourcc,
         renderer::element::{
             Kind,
-            texture::{TextureBuffer, TextureRenderElement},
+            texture::{TextureRenderBuffer, TextureRenderElement},
         },
     },
-    utils::Transform,
+    utils::{Rectangle, Transform},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -172,16 +172,19 @@ impl Stats {
 }
 
 /// Premultiplied BGRA pixels of the overlay.
-struct Canvas {
-    pixels: Vec<u8>,
+struct Canvas<'a> {
+    pixels: &'a mut [u8],
 }
 
-impl Canvas {
-    fn new() -> Self {
+impl<'a> Canvas<'a> {
+    fn clear(pixels: &'a mut Vec<u8>) -> Self {
+        let len = WIDTH * HEIGHT * 4;
+        pixels.resize(len, 0);
         // Dark translucent panel: premultiplied (16, 18, 24) at 80% opacity.
-        Self {
-            pixels: [19, 14, 13, 204].repeat(WIDTH * HEIGHT),
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            *pixel = [19, 14, 13, 204];
         }
+        Self { pixels }
     }
     /// Blends premultiplied `color` (BGRA, alpha last) scaled by `coverage` over one pixel.
     fn blend(&mut self, x: usize, y: usize, color: [u8; 4], coverage: f32) {
@@ -288,9 +291,15 @@ fn percent(value: Option<f64>) -> String {
     value.map_or_else(|| "-".into(), |value| format!("{value:.0}%"))
 }
 
-/// Renders the overlay image.
-fn draw(stats: &Stats, usage: GpuUsage, lane: &str, font: Option<&FontArc>) -> Vec<u8> {
-    let mut canvas = Canvas::new();
+/// Renders the overlay image into `pixels`, resizing it once on first use.
+fn draw_into(
+    pixels: &mut Vec<u8>,
+    stats: &Stats,
+    usage: GpuUsage,
+    lane: &str,
+    font: Option<&FontArc>,
+) {
+    let mut canvas = Canvas::clear(pixels);
     let top = stats.interval.saturating_mul(GRAPH_INTERVALS);
     canvas.fill(GRAPH_X, GRAPH_Y, GRAPH_WIDTH, GRAPH_HEIGHT, [0, 0, 0, 90]);
     // A line per refresh interval; the lowest marks a frame on time.
@@ -357,7 +366,13 @@ fn draw(stats: &Stats, usage: GpuUsage, lane: &str, font: Option<&FontArc>) -> V
             DIM,
         );
     }
-    canvas.pixels
+}
+
+#[cfg(test)]
+fn draw(stats: &Stats, usage: GpuUsage, lane: &str, font: Option<&FontArc>) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    draw_into(&mut pixels, stats, usage, lane, font);
+    pixels
 }
 
 /// Index of the primary output: the one at the desktop origin, else the first.
@@ -370,7 +385,8 @@ pub(crate) fn primary(origins: impl Iterator<Item = (i32, i32)>) -> usize {
 
 /// Overlay image state and the GPU sampler.
 pub(crate) struct Overlay {
-    texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
+    texture: Option<TextureRenderBuffer<floaters_vulkan::VulkanTexture>>,
+    pixels: Vec<u8>,
     drawn_at: Option<Duration>,
     /// Newest counted frame the current image includes.
     drawn_through: Option<Duration>,
@@ -408,6 +424,7 @@ impl Overlay {
         }
         Self {
             texture: None,
+            pixels: Vec::new(),
             drawn_at: None,
             drawn_through: None,
             usage,
@@ -441,28 +458,46 @@ impl Overlay {
                 (_, floaters_vulkan::Composition::Compute) => "cmp",
                 _ => "gfx",
             };
-            let pixels = draw(&Stats::new(history, now, interval), usage, lane, font);
-            match TextureBuffer::from_memory(
-                renderer,
-                &pixels,
-                Fourcc::Argb8888,
-                (
-                    i32::try_from(WIDTH).expect("overlay width fits i32"),
-                    i32::try_from(HEIGHT).expect("overlay height fits i32"),
+            draw_into(
+                &mut self.pixels,
+                &Stats::new(history, now, interval),
+                usage,
+                lane,
+                font,
+            );
+            let size = (
+                i32::try_from(WIDTH).expect("overlay width fits i32"),
+                i32::try_from(HEIGHT).expect("overlay height fits i32"),
+            );
+            let upload = match &mut self.texture {
+                Some(texture) => texture.update_from_memory(
+                    renderer,
+                    &self.pixels,
+                    Rectangle::from_size(size.into()),
+                    None,
                 ),
-                false,
-                1,
-                Transform::Normal,
-                None,
-            ) {
-                Ok(texture) => self.texture = Some(texture),
-                Err(error) => tracing::warn!(?error, "upload performance overlay"),
+                None => TextureRenderBuffer::from_memory(
+                    renderer,
+                    &self.pixels,
+                    Fourcc::Argb8888,
+                    size,
+                    false,
+                    1,
+                    Transform::Normal,
+                    None,
+                )
+                .map(|texture| {
+                    self.texture = Some(texture);
+                }),
+            };
+            if let Err(error) = upload {
+                tracing::warn!(?error, "upload performance overlay");
             }
             self.drawn_at = Some(now);
             self.drawn_through = history.newest();
         }
         self.texture.as_ref().map(|texture| {
-            TextureRenderElement::from_texture_buffer(
+            TextureRenderElement::from_texture_render_buffer(
                 (f64::from(MARGIN), f64::from(MARGIN)),
                 texture,
                 None,
@@ -820,5 +855,65 @@ mod tests {
         let (graphics, compute) = engine_usage(&previous, &current, Duration::from_millis(500));
         assert!((graphics - 50.0).abs() < 1e-9);
         assert!((compute - 100.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use smithay::backend::renderer::element::Element;
+
+    #[test]
+    #[ignore = "requires a Vulkan device with exportable synchronization"]
+    fn overlay_reuses_its_texture_and_advances_commit_on_redraw()
+    -> Result<(), floaters_vulkan::Error> {
+        let mut renderer = floaters_vulkan::VulkanRenderer::new_offscreen()?;
+        let mut overlay = Overlay::new(None);
+        let interval = Duration::from_nanos(6_060_606);
+        let mut history = History::default();
+        let t0 = Duration::from_secs(1);
+        history.record(Frame {
+            presented: t0,
+            time: interval,
+            cost: Duration::from_micros(400),
+            gpu: Some(Duration::from_micros(50)),
+            overlay_only: false,
+        });
+        let first = overlay
+            .element(&mut renderer, None, &history, interval, t0)
+            .expect("initial overlay element");
+        let id = first.id().clone();
+        let commit0 = first.current_commit();
+        // Before REDRAW, the element stays identical.
+        let cached = overlay
+            .element(
+                &mut renderer,
+                None,
+                &history,
+                interval,
+                t0 + Duration::from_millis(10),
+            )
+            .expect("cached overlay element");
+        assert_eq!(cached.id(), &id);
+        assert_eq!(cached.current_commit(), commit0);
+        // After REDRAW with a new frame, the existing texture updates in place.
+        let t1 = t0 + REDRAW;
+        history.record(Frame {
+            presented: t1,
+            time: interval,
+            cost: Duration::from_micros(400),
+            gpu: Some(Duration::from_micros(50)),
+            overlay_only: false,
+        });
+        let updated = overlay
+            .element(&mut renderer, None, &history, interval, t1)
+            .expect("updated overlay element");
+        assert_eq!(updated.id(), &id, "overlay texture id stays stable");
+        assert_ne!(
+            updated.current_commit(),
+            commit0,
+            "in-place update advances damage commit"
+        );
+        Ok(())
     }
 }

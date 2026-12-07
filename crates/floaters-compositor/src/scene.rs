@@ -1066,6 +1066,7 @@ impl State {
                 continue;
             }
             output.last_rendered = now;
+            let render_started = std::time::Instant::now();
             let overlay = match self.overlay.as_mut() {
                 Some(overlay) if index == primary => overlay.element(
                     &mut backend.renderer,
@@ -1108,6 +1109,7 @@ impl State {
                 },
                 self.pointer_sample,
                 now,
+                render_started,
                 &self.clock,
                 &self.handle,
             ) {
@@ -1183,6 +1185,16 @@ impl State {
                     output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
                 }
                 let timing = output.timing.take();
+                if !output.cursor_only
+                    && let Some(timing) = &timing
+                {
+                    output.schedule.observe_frame_cost(
+                        timing
+                            .rendered
+                            .saturating_add(timing.readiness.unwrap_or_default())
+                            .saturating_add(timing.commit_cpu.unwrap_or_default()),
+                    );
+                }
                 let interval = output
                     .output
                     .current_mode()
@@ -1319,21 +1331,13 @@ impl NativeOutput {
     }
     /// Records the committed frame's readiness once its fence is first seen signaled.
     fn observe_committed_readiness(&mut self) {
-        let committed = self.timing.as_mut().and_then(|timing| {
-            Some((
-                timing.ready()?,
-                timing.fenced,
-                timing.rendered,
-                timing.cursor_only,
-            ))
-        });
-        if let Some((readiness, fenced, rendered, cursor_only)) = committed {
+        let committed = self
+            .timing
+            .as_mut()
+            .and_then(|timing| Some((timing.ready()?, timing.fenced)));
+        if let Some((readiness, fenced)) = committed {
             if fenced {
                 self.observe_render_wait(readiness);
-            }
-            if !cursor_only {
-                self.schedule
-                    .observe_frame_cost(rendered.saturating_add(readiness));
             }
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);
@@ -1346,11 +1350,9 @@ impl NativeOutput {
         let prepared = self
             .prepared
             .as_mut()
-            .and_then(|frame| Some((frame.timing.ready()?, frame.timing.rendered)));
-        if let Some((readiness, rendered)) = prepared {
+            .and_then(|frame| frame.timing.ready());
+        if let Some(readiness) = prepared {
             self.observe_render_wait(readiness);
-            self.schedule
-                .observe_frame_cost(rendered.saturating_add(readiness));
             self.latency
                 .record(crate::latency::Metric::FenceReady, readiness);
         }
@@ -1533,6 +1535,7 @@ impl NativeOutput {
         Ok(false)
     }
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Scene feedback and buffer guards follow the same prepared frame"
     )]
@@ -1542,10 +1545,10 @@ impl NativeOutput {
         scene: Scene<'_>,
         pointer_sample: Option<Duration>,
         now: Duration,
+        render_started: std::time::Instant,
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
     ) -> Result<()> {
-        let render_started = std::time::Instant::now();
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let (elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;

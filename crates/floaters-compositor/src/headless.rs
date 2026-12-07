@@ -242,25 +242,21 @@ impl HeadlessOutput {
         let committed = self.queued.as_mut().and_then(|frame| {
             let readiness = frame.timing.ready()?;
             frame.ready_at = Some(now);
-            Some((readiness, frame.timing.fenced, frame.timing.rendered))
+            Some((readiness, frame.timing.fenced))
         });
-        if let Some((readiness, fenced, rendered)) = committed {
+        if let Some((readiness, fenced)) = committed {
             if fenced {
                 self.observe_render_wait(readiness);
             }
-            self.schedule
-                .observe_frame_cost(rendered.saturating_add(readiness));
             self.latency.record(Metric::FenceReady, readiness);
         }
         let prepared = self.prepared.as_mut().and_then(|frame| {
             let readiness = frame.timing.ready()?;
             frame.ready_at = Some(now);
-            Some((readiness, frame.timing.rendered))
+            Some(readiness)
         });
-        if let Some((readiness, rendered)) = prepared {
+        if let Some(readiness) = prepared {
             self.observe_render_wait(readiness);
-            self.schedule
-                .observe_frame_cost(rendered.saturating_add(readiness));
             self.latency.record(Metric::FenceReady, readiness);
         }
     }
@@ -339,6 +335,13 @@ impl HeadlessOutput {
                 self.vblank_seq,
                 wp_presentation_feedback::Kind::Vsync,
             );
+            self.schedule.observe_frame_cost(
+                queued
+                    .timing
+                    .rendered
+                    .saturating_add(queued.timing.readiness.unwrap_or_default())
+                    .saturating_add(queued.timing.commit_cpu.unwrap_or_default()),
+            );
             if let Some(frame) = self
                 .schedule
                 .completed(Some(vblank_at), Some(self.refresh_interval))
@@ -407,6 +410,7 @@ impl HeadlessOutput {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Scene rendering, damage retry, sync registration, and feedback share one frame transaction"
     )]
@@ -416,13 +420,13 @@ impl HeadlessOutput {
         scene: Scene<'_>,
         pointer_sample: Option<Duration>,
         now: Duration,
+        render_started: Instant,
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &LoopHandle<'static, State>,
     ) -> Result<()> {
         let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
             return Ok(());
         };
-        let render_started = Instant::now();
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let (elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
@@ -1238,6 +1242,7 @@ impl State {
                 continue;
             }
             output.last_rendered = now;
+            let render_started = Instant::now();
             let overlay = match self.overlay.as_mut() {
                 Some(overlay) if index == primary => overlay.element(
                     &mut backend.renderer,
@@ -1280,6 +1285,7 @@ impl State {
                 },
                 self.pointer_sample,
                 now,
+                render_started,
                 &self.clock,
                 &self.handle,
             ) {

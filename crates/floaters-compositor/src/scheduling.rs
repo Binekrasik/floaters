@@ -54,24 +54,46 @@ impl Drop for CpuPriority {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DesktopFrame {
+    /// First scene damage included in this frame; absent when only the overlay asked for it.
+    damaged_at: Option<Duration>,
+    /// Target refresh when the frame started without a pending flip.
+    aim: Option<Duration>,
+    /// Whether late latching delayed the start of this frame.
+    latched: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Prepared {
+    token: FrameToken,
+    frame: DesktopFrame,
+}
+
 enum Presentation {
-    Desktop,
+    Desktop(DesktopFrame),
     Cursor,
 }
 
 /// Consecutive render waits that must all reach half the refresh interval before a
 /// preparation may overlap a pending flip, so one slow frame does not enable overlap.
 const SLOW_WAITS: usize = 3;
-/// Recent frame costs (CPU render plus submission-to-fence readiness) the latch lead covers.
+/// Recent frame costs (CPU render, submission-to-fence readiness and KMS commit CPU) the
+/// latch lead covers.
 const LATCH_COSTS: usize = 16;
 /// Time the latch lead keeps beyond the slowest recent frame cost, for the commit and
-/// wakeup jitter.
+/// wakeup jitter. Also used as the active-output hardware cursor allowance so cursor-only
+/// commits never fire ahead of a latched desktop frame.
 const LATCH_MARGIN: Duration = Duration::from_micros(1500);
+/// Consecutive on-time desktop frames required before `latch_penalty` decays one step.
+const LATCH_DECAY_HITS: u32 = 60;
+/// Minimum step by which `latch_penalty` decays once [`LATCH_DECAY_HITS`] frames land on time.
+const LATCH_DECAY_MIN: Duration = Duration::from_micros(100);
 
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
     pending: Option<Presentation>,
-    rendering: Option<FrameToken>,
+    rendering: Option<Prepared>,
     pending_since: Option<Duration>,
     /// Most recent render waits, newest first.
     render_waits: [Duration; SLOW_WAITS],
@@ -80,17 +102,14 @@ pub(crate) struct Schedule {
     next_cost: usize,
     /// Frame costs recorded so far, up to [`LATCH_COSTS`].
     cost_samples: usize,
-    /// Extra lead after frames that missed the refresh they were latched for; decays on
-    /// frames that make it.
+    /// Extra lead after frames that missed the refresh they were latched for; decays after
+    /// sustained runs of on-time frames.
     latch_penalty: Duration,
-    /// The refresh the frame being rendered or pending aims for, when it was latched.
-    aim: Option<Duration>,
+    /// Consecutive on-time desktop frames since the last miss or penalty decay step.
+    latch_hits: u32,
     /// When damage first arrived since the latest desktop frame started. Requests of the
     /// performance overlay set nothing.
     damaged_at: Option<Duration>,
-    /// The first damage the frame being rendered or pending includes; absent when only the
-    /// performance overlay asked for the frame.
-    frame_damaged_at: Option<Duration>,
     cursor_dirty: bool,
     hardware_cursor: bool,
     presentation: Option<Duration>,
@@ -111,9 +130,8 @@ impl Default for Schedule {
             next_cost: 0,
             cost_samples: 0,
             latch_penalty: Duration::ZERO,
-            aim: None,
+            latch_hits: 0,
             damaged_at: None,
-            frame_damaged_at: None,
             cursor_dirty: false,
             hardware_cursor: false,
             presentation: None,
@@ -243,7 +261,7 @@ impl Schedule {
         }
         self.target(now).map(|target| target.saturating_sub(lead))
     }
-    /// Records one desktop frame's CPU render time plus its submission-to-fence readiness.
+    /// Records one desktop frame's CPU render, submission-to-fence readiness and KMS commit time.
     pub(crate) fn observe_frame_cost(&mut self, cost: Duration) {
         if let Some(slot) = self.costs.get_mut(self.next_cost) {
             *slot = cost;
@@ -255,6 +273,17 @@ impl Schedule {
         if !self.hardware_cursor || !self.cursor_dirty || self.pending() {
             return None;
         }
+        // A desktop frame already waiting to latch or rendering for this refresh carries the
+        // cursor with it; only multi-refresh stalls or capacity limits admit cursor-only flips.
+        if !self.capacity_blocked {
+            if let Some(prepared) = &self.rendering {
+                if !self.hold_fenced_commit() && prepared.frame.aim.is_none_or(|aim| now < aim) {
+                    return None;
+                }
+            } else if self.scheduler.needs_frame() {
+                return None;
+            }
+        }
         let active = self
             .desktop_presentation
             .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2));
@@ -262,7 +291,7 @@ impl Schedule {
             self.presentation.map_or(now, |previous| {
                 previous
                     .saturating_add(self.interval)
-                    .saturating_sub(Duration::from_micros(2750).min(self.interval / 2))
+                    .saturating_sub(LATCH_MARGIN.min(self.interval / 2))
             })
         } else {
             now
@@ -286,28 +315,40 @@ impl Schedule {
         self.deadline(now).is_some_and(|deadline| deadline <= now)
     }
     pub(crate) fn submitted(&mut self) {
-        if self.rendering.is_none() {
-            self.rendering = self.scheduler.begin_frame();
-            self.frame_damaged_at = self.damaged_at.take();
-            self.aim = None;
-        }
-        if let Some(token) = self.rendering.take() {
-            self.scheduler.complete(token);
-            self.pending = Some(Presentation::Desktop);
+        let prepared = self.rendering.take().or_else(|| {
+            let token = self.scheduler.begin_frame()?;
+            Some(Prepared {
+                token,
+                frame: DesktopFrame {
+                    damaged_at: self.damaged_at.take(),
+                    aim: None,
+                    latched: false,
+                },
+            })
+        });
+        if let Some(prepared) = prepared {
+            self.scheduler.complete(prepared.token);
+            self.pending = Some(Presentation::Desktop(prepared.frame));
         }
         self.cursor_dirty = false;
     }
     /// Starts a desktop frame at `now`. A frame rendered while no flip is pending aims for
-    /// the next refresh, and missing it lengthens the latch lead.
+    /// the next refresh, and missing a latched refresh lengthens the latch lead.
     pub(crate) fn render_started(&mut self, now: Duration) {
         assert!(self.rendering.is_none(), "one prepared desktop per output");
-        self.rendering = self.scheduler.begin_frame();
-        self.frame_damaged_at = self.damaged_at.take();
-        self.aim = if self.pending() {
-            None
-        } else {
-            self.target(now)
-        };
+        let damaged_at = self.damaged_at.take();
+        let latched = !self.pending() && self.latch_deadline(now).is_some();
+        let aim = (!self.pending()).then(|| self.target(now)).flatten();
+        if let Some(token) = self.scheduler.begin_frame() {
+            self.rendering = Some(Prepared {
+                token,
+                frame: DesktopFrame {
+                    damaged_at,
+                    aim,
+                    latched,
+                },
+            });
+        }
     }
     pub(crate) fn observe_render_wait(&mut self, wait: Duration) {
         self.render_waits.rotate_right(1);
@@ -317,8 +358,11 @@ impl Schedule {
         self.pending_since = Some(now);
     }
     pub(crate) fn cancel_render(&mut self) {
-        if let Some(token) = self.rendering.take() {
-            self.scheduler.failed(token);
+        if let Some(prepared) = self.rendering.take() {
+            self.scheduler.failed(prepared.token);
+            if self.damaged_at.is_none() {
+                self.damaged_at = prepared.frame.damaged_at;
+            }
         }
         self.request_damage();
     }
@@ -346,13 +390,8 @@ impl Schedule {
     ) -> Option<(Duration, bool)> {
         self.pending_since = None;
         let desktop = match self.pending.take() {
-            Some(Presentation::Desktop) => true,
-            Some(Presentation::Cursor) | None => false,
-        };
-        let damaged_at = if desktop {
-            self.frame_damaged_at.take()
-        } else {
-            None
+            Some(Presentation::Desktop(frame)) => Some(frame),
+            Some(Presentation::Cursor) | None => None,
         };
         let previous = self.desktop_presentation;
         let mut frame_time = None;
@@ -363,22 +402,34 @@ impl Schedule {
                     .is_none_or(|previous| *timestamp >= previous)
         }) {
             self.presentation = Some(presentation);
-            if desktop {
+            if let Some(frame) = desktop {
                 self.desktop_presentation = Some(presentation);
                 frame_time = previous
                     .into_iter()
-                    .chain(damaged_at)
+                    .chain(frame.damaged_at)
                     .max()
-                    .map(|start| (presentation.saturating_sub(start), damaged_at.is_some()));
-                if let Some(aim) = self.aim.take() {
+                    .map(|start| {
+                        (
+                            presentation.saturating_sub(start),
+                            frame.damaged_at.is_some(),
+                        )
+                    });
+                if let Some(aim) = frame.aim {
                     if presentation > aim.saturating_add(Duration::from_millis(1)) {
-                        self.latch_penalty = self
-                            .latch_penalty
-                            .saturating_add(self.interval / 4)
-                            .min(self.interval);
-                    } else {
-                        self.latch_penalty =
-                            self.latch_penalty.saturating_sub(self.latch_penalty / 8);
+                        self.latch_hits = 0;
+                        if frame.latched {
+                            self.latch_penalty = self
+                                .latch_penalty
+                                .saturating_add(self.interval / 4)
+                                .min(self.interval);
+                        }
+                    } else if !self.latch_penalty.is_zero() {
+                        self.latch_hits = self.latch_hits.saturating_add(1);
+                        if self.latch_hits >= LATCH_DECAY_HITS {
+                            self.latch_hits = 0;
+                            let step = (self.latch_penalty / 4).max(LATCH_DECAY_MIN);
+                            self.latch_penalty = self.latch_penalty.saturating_sub(step);
+                        }
                     }
                 }
             }
@@ -389,13 +440,14 @@ impl Schedule {
         frame_time
     }
     pub(crate) fn reset(&mut self) {
-        self.aim = None;
         self.latch_penalty = Duration::ZERO;
+        self.latch_hits = 0;
         self.cost_samples = 0;
         self.hardware_cursor = false;
         self.cursor_dirty = true;
         self.pending = None;
         self.cancel_render();
+        self.damaged_at = None;
         self.render_waits = [Duration::ZERO; SLOW_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;
@@ -405,6 +457,7 @@ impl Schedule {
     }
     pub(crate) fn resume(&mut self) {
         // An outstanding KMS flip still owns its completion event across session activation.
+        self.latch_hits = 0;
         self.render_waits = [Duration::ZERO; SLOW_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;
@@ -463,11 +516,13 @@ mod tests {
     fn frame_times_follow_presentations_and_start_at_damage_after_idle() {
         let mut schedule = Schedule::default();
         let interval = Duration::from_nanos(6_060_606);
-        schedule.frame_damaged_at = None;
         schedule.request();
         schedule.render_started(Duration::ZERO);
         schedule.submitted();
-        let damage = schedule.frame_damaged_at.expect("damage time");
+        let Some(Presentation::Desktop(frame)) = schedule.pending else {
+            panic!("submitted desktop frame");
+        };
+        let damage = frame.damaged_at.expect("damage time");
         let first = damage + Duration::from_millis(4);
         assert_eq!(
             schedule.completed(Some(first), Some(interval)),
@@ -537,6 +592,176 @@ mod tests {
         );
         schedule.reset();
         assert!(schedule.desktop_due(vblank));
+    }
+
+    #[test]
+    fn latched_drag_with_hardware_cursor_preserves_every_165_hz_refresh() {
+        for cost in [Duration::from_micros(600), Duration::from_micros(1200)] {
+            let (mut schedule, mut vblank) = latched(cost);
+            schedule.set_cursor_plane(true);
+            let interval = schedule.interval();
+            let step = Duration::from_micros(100);
+            let mut prepared_ready_at: Option<Duration> = None;
+            let mut cursor_flips = 0u32;
+            let mut desktop_flips = 0u32;
+            let mut max_frame_time = Duration::ZERO;
+            for _ in 0..80 {
+                let target = vblank + interval;
+                let mut offset = Duration::ZERO;
+                while offset < interval {
+                    let now = vblank + offset;
+                    // Continuous 1000 Hz window drag damages both desktop and cursor.
+                    if offset.as_micros().is_multiple_of(1000) {
+                        schedule.damaged_at.get_or_insert(now);
+                        schedule.request_damage();
+                        schedule.request_cursor_damage();
+                    }
+                    if let Some(ready) = prepared_ready_at
+                        && !schedule.pending()
+                        && now >= ready
+                    {
+                        schedule.submitted();
+                        schedule.flip_started(now);
+                        prepared_ready_at = None;
+                    }
+                    if schedule.can_render(now) {
+                        if schedule.cursor_due(now)
+                            && (!schedule.desktop_due(now) || prepared_ready_at.is_some())
+                        {
+                            schedule.cursor_submitted();
+                            schedule.flip_started(now);
+                            cursor_flips += 1;
+                        } else if schedule.desktop_due(now) {
+                            schedule.render_started(now);
+                            prepared_ready_at = Some(now + cost);
+                        }
+                    }
+                    offset += step;
+                }
+                vblank = target;
+                if schedule.pending()
+                    && let Some((frame_time, true)) = schedule.completed(Some(vblank), None)
+                {
+                    schedule.observe_frame_cost(cost);
+                    desktop_flips += 1;
+                    max_frame_time = max_frame_time.max(frame_time);
+                }
+            }
+            assert_eq!(
+                cursor_flips, 0,
+                "cursor must not steal refreshes at {cost:?}"
+            );
+            assert_eq!(
+                desktop_flips, 80,
+                "every 165 Hz refresh presents at {cost:?}"
+            );
+            assert_eq!(max_frame_time, interval, "no 12.12 ms spikes at {cost:?}");
+            assert_eq!(schedule.latch_penalty, Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn prepared_desktop_frame_yields_to_cursor_only_when_stalled() {
+        let (mut schedule, vblank) = latched(Duration::from_micros(600));
+        schedule.set_cursor_plane(true);
+        let interval = schedule.interval();
+        schedule.request_damage();
+        let latch = schedule.deadline(vblank).expect("latched desktop");
+        schedule.render_started(latch);
+        schedule.request_cursor_damage();
+        assert!(
+            !schedule.cursor_due(latch + Duration::from_micros(100)),
+            "fast prepared desktop frame owns this refresh"
+        );
+        // Once the target refresh passes without committing, cursor-only flips resume.
+        assert!(schedule.cursor_due(vblank + interval));
+
+        // Sustained slow render waits also let cursor-only flips proceed while prepared.
+        let (mut stalled, vblank) = latched(Duration::from_micros(600));
+        stalled.set_cursor_plane(true);
+        for _ in 0..SLOW_WAITS {
+            stalled.observe_render_wait(interval + Duration::from_millis(1));
+        }
+        assert!(stalled.hold_fenced_commit());
+        stalled.request_damage();
+        let start = vblank + Duration::from_millis(1);
+        stalled.render_started(start);
+        stalled.request_cursor_damage();
+        let cursor_at = stalled
+            .deadline(start)
+            .expect("cursor deadline while desktop is held");
+        assert!(cursor_at < vblank + interval);
+        assert!(stalled.cursor_due(cursor_at));
+    }
+
+    #[test]
+    fn latch_penalty_holds_for_sustained_hits_and_ignores_unlatched_misses() {
+        let (mut schedule, mut vblank) = latched(Duration::from_micros(600));
+        let interval = schedule.interval();
+        // One latched miss adds penalty.
+        schedule.request_damage();
+        schedule.render_started(vblank + Duration::from_micros(10));
+        schedule.submitted();
+        vblank += interval * 2;
+        schedule.completed(Some(vblank), None);
+        let penalty = schedule.latch_penalty;
+        assert!(penalty > Duration::ZERO);
+
+        // Hits shorter than LATCH_DECAY_HITS keep the penalty steady (no 8-frame sawtooth).
+        for _ in 0..LATCH_DECAY_HITS - 1 {
+            schedule.request_damage();
+            schedule.render_started(vblank + Duration::from_micros(10));
+            schedule.submitted();
+            vblank += interval;
+            schedule.completed(Some(vblank), None);
+        }
+        assert_eq!(schedule.latch_penalty, penalty);
+
+        // The LATCH_DECAY_HITS-th consecutive hit steps the penalty down.
+        schedule.request_damage();
+        schedule.render_started(vblank + Duration::from_micros(10));
+        schedule.submitted();
+        vblank += interval;
+        schedule.completed(Some(vblank), None);
+        assert!(schedule.latch_penalty < penalty);
+
+        // Misses while slow costs already disabled latching do not grow latch_penalty.
+        let (mut slow, mut vblank) = latched(Duration::from_millis(5));
+        assert!(slow.latch_lead() >= interval);
+        slow.request_damage();
+        slow.render_started(vblank + Duration::from_micros(10));
+        slow.submitted();
+        vblank += interval * 2;
+        slow.completed(Some(vblank), None);
+        assert_eq!(slow.latch_penalty, Duration::ZERO);
+    }
+
+    #[test]
+    fn overlap_render_preserves_pending_frame_aim_and_damage_time() {
+        let (mut schedule, vblank) = latched(Duration::from_micros(600));
+        let interval = schedule.interval();
+        schedule.damaged_at = Some(vblank);
+        schedule.request();
+        let latch = schedule.deadline(vblank).expect("latched deadline");
+        schedule.render_started(latch);
+        schedule.submitted();
+        schedule.flip_started(latch);
+        // Simulate an overlapping render starting before the missed first flip finishes.
+        let overlap_at = latch + interval;
+        schedule.damaged_at = Some(overlap_at);
+        schedule.request();
+        assert!(schedule.desktop_due(overlap_at));
+        schedule.render_started(overlap_at);
+        // First flip completes one refresh late: it must still report 2 * interval and grow penalty.
+        let presented = vblank + interval * 2;
+        assert_eq!(
+            schedule.completed(Some(presented), None),
+            Some((interval * 2, true))
+        );
+        assert!(
+            schedule.latch_penalty > Duration::ZERO,
+            "pending miss must survive overlap render_started"
+        );
     }
 
     #[test]
@@ -1088,7 +1313,7 @@ mod long_stall_tests {
         schedule.request();
         schedule.render_started(Duration::ZERO);
         schedule.wait_for_capacity();
-        let token = schedule.rendering;
+        let token = schedule.rendering.map(|prepared| prepared.token);
         for frame in 1..=8 {
             let now = Duration::from_millis(frame * 17);
             schedule.request_cursor_damage();
@@ -1097,7 +1322,7 @@ mod long_stall_tests {
             schedule.flip_started(now);
             assert!(!schedule.cursor_due(now));
             schedule.completed(Some(now), None);
-            assert_eq!(schedule.rendering, token);
+            assert_eq!(schedule.rendering.map(|prepared| prepared.token), token);
             assert!(!schedule.desktop_due(now));
         }
         schedule.submitted();
