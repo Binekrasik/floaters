@@ -262,11 +262,11 @@ def check_tiling_preview(session, name, artifacts):
             return frame.convert("RGB")
 
     def highlighted(pixel):
-        # The preview's light 90% gray tint covers the uniform background at 14% over a
-        # blurred backdrop or 24% without blur; blurring a uniform color leaves it unchanged.
-        return any(all(abs(channel - (base * (1 - alpha) + 255 * 0.9 * alpha)) <= 4
+        # The preview's 36% gray tint covers the uniform background at 22% over a
+        # blurred backdrop or 32% without blur; blurring a uniform color leaves it unchanged.
+        return any(all(abs(channel - (base * (1 - alpha) + 255 * 0.36 * alpha)) <= 4
                        for channel, base in zip(pixel, background))
-                   for alpha in (0.14, 0.24))
+                   for alpha in (0.22, 0.32))
 
     baseline = capture("baseline")
     x, y, w, _ = session.window()["geometry"]

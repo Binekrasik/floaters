@@ -840,7 +840,6 @@ impl Scene<'_> {
                 && preview.id == id
             {
                 elements.extend(preview.elements(
-                    renderer,
                     output_id,
                     origin,
                     now,
