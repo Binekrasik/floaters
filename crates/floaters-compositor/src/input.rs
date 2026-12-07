@@ -256,6 +256,12 @@ impl State {
         );
     }
 
+    /// The area an absolute device's coordinates span.
+    ///
+    /// A device bound to an output through udev's `WL_OUTPUT` spans that output. Otherwise a
+    /// tablet spans the bounding box of every output, which is the layout that tablet drivers
+    /// such as `OpenTabletDriver` map their active area onto, and a touchscreen spans the first
+    /// output.
     fn output_area_for_device(&self, device: &smithay::reexports::input::Device) -> Option<Rect> {
         if let Some(target_name) = device.output_name()
             && let Some(backend) = &self.backend
@@ -276,7 +282,12 @@ impl State {
         {
             return Some(area);
         }
-        self.output_areas().into_iter().next().map(|(_, area)| area)
+        let mut areas = self.output_areas().into_iter().map(|(_, area)| area);
+        if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
+            layout_bounds(areas)
+        } else {
+            areas.next()
+        }
     }
 
     fn absolute_event_position<E: AbsolutePositionEvent<LibinputInputBackend>>(
@@ -1424,6 +1435,36 @@ fn tiling_action(area: Rect, pointer: Point<f64, Logical>) -> Option<Action> {
     }
 }
 
+/// The smallest rectangle containing every area, or `None` when there are none.
+fn layout_bounds(areas: impl IntoIterator<Item = Rect>) -> Option<Rect> {
+    let mut areas = areas.into_iter();
+    let first = areas.next()?;
+    let edges = |area: Rect| {
+        (
+            i64::from(area.x()),
+            i64::from(area.y()),
+            i64::from(area.x()) + i64::from(area.width()),
+            i64::from(area.y()) + i64::from(area.height()),
+        )
+    };
+    let (left, top, right, bottom) = areas.fold(edges(first), |bounds, area| {
+        let (left, top, right, bottom) = edges(area);
+        (
+            bounds.0.min(left),
+            bounds.1.min(top),
+            bounds.2.max(right),
+            bounds.3.max(bottom),
+        )
+    });
+    Rect::new(
+        i32::try_from(left).ok()?,
+        i32::try_from(top).ok()?,
+        u32::try_from(right - left).ok()?,
+        u32::try_from(bottom - top).ok()?,
+    )
+    .ok()
+}
+
 fn extract_stylus_axes<E: TabletToolEvent<LibinputInputBackend>>(
     event: &E,
 ) -> crate::stylus::StylusAxes {
@@ -1585,6 +1626,23 @@ mod tests {
         state.button(0x110, ButtonState::Released, 1);
         assert!(state.consumed_buttons.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn tablets_span_the_bounding_box_of_every_output() {
+        let left = Rect::new(0, 0, 2560, 1440).unwrap();
+        let right = Rect::new(2560, 0, 1920, 1080).unwrap();
+        assert_eq!(
+            layout_bounds([left, right]),
+            Some(Rect::new(0, 0, 4480, 1440).unwrap())
+        );
+        let above = Rect::new(-200, -1080, 1920, 1080).unwrap();
+        assert_eq!(
+            layout_bounds([left, above]),
+            Some(Rect::new(-200, -1080, 2760, 2520).unwrap())
+        );
+        assert_eq!(layout_bounds([left]), Some(left));
+        assert_eq!(layout_bounds([]), None);
     }
 
     #[test]
