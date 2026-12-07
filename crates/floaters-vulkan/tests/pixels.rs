@@ -929,3 +929,36 @@ fn maximum_blur_region_and_pass_budget_fits_descriptor_pool() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn inline_pixel_probe_reads_rendered_color_without_extra_submit() -> TestResult {
+    each_composition(|renderer| {
+        let size = (64, 64);
+        let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+        let full = Rectangle::from_size(size.into());
+        renderer.set_pixel_probe(Some((12, 20)));
+        let sync = {
+            let mut framebuffer = renderer.bind(&mut target)?;
+            let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+            frame.clear(
+                [
+                    f32::from(0x28u8) / 255.0,
+                    f32::from(0xb8u8) / 255.0,
+                    f32::from(0xe8u8) / 255.0,
+                    1.0,
+                ]
+                .into(),
+                &[full],
+            )?;
+            frame.finish()?
+        };
+        let id = renderer.submission_id();
+        sync.wait()?;
+        renderer.reap()?;
+        renderer.set_pixel_probe(None);
+        let samples: Vec<_> = renderer.take_pixel_samples().collect();
+        assert_eq!(samples, vec![(id, 0x0028_b8e8)]);
+        Ok(())
+    })
+}

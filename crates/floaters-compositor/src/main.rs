@@ -7,6 +7,7 @@ mod companion;
 mod config;
 mod cursor;
 mod decorations;
+mod headless;
 mod input;
 mod ipc;
 mod keyboard_layouts;

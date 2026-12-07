@@ -450,7 +450,7 @@ pub(crate) struct SurfaceBuffer {
     pub(crate) surface: WlSurface,
     pub(crate) buffer: Buffer,
 }
-fn partition_buffers(
+pub(crate) fn partition_buffers(
     guards: Vec<SurfaceBuffer>,
     states: &RenderElementStates,
 ) -> (Vec<Buffer>, Vec<Buffer>) {
@@ -1176,7 +1176,11 @@ impl State {
 
 /// When a frame still rendering for `target` is committed with its fence: [`FENCE_COMMIT_LEAD`]
 /// before the target, at most a quarter of the refresh `interval`, and at once without a target.
-fn fence_commit_at(target: Option<Duration>, interval: Duration, now: Duration) -> Duration {
+pub(crate) fn fence_commit_at(
+    target: Option<Duration>,
+    interval: Duration,
+    now: Duration,
+) -> Duration {
     target.map_or(now, |target| {
         target.saturating_sub(FENCE_COMMIT_LEAD.min(interval / 4))
     })

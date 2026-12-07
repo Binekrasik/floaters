@@ -197,6 +197,15 @@ impl State {
                             .map(|output| output.output.clone())
                     })
                     .or_else(|| {
+                        self.headless.as_ref().and_then(|backend| {
+                            backend
+                                .outputs
+                                .iter()
+                                .find(|output| output.id == id)
+                                .map(|output| output.output.clone())
+                        })
+                    })
+                    .or_else(|| {
                         self.nested
                             .as_ref()
                             .filter(|nested| nested.id == id)

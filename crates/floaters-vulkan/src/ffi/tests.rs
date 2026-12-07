@@ -171,6 +171,7 @@ fn flight(device: &Rc<Device>) -> Flight {
         semaphores: Vec::new(),
         images: Vec::new(),
         buffers: Vec::new(),
+        pixel_probe: None,
         blur: blur::Scratch::default(),
         submitted: false,
         staging_used: 0,
@@ -204,6 +205,8 @@ fn engine(device: &Rc<Device>) -> Engine {
         acquired: None,
         submission_id: 0,
         timings: std::collections::VecDeque::new(),
+        pixel_probe: None,
+        pixel_samples: std::collections::VecDeque::new(),
     }
 }
 fn image(device: &Rc<Device>) -> Rc<Image> {

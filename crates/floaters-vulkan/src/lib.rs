@@ -287,6 +287,18 @@ impl VulkanRenderer {
     pub fn take_timings(&mut self) -> impl Iterator<Item = SubmissionTiming> + '_ {
         self.engine.take_timings()
     }
+    /// Sets an optional `(x, y)` pixel coordinate to sample from subsequent offscreen submissions.
+    ///
+    /// When set, the submission appends a 4-byte GPU copy into host-visible memory inside the same
+    /// command buffer, avoiding an extra submission or CPU fence wait. Completed samples are
+    /// collected by [`Self::reap`] and drained through [`Self::take_pixel_samples`].
+    pub fn set_pixel_probe(&mut self, coord: Option<(u32, u32)>) {
+        self.engine.set_pixel_probe(coord);
+    }
+    /// Drains at most 64 completed `(submission_id, rgb24)` pixel samples without waiting.
+    pub fn take_pixel_samples(&mut self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.engine.take_pixel_samples()
+    }
     /// Linux DRM render-device number for DMA-BUF feedback, absent when Vulkan exposes no render node.
     pub fn render_device(&self) -> Option<u64> {
         self.engine.render_device()

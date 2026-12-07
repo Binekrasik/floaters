@@ -160,6 +160,7 @@ pub(crate) struct State {
     pub(crate) native_input: Option<smithay::backend::libinput::LibinputInputBackend>,
     pub(crate) input_pending: bool,
     pub(crate) nested: Option<crate::nested::NestedBackend>,
+    pub(crate) headless: Option<crate::headless::HeadlessBackend>,
     pub(crate) running: bool,
     pub(crate) desktop_windows: Vec<WindowId>,
     pub(crate) switcher: crate::switcher::WindowSwitcher,
@@ -278,6 +279,7 @@ impl State {
             native_input: None,
             input_pending: false,
             nested: None,
+            headless: None,
             running: true,
             desktop_windows: Vec::new(),
             switcher: crate::switcher::WindowSwitcher::default(),
@@ -312,6 +314,8 @@ impl State {
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
         if let Some(backend) = &self.backend {
             backend.areas().collect()
+        } else if let Some(headless) = &self.headless {
+            headless.areas().collect()
         } else {
             self.nested
                 .as_ref()
@@ -329,6 +333,11 @@ impl State {
                 output.schedule.request_damage();
             }
         }
+        if let Some(headless) = &mut self.headless {
+            for output in &mut headless.outputs {
+                output.schedule.request_damage();
+            }
+        }
     }
     pub(crate) fn request_cursor_update(
         &mut self,
@@ -341,6 +350,31 @@ impl State {
             .and_then(|icon| icon.bounds(self.pointer_location));
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
+                let Some(mode) = output.output.current_mode() else {
+                    continue;
+                };
+                let area =
+                    smithay::utils::Rectangle::new(output.origin.into(), mode.size.to_logical(1));
+                if crate::cursor::affects(area, old, new)
+                    || crate::cursor::affects(area, self.cursor_bounds, new)
+                {
+                    if old != new || self.cursor_bounds != new {
+                        output.schedule.request_cursor_damage();
+                    } else {
+                        output.schedule.request_cursor();
+                    }
+                }
+                if crate::cursor::affects(area, self.drag_bounds, drag) {
+                    if self.drag_bounds == drag {
+                        output.schedule.request();
+                    } else {
+                        output.schedule.request_damage();
+                    }
+                }
+            }
+        }
+        if let Some(headless) = &mut self.headless {
+            for output in &mut headless.outputs {
                 let Some(mode) = output.output.current_mode() else {
                     continue;
                 };
@@ -419,6 +453,17 @@ impl State {
     fn request_output_frame(&mut self, id: floaters_core::OutputId, damage_known: bool) {
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
+                if output.id == id {
+                    if damage_known {
+                        output.schedule.request_damage();
+                    } else {
+                        output.schedule.request();
+                    }
+                }
+            }
+        }
+        if let Some(headless) = &mut self.headless {
+            for output in &mut headless.outputs {
                 if output.id == id {
                     if damage_known {
                         output.schedule.request_damage();
@@ -563,6 +608,13 @@ impl State {
         let new_output = self.policy.window(id).map(floaters_core::Window::output);
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
+                if output.id == old_output || Some(output.id) == new_output {
+                    output.schedule.request();
+                }
+            }
+        }
+        if let Some(headless) = &mut self.headless {
+            for output in &mut headless.outputs {
                 if output.id == old_output || Some(output.id) == new_output {
                     output.schedule.request();
                 }
@@ -1061,6 +1113,13 @@ impl CompositorHandler for State {
                     }
                 }
             }
+            if let Some(headless) = &mut self.headless {
+                for output in &mut headless.outputs {
+                    if output.schedule.cursor_dirty() {
+                        output.schedule.request();
+                    }
+                }
+            }
         } else if let Some(id) = self.committed_output(surface) {
             self.request_output_frame(id, buffer_changed);
             // A preview on another output shows this window's content too.
@@ -1181,6 +1240,10 @@ impl DmabufHandler for State {
             .backend
             .as_mut()
             .is_some_and(|backend| backend.renderer.import_dmabuf(&dmabuf, None).is_ok())
+            || self
+                .headless
+                .as_mut()
+                .is_some_and(|backend| backend.renderer.import_dmabuf(&dmabuf, None).is_ok())
             || self
                 .nested
                 .as_mut()

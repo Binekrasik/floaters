@@ -224,6 +224,7 @@ struct Flight {
     semaphores: Vec<vk::Semaphore>,
     images: Vec<Rc<Image>>,
     buffers: Vec<Rc<HostBuffer>>,
+    pixel_probe: Option<(Rc<HostBuffer>, Fourcc)>,
     blur: blur::Scratch,
     submitted: bool,
     staging_used: usize,
@@ -245,6 +246,7 @@ impl Flight {
             semaphores: Vec::new(),
             images: Vec::new(),
             buffers: Vec::new(),
+            pixel_probe: None,
             blur: blur::Scratch::default(),
             submitted: false,
             staging_used: 0,
@@ -324,6 +326,7 @@ impl Flight {
         self.staging_used = 0;
         self.staging_bytes = 0;
         self.semaphore_used = 0;
+        self.pixel_probe = None;
         // SAFETY: Reset returned this command buffer to its initial state.
         unsafe {
             self.device.raw.begin_command_buffer(
@@ -394,6 +397,7 @@ impl Flight {
     }
     fn recycle(&mut self) {
         self.submitted = false;
+        self.pixel_probe = None;
         self.images.clear();
         self.buffers.truncate(self.staging_used);
         let mut retained = 0usize;
@@ -460,6 +464,19 @@ impl Flight {
             execution,
             readiness: submitted.elapsed(),
         }))
+    }
+    fn pixel_sample(&self) -> Result<Option<(u64, u32)>, Error> {
+        let (Some((id, _)), Some((buffer, format))) = (self.submission, &self.pixel_probe) else {
+            return Ok(None);
+        };
+        let bytes = read_host_pixel(buffer)?;
+        let rgb = match format {
+            Fourcc::Abgr8888 | Fourcc::Xbgr8888 => {
+                (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2])
+            }
+            _ => (u32::from(bytes[2]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[0]),
+        };
+        Ok(Some((id, rgb)))
     }
     fn complete(&self) -> Result<bool, Error> {
         // SAFETY: The fence is live and host access is confined to this engine.
@@ -614,6 +631,8 @@ pub(super) struct Engine {
     acquired: Option<wsi::Acquired>,
     submission_id: u64,
     timings: std::collections::VecDeque<SubmissionTiming>,
+    pixel_probe: Option<(u32, u32)>,
+    pixel_samples: std::collections::VecDeque<(u64, u32)>,
 }
 struct DmaFormat {
     format: Format,
@@ -684,6 +703,8 @@ impl Engine {
             acquired: None,
             submission_id: 0,
             timings: std::collections::VecDeque::with_capacity(64),
+            pixel_probe: None,
+            pixel_samples: std::collections::VecDeque::with_capacity(64),
         })
     }
     pub(super) fn presentation_fd(&self) -> Result<Option<OwnedFd>, Error> {
@@ -731,6 +752,12 @@ impl Engine {
                     }
                     self.timings.push_back(timing);
                 }
+                if let Some(sample) = finished.pixel_sample()? {
+                    if self.pixel_samples.len() == 64 {
+                        self.pixel_samples.pop_front();
+                    }
+                    self.pixel_samples.push_back(sample);
+                }
                 finished.recycle();
                 self.idle.push(finished);
             } else {
@@ -758,6 +785,12 @@ impl Engine {
     }
     pub(super) fn take_timings(&mut self) -> impl Iterator<Item = SubmissionTiming> + '_ {
         self.timings.drain(..)
+    }
+    pub(super) fn set_pixel_probe(&mut self, coord: Option<(u32, u32)>) {
+        self.pixel_probe = coord;
+    }
+    pub(super) fn take_pixel_samples(&mut self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.pixel_samples.drain(..)
     }
     fn flight(&mut self) -> Result<Flight, Error> {
         if self
@@ -1114,6 +1147,57 @@ impl Engine {
                 false,
                 false,
             );
+        } else if target.dma.is_none()
+            && let Some((px, py)) = self.pixel_probe
+            && px < target.width
+            && py < target.height
+        {
+            let raw = flight.stage(&[0; 4])?;
+            let buffer = Rc::clone(
+                flight
+                    .buffers
+                    .get(flight.staging_used - 1)
+                    .ok_or(Error::Invalid("pixel probe staging slot"))?,
+            );
+            barrier(
+                flight,
+                target,
+                target_layout,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                false,
+                false,
+            );
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(color_layers())
+                .image_offset(vk::Offset3D {
+                    x: i32::try_from(px).map_err(|_| Error::Invalid("pixel probe x overflow"))?,
+                    y: i32::try_from(py).map_err(|_| Error::Invalid("pixel probe y overflow"))?,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                })];
+            // SAFETY: Pixel coordinate is in bounds, 4-byte staging slot is retained by this flight.
+            unsafe {
+                self.device.raw.cmd_copy_image_to_buffer(
+                    flight.command,
+                    target.raw,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    raw,
+                    &region,
+                );
+            };
+            barrier(
+                flight,
+                target,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target_layout,
+                false,
+                false,
+            );
+            flight.pixel_probe = Some((buffer, target.format));
         }
         let images = flight.images.clone();
         let sync = self.submit(reservation, dependencies, true, acquired)?;
@@ -2575,6 +2659,26 @@ fn read_host(buffer: &HostBuffer) -> Result<Vec<u8>, Error> {
     }?;
     // SAFETY: Both pointers cover buffer.len initialized bytes and cannot overlap.
     unsafe { std::ptr::copy_nonoverlapping(pointer.cast(), bytes.as_mut_ptr(), buffer.len) };
+    // SAFETY: Mapping is live and no Rust reference to it escapes.
+    unsafe { buffer.device.raw.unmap_memory(buffer.memory) };
+    Ok(bytes)
+}
+fn read_host_pixel(buffer: &HostBuffer) -> Result<[u8; 4], Error> {
+    if buffer.len < 4 {
+        return Err(Error::Invalid("pixel probe buffer smaller than one pixel"));
+    }
+    let mut bytes = [0u8; 4];
+    // SAFETY: The host-visible coherent allocation is no longer pending GPU writes.
+    let pointer = unsafe {
+        buffer.device.raw.map_memory(
+            buffer.memory,
+            0,
+            vk::WHOLE_SIZE,
+            vk::MemoryMapFlags::empty(),
+        )
+    }?;
+    // SAFETY: Both pointers cover four initialized bytes and cannot overlap.
+    unsafe { std::ptr::copy_nonoverlapping(pointer.cast(), bytes.as_mut_ptr(), 4) };
     // SAFETY: Mapping is live and no Rust reference to it escapes.
     unsafe { buffer.device.raw.unmap_memory(buffer.memory) };
     Ok(bytes)

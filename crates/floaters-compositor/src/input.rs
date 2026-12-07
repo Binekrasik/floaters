@@ -94,7 +94,10 @@ pub(crate) fn resize_edge(edge: xdg_toplevel::ResizeEdge) -> Option<ResizeEdge> 
 
 impl State {
     pub(crate) fn process_input(&mut self, event: InputEvent<LibinputInputBackend>) {
-        if !self.backend.as_ref().is_some_and(|backend| backend.active) && self.nested.is_none() {
+        if !self.backend.as_ref().is_some_and(|backend| backend.active)
+            && self.nested.is_none()
+            && self.headless.is_none()
+        {
             return;
         }
         match event {
