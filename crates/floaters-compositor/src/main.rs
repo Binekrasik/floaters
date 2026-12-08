@@ -52,10 +52,28 @@ fn main() -> anyhow::Result<()> {
     let Some(options) = cli::Options::parse()? else {
         return Ok(());
     };
+    if options.backend == cli::BackendKind::Drm && !options.check {
+        mark_wayland_session();
+    }
     let _supervisor = if options.check {
         None
     } else {
         Some(config::supervisor::Supervisor::start()?)
     };
     runtime::run(&options)
+}
+
+/// Sets `XDG_SESSION_TYPE=wayland`, which libseat's logind backend passes to `Session.SetType` when
+/// it takes control of the seat. A session started from a VT then counts as graphical: logind
+/// prefers it over tty sessions as the user's display session, which polkit uses for processes
+/// in no session, and oo7-daemon uses graphical prompts for its applications. logind restores the
+/// original type when the compositor releases the session.
+#[expect(
+    unsafe_code,
+    reason = "std::env::set_var is unsafe because of concurrent readers"
+)]
+fn mark_wayland_session() {
+    // SAFETY: `main` calls this before the configuration supervisor, the event loop or any other
+    // thread starts, so no other thread can read or write the environment concurrently.
+    unsafe { std::env::set_var("XDG_SESSION_TYPE", "wayland") };
 }
