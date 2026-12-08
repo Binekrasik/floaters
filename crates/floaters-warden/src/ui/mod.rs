@@ -354,6 +354,8 @@ impl Runtime {
         active.host.paint(WindowId::MAIN, &mut scene);
         active.host.end_frame();
         if !commit_frame(shm, &qh, active, &scene, (pixel_width, pixel_height), scale) {
+            // Retrying at once would fail the same way; the next change draws again.
+            active.needs_draw = false;
             return;
         }
         active.frame_pending = true;
@@ -424,6 +426,11 @@ fn commit_frame(
                 return false;
             }
         };
+    // The pool rounds slots up to 64 bytes, and the renderer takes exactly one frame's pixels.
+    let Some(canvas) = canvas.get_mut(..len) else {
+        tracing::warn!(len, "the shared memory slot is smaller than the frame");
+        return false;
+    };
     if !render_into(
         scene,
         pixel_width,
@@ -432,6 +439,7 @@ fn commit_frame(
         canvas,
         ChannelOrder::Bgra,
     ) {
+        tracing::warn!(pixel_width, pixel_height, "draw the dialog");
         return false;
     }
     let surface = active.layer.wl_surface();

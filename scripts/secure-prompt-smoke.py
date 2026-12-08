@@ -18,7 +18,7 @@ import struct
 import tempfile
 import time
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageChops, ImageStat
 
 
 CLIENT = '''
@@ -158,6 +158,14 @@ def main():
         assert log_has("length=3"), "the password field did not receive exactly a, s and d"
         second = grab("second-step")
         assert pink_fraction(second) < 0.001, "client pixels show between prompt steps"
+        # The grant button turns on 500 ms after the step appears, so the dialog has to draw again.
+        time.sleep(0.8)
+        armed = grab("second-step-armed")
+        x, y, width, height = prompt_layer()["geometry"]
+        crop = (x, y, x + width, y + height)
+        before_arm = Image.open(second).convert("RGB").crop(crop)
+        after_arm = Image.open(armed).convert("RGB").crop(crop)
+        assert ImageChops.difference(before_arm, after_arm).getbbox(), "the second step stopped redrawing"
         # Tab only moves focus between the dialog's buttons; Alt+Tab must not open the switcher.
         key(KEY_LEFTALT, True)
         tap(KEY_TAB)

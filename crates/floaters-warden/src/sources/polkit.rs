@@ -226,6 +226,7 @@ impl Agent {
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
     ) -> Result<(), AgentError> {
+        tracing::info!(action = %action_id, "polkit asked for authentication");
         let (cancel, cancelled) = async_channel::bounded(1);
         self.cancels
             .lock()
@@ -586,7 +587,42 @@ pub async fn run(hub: Hub) -> Result<zbus::Connection> {
         .await
         .context("register the polkit authentication agent")?;
     tracing::info!(%session, "polkit authentication agent registered");
+    match display_session(&connection).await {
+        Ok(Some(display_id)) if display_id != session => tracing::warn!(
+            "polkit sends requests from processes outside session {session}, such as apps started \
+             from another session or as systemd user services, to the agent of session \
+             {display_id}, the user's display session"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::debug!("read the logind display session: {error:#}"),
+    }
     Ok(connection)
+}
+
+/// The ID of the user's display session, which polkit uses for processes in no session.
+async fn display_session(connection: &zbus::Connection) -> Result<Option<String>> {
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "GetUser",
+            &(rustix::process::getuid().as_raw(),),
+        )
+        .await?;
+    let path: zbus::zvariant::OwnedObjectPath = reply.body().deserialize()?;
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.login1"),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.User", "Display"),
+        )
+        .await?;
+    let display: OwnedValue = reply.body().deserialize()?;
+    let (id, _path): (String, zbus::zvariant::OwnedObjectPath) = display.try_into()?;
+    Ok(Some(id).filter(|id| !id.is_empty()))
 }
 
 /// The ID of the logind session the warden runs in.
