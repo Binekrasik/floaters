@@ -3513,6 +3513,7 @@ dependencies = [
 [[package]]
 name = "thornyui"
 version = "0.1.0"
+source = "git+ssh://git@github.com/Binekrasik/thornyui.git?rev=c3f545d#c3f545d1b2dcc345feb808d80ca161f1384aea05"
 dependencies = [
  "bytemuck",
  "cosmic-text",
