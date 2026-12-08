@@ -190,6 +190,9 @@ pub(crate) struct State {
     /// An output for layer surfaces in tests, which have no backend.
     #[cfg(test)]
     pub(crate) test_layer_output: Option<(floaters_core::OutputId, Rect, smithay::output::Output)>,
+    /// The output area pointer and stylus motion is clamped to in tests, which have no backend.
+    #[cfg(test)]
+    pub(crate) test_output_area: Option<(floaters_core::OutputId, Rect)>,
     pub(crate) layer_transition_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     /// Workspace popups were last valid for; a change closes them.
     pub(crate) popup_workspace: floaters_core::WorkspaceId,
@@ -319,6 +322,8 @@ impl State {
             preview: crate::preview::Previews::default(),
             #[cfg(test)]
             test_layer_output: None,
+            #[cfg(test)]
+            test_output_area: None,
             layer_transition_timer: None,
             popup_workspace: floaters_core::WorkspaceId(0),
             input_serials: VecDeque::with_capacity(64),
@@ -335,6 +340,10 @@ impl State {
         Ok(state)
     }
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
+        #[cfg(test)]
+        if let Some(area) = self.test_output_area {
+            return vec![area];
+        }
         if let Some(backend) = &self.backend {
             backend.areas().collect()
         } else if let Some(headless) = &self.headless {
@@ -456,11 +465,14 @@ impl State {
     }
 
     pub(crate) fn update_cursor(&mut self) {
+        let pointer_image = self
+            .cursor_override
+            .map_or_else(|| self.client_cursor.clone(), CursorImageStatus::Named);
+        self.set_stylus_pointer_cursor_hidden(pointer_image == CursorImageStatus::Hidden);
         let image = if self.stylus.drives_pointer {
             CursorImageStatus::Hidden
         } else {
-            self.cursor_override
-                .map_or_else(|| self.client_cursor.clone(), CursorImageStatus::Named)
+            pointer_image
         };
         if self.cursor == image {
             return;
@@ -1254,7 +1266,6 @@ impl ClientDndGrabHandler for State {
         self.request_cursor_update(self.cursor_bounds);
     }
 }
-impl smithay::wayland::tablet_manager::TabletSeatHandler for State {}
 impl ServerDndGrabHandler for State {
     fn send(&mut self, _mime: String, _fd: OwnedFd, _seat: Seat<Self>) {}
 }

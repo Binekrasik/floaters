@@ -19,6 +19,7 @@ mod pointer_constraints;
 mod resizing;
 mod responsiveness;
 mod shell_surface;
+mod stylus;
 mod switcher;
 mod switcher_content;
 mod toplevel_drag;

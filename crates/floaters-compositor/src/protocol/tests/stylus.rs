@@ -1,0 +1,119 @@
+//! The stylus dot hides while the client beneath hides its cursor, on either stylus route.
+use super::{resizing::window_client, *};
+use crate::stylus::{StylusAxes, synthetic_tablet, synthetic_tool};
+
+fn stylus_to(state: &mut State, x: f64, y: f64) {
+    state.stylus_motion(
+        synthetic_tablet(),
+        synthetic_tool(),
+        (x, y).into(),
+        StylusAxes::default(),
+        1,
+    );
+}
+
+#[test]
+fn stylus_dot_hides_with_the_pointer_cursor_of_a_client_without_tablet_support()
+-> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, _, _) = window_client(&mut display, &mut state, false)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+
+    stylus_to(&mut state, 200.0, 200.0);
+    assert!(state.stylus.drives_pointer);
+    assert!(state.stylus.bounds().is_some());
+    state.cursor_image(&state.seat.clone(), CursorImageStatus::Hidden);
+    assert!(
+        state.stylus.bounds().is_none(),
+        "a client that hides its pointer cursor hides the stylus dot"
+    );
+    stylus_to(&mut state, 600.0, 500.0);
+    assert!(
+        state.stylus.bounds().is_some(),
+        "the desktop shows the dot again"
+    );
+    stylus_to(&mut state, 200.0, 200.0);
+    state.cursor_image(&state.seat.clone(), CursorImageStatus::default_named());
+    assert!(state.stylus.bounds().is_some());
+    Ok(())
+}
+
+#[test]
+fn stylus_dot_hides_when_a_tablet_client_unsets_the_tool_cursor() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, _) = window_client(&mut display, &mut state, false)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let globals = {
+        // window_client consumed the registry events; list the globals again.
+        wire.write_all(&words(&[1, (12 << 16) | 1, 14]))?;
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
+        let events = drain(&mut wire)?;
+        let mut remaining = events.as_slice();
+        let mut globals = Globals::new();
+        while remaining.len() >= 8 {
+            let size = usize::try_from(u32::from_ne_bytes(remaining[4..8].try_into()?) >> 16)?;
+            let event = &remaining[..size];
+            if u32::from_ne_bytes(event[0..4].try_into()?) == 14 {
+                let length = usize::try_from(u32::from_ne_bytes(event[12..16].try_into()?))?;
+                globals.insert(
+                    event[16..16 + length - 1].to_vec(),
+                    u32::from_ne_bytes(event[8..12].try_into()?),
+                );
+            }
+            remaining = &remaining[size..];
+        }
+        globals
+    };
+    bind_global(&mut wire, &globals, "zwp_tablet_manager_v2", 1, 15)?;
+    // zwp_tablet_manager_v2.get_tablet_seat(new_id 16, wl_seat 6)
+    wire.write_all(&words(&[15, 16 << 16, 16, 6]))?;
+    display.dispatch_clients(&mut state)?;
+
+    stylus_to(&mut state, 200.0, 200.0);
+    display.flush_clients()?;
+    let events = drain(&mut wire)?;
+    let mut remaining = events.as_slice();
+    let mut tool = None;
+    while remaining.len() >= 8 {
+        let header = u32::from_ne_bytes(remaining[4..8].try_into()?);
+        let size = usize::try_from(header >> 16)?;
+        // zwp_tablet_seat_v2.tool_added(new_id)
+        if u32::from_ne_bytes(remaining[0..4].try_into()?) == 16 && header & 0xffff == 1 {
+            tool = Some(u32::from_ne_bytes(remaining[8..12].try_into()?));
+        }
+        remaining = &remaining[size..];
+    }
+    let tool = tool.expect("tablet seat announces the stylus");
+    assert!(
+        !state.stylus.drives_pointer,
+        "a tablet client gets the stylus"
+    );
+    assert!(state.stylus.bounds().is_some());
+
+    // zwp_tablet_tool_v2.set_cursor(serial, null surface, 0, 0)
+    wire.write_all(&words(&[tool, 24 << 16, 0, 0, 0, 0]))?;
+    display.dispatch_clients(&mut state)?;
+    assert!(
+        state.stylus.bounds().is_none(),
+        "unsetting the tool cursor hides the dot"
+    );
+    stylus_to(&mut state, 210.0, 210.0);
+    assert!(state.stylus.bounds().is_none(), "the dot stays hidden");
+
+    stylus_to(&mut state, 600.0, 500.0);
+    assert!(
+        state.stylus.bounds().is_some(),
+        "leaving the client shows the dot"
+    );
+    stylus_to(&mut state, 200.0, 200.0);
+    assert!(
+        state.stylus.bounds().is_some(),
+        "the tool cursor is undefined again after proximity_in"
+    );
+    Ok(())
+}

@@ -4,6 +4,11 @@
 //! Everywhere else (the shell, server-side decorations, the desktop and clients without
 //! tablet support) the stylus drives the pointer: the tip presses the primary button and
 //! the barrel buttons press the secondary and middle buttons.
+//!
+//! The dot hides while the client under the stylus hides its cursor: with
+//! `zwp_tablet_tool_v2.set_cursor` and a null surface on the tablet route, and with
+//! `wl_pointer.set_cursor` and a null surface on the pointer route. A cursor surface a client
+//! sets for the tool isn't drawn; the dot stands in for it.
 use crate::{input::SurfaceTarget, protocol::State, scene::SceneElement};
 use floaters_vulkan::{Error, VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::{
@@ -18,6 +23,7 @@ use smithay::{
             utils::CommitCounter,
         },
     },
+    input::pointer::CursorImageStatus,
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
         wayland_server::protocol::wl_surface::WlSurface,
@@ -25,7 +31,9 @@ use smithay::{
     utils::{
         Buffer, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Serial, Transform,
     },
-    wayland::tablet_manager::{TabletDescriptor, TabletHandle, TabletSeatTrait, TabletToolHandle},
+    wayland::tablet_manager::{
+        TabletDescriptor, TabletHandle, TabletSeatHandler, TabletSeatTrait, TabletToolHandle,
+    },
 };
 use std::{
     collections::BTreeSet,
@@ -164,6 +172,9 @@ struct ActiveStylus {
     /// The tablet-aware surface that the tip or a button holds.
     grab: Option<WlSurface>,
     focused: Option<WlSurface>,
+    /// The tablet-focused surface whose client hid the tool's cursor; cleared whenever the tool
+    /// enters a surface, as the cursor is undefined until the client sets it again.
+    hidden_on: Option<WlSurface>,
     /// The `zwp_tablet_tool_v2.down` serial of the current contact on `grab`.
     down_serial: Option<Serial>,
     /// Pointer buttons the stylus holds on surfaces without tablet support.
@@ -207,6 +218,7 @@ impl ActiveStylus {
             buttons: BTreeSet::new(),
             grab: None,
             focused: None,
+            hidden_on: None,
             down_serial: None,
             pointer_buttons: BTreeSet::new(),
             compression: 0.0,
@@ -270,6 +282,8 @@ pub(crate) struct StylusState {
     /// Whether the stylus moved the pointer last, which hides the pointer's cursor until the
     /// mouse moves so the stylus dot stays the only cursor.
     pub(crate) drives_pointer: bool,
+    /// Whether the pointer's cursor, as the stylus found it, is hidden by the client beneath.
+    pointer_cursor_hidden: bool,
     id: Id,
     commit: CommitCounter,
     last_rendered_step: Option<usize>,
@@ -281,6 +295,7 @@ impl Default for StylusState {
         Self {
             active: None,
             drives_pointer: false,
+            pointer_cursor_hidden: false,
             id: Id::new(),
             commit: CommitCounter::default(),
             last_rendered_step: None,
@@ -302,9 +317,21 @@ impl StylusState {
             .is_some_and(|active| active.advance(now))
     }
 
-    /// Logical bounds of the stylus dot cursor when in proximity.
+    /// The stylus in proximity, if its dot is shown: hidden while the client the stylus reaches
+    /// hides its cursor.
+    fn shown(&self) -> Option<&ActiveStylus> {
+        let active = self.active.as_ref()?;
+        let hidden = if active.focused.is_some() {
+            active.hidden_on.is_some() && active.hidden_on == active.focused
+        } else {
+            self.drives_pointer && self.pointer_cursor_hidden
+        };
+        (!hidden).then_some(active)
+    }
+
+    /// Logical bounds of the stylus dot cursor when shown.
     pub(crate) fn bounds(&self) -> Option<Rectangle<i32, Logical>> {
-        let pos = self.active.as_ref()?.position.to_i32_round::<i32>();
+        let pos = self.shown()?.position.to_i32_round::<i32>();
         Some(Rectangle::new(
             (
                 pos.x.checked_sub(DOT_SIZE / 2)?,
@@ -315,13 +342,16 @@ impl StylusState {
         ))
     }
 
-    /// Builds the stylus dot cursor element for an output at `origin`, if in proximity.
+    /// Builds the stylus dot cursor element for an output at `origin`, if shown.
     pub(crate) fn element(
         &mut self,
         renderer: &mut VulkanRenderer,
         origin: (i32, i32),
         now: Instant,
     ) -> Result<Option<SceneElement>, Error> {
+        if self.shown().is_none() {
+            return Ok(None);
+        }
         let Some(active) = &mut self.active else {
             return Ok(None);
         };
@@ -570,6 +600,9 @@ impl State {
                     .is_none_or(|active| active.focused.as_ref() != Some(&focus.0));
                 if let Some(active) = &mut self.stylus.active {
                     active.focused = Some(focus.0.clone());
+                    if entering {
+                        active.hidden_on = None;
+                    }
                 }
                 let serial = SERIAL_COUNTER.next_serial();
                 self.record_input_serial(serial, Some(focus.0.clone()));
@@ -1059,6 +1092,17 @@ impl State {
         }
     }
 
+    /// Records whether the pointer's cursor without the stylus, as the client beneath or the
+    /// compositor sets it, is hidden, which hides the dot while the stylus drives the pointer.
+    pub(crate) fn set_stylus_pointer_cursor_hidden(&mut self, hidden: bool) {
+        if self.stylus.pointer_cursor_hidden == hidden {
+            return;
+        }
+        let old_bounds = self.stylus.bounds();
+        self.stylus.pointer_cursor_hidden = hidden;
+        self.request_stylus_damage(old_bounds, self.stylus.bounds());
+    }
+
     fn sync_stylus_cursor_timer(&mut self) {
         if self.stylus_cursor_timer.is_some() || !self.stylus.is_animating() {
             return;
@@ -1104,6 +1148,26 @@ impl State {
             nested.dirty = true;
             nested.window.request_redraw();
         }
+    }
+}
+
+impl TabletSeatHandler for State {
+    fn tablet_tool_image(&mut self, tool: &TabletToolDescriptor, image: CursorImageStatus) {
+        let old_bounds = self.stylus.bounds();
+        let Some(active) = self
+            .stylus
+            .active
+            .as_mut()
+            .filter(|active| active.tool == *tool)
+        else {
+            return;
+        };
+        // Smithay only reports requests from the client the tool is over.
+        active.hidden_on = match image {
+            CursorImageStatus::Hidden => active.focused.clone(),
+            CursorImageStatus::Named(_) | CursorImageStatus::Surface(_) => None,
+        };
+        self.request_stylus_damage(old_bounds, self.stylus.bounds());
     }
 }
 
