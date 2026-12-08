@@ -1360,7 +1360,7 @@ impl NativeOutput {
             .prepared_commit_at(now)
             .is_some_and(|commit_at| commit_at <= now)
         {
-            let valid = if self
+            if self
                 .prepared
                 .as_ref()
                 .is_some_and(|frame| frame.hardware_cursor)
@@ -1369,23 +1369,25 @@ impl NativeOutput {
                     cursor_elements(renderer, cursor, cursor_theme, pointer.0, self.origin)?;
                 let refreshed = !drag_icon
                     && elements.len() == 1
-                    && self.scanout.refresh_prepared_cursor(&elements[0]);
+                    && self.scanout.refresh_prepared_cursor(renderer, &elements[0]);
                 if refreshed {
                     let shown = self.shown_cursor(pointer.0);
                     if let Some(frame) = &mut self.prepared {
                         frame.timing.cursor = shown;
                     }
+                    self.send_cursor_frames(cursor, now);
+                } else {
+                    // A cursor that hid, left this output or now travels with a drag icon is
+                    // removed. One the plane cannot show stays as prepared until the next
+                    // frame renders it: an outdated image beats a refresh without a cursor.
+                    if drag_icon || elements.is_empty() {
+                        self.scanout.clear_prepared_cursor();
+                        if let Some(frame) = &mut self.prepared {
+                            frame.hardware_cursor = false;
+                        }
+                    }
+                    self.schedule.request_damage();
                 }
-                refreshed
-            } else {
-                true
-            };
-            if !valid {
-                self.scanout.clear_prepared_cursor();
-                if let Some(frame) = &mut self.prepared {
-                    frame.hardware_cursor = false;
-                }
-                self.schedule.request_damage();
             }
             if let Some(sample) = pointer.1 {
                 self.latency.record(
@@ -1463,10 +1465,11 @@ impl NativeOutput {
             self.origin,
         )?;
         let update = if elements.len() == 1 && !self.cursor_plane_disabled {
-            match self
-                .scanout
-                .queue_cursor_position(&elements[0], OutputPresentationFeedback::new(&self.output))
-            {
+            match self.scanout.queue_cursor_position(
+                renderer,
+                &elements[0],
+                OutputPresentationFeedback::new(&self.output),
+            ) {
                 Ok(update) => update,
                 Err(error) => {
                     let error = anyhow::Error::new(error).context("update KMS cursor");
@@ -1505,10 +1508,12 @@ impl NativeOutput {
                         now.saturating_sub(sample),
                     );
                 }
+                self.send_cursor_frames(cursor, now);
                 return Ok(true);
             }
             CursorUpdate::Unchanged => {
                 self.schedule.cursor_updated();
+                self.send_cursor_frames(cursor, now);
                 if !self.schedule.can_render(now) {
                     return Ok(true);
                 }
@@ -1522,6 +1527,19 @@ impl NativeOutput {
         }
 
         Ok(false)
+    }
+    /// Answers the frame callbacks of a client cursor surface that a cursor-only update
+    /// showed, so cursor commits need no desktop frame.
+    fn send_cursor_frames(
+        &self,
+        cursor: &smithay::input::pointer::CursorImageStatus,
+        now: Duration,
+    ) {
+        if let smithay::input::pointer::CursorImageStatus::Surface(surface) = cursor {
+            send_frames_surface_tree(surface, &self.output, now, None, |_, _| {
+                Some(self.output.clone())
+            });
+        }
     }
     #[expect(
         clippy::too_many_arguments,

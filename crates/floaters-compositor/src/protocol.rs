@@ -1134,15 +1134,9 @@ impl CompositorHandler for State {
             }
             self.request_cursor_update(self.cursor_bounds);
         } else if matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == &root) {
+            // Native hardware cursors answer frame callbacks from cursor-only updates, which
+            // run even when the plane image and position are unchanged.
             self.request_cursor_update(self.cursor_bounds);
-            // Cursor commits can request callbacks even when the plane image and position are unchanged.
-            if let Some(backend) = &mut self.backend {
-                for output in &mut backend.outputs {
-                    if output.schedule.cursor_dirty() {
-                        output.schedule.request();
-                    }
-                }
-            }
             if let Some(headless) = &mut self.headless {
                 for output in &mut headless.outputs {
                     if output.schedule.cursor_dirty() {
