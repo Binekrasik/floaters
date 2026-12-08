@@ -501,13 +501,7 @@ pub(crate) fn cursor_elements(
     let mut elements = Vec::new();
     let mut guards = Vec::new();
     if let smithay::input::pointer::CursorImageStatus::Surface(surface) = image {
-        let hotspot = with_states(surface, |states| {
-            states
-                .data_map
-                .get::<smithay::input::pointer::CursorImageSurfaceData>()
-                .and_then(|data| data.lock().ok())
-                .map_or(Point::from((0, 0)), |attributes| attributes.hotspot)
-        });
+        let hotspot = crate::cursor::hotspot(surface);
         if crate::cursor::bounds(image, cursor_theme, pointer_location).is_none() {
             return Ok((elements, guards));
         }
@@ -659,6 +653,51 @@ impl Scene<'_> {
         }
     }
 
+    /// Front-to-back elements of the pointer's cursor and the stylus cursor. The stylus shows the
+    /// client's tool cursor surface or the dot, composited either way, so the mouse cursor keeps
+    /// the hardware cursor plane.
+    fn cursors(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        origin: (i32, i32),
+    ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let mut surfaces = Vec::new();
+        let (mut elements, mut guards) = cursor_elements(
+            renderer,
+            self.cursor,
+            self.cursor_theme,
+            self.pointer_location,
+            origin,
+        )?;
+        if !elements.is_empty()
+            && let smithay::input::pointer::CursorImageStatus::Surface(surface) = self.cursor
+        {
+            surfaces.push(surface.clone());
+        }
+        if let Some((surface, location)) = self.stylus.cursor_surface() {
+            if let (Some(x), Some(y)) = (
+                location.x.checked_sub(origin.0),
+                location.y.checked_sub(origin.1),
+            ) {
+                elements.extend(surface_elements(
+                    renderer,
+                    &surface,
+                    (x, y).into(),
+                    (1.0, 1.0),
+                    Kind::Unspecified,
+                ));
+                retain_buffers(&surface, &mut guards);
+                surfaces.push(surface);
+            }
+        } else if let Some(dot) =
+            self.stylus
+                .element(renderer, origin, std::time::Instant::now())?
+        {
+            elements.push(dot);
+        }
+        Ok((elements, surfaces, guards))
+    }
+
     /// The desktop: windows, layers, popups, the switcher and the cursor.
     fn desktop_elements(
         self,
@@ -668,27 +707,7 @@ impl Scene<'_> {
         backdrops: &mut blur::Backdrops,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
         let mut scene = self;
-        let now = std::time::Instant::now();
-        let mut elements = Vec::<SceneElement>::new();
-        let mut surfaces = Vec::new();
-        let mut guards = Vec::new();
-        let (cursor_elements, cursor_guards) = cursor_elements(
-            renderer,
-            scene.cursor,
-            scene.cursor_theme,
-            scene.pointer_location,
-            origin,
-        )?;
-        if !cursor_elements.is_empty()
-            && let smithay::input::pointer::CursorImageStatus::Surface(surface) = scene.cursor
-        {
-            surfaces.push(surface.clone());
-        }
-        elements.extend(cursor_elements);
-        guards.extend(cursor_guards);
-        if let Some(stylus_cursor) = scene.stylus.element(renderer, origin, now)? {
-            elements.push(stylus_cursor);
-        }
+        let (mut elements, mut surfaces, mut guards) = scene.cursors(renderer, origin)?;
         elements.extend(scene.overlay.take());
         if let Some(icon) = scene.drag_icon
             && let Some(location) = icon.location(scene.pointer_location, origin)

@@ -369,25 +369,38 @@ pub(crate) fn bounds(
     let position = position.to_i32_round::<i32>();
     match image {
         CursorImageStatus::Hidden => None,
-        CursorImageStatus::Surface(surface) => {
-            let hotspot = with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<CursorImageSurfaceData>()
-                    .and_then(|data| data.lock().ok())
-                    .map_or(Point::from((0, 0)), |data| data.hotspot)
-            });
-            surface_bounds(
-                surface,
-                (
-                    position.x.checked_sub(hotspot.x)?,
-                    position.y.checked_sub(hotspot.y)?,
-                )
-                    .into(),
-            )
-        }
+        CursorImageStatus::Surface(surface) => surface_cursor_bounds(surface, position),
         CursorImageStatus::Named(_) => theme.bounds(position),
     }
+}
+
+/// The hotspot a client set for its cursor `surface`.
+pub(crate) fn hotspot(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> Point<i32, Logical> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .and_then(|data| data.lock().ok())
+            .map_or(Point::from((0, 0)), |data| data.hotspot)
+    })
+}
+
+/// Bounds of the cursor `surface` with its hotspot at `position`.
+pub(crate) fn surface_cursor_bounds(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    position: Point<i32, Logical>,
+) -> Option<Rectangle<i32, Logical>> {
+    let hotspot = hotspot(surface);
+    surface_bounds(
+        surface,
+        (
+            position.x.checked_sub(hotspot.x)?,
+            position.y.checked_sub(hotspot.y)?,
+        )
+            .into(),
+    )
 }
 
 pub(crate) fn affects(

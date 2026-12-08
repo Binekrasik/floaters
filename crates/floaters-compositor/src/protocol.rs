@@ -1165,7 +1165,9 @@ impl CompositorHandler for State {
                     }
                 }
             }
-        } else if let Some(id) = self.committed_output(surface) {
+        } else if !self.stylus_cursor_committed(&root)
+            && let Some(id) = self.committed_output(surface)
+        {
             self.request_output_frame(id, buffer_changed);
             // A preview on another output shows this window's content too.
             if buffer_changed && self.previews_shown() {
