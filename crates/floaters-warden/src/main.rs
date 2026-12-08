@@ -6,8 +6,8 @@
 //!
 //! The compositor starts it with a `WAYLAND_SOCKET`. `--sources` picks the sources to register;
 //! nested sessions use `access,askpass` so the host's polkit agent and keyring prompter keep
-//! their registrations. `--test-prompt`, in debug builds only, shows a two-step prompt at startup
-//! for visual tests.
+//! their registrations. `--test-prompt` shows a two-step prompt at startup, for trying the dialog
+//! and for visual tests.
 use anyhow::{Context as _, Result, bail};
 use async_executor::Executor;
 use floaters_warden::{hub::Hub, secret, sources};
@@ -30,9 +30,11 @@ fn parse(arguments: impl Iterator<Item = String>) -> Result<Options> {
                 let list = arguments.next().context("--sources needs a list")?;
                 options.sources = list.parse()?;
             }
-            "--test-prompt" if cfg!(debug_assertions) => options.test_prompt = true,
+            "--test-prompt" => options.test_prompt = true,
             "--help" | "-h" => {
-                println!("floaters-warden [--sources all|polkit,keyring,access,askpass]");
+                println!(
+                    "floaters-warden [--sources all|polkit,keyring,access,askpass] [--test-prompt]"
+                );
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other:?}"),

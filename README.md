@@ -178,7 +178,7 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 
 The warden registers as the polkit authentication agent through `/run/polkit/agent-helper.socket`. It also answers oo7-daemon's `org.gnome.keyring.SystemPrompter` calls and implements `org.freedesktop.impl.portal.Access`. It listens on `$XDG_RUNTIME_DIR/floaters/prompter.sock` for `floaters-askpass` (set `SSH_ASKPASS` to it) and `pinentry-floaters` (set `pinentry-program` in `gpg-agent.conf`). Nested sessions register only the portal and askpass sources, because the host desktop already holds polkit and the keyring prompter. The passkey step mapping sits behind the `passkeys` Cargo feature, and nothing registers it.
 
-The prototype activates every prompt immediately. It doesn't freeze the desktop image behind the prompt, and it has no `[prompts]` configuration yet. `scripts/secure-prompt-smoke.py` checks secure mode with `floaters --test-prompt`, which only debug builds of the warden honor.
+The prototype activates every prompt immediately. It doesn't freeze the desktop image behind the prompt, and it has no `[prompts]` configuration yet. `floaters --test-prompt` has the warden show a two-step test prompt at startup, and `scripts/secure-prompt-smoke.py` uses it to check secure mode.
 
 ## Controls
 

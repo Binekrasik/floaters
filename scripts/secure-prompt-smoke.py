@@ -78,8 +78,6 @@ def main():
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
-    if args.release:
-        parser.error("--test-prompt exists only in debug builds of floaters-warden")
     for tool in ["cage", "grim"]:
         if not shutil.which(tool):
             parser.error(f"{tool} is required")
@@ -91,7 +89,7 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=True)
     session = smoke.Session(repository, artifacts)
     session.env.update(NO_COLOR="1", GSK_RENDERER="cairo", XDG_CONFIG_HOME=str(artifacts / "config"))
-    binaries = repository / "target" / "debug"
+    binaries = repository / "target" / ("release" if args.release else "debug")
     client = artifacts / "client.py"
     client.write_text(CLIENT)
     warden_log = artifacts / "compositor.log"
