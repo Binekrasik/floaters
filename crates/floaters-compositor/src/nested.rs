@@ -321,6 +321,11 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         x11_display.as_deref(),
         &state.cursor_theme.settings,
     )?);
+    // The host desktop's polkit agent and keyring prompter already hold their registrations.
+    state.start_warden(crate::warden::Warden::new(
+        "access,askpass",
+        options.test_prompt,
+    )?)?;
     tracing::info!(socket = ?listener.socket_name(), device = state.nested.as_ref().map(|nested| nested.renderer.device_name()), "nested compositor ready; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {
@@ -513,6 +518,7 @@ impl State {
             drag_icon: self.drag_icon.as_ref(),
             pointer_location: self.pointer_location,
             stylus: &mut self.stylus,
+            secure: self.secure.scene(),
             overlay: None,
         };
         let (elements, surfaces, guards) = scene.elements(

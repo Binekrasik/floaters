@@ -1,4 +1,5 @@
-//! Generated bindings for the private Wayland protocols between the compositor and its shell.
+//! Generated bindings for the private Wayland protocols between the compositor, its shell and
+//! floaters-warden.
 //!
 //! Enable the `client` feature for the shell's side and `server` for the compositor's.
 #![allow(
@@ -26,6 +27,19 @@ pub mod server {
 
         wayland_scanner::generate_server_code!("protocol/floaters-switcher-content-v1.xml");
     }
+    mod prompt {
+        use wayland_server;
+        use wayland_server::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_server::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocol/floaters-prompt-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("protocol/floaters-prompt-v1.xml");
+    }
+    pub use prompt::{floaters_prompt_manager_v1, floaters_prompt_v1};
     mod shell_surface {
         use wayland_server;
         use wayland_server::protocol::*;
@@ -59,6 +73,19 @@ pub mod client {
 
         wayland_scanner::generate_client_code!("protocol/floaters-switcher-content-v1.xml");
     }
+    mod prompt {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocol/floaters-prompt-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("protocol/floaters-prompt-v1.xml");
+    }
+    pub use prompt::{floaters_prompt_manager_v1, floaters_prompt_v1};
     mod shell_surface {
         use wayland_client;
         use wayland_client::protocol::*;

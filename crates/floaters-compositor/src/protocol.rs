@@ -200,6 +200,10 @@ pub(crate) struct State {
     pub(crate) stylus_cursor_timer: Option<RegistrationToken>,
     /// The performance overlay, present with `--perf-overlay`.
     pub(crate) overlay: Option<crate::overlay::Overlay>,
+    /// Secure mode, on while a floaters-warden prompt is active.
+    pub(crate) secure: crate::secure::SecureMode,
+    /// The floaters-warden child, absent in unit tests and headless sessions.
+    pub(crate) warden: Option<crate::warden::Warden>,
 }
 impl State {
     #[cfg(test)]
@@ -234,6 +238,7 @@ impl State {
         crate::toplevel_drag::init(&display);
         crate::switcher::content::init(&display);
         crate::shell_surface::init(&display);
+        crate::secure::init(&display);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -322,6 +327,8 @@ impl State {
             stylus: crate::stylus::StylusState::default(),
             stylus_cursor_timer: None,
             overlay: None,
+            secure: crate::secure::SecureMode::default(),
+            warden: None,
         };
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;
@@ -530,7 +537,9 @@ impl State {
         self.configure_windows();
     }
     pub(crate) fn reconcile_focus(&mut self) {
-        let focused = if self.recovery_prompt.is_some() || self.switcher.is_open() {
+        let focused = if self.secure.is_active() {
+            self.secure.surface().cloned().map(KeyboardFocus::from)
+        } else if self.recovery_prompt.is_some() || self.switcher.is_open() {
             None
         } else {
             self.exclusive_layer_focus()
@@ -1490,17 +1499,41 @@ impl XdgActivationHandler for State {
         surface: WlSurface,
     ) {
         self.activation.remove_token(&token);
-        if data.timestamp.elapsed() < Duration::from_secs(5)
+        // Nothing may take focus from a prompt.
+        if !self.secure.is_active()
+            && data.timestamp.elapsed() < Duration::from_secs(5)
             && let Some(id) = self.window_id(&surface)
         {
             self.focus(id);
         }
     }
 }
+/// What a client may do beyond the public protocols.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Any application, the shell included.
+    #[default]
+    Ordinary,
+    /// floaters-warden, the only client that sees `floaters_prompt_manager_v1`.
+    Prompter,
+}
 #[derive(Default)]
 pub(crate) struct ClientState {
     compositor: CompositorClientState,
     surfaces: std::sync::atomic::AtomicUsize,
+    role: Role,
+}
+impl ClientState {
+    /// State for the warden's connection.
+    pub(crate) fn prompter() -> Self {
+        Self {
+            role: Role::Prompter,
+            ..Self::default()
+        }
+    }
+    pub(crate) const fn role(&self) -> Role {
+        self.role
+    }
 }
 impl ClientData for ClientState {
     fn initialized(&self, _id: ClientId) {}

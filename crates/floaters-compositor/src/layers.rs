@@ -374,6 +374,7 @@ impl State {
             if let Some(entry) = self.layers.iter().rev().find(|entry| {
                 layer_visible(entry, &self.policy)
                     && entry.is_interactive()
+                    && !crate::secure::is_prompt_surface(entry.surface.wl_surface())
                     && entry.surface.layer() == kind
                     && entry.surface.cached_state().keyboard_interactivity
                         == KeyboardInteractivity::Exclusive
@@ -532,6 +533,7 @@ impl State {
                 entry.surface.layer() == kind
                     && layer_visible(entry, &self.policy)
                     && entry.is_interactive()
+                    && !crate::secure::is_prompt_surface(entry.surface.wl_surface())
             }) {
                 let location = entry.visual_location(self.animations.settings(), Instant::now());
                 if let Some((surface, origin)) = entry

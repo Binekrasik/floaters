@@ -172,6 +172,14 @@ The shell redraws when its content or pointer hover changes. It can restart inde
 WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 ```
 
+## Prompts
+
+`floaters-warden` draws the session's authentication and permission dialogs. It is a prototype of [docs/security-prompter.md](docs/security-prompter.md). The compositor starts it next to the shell and restarts it at most every two seconds. It gets a private connection through `WAYLAND_SOCKET`, and only that connection sees `floaters_prompt_manager_v1`. While a prompt is active the compositor is in secure mode. Each output then shows only the compositor's cursor, the prompt and an opaque backdrop. All input goes to the prompt, and only VT and keyboard layout switching still work.
+
+The warden registers as the polkit authentication agent through `/run/polkit/agent-helper.socket`. It also answers oo7-daemon's `org.gnome.keyring.SystemPrompter` calls and implements `org.freedesktop.impl.portal.Access`. It listens on `$XDG_RUNTIME_DIR/floaters/prompter.sock` for `floaters-askpass` (set `SSH_ASKPASS` to it) and `pinentry-floaters` (set `pinentry-program` in `gpg-agent.conf`). Nested sessions register only the portal and askpass sources, because the host desktop already holds polkit and the keyring prompter. The passkey step mapping sits behind the `passkeys` Cargo feature, and nothing registers it.
+
+The prototype activates every prompt immediately. It doesn't freeze the desktop image behind the prompt, and it has no `[prompts]` configuration yet. `scripts/secure-prompt-smoke.py` checks secure mode with `floaters --test-prompt`, which only debug builds of the warden honor.
+
 ## Controls
 
 | Input | Action |

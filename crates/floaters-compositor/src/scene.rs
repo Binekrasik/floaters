@@ -640,11 +640,27 @@ pub(crate) struct Scene<'a> {
     pub(crate) stylus: &'a mut crate::stylus::StylusState,
     /// The performance overlay, on the primary output while `--perf-overlay` is set.
     pub(crate) overlay: Option<SceneElement>,
+    /// Secure mode, which replaces everything above with the prompt alone.
+    pub(crate) secure: Option<crate::secure::SecureScene<'a>>,
 }
 impl Scene<'_> {
     /// Front-to-back elements of `output_id`, with backdrop damage and occlusion applied
     /// through the output's `backdrops`.
     pub(crate) fn elements(
+        mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+        backdrops: &mut blur::Backdrops,
+    ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        match self.secure.take() {
+            Some(secure) => self.secure_elements(renderer, output_id, origin, backdrops, secure),
+            None => self.desktop_elements(renderer, output_id, origin, backdrops),
+        }
+    }
+
+    /// The desktop: windows, layers, popups, the switcher and the cursor.
+    fn desktop_elements(
         self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
@@ -747,6 +763,66 @@ impl Scene<'_> {
                     .into(),
             ))
         });
+        let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
+        Ok((elements, surfaces, guards))
+    }
+
+    /// What an output shows in secure mode, front to back: the compositor's default cursor, the
+    /// prompt surface on its own output, and an opaque backdrop. Client cursor surfaces aren't
+    /// drawn, since a client could draw something misleading in them.
+    fn secure_elements(
+        self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+        backdrops: &mut blur::Backdrops,
+        mut secure: crate::secure::SecureScene<'_>,
+    ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let mut surfaces = Vec::new();
+        let (mut elements, mut guards) = cursor_elements(
+            renderer,
+            &smithay::input::pointer::CursorImageStatus::default_named(),
+            self.cursor_theme,
+            self.pointer_location,
+            origin,
+        )?;
+        if let Some(prompt) = &secure.prompt
+            && let Some(entry) = self.layers.iter().find(|entry| {
+                entry.output == output_id && entry.mapped && entry.surface.wl_surface() == prompt
+            })
+        {
+            elements.extend(surface_elements(
+                renderer,
+                prompt,
+                entry.location - Point::from(origin),
+                (1.0, 1.0),
+                Kind::Unspecified,
+            ));
+            retain_buffers(prompt, &mut guards);
+            surfaces.push(prompt.clone());
+        }
+        let output = self.policy.output_bounds(output_id).and_then(|bounds| {
+            Some(Rectangle::from_size(
+                (
+                    i32::try_from(bounds.width()).ok()?,
+                    i32::try_from(bounds.height()).ok()?,
+                )
+                    .into(),
+            ))
+        });
+        if let Some(output) = output {
+            let backdrop = secure.backdrop(output_id, (output.size.w, output.size.h));
+            elements.push(
+                smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                    backdrop,
+                    (0, 0),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into(),
+            );
+        }
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
@@ -893,6 +969,7 @@ impl Scene<'_> {
                 entry.output == output_id
                     && entry.surface.layer() == kind
                     && crate::layers::layer_visible(entry, self.policy)
+                    && !crate::secure::is_prompt_surface(entry.surface.wl_surface())
             }) {
                 let visual = entry.visual(motion, now);
                 let location = entry.location + Point::from((0, visual.y_offset));
@@ -1105,6 +1182,7 @@ impl State {
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
+                    secure: self.secure.scene(),
                     overlay,
                 },
                 self.pointer_sample,

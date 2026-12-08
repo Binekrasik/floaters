@@ -402,6 +402,7 @@ impl State {
             self.super_tap = None;
         }
         let modal = self.recovery_prompt.is_some();
+        let secure = self.secure.is_active();
         let mut wait = false;
         let mut configuration_recovery = false;
         let switcher_open = self.switcher.is_open();
@@ -421,6 +422,30 @@ impl State {
                     } else {
                         FilterResult::Forward
                     };
+                }
+                if secure {
+                    // Only VT and keyboard layout switching work over a prompt; every other key
+                    // goes to the prompt, which holds keyboard focus.
+                    let action = crate::actions::shortcut(modifiers, key.modified_sym().raw());
+                    if matches!(action, Some(Action::SwitchVt(_))) && data.native_session.is_some()
+                    {
+                        return FilterResult::Intercept(action);
+                    }
+                    if data.keyboard_layouts.switchable() {
+                        layout_key = key.raw_code().raw().checked_sub(8).and_then(|evdev| {
+                            crate::keyboard_layouts::SwitcherKey::classify(
+                                modifiers,
+                                evdev,
+                                key.modified_sym().raw(),
+                                layouts_open,
+                            )
+                        });
+                        if layout_key.is_some() {
+                            return FilterResult::Intercept(None);
+                        }
+                    }
+                    data.super_tap = None;
+                    return FilterResult::Forward;
                 }
                 if modifiers.ctrl
                     && modifiers.alt
@@ -573,6 +598,9 @@ impl State {
     }
 
     pub(crate) fn target_at(&self, position: Point<f64, Logical>) -> Option<SurfaceTarget> {
+        if self.secure.is_active() {
+            return self.secure_target_at(position);
+        }
         if self.recovery_prompt.is_some() || self.switcher.is_open() {
             return None;
         }
@@ -667,6 +695,9 @@ impl State {
     /// invisible band outside their edges, and server-side borders resize diagonally further
     /// from each corner. The band of a window yields to anything stacked above it.
     pub(crate) fn coarse_target_at(&self, position: Point<f64, Logical>) -> Option<SurfaceTarget> {
+        if self.secure.is_active() {
+            return self.secure_target_at(position);
+        }
         let target = self.target_at(position);
         let now = std::time::Instant::now();
         match target {
@@ -838,6 +869,33 @@ impl State {
         }
         self.cursor_override = self.compositor_cursor();
         self.update_cursor();
+    }
+
+    /// A button in secure mode: it reaches the prompt when the pointer is over it, and nothing
+    /// otherwise. No window, decoration or popup reacts.
+    fn secure_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        self.motion(self.pointer_location, time);
+        let changed = match state {
+            ButtonState::Pressed => self.pointer_buttons.insert(button),
+            ButtonState::Released => self.pointer_buttons.remove(&button),
+        };
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if !changed {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.button(
+            self,
+            &ButtonEvent {
+                serial,
+                time,
+                button,
+                state,
+            },
+        );
+        pointer.frame(self);
     }
 
     pub(crate) fn cancel_pointer_input(&mut self) {
@@ -1053,6 +1111,10 @@ impl State {
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.super_tap = None;
         if state == ButtonState::Released && self.consumed_buttons.remove(&button) {
+            return;
+        }
+        if self.secure.is_active() {
+            self.secure_button(button, state, time);
             return;
         }
         if self.switcher_button(button, state) {

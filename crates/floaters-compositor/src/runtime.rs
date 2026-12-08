@@ -150,6 +150,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         x11_display.as_deref(),
         &state.cursor_theme.settings,
     )?);
+    state.start_warden(crate::warden::Warden::new("all", options.test_prompt)?)?;
     tracing::info!(socket = ?listener.socket_name(), "Wayland server listening; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {

@@ -1277,6 +1277,7 @@ impl State {
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
+                    secure: self.secure.scene(),
                     overlay,
                 },
                 self.pointer_sample,

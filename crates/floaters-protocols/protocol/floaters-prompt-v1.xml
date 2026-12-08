@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="floaters_prompt_v1">
+  <copyright>
+    Copyright (c) Floaters contributors. Licensed under the MIT license.
+  </copyright>
+  <description summary="security prompts shown in the compositor's secure mode">
+    A private protocol between the Floaters compositor and floaters-warden, the process that draws
+    authentication and permission dialogs. The compositor starts floaters-warden itself and
+    advertises the manager global only to that client.
+
+    While a prompt is active the compositor runs in secure mode: it draws no other client, sends
+    all input to the prompt surface and ignores every shortcut except VT and keyboard layout
+    switching.
+  </description>
+
+  <interface name="floaters_prompt_manager_v1" version="1">
+    <description summary="turns layer surfaces into prompts"/>
+
+    <enum name="error">
+      <entry name="role" value="0" summary="the surface has no layer-surface role"/>
+      <entry name="already_constructed" value="1" summary="the surface already has a prompt object"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager; existing prompts keep working"/>
+    </request>
+
+    <request name="get_prompt">
+      <description summary="make a layer surface a prompt">
+        The surface leaves normal layer stacking. It never appears in the window list, Alt+Tab or
+        the taskbar. The compositor sizes and places it, ignoring its anchors, margins and
+        exclusive zone.
+      </description>
+      <arg name="id" type="new_id" interface="floaters_prompt_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="floaters_prompt_v1" version="1">
+    <description summary="one security prompt"/>
+
+    <enum name="close_reason">
+      <entry name="unresponsive" value="0" summary="the prompter missed pongs for too long"/>
+      <entry name="output_removed" value="1" summary="the prompt's output went away"/>
+      <entry name="shutdown" value="2" summary="the compositor is stopping"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="end the prompt">
+        If the prompt was active, secure mode ends unless the prompter presents another prompt
+        within 300 ms.
+      </description>
+    </request>
+
+    <request name="set_context">
+      <description summary="who asked for the prompt">
+        Empty strings and 0 mean unknown. Applies before present.
+      </description>
+      <arg name="parent" type="string" summary="xdg-foreign handle of the parent window"/>
+      <arg name="activation_token" type="string" summary="xdg-activation token"/>
+      <arg name="requester_pid" type="uint" summary="process that asked"/>
+    </request>
+
+    <request name="set_summary">
+      <description summary="text for the shell's pending prompt list">
+        Applies before present.
+      </description>
+      <arg name="title" type="string"/>
+      <arg name="app_name" type="string"/>
+      <arg name="icon_name" type="string"/>
+    </request>
+
+    <request name="present">
+      <description summary="ask to show the prompt">
+        The compositor answers with activated or deferred.
+      </description>
+    </request>
+
+    <request name="pong">
+      <description summary="answer a ping"/>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <event name="activated">
+      <description summary="secure mode is active">
+        The surface has keyboard focus and receives all input.
+      </description>
+    </event>
+
+    <event name="deferred">
+      <description summary="the prompt waits for the user to open it from the shell"/>
+    </event>
+
+    <event name="closed">
+      <description summary="the compositor ended the prompt">
+        The prompter treats this as a cancellation.
+      </description>
+      <arg name="reason" type="uint" enum="close_reason"/>
+    </event>
+
+    <event name="ping">
+      <description summary="sent every 2 seconds while the prompt is active"/>
+      <arg name="serial" type="uint"/>
+    </event>
+  </interface>
+</protocol>
