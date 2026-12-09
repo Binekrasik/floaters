@@ -896,6 +896,9 @@ impl State {
             },
         );
         pointer.frame(self);
+        if state == ButtonState::Released {
+            self.end_prompt_move();
+        }
     }
 
     pub(crate) fn cancel_pointer_input(&mut self) {
@@ -967,6 +970,9 @@ impl State {
     }
 
     fn compositor_cursor(&self) -> Option<CursorIcon> {
+        if self.secure.is_moving() {
+            return Some(CursorIcon::Grabbing);
+        }
         if let Some(interaction) = &self.interaction {
             return Some(
                 interaction
@@ -1025,6 +1031,7 @@ impl State {
         }
         self.update_interaction();
         self.update_toplevel_drag();
+        self.update_prompt_move();
         if let Some(pointer) = self.seat.get_pointer() {
             let focus = self.pointer_motion_focus();
             pointer.motion(

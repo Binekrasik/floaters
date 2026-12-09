@@ -647,9 +647,119 @@ impl Scene<'_> {
         origin: (i32, i32),
         backdrops: &mut blur::Backdrops,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
-        match self.secure.take() {
-            Some(secure) => self.secure_elements(renderer, output_id, origin, backdrops, secure),
-            None => self.desktop_elements(renderer, output_id, origin, backdrops),
+        if let Some(mut secure) = self.secure.take() {
+            if secure.needs_backdrop(output_id) {
+                let snapshot = self.secure_snapshot(renderer, output_id, origin);
+                secure.set_snapshot(output_id, snapshot);
+            }
+            return self.secure_elements(renderer, output_id, origin, backdrops, secure);
+        }
+        let (elements, surfaces, guards) =
+            self.desktop_elements(renderer, output_id, origin, backdrops, true)?;
+        let output = self.output_rect(output_id);
+        let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
+        Ok((elements, surfaces, guards))
+    }
+
+    /// The size of `output_id`, at the origin.
+    fn output_rect(
+        &self,
+        output_id: floaters_core::OutputId,
+    ) -> Option<Rectangle<i32, smithay::utils::Physical>> {
+        self.policy.output_bounds(output_id).and_then(|bounds| {
+            Some(Rectangle::from_size(
+                (
+                    i32::try_from(bounds.width()).ok()?,
+                    i32::try_from(bounds.height()).ok()?,
+                )
+                    .into(),
+            ))
+        })
+    }
+
+    /// The desktop of `output_id` without cursors, blurred and darkened, rendered once into a
+    /// texture for secure mode's backdrop. `None` when rendering fails, which the log reports.
+    ///
+    /// The rendering waits for the GPU, so the clients' buffers it read are free again when
+    /// their guards drop.
+    fn secure_snapshot(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+    ) -> Option<TextureBuffer<floaters_vulkan::VulkanTexture>> {
+        let result = (|| -> Result<TextureBuffer<floaters_vulkan::VulkanTexture>> {
+            use smithay::backend::renderer::{
+                Bind as _, Offscreen as _, Renderer as _, damage::OutputDamageTracker,
+            };
+            let output = self
+                .output_rect(output_id)
+                .context("the output has no bounds")?;
+            let size = output.size;
+            let mut backdrops = blur::Backdrops::default();
+            let (desktop, _surfaces, guards) =
+                self.desktop_elements(renderer, output_id, origin, &mut backdrops, false)?;
+            let dim = SolidColorBuffer::new(
+                (size.w, size.h),
+                [0.0, 0.0, 0.0, crate::secure::SNAPSHOT_DIM],
+            );
+            let (blur_size, passes) = crate::secure::SNAPSHOT_BLUR;
+            let settings = floaters_vulkan::BlurSettings::new(
+                blur_size,
+                passes,
+                crate::secure::SNAPSHOT_SATURATION,
+                1.0,
+                [0.0; 3],
+            )?;
+            let mut elements: Vec<SceneElement> = vec![
+                SolidColorRenderElement::from_buffer(&dim, (0, 0), 1.0, 1.0, Kind::Unspecified)
+                    .into(),
+            ];
+            elements.extend(
+                backdrops
+                    .element(blur::BackdropKey::SecureSnapshot, output, 0.0, settings)
+                    .map(SceneElement::from),
+            );
+            elements.extend(desktop);
+            let elements = backdrops.finish(elements, blur::BackdropMode::FullDamage, Some(output));
+            let mut target = renderer.create_buffer(
+                smithay::backend::allocator::Fourcc::Argb8888,
+                (size.w, size.h).into(),
+            )?;
+            let sync = {
+                let mut framebuffer = renderer.bind(&mut target)?;
+                let mut tracker = OutputDamageTracker::new(
+                    (size.w, size.h),
+                    1.0,
+                    smithay::utils::Transform::Normal,
+                );
+                tracker
+                    .render_output(
+                        renderer,
+                        &mut framebuffer,
+                        0,
+                        &elements,
+                        Color32F::new(0.035, 0.045, 0.065, 1.0),
+                    )
+                    .map_err(|error| anyhow::anyhow!("render the snapshot: {error:?}"))?
+                    .sync
+            };
+            renderer.wait(&sync)?;
+            drop(guards);
+            Ok(TextureBuffer::from_texture(
+                renderer,
+                target.texture(),
+                1,
+                smithay::utils::Transform::Normal,
+                Some(vec![Rectangle::from_size((size.w, size.h).into())]),
+            ))
+        })();
+        match result {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => {
+                tracing::warn!(%error, "secure mode: draw the opaque backdrop instead of a snapshot");
+                None
+            }
         }
     }
 
@@ -698,18 +808,28 @@ impl Scene<'_> {
         Ok((elements, surfaces, guards))
     }
 
-    /// The desktop: windows, layers, popups, the switcher and the cursor.
+    /// The desktop: windows, layers, popups, the switcher and, with `pointer`, the cursors, the
+    /// drag icon and the performance overlay. The caller applies backdrops with
+    /// [`blur::Backdrops::finish`].
     fn desktop_elements(
-        self,
+        &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
         backdrops: &mut blur::Backdrops,
+        pointer: bool,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
-        let mut scene = self;
-        let (mut elements, mut surfaces, mut guards) = scene.cursors(renderer, origin)?;
-        elements.extend(scene.overlay.take());
-        if let Some(icon) = scene.drag_icon
+        let scene = self;
+        let (mut elements, mut surfaces, mut guards) = if pointer {
+            scene.cursors(renderer, origin)?
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        if pointer {
+            elements.extend(scene.overlay.take());
+        }
+        if pointer
+            && let Some(icon) = scene.drag_icon
             && let Some(location) = icon.location(scene.pointer_location, origin)
             && icon.bounds(scene.pointer_location).is_some()
         {
@@ -773,21 +893,11 @@ impl Scene<'_> {
         elements.extend(layer_elements);
         surfaces.extend(layer_surfaces);
         guards.extend(layer_guards);
-        let output = scene.policy.output_bounds(output_id).and_then(|bounds| {
-            Some(Rectangle::from_size(
-                (
-                    i32::try_from(bounds.width()).ok()?,
-                    i32::try_from(bounds.height()).ok()?,
-                )
-                    .into(),
-            ))
-        });
-        let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
 
     /// What an output shows in secure mode, front to back: the compositor's default cursor, the
-    /// prompt surface on its own output, and an opaque backdrop. Client cursor surfaces aren't
+    /// prompt surface where the user moved it, and the backdrop. Client cursor surfaces aren't
     /// drawn, since a client could draw something misleading in them.
     fn secure_elements(
         self,
@@ -810,37 +920,20 @@ impl Scene<'_> {
                 entry.output == output_id && entry.mapped && entry.surface.wl_surface() == prompt
             })
         {
+            let location = crate::secure::prompt_location(entry, secure.offset, self.policy);
             elements.extend(surface_elements(
                 renderer,
                 prompt,
-                entry.location - Point::from(origin),
+                location - Point::from(origin),
                 (1.0, 1.0),
                 Kind::Unspecified,
             ));
             retain_buffers(prompt, &mut guards);
             surfaces.push(prompt.clone());
         }
-        let output = self.policy.output_bounds(output_id).and_then(|bounds| {
-            Some(Rectangle::from_size(
-                (
-                    i32::try_from(bounds.width()).ok()?,
-                    i32::try_from(bounds.height()).ok()?,
-                )
-                    .into(),
-            ))
-        });
+        let output = self.output_rect(output_id);
         if let Some(output) = output {
-            let backdrop = secure.backdrop(output_id, (output.size.w, output.size.h));
-            elements.push(
-                smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
-                    backdrop,
-                    (0, 0),
-                    1.0,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into(),
-            );
+            elements.push(secure.backdrop(output_id, (output.size.w, output.size.h)));
         }
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))

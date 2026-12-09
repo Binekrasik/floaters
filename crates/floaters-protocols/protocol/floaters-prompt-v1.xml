@@ -10,7 +10,8 @@
 
     While a prompt is active the compositor runs in secure mode: it draws no other client, sends
     all input to the prompt surface and ignores every shortcut except VT and keyboard layout
-    switching.
+    switching. Behind the prompt it draws a blurred snapshot of the desktop, taken when secure
+    mode starts.
   </description>
 
   <interface name="floaters_prompt_manager_v1" version="1">
@@ -28,8 +29,9 @@
     <request name="get_prompt">
       <description summary="make a layer surface a prompt">
         The surface leaves normal layer stacking. It never appears in the window list, Alt+Tab or
-        the taskbar. The compositor sizes and places it, ignoring its anchors, margins and
-        exclusive zone.
+        the taskbar. The compositor sizes it and centers it on its output, ignoring its anchors,
+        margins and exclusive zone. The user can move it with floaters_prompt_v1.move, but it
+        always stays inside its output.
       </description>
       <arg name="id" type="new_id" interface="floaters_prompt_v1"/>
       <arg name="surface" type="object" interface="wl_surface"/>
@@ -79,6 +81,27 @@
     <request name="pong">
       <description summary="answer a ping"/>
       <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="move">
+      <description summary="start moving the prompt with the pointer">
+        Send it from a pointer button press on the prompt, with that press's serial, while the
+        button is held. The prompt follows the pointer until every button is released. The
+        compositor ignores the request when the serial isn't the press of a button still held or
+        the prompt isn't active. The prompt keeps its place for the rest of the secure session,
+        including the next prompt.
+      </description>
+      <arg name="serial" type="uint" summary="serial of the button press"/>
+    </request>
+
+    <request name="set_keyboard_layout">
+      <description summary="make a keyboard layout active">
+        Selects the layout with this index in the keymap the prompt's wl_keyboard received, as
+        the prompt's layout switcher asks. The compositor sends the new layout group with
+        wl_keyboard.modifiers. Only the active prompt can switch layouts; an index past the
+        keymap's layouts does nothing.
+      </description>
+      <arg name="index" type="uint" summary="layout index in the keymap"/>
     </request>
 
     <event name="activated">

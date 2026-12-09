@@ -2,14 +2,21 @@
 //!
 //! floaters-warden makes a layer surface a prompt with `get_prompt` and asks to show it with
 //! `present`. While a prompt is active the compositor runs in secure mode: every output draws
-//! only the compositor's own cursor, the prompt surface and an opaque backdrop, every client
-//! loses keyboard and pointer focus, and all input goes to the prompt. Only VT switching and
-//! keyboard layout switching stay available. Secure mode outlives a destroyed prompt by
-//! [`LINGER`], so a prompt that moves to its next step doesn't flash the desktop.
+//! only the compositor's own cursor, the prompt surface and a backdrop, every client loses
+//! keyboard and pointer focus, and all input goes to the prompt. Only VT switching and keyboard
+//! layout switching stay available. Secure mode outlives a destroyed prompt by [`LINGER`], so a
+//! prompt that moves to its next step doesn't flash the desktop.
+//!
+//! The backdrop is a snapshot of the output's desktop, taken by the first frame secure mode
+//! draws, blurred by [`SNAPSHOT_BLUR`] and darkened by [`SNAPSHOT_DIM`]. Clients keep running
+//! underneath, but nothing they draw afterwards shows. An output whose snapshot fails shows the
+//! opaque [`BACKDROP`] instead.
 //!
 //! Prompt surfaces never take part in normal layer stacking, focus or hit testing, active or
 //! not; [`is_prompt_surface`] marks them. The layer map still sizes them and, since prompts
-//! carry no anchors, centers them on their output.
+//! carry no anchors, centers them on their output. The prompter can start an interactive move
+//! with `move`, which shifts the prompt from that center by an offset kept for the rest of the
+//! secure session. The prompt always stays inside its output.
 use crate::protocol::{ClientState, Role, State};
 use floaters_core::OutputId;
 use floaters_protocols::server::{
@@ -17,7 +24,11 @@ use floaters_protocols::server::{
     floaters_prompt_v1::{self, FloatersPromptV1},
 };
 use smithay::{
-    backend::renderer::element::solid::SolidColorBuffer,
+    backend::renderer::element::{
+        Kind,
+        solid::{SolidColorBuffer, SolidColorRenderElement},
+        texture::{TextureBuffer, TextureRenderElement},
+    },
     reexports::{
         calloop::{
             RegistrationToken,
@@ -28,6 +39,7 @@ use smithay::{
             backend::ClientId, protocol::wl_surface::WlSurface,
         },
     },
+    utils::{Logical, Point, Serial},
     wayland::{
         compositor::{get_role, with_states},
         shell::wlr_layer::LAYER_SURFACE_ROLE,
@@ -44,8 +56,16 @@ pub(crate) const LINGER: Duration = Duration::from_millis(300);
 const PING_INTERVAL: Duration = Duration::from_secs(2);
 /// How long the warden may leave pings unanswered before its prompt is closed.
 const UNRESPONSIVE: Duration = Duration::from_secs(5);
-/// What secure mode draws behind the prompt, in premultiplied RGBA.
+/// What secure mode draws behind the prompt on an output without a snapshot, in premultiplied
+/// RGBA.
 const BACKDROP: [f32; 4] = [0.035, 0.04, 0.055, 1.0];
+/// The blur over the desktop snapshot as `(size, passes)`: a Gaussian with a deviation of
+/// about 39 pixels, the strongest the filter takes.
+pub(crate) const SNAPSHOT_BLUR: (f32, u32) = (32.0, 6);
+/// The saturation boost of the snapshot blur, which keeps the blurred colors from going grey.
+pub(crate) const SNAPSHOT_SATURATION: f32 = 1.2;
+/// How far the blurred snapshot darkens: the alpha of black drawn over it.
+pub(crate) const SNAPSHOT_DIM: f32 = 0.35;
 
 /// Marks a surface that was made a prompt. It stays out of normal stacking for good.
 struct PromptMarker;
@@ -64,6 +84,20 @@ struct Active {
     last_pong: Instant,
 }
 
+/// What an output shows behind the prompt.
+pub(crate) enum Backdrop {
+    /// The blurred desktop snapshot.
+    Snapshot(TextureBuffer<floaters_vulkan::VulkanTexture>),
+    /// The opaque fallback, kept across frames so damage tracking sees one unchanging element.
+    Solid(SolidColorBuffer),
+}
+
+/// An interactive move of the prompt: where the pointer and the offset started.
+struct Drag {
+    pointer: Point<f64, Logical>,
+    offset: Point<i32, Logical>,
+}
+
 /// The state of secure mode.
 #[derive(Default)]
 pub(crate) struct SecureMode {
@@ -71,13 +105,26 @@ pub(crate) struct SecureMode {
     /// Keeps secure mode on for [`LINGER`] after the active prompt went away.
     linger: Option<RegistrationToken>,
     ping: Option<RegistrationToken>,
-    backdrops: HashMap<OutputId, SolidColorBuffer>,
+    backdrops: HashMap<OutputId, Backdrop>,
+    /// How far the user moved the prompt from the center of its output.
+    offset: Point<i32, Logical>,
+    drag: Option<Drag>,
 }
 
 impl SecureMode {
     /// Whether secure mode is on.
     pub(crate) fn is_active(&self) -> bool {
         self.active.is_some() || self.linger.is_some()
+    }
+
+    /// How far the user moved the prompt from the center of its output.
+    pub(crate) fn offset(&self) -> Point<i32, Logical> {
+        self.offset
+    }
+
+    /// Whether the user is moving the prompt, which shows the grabbing cursor.
+    pub(crate) fn is_moving(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// The prompt surface that receives input and is drawn.
@@ -92,28 +139,104 @@ impl SecureMode {
         }
         Some(SecureScene {
             prompt: self.active.as_ref().map(|active| active.surface.clone()),
+            offset: self.offset,
             backdrops: &mut self.backdrops,
         })
     }
+}
+
+/// Where the prompt surface `entry` shows: the center the layer map gave it, moved by
+/// `offset` and kept inside its output in `policy`.
+pub(crate) fn prompt_location(
+    entry: &crate::layers::Layer,
+    offset: Point<i32, Logical>,
+    policy: &floaters_core::WindowManager,
+) -> Point<i32, Logical> {
+    let wanted = Point::from((
+        entry.location.x.saturating_add(offset.x),
+        entry.location.y.saturating_add(offset.y),
+    ));
+    let Some(output) = policy.output_bounds(entry.output) else {
+        return wanted;
+    };
+    inside(wanted, entry.surface.bbox().size, output)
+}
+
+/// `wanted` moved the least that keeps a box of `size` there inside `output`; a box larger
+/// than the output keeps its top left corner on the output's.
+fn inside(
+    wanted: Point<i32, Logical>,
+    size: smithay::utils::Size<i32, Logical>,
+    output: floaters_core::Rect,
+) -> Point<i32, Logical> {
+    let fit = |value: i32, start: i32, room: u32, extent: i32| {
+        let end = start
+            .saturating_add(i32::try_from(room).unwrap_or(i32::MAX))
+            .saturating_sub(extent);
+        value.min(end).max(start)
+    };
+    Point::from((
+        fit(wanted.x, output.x(), output.width(), size.w),
+        fit(wanted.y, output.y(), output.height(), size.h),
+    ))
 }
 
 /// The scene's view of secure mode.
 pub(crate) struct SecureScene<'a> {
     /// The prompt surface, absent while secure mode lingers.
     pub(crate) prompt: Option<WlSurface>,
-    backdrops: &'a mut HashMap<OutputId, SolidColorBuffer>,
+    /// How far the user moved the prompt; see [`prompt_location`].
+    pub(crate) offset: Point<i32, Logical>,
+    backdrops: &'a mut HashMap<OutputId, Backdrop>,
 }
 
 impl SecureScene<'_> {
-    /// The backdrop buffer for an output of `size`, kept across frames so damage tracking sees
-    /// one unchanging element.
-    pub(crate) fn backdrop(&mut self, output: OutputId, size: (i32, i32)) -> &SolidColorBuffer {
-        let buffer = self
+    /// Whether `output` still needs its backdrop, which the scene then takes with
+    /// [`Self::set_snapshot`].
+    pub(crate) fn needs_backdrop(&self, output: OutputId) -> bool {
+        !self.backdrops.contains_key(&output)
+    }
+
+    /// Keeps `snapshot` as the backdrop of `output` for the rest of secure mode, or the opaque
+    /// fallback when there is none.
+    pub(crate) fn set_snapshot(
+        &mut self,
+        output: OutputId,
+        snapshot: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
+    ) {
+        let backdrop = snapshot.map_or_else(
+            || Backdrop::Solid(SolidColorBuffer::new((1, 1), BACKDROP)),
+            Backdrop::Snapshot,
+        );
+        self.backdrops.insert(output, backdrop);
+    }
+
+    /// The backdrop of an output of `size`, at its top left corner.
+    pub(crate) fn backdrop(
+        &mut self,
+        output: OutputId,
+        size: (i32, i32),
+    ) -> crate::scene::SceneElement {
+        let backdrop = self
             .backdrops
             .entry(output)
-            .or_insert_with(|| SolidColorBuffer::new(size, BACKDROP));
-        buffer.update(size, BACKDROP);
-        buffer
+            .or_insert_with(|| Backdrop::Solid(SolidColorBuffer::new(size, BACKDROP)));
+        match backdrop {
+            Backdrop::Snapshot(texture) => TextureRenderElement::from_texture_buffer(
+                (0.0, 0.0),
+                texture,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            )
+            .into(),
+            Backdrop::Solid(buffer) => {
+                buffer.update(size, BACKDROP);
+                SolidColorRenderElement::from_buffer(buffer, (0, 0), 1.0, 1.0, Kind::Unspecified)
+                    .into()
+            }
+        }
     }
 }
 
@@ -220,6 +343,19 @@ impl Dispatch<FloatersPromptV1, smithay::reexports::wayland_server::Weak<WlSurfa
                 title, app_name, ..
             } => {
                 tracing::info!(title, app_name, "prompt summary");
+            }
+            floaters_prompt_v1::Request::Move { serial } => {
+                state.start_prompt_move(prompt, Serial::from(serial));
+            }
+            floaters_prompt_v1::Request::SetKeyboardLayout { index } => {
+                if state
+                    .secure
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.prompt == *prompt)
+                {
+                    state.select_keyboard_layout(index);
+                }
             }
             floaters_prompt_v1::Request::Destroy => state.end_prompt(prompt),
             _ => {}
@@ -355,6 +491,9 @@ impl State {
             return;
         }
         tracing::info!("secure mode off");
+        self.secure.backdrops.clear();
+        self.secure.offset = Point::default();
+        self.secure.drag = None;
         // Keys still held were pressed for the prompt; their releases must not reach the
         // client that gets focus back.
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -364,6 +503,68 @@ impl State {
         let time = self.clock.now().as_millis();
         self.motion(self.pointer_location, time);
         self.request_redraw();
+    }
+
+    /// Starts moving `prompt` with the pointer when it is the active prompt and `serial` is the
+    /// press of a button still held.
+    fn start_prompt_move(&mut self, prompt: &FloatersPromptV1, serial: Serial) {
+        let held = self
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.has_grab(serial));
+        if !held
+            || !self
+                .secure
+                .active
+                .as_ref()
+                .is_some_and(|active| active.prompt == *prompt)
+        {
+            return;
+        }
+        self.secure.drag = Some(Drag {
+            pointer: self.pointer_location,
+            offset: self.secure.offset,
+        });
+        self.update_pointer_cursor();
+    }
+
+    /// Moves the prompt with the pointer during an interactive move. The offset stops where
+    /// the prompt meets the edge of its output, so moving back responds at once.
+    pub(crate) fn update_prompt_move(&mut self) {
+        let Some(drag) = &self.secure.drag else {
+            return;
+        };
+        let delta = self.pointer_location - drag.pointer;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pointer positions are clamped to the outputs"
+        )]
+        let wanted = Point::from((
+            drag.offset.x.saturating_add(delta.x.round() as i32),
+            drag.offset.y.saturating_add(delta.y.round() as i32),
+        ));
+        let Some(surface) = self.secure.surface() else {
+            return;
+        };
+        let Some(entry) = self
+            .layers
+            .iter()
+            .find(|entry| entry.surface.wl_surface() == surface && entry.mapped)
+        else {
+            return;
+        };
+        let offset = prompt_location(entry, wanted, &self.policy) - entry.location;
+        if offset != self.secure.offset {
+            self.secure.offset = offset;
+            self.request_redraw();
+        }
+    }
+
+    /// Ends an interactive move of the prompt once no button is held.
+    pub(crate) fn end_prompt_move(&mut self) {
+        if self.pointer_buttons.is_empty() && self.secure.drag.take().is_some() {
+            self.update_pointer_cursor();
+        }
     }
 
     /// The prompt surface under `position`, for pointer, touch and tablet input in secure mode.
@@ -376,13 +577,31 @@ impl State {
             .layers
             .iter()
             .find(|entry| entry.surface.wl_surface() == surface && entry.mapped)?;
+        let location = prompt_location(entry, self.secure.offset, &self.policy);
         let (focus, origin) = entry.surface.surface_under(
-            position - entry.location.to_f64(),
+            position - location.to_f64(),
             smithay::desktop::WindowSurfaceType::ALL,
         )?;
         Some(crate::input::SurfaceTarget::Surface {
-            focus: (focus, (entry.location + origin).to_f64()),
+            focus: (focus, (location + origin).to_f64()),
             window: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_prompt_stays_inside_its_output() {
+        let output = floaters_core::Rect::new(1920, 0, 1280, 720).expect("valid output");
+        let size = (496, 400).into();
+        let at = |x, y| inside(Point::from((x, y)), size, output);
+        assert_eq!(at(2000, 100), Point::from((2000, 100)));
+        assert_eq!(at(1000, -50), Point::from((1920, 0)));
+        assert_eq!(at(3000, 600), Point::from((1920 + 1280 - 496, 720 - 400)));
+        let tall = inside(Point::from((2000, 100)), (496, 900).into(), output);
+        assert_eq!(tall, Point::from((2000, 0)));
     }
 }

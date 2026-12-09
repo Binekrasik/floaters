@@ -359,6 +359,21 @@ impl State {
         };
     }
 
+    /// Makes `layout` active, as a secure prompt's layout switcher asks. An index past the
+    /// keymap's layouts does nothing.
+    pub(crate) fn select_keyboard_layout(&mut self, layout: u32) {
+        if usize::try_from(layout)
+            .map_or(true, |index| index >= self.keyboard_layouts.entries.len())
+        {
+            return;
+        }
+        self.finish_keyboard_layout(false);
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(layout)));
+        }
+        self.keyboard_layouts.touch(layout);
+    }
+
     /// Closes the session, making its selection active when `accept` is true.
     pub(crate) fn finish_keyboard_layout(&mut self, accept: bool) {
         let Some(session) = self.keyboard_layouts.session.take() else {

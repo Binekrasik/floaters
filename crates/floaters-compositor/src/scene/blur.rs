@@ -77,6 +77,8 @@ pub(crate) enum BackdropKey {
     TilingPreview,
     /// The Alt+Tab switcher's translucent panel.
     Switcher,
+    /// The desktop snapshot behind a secure prompt, blurred once when secure mode starts.
+    SecureSnapshot,
 }
 
 /// Per-output backdrop state that outlives frames.

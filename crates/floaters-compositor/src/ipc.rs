@@ -714,6 +714,12 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
         .filter(|entry| entry.mapped && crate::layers::layer_visible(entry, &state.policy))
         .map(|entry| {
             let size = entry.surface.bbox().size;
+            // A prompt shows where the user moved it.
+            let location = if crate::secure::is_prompt_surface(entry.surface.wl_surface()) {
+                crate::secure::prompt_location(entry, state.secure.offset(), &state.policy)
+            } else {
+                entry.location
+            };
             let blur = active_layer_blur(state);
             let blurred = blur.enabled
                 && blur
@@ -726,8 +732,8 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
                 namespace: entry.surface.namespace().into(),
                 output: entry.output.0,
                 geometry: [
-                    i64::from(entry.location.x),
-                    i64::from(entry.location.y),
+                    i64::from(location.x),
+                    i64::from(location.y),
                     i64::from(size.w),
                     i64::from(size.h),
                 ],

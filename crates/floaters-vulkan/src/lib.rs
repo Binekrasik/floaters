@@ -125,6 +125,17 @@ impl OffscreenBuffer {
     pub fn age(&self) -> usize {
         self.image.age()
     }
+
+    /// The image as a texture that later frames can sample, such as a snapshot rendered once.
+    ///
+    /// The texture shares the image: a frame that renders into the buffer again changes what
+    /// the texture shows, and no frame may sample the buffer it renders into.
+    pub fn texture(&self) -> VulkanTexture {
+        VulkanTexture {
+            image: Rc::clone(&self.image),
+            flipped: false,
+        }
+    }
 }
 
 /// A framebuffer retains its allocation and borrows the target until it is released.
