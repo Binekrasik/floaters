@@ -10,14 +10,13 @@
 pub(crate) mod icons;
 
 use crate::{
-    glass,
     runtime::{PaintOutput, SessionNameUpdate},
     shell::Shell,
 };
 use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
 use std::sync::Arc;
 use thornyui::{
-    Bounds, FontWeight, Image, Quad, Scene, TextSystem, Theme, ThemeOptions,
+    Bounds, FontWeight, Image, Quad, Scene, TextSystem,
     controls::drop_shadow,
     geometry::coordinate,
     rgba,
@@ -28,8 +27,9 @@ use thornyui::{
 /// Namespace of the overlay surface; the compositor recognizes it by this name.
 pub(crate) const NAMESPACE: &str = "floaters-switcher";
 
-const PANEL_RADIUS: u32 = 10;
+const PANEL_RADIUS: f32 = 10.0;
 const PANEL_FILL: u32 = 0x2020_2040;
+const PANEL_BORDER: u32 = 0x6060_6080;
 const SELECTED_FILL: u32 = 0xffff_ff26;
 const CARD_RADIUS: f32 = 6.0;
 const CARD_PADDING: u32 = 5;
@@ -183,13 +183,12 @@ pub(crate) fn paint(
     if let Some(model) = model {
         let panel_bounds = rect_bounds(model.panel);
         drop_shadow(scene, panel_bounds, PANEL_SHADOW_RADIUS, PANEL_SHADOW_BLUR);
-        // The overlay is dark in every scheme, over the compositor's own blurred backdrop.
-        glass::panel(
-            scene,
-            panel_bounds,
-            &Theme::new(ThemeOptions::default()),
-            rgba(PANEL_FILL),
-            PANEL_RADIUS,
+        // The overlay is dark in every scheme, over the compositor's own blurred backdrop, and
+        // matches the compositor's tiling indicator.
+        scene.quad(
+            Quad::filled(panel_bounds, rgba(PANEL_FILL))
+                .border(1.0, rgba(PANEL_BORDER))
+                .rounded(PANEL_RADIUS),
         );
         for card in &model.cards {
             paint_card(card, shell, scene, text);
