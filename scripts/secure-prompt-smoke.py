@@ -6,7 +6,7 @@ never reach the client, the prompt moves when its header is dragged, its layout 
 the next keyboard layout, it takes a password and moves to its next step, Escape gives the desktop
 and focus back, a non-prompter client can't see floaters_prompt_manager_v1, and a killed warden is
 restarted and shows its prompt again, centered, over a blurred snapshot of the desktop that stays
-still while the client keeps changing.
+still while the client keeps changing, and its close button cancels it.
 """
 import argparse
 import importlib.util
@@ -52,6 +52,7 @@ PROBE_PINK = (255, 26, 153)
 # right side, and the layout switcher at the end of the password field.
 HEADER = (380, 64)
 SWITCHER = (412, 257)
+CLOSE = (445, 46)
 
 
 def registry_interfaces(path):
@@ -243,6 +244,11 @@ def main():
             "the backdrop changed with the client during secure mode"
         red, green, _ = ImageStat.Stat(backdrop(restarted)).mean
         assert red > green + 10, "the backdrop doesn't show the desktop behind the prompt"
+        # The close button in the corner cancels like Escape.
+        time.sleep(0.4)
+        session.click(x + CLOSE[0], y + CLOSE[1])
+        session.wait_for(lambda: log_has("test prompt cancelled at the password", mark),
+                         "the close button to cancel the prompt", timeout=3)
 
         problems = [line for path in artifacts.glob("*.log") for line in path.read_text(errors="replace").splitlines()
                     if "Validation Error" in line or "VUID-" in line or "panicked" in line]

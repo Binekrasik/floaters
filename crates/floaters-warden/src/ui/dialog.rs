@@ -2,7 +2,7 @@
 //!
 //! From top to bottom: a header with the kind's mark, the kind and the requester, which moves
 //! the dialog when dragged; the step's title, body and fields; a collapsed details section; and
-//! a footer with the buttons. A password step with an [`Identity`] names the account it is for
+//! a footer with the buttons. The close button in the top right corner cancels, as Escape does. A password step with an [`Identity`] names the account it is for
 //! and opens a list of the other accounts that may answer, plus "Other user", whose name the
 //! user types. Hidden secrets show the keyboard layout at the end of their field, and a click
 //! there switches to the next layout.
@@ -26,8 +26,8 @@ use thornyui_app::{
         FontWeight, Icon, Rgba, Theme, ThemeOptions, Transparency, rgba, theme::ColorScheme,
     },
     widgets::{
-        Align, Insets, button, checkbox, container, disclosure, drag_area, hstack, icon,
-        multiline_text, radio, spacer, text, text_input, vstack,
+        Align, Insets, WindowControl, button, checkbox, container, disclosure, drag_area, hstack,
+        icon, multiline_text, radio, spacer, text, text_input, vstack, window_button,
     },
 };
 
@@ -43,6 +43,9 @@ pub const WIDTH: f32 = CARD_WIDTH + 2.0 * MARGIN;
 pub const CARD: &str = "card";
 /// Horizontal padding inside the card.
 const PADDING: f32 = 24.0;
+/// The close button's cell in the top right corner.
+const CLOSE_WIDTH: f32 = 46.0;
+const CLOSE_HEIGHT: f32 = 36.0;
 const SECRET_FIELD: &str = "secret";
 const OTHER_FIELD: &str = "other-user";
 /// The footer's shade over the card fill.
@@ -315,13 +318,18 @@ impl Dialog {
         ])
         .spacing(12.0)
         .align(Align::Center);
-        drag_area(container(row).padding(Insets {
+        let title = drag_area(container(row).padding(Insets {
             top: 20.0,
-            right: PADDING,
+            right: 0.0,
             bottom: 8.0,
             left: PADDING,
-        }))
-        .into()
+        }));
+        // The close button sits in the corner as in a window's title bar; it cancels like
+        // Escape, through close_requested.
+        let close = container(window_button(WindowControl::Close))
+            .width(CLOSE_WIDTH)
+            .height(CLOSE_HEIGHT);
+        hstack([Element::from(title), close.into()]).into()
     }
 
     /// The account the password is for, the list of the others and the typed name.
@@ -718,5 +726,11 @@ impl App for Dialog {
 
     fn theme(&self, _window: WindowId) -> Theme {
         self.theme.clone()
+    }
+
+    /// The close button cancels the prompt; the window stays until the source ends it.
+    fn close_requested(&mut self, _window: WindowId) -> bool {
+        self.send(Action::Cancel);
+        false
     }
 }
