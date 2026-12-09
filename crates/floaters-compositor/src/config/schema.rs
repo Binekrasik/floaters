@@ -157,7 +157,7 @@ impl Default for LayerBlur {
                 "floaters-picker".into(),
                 "floaters-layouts".into(),
             ],
-            size: 8.0,
+            size: 12.0,
             passes: 3,
             saturation: 1.0,
             contrast: 1.0,

@@ -106,8 +106,8 @@ impl BlurSettings {
     /// With sigma = `size / 2 * sqrt(passes)`, the filter downsamples by the largest
     /// factor `f` in 1, 2, 4, 8, 16 with sigma >= 2f, and runs a Gaussian with `r` =
     /// ceil(3 sigma') taps per side on that grid, where sigma' = sqrt(sigma² - (f² - 1) / 4) / f.
-    /// The reach is `r` when `f` is 1 and (r + 1.5) f - 1 otherwise: 24 pixels for the
-    /// default size 8 with 3 passes, and at most 167 pixels (size 32, 8 passes).
+    /// The reach is `r` when `f` is 1 and (r + 1.5) f - 1 otherwise: 37 pixels for the
+    /// compositor's default size 12 with 3 passes, and at most 167 pixels (size 32, 8 passes).
     pub fn reach(&self) -> u32 {
         let plan = self.plan();
         if plan.factor == 1 {
@@ -193,6 +193,7 @@ mod tests {
     fn reach_follows_the_plan() {
         assert_eq!(settings(8.0, 3).plan().factor, 2);
         assert_eq!(settings(8.0, 3).reach(), 24);
+        assert_eq!(settings(12.0, 3).reach(), 37);
         assert_eq!(settings(1.0, 1).plan().factor, 1);
         assert_eq!(settings(1.0, 1).reach(), 2);
         assert_eq!(settings(32.0, 8).plan().factor, 16);
