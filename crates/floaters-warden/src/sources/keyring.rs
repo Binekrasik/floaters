@@ -292,6 +292,7 @@ fn step_for(properties: &Properties<'_>, password: bool) -> Step {
             new_with_confirmation: new,
             error: properties.string("warning"),
             choice,
+            identity: None,
             submit_label: properties
                 .string("continue-label")
                 .unwrap_or_else(|| String::from(if new { "Continue" } else { "Unlock" })),

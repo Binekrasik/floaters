@@ -6,10 +6,16 @@
 //! libpolkit-agent nor a setuid binary: polkit 127 runs the helper as a socket-activated service
 //! at [`HELPER_SOCKET`]. The helper reports the result to polkitd itself; the agent only has to
 //! finish the conversation. The reference client is `src/polkitagent/polkitagentsession.c`.
+//!
+//! The password step names the account it authenticates and lets the user pick another one
+//! polkit accepts, or type a name. A new account restarts the conversation with a fresh helper,
+//! which takes the password already typed. polkitd only accepts the identities it sent, so a
+//! typed name outside them is refused in the dialog without asking the helper.
 use crate::{
     hub::{Handle, Hub, Source},
-    prompt::{Action, Kind, Outcome, PickOption, Prompt, Step},
+    prompt::{Action, Identity, Kind, Outcome, Prompt, Step},
     requester,
+    secret::SecretString,
 };
 use anyhow::{Context as _, Result, bail};
 use futures_lite::{
@@ -307,14 +313,22 @@ impl Agent {
             .hub
             .open(Source::Polkit, prompt)
             .map_err(|refused| AgentError::Cancelled(refused.to_string()))?;
-        let Some(user) = pick_user(&handle, &request.message, &users, self.user.as_deref()).await
-        else {
-            handle.close(Outcome::Cancelled);
-            return Err(AgentError::Cancelled(String::from("dismissed")));
-        };
+        let mut user = self
+            .user
+            .as_deref()
+            .filter(|current| users.iter().any(|user| user == current))
+            .map_or_else(|| users[0].clone(), str::to_owned);
         let mut error = None;
-        for attempt in 1..=MAX_ATTEMPTS {
-            match converse(&handle, &request, &user, error.take()).await {
+        let mut typed = None;
+        let mut failures = 0;
+        loop {
+            let turn = Turn {
+                users: &users,
+                user: &user,
+                error: error.take(),
+                typed: typed.take(),
+            };
+            match converse(&handle, &request, turn).await {
                 Ok(Conversation::Success) => {
                     handle.close(Outcome::Completed);
                     return Ok(());
@@ -323,8 +337,18 @@ impl Agent {
                     handle.close(Outcome::Cancelled);
                     return Err(AgentError::Cancelled(String::from("dismissed")));
                 }
+                Ok(Conversation::Switch { user: next, secret }) => {
+                    tracing::info!("polkit authentication switched accounts");
+                    user = next;
+                    typed = Some(secret);
+                }
                 Ok(Conversation::Failure(message)) => {
-                    tracing::info!(attempt, "polkit authentication failed");
+                    failures += 1;
+                    tracing::info!(attempt = failures, "polkit authentication failed");
+                    if failures >= MAX_ATTEMPTS {
+                        handle.close(Outcome::Failed(String::from("too many attempts")));
+                        return Err(AgentError::Failed(String::from("too many failed attempts")));
+                    }
                     error = Some(message.unwrap_or_else(|| {
                         String::from("Sorry, that didn't work. Please try again.")
                     }));
@@ -336,8 +360,6 @@ impl Agent {
                 }
             }
         }
-        handle.close(Outcome::Failed(String::from("too many attempts")));
-        Err(AgentError::Failed(String::from("too many failed attempts")))
     }
 }
 
@@ -361,50 +383,33 @@ fn requester_of(details: &HashMap<String, String>) -> crate::prompt::Requester {
         .map_or_else(crate::prompt::Requester::unknown, requester::from_pid)
 }
 
-/// Asks which user to authenticate as when several qualify.
-async fn pick_user(
-    handle: &Handle,
-    message: &str,
-    users: &[String],
-    current: Option<&str>,
-) -> Option<String> {
-    if let [only] = users {
-        return Some(only.clone());
-    }
-    handle.set_step(Step::Pick {
-        title: String::from("Authentication required"),
-        body: format!("{message}\nChoose an administrator to authenticate as."),
-        options: users
-            .iter()
-            .map(|user| PickOption {
-                id: user.clone(),
-                label: user.clone(),
-                detail: None,
-            })
-            .collect(),
-        selected: current
-            .filter(|current| users.iter().any(|user| user == current))
-            .map(str::to_owned),
-    });
-    match handle.action().await {
-        Action::Pick(user) if users.contains(&user) => Some(user),
-        _ => None,
-    }
-}
-
 enum Conversation {
     Success,
     Failure(Option<String>),
     Cancelled,
+    /// The user picked another account and typed its password.
+    Switch {
+        user: String,
+        secret: SecretString,
+    },
+}
+
+/// One conversation's inputs.
+struct Turn<'a> {
+    /// The accounts polkit accepts.
+    users: &'a [String],
+    /// The account the helper authenticates.
+    user: &'a str,
+    /// What went wrong last time, for the first password step.
+    error: Option<String>,
+    /// A password typed for `user` before its conversation started, which answers the first
+    /// hidden prompt.
+    typed: Option<SecretString>,
 }
 
 /// Runs one PAM conversation through a fresh helper connection.
-async fn converse(
-    handle: &Handle,
-    request: &Request,
-    user: &str,
-    error: Option<String>,
-) -> Result<Conversation> {
+async fn converse(handle: &Handle, request: &Request, turn: Turn<'_>) -> Result<Conversation> {
+    let user = turn.user;
     if std::path::Path::new(HELPER_SOCKET).exists() {
         let stream = async_io::Async::<UnixStream>::connect(HELPER_SOCKET)
             .await
@@ -415,7 +420,7 @@ async fn converse(
         writer.write_all(request.cookie.as_bytes()).await?;
         writer.write_all(b"\n").await?;
         writer.flush().await?;
-        run_conversation(handle, request, BufReader::new(reader), writer, error).await
+        run_conversation(handle, request, BufReader::new(reader), writer, turn).await
     } else {
         let mut child = Command::new(HELPER_BINARY)
             .arg(user)
@@ -431,7 +436,7 @@ async fn converse(
         writer.write_all(request.cookie.as_bytes()).await?;
         writer.write_all(b"\n").await?;
         writer.flush().await?;
-        let result = run_conversation(handle, request, BufReader::new(reader), writer, error).await;
+        let result = run_conversation(handle, request, BufReader::new(reader), writer, turn).await;
         let _ = child.kill();
         let _ = child.wait();
         result
@@ -443,8 +448,14 @@ async fn run_conversation(
     request: &Request,
     mut reader: BufReader<impl AsyncRead + Unpin>,
     mut writer: impl AsyncWrite + Unpin,
-    mut error: Option<String>,
+    turn: Turn<'_>,
 ) -> Result<Conversation> {
+    let Turn {
+        users,
+        user,
+        mut error,
+        mut typed,
+    } = turn;
     let mut info = String::new();
     let mut last_error = None;
     loop {
@@ -477,41 +488,74 @@ async fn run_conversation(
                     HelperLine::PromptEchoOff(label) => (label, false),
                     _ => unreachable!("matched above"),
                 };
+                if !echo && let Some(secret) = typed.take() {
+                    answer(&mut writer, &secret).await?;
+                    handle.set_step(Step::Progress {
+                        title: String::from("Authenticating"),
+                        body: request.message.clone(),
+                    });
+                    continue;
+                }
                 let body = if info.is_empty() {
                     request.message.clone()
                 } else {
                     format!("{}\n{info}", request.message)
                 };
-                handle.set_step(Step::Secret {
-                    title: String::from("Authentication required"),
-                    body,
-                    label: clean_label(&label),
-                    echo,
-                    new_with_confirmation: false,
-                    error: error.take(),
-                    choice: None,
-                    submit_label: String::from("Authenticate"),
-                });
-                match handle.action().await {
-                    Action::Submit(mut fields) => {
-                        let secret = fields.secret.take().unwrap_or_default();
-                        if secret.as_bytes().contains(&b'\n') {
-                            bail!("answers cannot contain line breaks");
+                loop {
+                    handle.set_step(Step::Secret {
+                        title: String::from("Authentication required"),
+                        body: body.clone(),
+                        label: clean_label(&label),
+                        echo,
+                        new_with_confirmation: false,
+                        error: error.take(),
+                        choice: None,
+                        identity: Some(Identity {
+                            user: user.to_owned(),
+                            users: users.to_vec(),
+                        }),
+                        submit_label: String::from("Authenticate"),
+                    });
+                    let mut fields = match handle.action().await {
+                        Action::Submit(fields) => fields,
+                        Action::Pick(_) | Action::Cancel => return Ok(Conversation::Cancelled),
+                    };
+                    let secret = fields.secret.take().unwrap_or_default();
+                    match fields.user.filter(|picked| picked != user) {
+                        Some(picked) if users.contains(&picked) => {
+                            return Ok(Conversation::Switch {
+                                user: picked,
+                                secret,
+                            });
                         }
-                        writer.write_all(secret.as_bytes()).await?;
-                        writer.write_all(b"\n").await?;
-                        writer.flush().await?;
-                        handle.set_step(Step::Progress {
-                            title: String::from("Authenticating"),
-                            body: request.message.clone(),
-                        });
+                        Some(picked) => {
+                            error = Some(format!("{picked} can't authorize this action."));
+                        }
+                        None => {
+                            answer(&mut writer, &secret).await?;
+                            handle.set_step(Step::Progress {
+                                title: String::from("Authenticating"),
+                                body: request.message.clone(),
+                            });
+                            break;
+                        }
                     }
-                    Action::Pick(_) | Action::Cancel => return Ok(Conversation::Cancelled),
                 }
             }
             HelperLine::Other(other) => tracing::debug!(line = %other, "unknown helper line"),
         }
     }
+}
+
+/// Writes one answer to the helper.
+async fn answer(writer: &mut (impl AsyncWrite + Unpin), secret: &SecretString) -> Result<()> {
+    if secret.as_bytes().contains(&b'\n') {
+        bail!("answers cannot contain line breaks");
+    }
+    writer.write_all(secret.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Reads one helper line. While the dialog shows progress, the user may cancel meanwhile, which

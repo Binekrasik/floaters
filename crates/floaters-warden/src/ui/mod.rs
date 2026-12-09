@@ -9,11 +9,15 @@
 //! The dialog is a [`thornyui_app`] application driven through [`AppHost`], and frames are drawn
 //! with the `thornyui` software renderer into shared memory, so the process that handles passwords
 //! never initializes a GPU driver. The surface takes the dialog card's height after each layout.
+//!
+//! Dragging the dialog's header asks the compositor to move the prompt with
+//! `floaters_prompt_v1.move`, and the layout switcher selects layouts with `set_keyboard_layout`.
 pub mod dialog;
 mod keys;
 pub mod password;
+mod widgets;
 
-use self::dialog::{CARD, Dialog, Message, Outbox, WIDTH};
+use self::dialog::{CARD, Dialog, Layout, Message, Outbox, WIDTH};
 use crate::hub::{Hub, PromptId, Snapshot};
 use crate::prompt::Action;
 use anyhow::{Context as _, Result};
@@ -55,7 +59,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thornyui_app::{
-    AppHost, HostOptions, Input, LayerSettings, Size, WindowId,
+    AppHost, HostOptions, HostRequest, Input, LayerSettings, Size, WindowAction, WindowId,
     thornyui::{
         Rgba, Scene, TextSystem,
         software::{ChannelOrder, render_into},
@@ -115,6 +119,7 @@ pub fn run(hub: &Hub) -> Result<std::convert::Infallible> {
         caps_lock: false,
         layouts: Vec::new(),
         layout: 0,
+        press_serial: None,
         active: None,
     };
     WaylandSource::new(connection, queue)
@@ -173,8 +178,10 @@ struct Runtime {
     pointer: Option<WlPointer>,
     modifiers: thornyui_app::Modifiers,
     caps_lock: bool,
-    layouts: Vec<String>,
+    layouts: Vec<Layout>,
     layout: u32,
+    /// The serial of the last pointer button press on the prompt, which a move needs.
+    press_serial: Option<u32>,
     active: Option<Active>,
 }
 
@@ -272,9 +279,8 @@ impl Runtime {
     fn keyboard_message(&self) -> Message {
         Message::Keyboard {
             caps_lock: self.caps_lock,
-            layout: usize::try_from(self.layout)
-                .ok()
-                .and_then(|index| self.layouts.get(index).cloned()),
+            layouts: self.layouts.clone(),
+            active: usize::try_from(self.layout).unwrap_or(0),
         }
     }
 
@@ -304,8 +310,25 @@ impl Runtime {
         if active.host.is_animating(WindowId::MAIN) {
             active.host.animate(WindowId::MAIN, now);
         }
-        let _ = active.host.take_requests();
-        let answers: Vec<(u64, Action)> = active.outbox.borrow_mut().drain(..).collect();
+        for request in active.host.take_requests() {
+            // The header is the dialog's only drag area; other window actions mean nothing to
+            // a prompt.
+            if let HostRequest::Action(_, WindowAction::Drag) = request
+                && let (Some(prompt), Some(serial)) = (&active.prompt, self.press_serial)
+            {
+                prompt._move(serial);
+            }
+        }
+        let (answers, layout) = {
+            let mut outgoing = active.outbox.borrow_mut();
+            (
+                std::mem::take(&mut outgoing.actions),
+                outgoing.layout.take(),
+            )
+        };
+        if let (Some(prompt), Some(layout)) = (&active.prompt, layout) {
+            prompt.set_keyboard_layout(layout);
+        }
         let id = active.id;
         for (revision, action) in answers {
             self.hub.act(id, revision, action);
@@ -741,7 +764,7 @@ impl KeyboardHandler for Runtime {
         _: &WlKeyboard,
         keymap: Keymap<'_>,
     ) {
-        self.layouts = keys::layout_names(&keymap.as_string());
+        self.layouts = keys::layouts(&keymap.as_string());
         let message = self.keyboard_message();
         if let Some(active) = &self.active {
             let _ = active.host.proxy().send(message);
@@ -774,6 +797,9 @@ impl PointerHandler for Runtime {
                 PointerEventKind::Press { button, .. }
                 | PointerEventKind::Release { button, .. } => {
                     let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+                    if let PointerEventKind::Press { serial, .. } = event.kind {
+                        self.press_serial = Some(serial);
+                    }
                     self.input(Input::PointerMoved { x, y });
                     self.input(Input::PointerButton {
                         button: keys::pointer_button(button),

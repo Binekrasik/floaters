@@ -5,10 +5,10 @@
 //! replaces the [`Step`] as the conversation moves on and reads one [`Action`] per step.
 use crate::secret::{SecretBytes, SecretString};
 
-/// The kind of request, which picks the dialog's colored band.
+/// The kind of request, which picks the dialog's header mark and color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Administrator authentication through polkit.
+    /// Superuser authentication through polkit.
     Admin,
     /// Unlocking or changing a keyring.
     Keyring,
@@ -21,13 +21,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The band's text.
+    /// The header's name for the kind.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Admin => "Administrator access",
+            Self::Admin => "Superuser access",
             Self::Keyring => "Keyring",
-            Self::Permission => "Permission",
-            Self::Passphrase => "Passphrase",
+            Self::Permission => "Permission request",
+            Self::Passphrase => "Key passphrase",
             Self::Passkey => "Passkey",
         }
     }
@@ -116,6 +116,16 @@ pub struct Choice {
     pub initial: String,
 }
 
+/// The account a password is for, and the accounts that may answer instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// The account the password is for.
+    pub user: String,
+    /// Every account that may answer, in order, `user` among them. The dialog also offers
+    /// "Other user", whose name the user types; the source decides whether it qualifies.
+    pub users: Vec<String>,
+}
+
 /// One row of a [`Step::Pick`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickOption {
@@ -159,10 +169,12 @@ pub enum Step {
         error: Option<String>,
         /// A checkbox offered with the question.
         choice: Option<Choice>,
+        /// Whose secret it is, when the user may pick another account.
+        identity: Option<Identity>,
         /// Text of the submit button.
         submit_label: String,
     },
-    /// One of several options, such as which administrator to authenticate as.
+    /// One of several options, such as which passkey to sign in with.
     Pick {
         /// Heading.
         title: String,
@@ -212,6 +224,9 @@ pub struct Fields {
     pub secret: Option<SecretString>,
     /// `(choice id, option id)` for every choice, `"true"` or `"false"` for checkboxes.
     pub choices: Vec<(String, String)>,
+    /// The account picked for a [`Step::Secret`] with an [`Identity`]: a listed one or a typed
+    /// name. `None` without an identity.
+    pub user: Option<String>,
 }
 
 impl Fields {

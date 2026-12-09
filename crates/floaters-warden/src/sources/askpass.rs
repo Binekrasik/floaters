@@ -140,6 +140,7 @@ fn step_for(request: &Request) -> Step {
             new_with_confirmation: request.repeat,
             error: request.error.clone().filter(|error| !error.is_empty()),
             choice: None,
+            identity: None,
             submit_label: request
                 .ok_label
                 .clone()

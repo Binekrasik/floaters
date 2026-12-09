@@ -128,6 +128,7 @@ pub fn step_for(call: &HandlerCall, heading: &str, frame: Option<&str>) -> Step 
                 format!("{attempts} attempts left. The key erases itself after the last one.")
             }),
             choice: None,
+            identity: None,
             submit_label: String::from("Continue"),
         },
         HandlerCall::SelectingCredential(accounts) => Step::Pick {

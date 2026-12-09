@@ -127,8 +127,8 @@ pub async fn run(hub: Hub, executor: Arc<Executor<'static>>, sources: Sources) {
     drop(connections);
 }
 
-/// Shows a password step, then a confirmation, for `--test-prompt`. The answers are only logged,
-/// and never their contents.
+/// Shows a password step, then a confirmation, for `--test-prompt`. The password step offers the
+/// warden's own account and root. The answers are only logged, and never the password.
 pub async fn test_prompt(hub: Hub) {
     let mut prompt = Prompt::new(
         Kind::Admin,
@@ -146,6 +146,7 @@ pub async fn test_prompt(hub: Hub) {
     let Ok(handle) = hub.open(Source::Test, prompt) else {
         return;
     };
+    let user = std::env::var("USER").unwrap_or_else(|_| String::from("user"));
     handle.set_step(Step::Secret {
         title: String::from("Authentication required"),
         body: String::from("A test prompt wants a password. Nothing checks it."),
@@ -154,6 +155,10 @@ pub async fn test_prompt(hub: Hub) {
         new_with_confirmation: false,
         error: None,
         choice: None,
+        identity: Some(crate::prompt::Identity {
+            user: user.clone(),
+            users: vec![user, String::from("root")],
+        }),
         submit_label: String::from("Authenticate"),
     });
     let Action::Submit(fields) = handle.action().await else {
@@ -165,7 +170,7 @@ pub async fn test_prompt(hub: Hub) {
         .secret
         .as_ref()
         .map_or(0, crate::secret::SecretString::chars);
-    tracing::info!(length, "test prompt received a password");
+    tracing::info!(length, user = ?fields.user, "test prompt received a password");
     handle.set_step(Step::Confirm {
         title: String::from("Allow the test?"),
         body: String::from("A second step, to check that steps replace each other."),

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check secure mode with floaters-warden's test prompt on an isolated headless Cage display.
 
-Asserts that while the prompt is active no client pixels show, typed keys and Alt+Tab never
-reach the client, the prompt takes a password and moves to its next step, Escape gives the
-desktop and focus back, a non-prompter client can't see floaters_prompt_manager_v1, and a killed
-warden is restarted and shows its prompt again.
+Asserts that while the prompt is active no client pixels show sharply, typed keys and Alt+Tab
+never reach the client, the prompt moves when its header is dragged, its layout switcher selects
+the next keyboard layout, it takes a password and moves to its next step, Escape gives the desktop
+and focus back, a non-prompter client can't see floaters_prompt_manager_v1, and a killed warden is
+restarted and shows its prompt again, centered, over a blurred snapshot of the desktop that stays
+still while the client keeps changing.
 """
 import argparse
 import importlib.util
@@ -24,12 +26,19 @@ from PIL import Image, ImageChops, ImageStat
 CLIENT = '''
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk
+from gi.repository import Gtk, Gdk, GLib
 window = Gtk.Window(title="Secure probe")
 window.set_default_size(1200, 900)
 box = Gtk.EventBox()
 box.override_background_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1.0, 0.1, 0.6, 1.0))
 window.add(box)
+shades = [Gdk.RGBA(1.0, 0.1, 0.6, 1.0), Gdk.RGBA(0.9, 0.1, 0.6, 1.0)]
+def flip():
+    shades.reverse()
+    box.override_background_color(Gtk.StateFlags.NORMAL, shades[0])
+    return True
+# The client keeps changing, so a backdrop that showed it live would differ between frames.
+GLib.timeout_add(150, flip)
 window.connect("key-press-event", lambda _, event: print("key", Gdk.keyval_name(event.keyval), flush=True))
 window.connect("destroy", Gtk.main_quit)
 window.show_all()
@@ -39,6 +48,10 @@ Gtk.main()
 KEY_ESC, KEY_TAB, KEY_ENTER, KEY_LEFTALT, KEY_LEFTMETA = 1, 15, 28, 56, 125
 KEY_A, KEY_S, KEY_D, KEY_2 = 30, 31, 32, 3
 PROBE_PINK = (255, 26, 153)
+# Where the dialog's parts sit in the prompt surface of the test prompt: the header's empty
+# right side, and the layout switcher at the end of the password field.
+HEADER = (380, 64)
+SWITCHER = (412, 257)
 
 
 def registry_interfaces(path):
@@ -146,6 +159,29 @@ def main():
         dialog = Image.open(secure).convert("RGB").crop((x, y, x + width, y + height))
         assert ImageStat.Stat(dialog).stddev[0] > 5, "the prompt surface drew nothing"
 
+        # Dragging the header moves the prompt; the move starts once the pointer passed the
+        # drag threshold, so the prompt follows from there.
+        x, y, width, height = prompt_layer()["geometry"]
+        start = (x + HEADER[0], y + HEADER[1])
+        session.motion(*start)
+        session.button(True)
+        session.motion(start[0] + 12, start[1])
+        time.sleep(0.3)
+        session.motion(start[0] + 162, start[1] + 80)
+        session.button(False)
+        session.wait_for(lambda: prompt_layer()["geometry"][:2] == [x + 150, y + 80],
+                         "the prompt to follow the header drag", timeout=3)
+        moved = grab("moved")
+        assert pink_fraction(moved) < 0.001, "client pixels show after moving the prompt"
+        # The layout switcher selects the next layout.
+        x, y, width, height = prompt_layer()["geometry"]
+        layouts = session.snapshot()["keyboard"]
+        assert len(layouts["layouts"]) > 1, "the test session needs two keyboard layouts"
+        session.click(x + SWITCHER[0], y + SWITCHER[1])
+        following = (layouts["active"] + 1) % len(layouts["layouts"])
+        session.wait_for(lambda: session.snapshot()["keyboard"]["active"] == following,
+                         "the layout switcher to select the next layout", timeout=3)
+
         before = len(typed())
         tap(KEY_A)
         tap(KEY_LEFTMETA)
@@ -191,7 +227,22 @@ def main():
         session.wait_for(lambda: log_has("floaters-warden started", mark), "the warden to restart", timeout=6)
         session.wait_for(lambda: log_has("secure mode on", mark), "the restarted warden's prompt", timeout=10)
         restarted = grab("restarted")
-        assert pink_fraction(restarted) < 0.001, "client pixels show under the restarted prompt"
+        assert pink_fraction(restarted) < 0.001, "client pixels show sharply under the restarted prompt"
+        x, y, width, height = prompt_layer()["geometry"]
+        output = session.snapshot()["outputs"][0]["geometry"]
+        assert abs(x + width / 2 - output[2] / 2) <= 1, "the prompt kept its place into a new secure session"
+        # The backdrop is a snapshot: the client changes every 150 ms, the backdrop doesn't.
+        time.sleep(0.5)
+        later = grab("restarted-later")
+        def backdrop(path):
+            image = Image.open(path).convert("RGB")
+            image.paste((0, 0, 0), (x, y, x + width, y + height))
+            image.paste((0, 0, 0), (0, 0, 48, 48))
+            return image
+        assert not ImageChops.difference(backdrop(restarted), backdrop(later)).getbbox(), \
+            "the backdrop changed with the client during secure mode"
+        red, green, _ = ImageStat.Stat(backdrop(restarted)).mean
+        assert red > green + 10, "the backdrop doesn't show the desktop behind the prompt"
 
         problems = [line for path in artifacts.glob("*.log") for line in path.read_text(errors="replace").splitlines()
                     if "Validation Error" in line or "VUID-" in line or "panicked" in line]
