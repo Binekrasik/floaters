@@ -2,7 +2,8 @@
 """Check secure mode with floaters-warden's test prompt on an isolated headless Cage display.
 
 Asserts that while the prompt is active no client pixels show sharply, typed keys and Alt+Tab
-never reach the client, the prompt moves when its header is dragged, its layout switcher selects
+never reach the client, the prompt moves when its header is dragged with the pointer, a finger or
+a stylus, its layout switcher selects
 the next keyboard layout, it takes a password and moves to its next step, Escape gives the desktop
 and focus back, a non-prompter client can't see floaters_prompt_manager_v1, and a killed warden is
 restarted and shows its prompt again, centered, over a blurred snapshot of the desktop that stays
@@ -172,6 +173,31 @@ def main():
         session.button(False)
         session.wait_for(lambda: prompt_layer()["geometry"][:2] == [x + 150, y + 80],
                          "the prompt to follow the header drag", timeout=3)
+        # A finger and a stylus move it the same way.
+        x, y, width, height = prompt_layer()["geometry"]
+        start = (x + HEADER[0], y + HEADER[1])
+        session.input("touch_down", slot=0, x=start[0], y=start[1])
+        session.input("touch_frame")
+        session.input("touch_motion", slot=0, x=start[0] - 12, y=start[1])
+        session.input("touch_frame")
+        time.sleep(0.3)
+        session.input("touch_motion", slot=0, x=start[0] - 112, y=start[1] - 40)
+        session.input("touch_frame")
+        session.input("touch_up", slot=0)
+        session.input("touch_frame")
+        session.wait_for(lambda: prompt_layer()["geometry"][:2] == [x - 100, y - 40],
+                         "the prompt to follow a finger dragging the header", timeout=3)
+        x, y, width, height = prompt_layer()["geometry"]
+        start = (x + HEADER[0], y + HEADER[1])
+        session.input("stylus_proximity", x=start[0], y=start[1], in_proximity=True)
+        session.input("stylus_tip", x=start[0], y=start[1], down=True, pressure=0.6)
+        session.input("stylus_motion", x=start[0] + 12, y=start[1], pressure=0.6)
+        time.sleep(0.3)
+        session.input("stylus_motion", x=start[0] + 72, y=start[1] + 30, pressure=0.6)
+        session.input("stylus_tip", x=start[0] + 72, y=start[1] + 30, down=False, pressure=0.0)
+        session.input("stylus_proximity", x=start[0] + 72, y=start[1] + 30, in_proximity=False)
+        session.wait_for(lambda: prompt_layer()["geometry"][:2] == [x + 60, y + 30],
+                         "the prompt to follow a stylus dragging the header", timeout=3)
         moved = grab("moved")
         assert pink_fraction(moved) < 0.001, "client pixels show after moving the prompt"
         # The layout switcher selects the next layout.

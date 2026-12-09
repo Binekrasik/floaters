@@ -10,8 +10,10 @@
 //! with the `thornyui` software renderer into shared memory, so the process that handles passwords
 //! never initializes a GPU driver. The surface takes the dialog card's height after each layout.
 //!
-//! Dragging the dialog's header asks the compositor to move the prompt with
-//! `floaters_prompt_v1.move`, and the layout switcher selects layouts with `set_keyboard_layout`.
+//! Dragging the dialog's header with the pointer or a finger asks the compositor to move the prompt
+//! with `floaters_prompt_v1.move`, and the layout switcher selects layouts with
+//! `set_keyboard_layout`. The warden binds no tablet protocol, so a stylus reaches it as the
+//! pointer.
 pub mod dialog;
 mod keys;
 pub mod password;
@@ -28,7 +30,7 @@ use floaters_protocols::client::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm,
+    delegate_registry, delegate_seat, delegate_shm, delegate_touch,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, channel},
@@ -43,6 +45,7 @@ use smithay_client_toolkit::{
             RawModifiers,
         },
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        touch::TouchHandler,
     },
     shell::{
         WaylandSurface,
@@ -54,6 +57,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use std::{
+    collections::HashSet,
     rc::Rc,
     sync::Mutex,
     time::{Duration, Instant},
@@ -70,7 +74,7 @@ use wayland_client::{
     globals::registry_queue_init,
     protocol::{
         wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_seat::WlSeat,
-        wl_shm, wl_surface::WlSurface,
+        wl_shm, wl_surface::WlSurface, wl_touch::WlTouch,
     },
 };
 
@@ -115,6 +119,8 @@ pub fn run(hub: &Hub) -> Result<std::convert::Infallible> {
         hub: hub.clone(),
         keyboard: None,
         pointer: None,
+        touch: None,
+        touches: HashSet::new(),
         modifiers: thornyui_app::Modifiers::default(),
         caps_lock: false,
         layouts: Vec::new(),
@@ -176,11 +182,15 @@ struct Runtime {
     hub: Hub,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
+    touch: Option<WlTouch>,
+    /// The touch points that went down on the prompt and haven't lifted.
+    touches: HashSet<i32>,
     modifiers: thornyui_app::Modifiers,
     caps_lock: bool,
     layouts: Vec<Layout>,
     layout: u32,
-    /// The serial of the last pointer button press on the prompt, which a move needs.
+    /// The serial of the last pointer button press or touch down on the prompt, which a move
+    /// needs.
     press_serial: Option<u32>,
     active: Option<Active>,
 }
@@ -267,6 +277,7 @@ impl Runtime {
     }
 
     fn close(&mut self) {
+        self.touches.clear();
         if let Some(mut active) = self.active.take() {
             active.host.shutdown();
             if let Some(prompt) = active.prompt.take() {
@@ -624,6 +635,10 @@ impl SeatHandler for Runtime {
                     Err(error) => tracing::warn!(%error, "bind the pointer"),
                 }
             }
+            Capability::Touch if self.touch.is_none() => match self.seats.get_touch(qh, &seat) {
+                Ok(touch) => self.touch = Some(touch),
+                Err(error) => tracing::warn!(%error, "bind the touchscreen"),
+            },
             _ => {}
         }
     }
@@ -644,6 +659,15 @@ impl SeatHandler for Runtime {
             Capability::Pointer => {
                 if let Some(pointer) = self.pointer.take() {
                     pointer.release();
+                }
+            }
+            Capability::Touch => {
+                if let Some(touch) = self.touch.take() {
+                    touch.release();
+                }
+                if !self.touches.is_empty() {
+                    self.touches.clear();
+                    self.input(Input::TouchCancel);
                 }
             }
             _ => {}
@@ -812,6 +836,89 @@ impl PointerHandler for Runtime {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "touch surface coordinates are small logical positions"
+)]
+impl TouchHandler for Runtime {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        serial: u32,
+        time: u32,
+        surface: WlSurface,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        if !self.is_active_surface(&surface) {
+            return;
+        }
+        self.touches.insert(id);
+        self.press_serial = Some(serial);
+        self.input(Input::TouchDown {
+            id,
+            x: position.0 as f32,
+            y: position.1 as f32,
+            time_ms: time,
+        });
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: u32,
+        time: u32,
+        id: i32,
+    ) {
+        if self.touches.remove(&id) {
+            self.input(Input::TouchUp { id, time_ms: time });
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        time: u32,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        if self.touches.contains(&id) {
+            self.input(Input::TouchMotion {
+                id,
+                x: position.0 as f32,
+                y: position.1 as f32,
+                time_ms: time,
+            });
+        }
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: i32, _: f64) {}
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch) {
+        if !self.touches.is_empty() {
+            self.touches.clear();
+            self.input(Input::TouchCancel);
+        }
+    }
+}
+
 impl OutputHandler for Runtime {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
@@ -891,5 +998,6 @@ delegate_shm!(Runtime);
 delegate_seat!(Runtime);
 delegate_keyboard!(Runtime);
 delegate_pointer!(Runtime);
+delegate_touch!(Runtime);
 delegate_layer!(Runtime);
 delegate_registry!(Runtime);

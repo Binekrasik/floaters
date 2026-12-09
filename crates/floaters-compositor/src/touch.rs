@@ -38,6 +38,8 @@ enum TouchSlotTarget {
         edge: Option<floaters_core::ResizeEdge>,
         moved: bool,
     },
+    /// The finger moves the secure prompt.
+    Prompt,
     Consumed,
     None,
 }
@@ -175,6 +177,7 @@ impl State {
             Some(TouchSlotTarget::Drag { .. }) => {
                 self.update_touch_drag(slot, position);
             }
+            Some(TouchSlotTarget::Prompt) => self.update_prompt_touch_move(slot, position),
             Some(
                 TouchSlotTarget::Caption { .. } | TouchSlotTarget::Consumed | TouchSlotTarget::None,
             )
@@ -218,6 +221,7 @@ impl State {
                 self.sync_animations();
                 self.request_redraw();
             }
+            TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot)),
             TouchSlotTarget::Consumed => {}
         }
     }
@@ -242,6 +246,7 @@ impl State {
         for id in drag_ids {
             self.set_resizing(id, false);
         }
+        self.end_prompt_touch_move(None);
         if let Some(touch) = self.seat.get_touch() {
             touch.cancel(self);
         }
@@ -261,7 +266,7 @@ impl State {
             TouchSlotTarget::Surface { window, .. } => window == Some(id),
             TouchSlotTarget::Caption { id: target, .. }
             | TouchSlotTarget::Drag { id: target, .. } => target == id,
-            TouchSlotTarget::Consumed | TouchSlotTarget::None => false,
+            TouchSlotTarget::Prompt | TouchSlotTarget::Consumed | TouchSlotTarget::None => false,
         });
         if affected {
             self.touch_cancel();
@@ -300,6 +305,38 @@ impl State {
             return true;
         }
         // The compositor owns the touch point from here, so the client sees it lift.
+        self.lift_client_touch(slot);
+        if let Some(active) = self.touch.slots.get_mut(&slot) {
+            active.target = target;
+        }
+        true
+    }
+
+    /// Takes the finger that pressed the secure prompt `surface` with `serial` away from the
+    /// prompter, so the compositor moves the prompt with it. Returns its slot and position, or
+    /// `None` when no finger still down on `surface` pressed with `serial`.
+    pub(crate) fn claim_prompt_touch(
+        &mut self,
+        surface: &WlSurface,
+        serial: Serial,
+    ) -> Option<(TouchSlot, Point<f64, Logical>)> {
+        let (slot, position) = self.touch.slots.iter().find_map(|(slot, active)| {
+            matches!(
+                &active.target,
+                TouchSlotTarget::Surface { surface: pressed, serial: down, .. }
+                    if *down == serial && root_surface(pressed) == *surface
+            )
+            .then_some((*slot, active.position))
+        })?;
+        self.lift_client_touch(slot);
+        if let Some(active) = self.touch.slots.get_mut(&slot) {
+            active.target = TouchSlotTarget::Prompt;
+        }
+        Some((slot, position))
+    }
+
+    /// Sends the client holding the finger on `slot` an `up`, as the compositor takes it over.
+    fn lift_client_touch(&mut self, slot: TouchSlot) {
         if let Some(touch) = self.seat.get_touch() {
             touch.up(
                 self,
@@ -311,10 +348,6 @@ impl State {
             );
             touch.frame(self);
         }
-        if let Some(active) = self.touch.slots.get_mut(&slot) {
-            active.target = target;
-        }
-        true
     }
 
     fn start_touch_decoration(

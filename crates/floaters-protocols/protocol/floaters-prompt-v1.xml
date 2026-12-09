@@ -84,14 +84,15 @@
     </request>
 
     <request name="move">
-      <description summary="start moving the prompt with the pointer">
-        Send it from a pointer button press on the prompt, with that press's serial, while the
-        button is held. The prompt follows the pointer until every button is released. The
-        compositor ignores the request when the serial isn't the press of a button still held or
-        the prompt isn't active. The prompt keeps its place for the rest of the secure session,
-        including the next prompt.
+      <description summary="start moving the prompt with the pointer or a finger">
+        Send it from a pointer button press or a touch down on the prompt, with that press's
+        serial, while the button is held or the finger is down. A pointer move follows the
+        pointer until every button is released. A touch move takes the finger from the client,
+        which receives wl_touch.up for it, and follows it until it lifts. The compositor ignores
+        the request when the serial isn't such a press still held or the prompt isn't active. The
+        prompt keeps its place for the rest of the secure session, including the next prompt.
       </description>
-      <arg name="serial" type="uint" summary="serial of the button press"/>
+      <arg name="serial" type="uint" summary="serial of the button press or touch down"/>
     </request>
 
     <request name="set_keyboard_layout">

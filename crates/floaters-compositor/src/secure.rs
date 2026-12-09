@@ -15,8 +15,9 @@
 //! Prompt surfaces never take part in normal layer stacking, focus or hit testing, active or
 //! not; [`is_prompt_surface`] marks them. The layer map still sizes them and, since prompts
 //! carry no anchors, centers them on their output. The prompter can start an interactive move
-//! with `move`, which shifts the prompt from that center by an offset kept for the rest of the
-//! secure session. The prompt always stays inside its output.
+//! with `move` while the pointer button, finger or stylus tip that pressed it stays down, which
+//! shifts the prompt from that center by an offset kept for the rest of the secure session. The
+//! prompt always stays inside its output.
 use crate::protocol::{ClientState, Role, State};
 use floaters_core::OutputId;
 use floaters_protocols::server::{
@@ -24,6 +25,7 @@ use floaters_protocols::server::{
     floaters_prompt_v1::{self, FloatersPromptV1},
 };
 use smithay::{
+    backend::input::TouchSlot,
     backend::renderer::element::{
         Kind,
         solid::{SolidColorBuffer, SolidColorRenderElement},
@@ -92,9 +94,20 @@ pub(crate) enum Backdrop {
     Solid(SolidColorBuffer),
 }
 
-/// An interactive move of the prompt: where the pointer and the offset started.
+/// What moves the prompt during an interactive move.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mover {
+    /// The pointer, driven by a mouse, a touchpad or a stylus on the pointer route.
+    Pointer,
+    /// The finger on this touch slot.
+    Touch(TouchSlot),
+}
+
+/// An interactive move of the prompt: what moves it, and where that input and the offset
+/// started.
 struct Drag {
-    pointer: Point<f64, Logical>,
+    mover: Mover,
+    start: Point<f64, Logical>,
     offset: Point<i32, Logical>,
 }
 
@@ -122,9 +135,11 @@ impl SecureMode {
         self.offset
     }
 
-    /// Whether the user is moving the prompt, which shows the grabbing cursor.
+    /// Whether the user is moving the prompt with the pointer, which shows the grabbing cursor.
     pub(crate) fn is_moving(&self) -> bool {
-        self.drag.is_some()
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.mover == Mover::Pointer)
     }
 
     /// The prompt surface that receives input and is drawn.
@@ -505,36 +520,62 @@ impl State {
         self.request_redraw();
     }
 
-    /// Starts moving `prompt` with the pointer when it is the active prompt and `serial` is the
-    /// press of a button still held.
+    /// Starts moving `prompt` when it is the active prompt and `serial` is the press of a
+    /// pointer button still held or of a finger still down on it. A stylus tip presses the
+    /// pointer's primary button on the prompt, which takes no tablet input.
     fn start_prompt_move(&mut self, prompt: &FloatersPromptV1, serial: Serial) {
+        let Some(surface) = self
+            .secure
+            .active
+            .as_ref()
+            .filter(|active| active.prompt == *prompt)
+            .map(|active| active.surface.clone())
+        else {
+            return;
+        };
         let held = self
             .seat
             .get_pointer()
             .is_some_and(|pointer| pointer.has_grab(serial));
-        if !held
-            || !self
-                .secure
-                .active
-                .as_ref()
-                .is_some_and(|active| active.prompt == *prompt)
-        {
-            return;
-        }
-        self.secure.drag = Some(Drag {
-            pointer: self.pointer_location,
-            offset: self.secure.offset,
-        });
-        self.update_pointer_cursor();
-    }
-
-    /// Moves the prompt with the pointer during an interactive move. The offset stops where
-    /// the prompt meets the edge of its output, so moving back responds at once.
-    pub(crate) fn update_prompt_move(&mut self) {
-        let Some(drag) = &self.secure.drag else {
+        let (mover, start) = if held {
+            (Mover::Pointer, self.pointer_location)
+        } else if let Some((slot, position)) = self.claim_prompt_touch(&surface, serial) {
+            (Mover::Touch(slot), position)
+        } else {
             return;
         };
-        let delta = self.pointer_location - drag.pointer;
+        self.secure.drag = Some(Drag {
+            mover,
+            start,
+            offset: self.secure.offset,
+        });
+        if mover == Mover::Pointer {
+            self.update_pointer_cursor();
+        }
+    }
+
+    /// Moves the prompt with the pointer during a pointer move.
+    pub(crate) fn update_prompt_move(&mut self) {
+        self.move_prompt(Mover::Pointer, self.pointer_location);
+    }
+
+    /// Moves the prompt with the finger on `slot` during a touch move.
+    pub(crate) fn update_prompt_touch_move(
+        &mut self,
+        slot: TouchSlot,
+        position: Point<f64, Logical>,
+    ) {
+        self.move_prompt(Mover::Touch(slot), position);
+    }
+
+    /// Moves the prompt to follow `mover` at `position`, when `mover` started the current move.
+    /// The offset stops where the prompt meets the edge of its output, so moving back responds
+    /// at once.
+    fn move_prompt(&mut self, mover: Mover, position: Point<f64, Logical>) {
+        let Some(drag) = self.secure.drag.as_ref().filter(|drag| drag.mover == mover) else {
+            return;
+        };
+        let delta = position - drag.start;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "pointer positions are clamped to the outputs"
@@ -560,10 +601,27 @@ impl State {
         }
     }
 
-    /// Ends an interactive move of the prompt once no button is held.
+    /// Ends a pointer move of the prompt once no button is held.
     pub(crate) fn end_prompt_move(&mut self) {
-        if self.pointer_buttons.is_empty() && self.secure.drag.take().is_some() {
+        if self.pointer_buttons.is_empty() && self.secure.is_moving() {
+            self.secure.drag = None;
             self.update_pointer_cursor();
+        }
+    }
+
+    /// Ends a touch move of the prompt when the finger on `slot` lifts, or every touch move
+    /// when `slot` is `None` because touch input was cancelled.
+    pub(crate) fn end_prompt_touch_move(&mut self, slot: Option<TouchSlot>) {
+        if self
+            .secure
+            .drag
+            .as_ref()
+            .is_some_and(|drag| match drag.mover {
+                Mover::Touch(moving) => slot.is_none_or(|slot| slot == moving),
+                Mover::Pointer => false,
+            })
+        {
+            self.secure.drag = None;
         }
     }
 
