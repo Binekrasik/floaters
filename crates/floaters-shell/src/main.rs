@@ -8,6 +8,7 @@
 mod a11y;
 mod catalog;
 mod clock;
+mod glass;
 mod groups;
 mod identity;
 mod ipc;

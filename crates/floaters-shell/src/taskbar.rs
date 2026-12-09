@@ -4,6 +4,7 @@
 //! receives as minimize targets. Clicks and keys resolve their target from the current snapshot.
 use crate::{
     a11y::{self, A11yTarget, TreeBuilder},
+    glass,
     groups::{GroupKey, TaskGroup},
     layout::{self, AppSlot, BarLayout},
     locale::Strings,
@@ -18,19 +19,29 @@ use crate::{
 use accesskit::{Action, Role};
 use floaters_ipc::WindowAction;
 use thornyui::{
-    Bounds, FontWeight, Glyph, Glyphs, Rect, Scene, TextSystem, Theme,
+    Bounds, FontWeight, Glyph, Glyphs, Quad, Rect, Scene, TextSystem, Theme,
     controls::{ControlState, app_icon, flat_control, focus_ring, glyph},
     text::single_line,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
 const APP_ICON: u32 = 24;
-const ICON_INSET: u32 = 4;
-const UNDERLINE_SHORT: u32 = 24;
-const UNDERLINE_ACTIVE_HEIGHT: u32 = 3;
-const UNDERLINE_INACTIVE_HEIGHT: u32 = 2;
-/// Width of the mark beside the underline when a group has several windows.
+/// How far a control's highlight tile sits inside its slot, across and down.
+const TILE_INSET: (u32, u32) = (2, 4);
+/// The running pill of a group with a focused window, and of one without.
+const PILL_ACTIVE_WIDTH: u32 = 16;
+const PILL_INACTIVE_WIDTH: u32 = 6;
+const PILL_HEIGHT: u32 = 3;
+/// Gap between the pill's bottom and the tile's.
+const PILL_BOTTOM: u32 = 2;
+/// The dot beside the pill when a group has several windows.
 const MULTI_MARK: u32 = 3;
+const MULTI_GAP: u32 = 2;
+/// The launching mark along the top of a tile.
+const PENDING_WIDTH: u32 = 16;
+const PENDING_HEIGHT: u32 = 2;
+/// Height of the divider before show desktop.
+const DIVIDER_HEIGHT: u32 = 16;
 /// Pointer travel before a press on a pinned button becomes a reorder.
 const DRAG_THRESHOLD: f32 = 8.0;
 
@@ -386,6 +397,7 @@ pub(crate) fn paint(
     let theme = shell.surface_theme_for_display(display, "floaters-taskbar");
     let full = Rect::new(0, 0, logical_size.0, logical_size.1);
     scene.fill(full, theme.strip_fill);
+    glass::docked_edge(scene, full, &theme);
 
     let blur = if theme.transparency == Transparency::Opaque {
         BlurRequest::Off
@@ -408,10 +420,10 @@ pub(crate) fn paint(
             selected: shell.start.is_some(),
             focused: keyboard == Some(&BarTarget::Start),
         };
-        flat_control(scene, rect, &theme, state);
+        flat_control(scene, tile(rect), &theme, state);
         glyph(scene, glyphs, Glyph::Start, rect, 18, theme.text_primary);
         if state.focused {
-            focus_ring(scene, rect, &theme);
+            focus_ring(scene, tile(rect), &theme);
         }
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().start.clone(), rect);
@@ -431,10 +443,10 @@ pub(crate) fn paint(
             selected: false,
             focused: keyboard == Some(&BarTarget::Search),
         };
-        flat_control(scene, rect, &theme, state);
+        flat_control(scene, tile(rect), &theme, state);
         glyph(scene, glyphs, Glyph::Search, rect, 18, theme.text_primary);
         if state.focused {
-            focus_ring(scene, rect, &theme);
+            focus_ring(scene, tile(rect), &theme);
         }
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().search.clone(), rect);
@@ -457,17 +469,17 @@ pub(crate) fn paint(
             selected: group.focused,
             focused: keyboard == Some(&BarTarget::App(group.key.clone())),
         };
-        flat_control(scene, slot.rect, &theme, state);
+        flat_control(scene, tile(slot.rect), &theme, state);
         let icon = shell.app_icon(&group.icon, APP_ICON, scale);
         app_icon(scene, &icon, slot.rect, APP_ICON);
         if !group.windows.is_empty() {
-            paint_running_marks(scene, group, &theme, slot.rect);
+            paint_running_marks(scene, group, &theme, tile(slot.rect));
         }
         if group.pending {
-            paint_pending_mark(scene, &theme, slot.rect);
+            paint_pending_mark(scene, &theme, tile(slot.rect));
         }
         if state.focused {
-            focus_ring(scene, slot.rect, &theme);
+            focus_ring(scene, tile(slot.rect), &theme);
         }
 
         let id = tree.alloc();
@@ -493,10 +505,10 @@ pub(crate) fn paint(
             selected: false,
             focused: keyboard == Some(&BarTarget::Overflow),
         };
-        flat_control(scene, rect, &theme, state);
+        flat_control(scene, tile(rect), &theme, state);
         glyph(scene, glyphs, Glyph::More, rect, 18, theme.text_primary);
         if state.focused {
-            focus_ring(scene, rect, &theme);
+            focus_ring(scene, tile(rect), &theme);
         }
         let id = tree.alloc();
         let mut node = a11y::node(
@@ -530,7 +542,8 @@ pub(crate) fn paint(
             selected: false,
             focused: keyboard == Some(&BarTarget::ShowDesktop),
         };
-        flat_control(scene, rect, &theme, state);
+        flat_control(scene, tile(rect), &theme, state);
+        paint_divider(scene, &theme, rect, theme.is_rtl());
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().show_desktop.clone(), rect);
         a11y::clickable(&mut node);
@@ -554,33 +567,62 @@ pub(crate) fn paint(
     }
 }
 
-fn paint_running_marks(scene: &mut Scene, group: &TaskGroup, theme: &Theme, rect: Rect) {
-    let (color, height) = if group.focused {
-        (theme.accent, UNDERLINE_ACTIVE_HEIGHT)
+/// The highlight tile of a taskbar control in its full-height `slot`.
+fn tile(slot: Rect) -> Rect {
+    let (x, y) = TILE_INSET;
+    Rect::new(
+        slot.x + x,
+        slot.y + y,
+        slot.width.saturating_sub(x * 2),
+        slot.height.saturating_sub(y * 2),
+    )
+}
+
+fn pill(scene: &mut Scene, rect: Rect, color: thornyui::Rgba) {
+    let radius = thornyui::geometry::coordinate(rect.height) / 2.0;
+    scene.quad(Quad::filled(rect, color).rounded(radius));
+}
+
+/// A pill along the bottom of the group's `tile`: a long accent one while a window of the group
+/// has focus, a short neutral one otherwise, with a dot beside it for several windows.
+fn paint_running_marks(scene: &mut Scene, group: &TaskGroup, theme: &Theme, tile: Rect) {
+    let (color, width) = if group.focused {
+        (theme.accent, PILL_ACTIVE_WIDTH)
     } else {
-        (theme.running_mark, UNDERLINE_INACTIVE_HEIGHT)
+        (theme.running_mark, PILL_INACTIVE_WIDTH)
     };
-    let x = rect.x + rect.width.saturating_sub(UNDERLINE_SHORT) / 2;
-    let y = rect.y + layout::BAR_HEIGHT.saturating_sub(height);
-    scene.fill(Rect::new(x, y, UNDERLINE_SHORT, height), color);
-    if group.windows.len() > 1 {
-        scene.fill(
-            Rect::new(x + UNDERLINE_SHORT + 2, y, MULTI_MARK, height),
+    let multi = group.windows.len() > 1;
+    let total = width + if multi { MULTI_GAP + MULTI_MARK } else { 0 };
+    let x = tile.x + tile.width.saturating_sub(total) / 2;
+    let y = tile.bottom().saturating_sub(PILL_BOTTOM + PILL_HEIGHT);
+    pill(scene, Rect::new(x, y, width, PILL_HEIGHT), color);
+    if multi {
+        pill(
+            scene,
+            Rect::new(x + width + MULTI_GAP, y, MULTI_MARK, PILL_HEIGHT),
             color,
         );
     }
 }
 
-fn paint_pending_mark(scene: &mut Scene, theme: &Theme, rect: Rect) {
-    scene.fill(
-        Rect::new(
-            rect.x + ICON_INSET,
-            rect.y + 2,
-            rect.width.saturating_sub(ICON_INSET * 2),
-            2,
-        ),
+fn paint_pending_mark(scene: &mut Scene, theme: &Theme, tile: Rect) {
+    let x = tile.x + tile.width.saturating_sub(PENDING_WIDTH) / 2;
+    pill(
+        scene,
+        Rect::new(x, tile.y + PILL_BOTTOM, PENDING_WIDTH, PENDING_HEIGHT),
         theme.accent,
     );
+}
+
+/// A short vertical hairline at the inline-start edge of `slot`.
+fn paint_divider(scene: &mut Scene, theme: &Theme, slot: Rect, rtl: bool) {
+    let x = if rtl {
+        slot.right().saturating_sub(1)
+    } else {
+        slot.x
+    };
+    let y = slot.y + slot.height.saturating_sub(DIVIDER_HEIGHT) / 2;
+    scene.fill(Rect::new(x, y, 1, DIVIDER_HEIGHT), theme.outline);
 }
 
 fn paint_clock(
@@ -600,15 +642,15 @@ fn paint_clock(
     if two_lines {
         let total = time_h + date_h;
         let top = bounds.y + (bounds.height - total) / 2.0;
-        let time_line = text.shape(&clock.time, time_size, FontWeight::NORMAL, scene.scale());
-        let date_line = text.shape(&clock.date, date_size, FontWeight::NORMAL, scene.scale());
+        let time_line = text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
+        let date_line = text.shape(&clock.date, date_size, FontWeight::MEDIUM, scene.scale());
         let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
         let date_x = bounds.x + (bounds.width - date_line.width()) / 2.0;
         scene.text(&time_line, time_x, top, theme.text_primary);
         scene.text(&date_line, date_x, top + time_h, theme.text_secondary);
     } else {
         let top = bounds.y + (bounds.height - time_h) / 2.0;
-        let time_line = text.shape(&clock.time, time_size, FontWeight::NORMAL, scene.scale());
+        let time_line = text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
         let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
         scene.text(&time_line, time_x, top, theme.text_primary);
     }

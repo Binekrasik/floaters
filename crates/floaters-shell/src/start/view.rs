@@ -6,22 +6,27 @@ use super::{
 };
 use crate::{
     a11y::{self, A11yTarget, TreeBuilder},
+    glass,
     runtime::{InputRegionUpdate, PaintOutput},
     surface_protocols::BlurRequest,
 };
 use accesskit::{Action, NodeId, Role};
 use thornyui::{
-    Bounds, FontWeight, Glyphs, Image, Rect, Scene, TextSystem, Theme,
+    Bounds, FontWeight, Glyphs, Image, Quad, Rect, Scene, TextSystem, Theme,
     controls::{
-        ControlState, app_icon, drop_shadow, flat_control, focus_ring, heading, label,
-        panel_surface, search_field,
+        ControlState, Levels, Tone, app_icon, button_surface, flat_control, focus_ring, heading,
+        highlight, label, search_field,
     },
     geometry::coordinate,
     text::single_line,
-    theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, TEXT_GROUP, Transparency},
+    theme::{
+        CONTROL_RADIUS, LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, TEXT_GROUP,
+        Transparency,
+    },
 };
 
-const SHADOW_BLUR: f32 = 24.0;
+/// Corner radius of a Start tile.
+const TILE_RADIUS: f32 = 8.0;
 
 /// Panel-local rectangle of the "Clear search" button shown when no results match.
 pub(super) fn clear_query_button_rect(apps_rect: Rect) -> Rect {
@@ -58,9 +63,9 @@ impl Shell {
         };
 
         if start.shaped {
-            drop_shadow(scene, panel, coordinate(radius), SHADOW_BLUR);
+            glass::shadow(scene, panel, radius);
         }
-        panel_surface(scene, panel, &theme, theme.panel_fill, radius);
+        glass::panel(scene, panel, &theme, theme.panel_fill, radius);
 
         let mut tree = TreeBuilder::new(self.strings().a11y_start.clone(), logical_size);
         let dialog_id = tree.alloc();
@@ -288,16 +293,18 @@ impl Shell {
                 start.placement.panel,
                 clear_query_button_rect(start.layout().apps),
             );
-            scene.fill(btn_rect, theme.tile_fill);
-            flat_control(
+            let hovered = start.hovered == Some(StartHit::ClearEmptyQuery);
+            button_surface(
                 scene,
                 btn_rect,
                 theme,
-                ControlState {
-                    hovered: start.hovered == Some(StartHit::ClearEmptyQuery),
-                    selected: false,
-                    focused: false,
+                Tone::Neutral,
+                coordinate(CONTROL_RADIUS),
+                Levels {
+                    hover: if hovered { 1.0 } else { 0.0 },
+                    press: 0.0,
                 },
+                true,
             );
             paint_centered_label(
                 scene,
@@ -722,17 +729,23 @@ impl Shell {
                     } else {
                         theme.tile_fill
                     };
-                    scene.fill(card_bounds, fill);
-                    flat_control(
-                        scene,
-                        card_bounds,
-                        theme,
-                        ControlState {
-                            hovered,
-                            selected: false,
-                            focused,
-                        },
+                    scene.quad(
+                        Quad::filled(card_bounds, fill)
+                            .border(1.0, theme.control_border)
+                            .rounded(TILE_RADIUS),
                     );
+                    if hovered || focused {
+                        highlight(
+                            scene,
+                            card_bounds,
+                            theme,
+                            TILE_RADIUS,
+                            Levels {
+                                hover: 1.0,
+                                press: 0.0,
+                            },
+                        );
+                    }
 
                     let icon_size = if small {
                         TILE_ICON_SMALL
@@ -791,10 +804,6 @@ impl Shell {
                             TEXT_CAPTION,
                             theme.text_secondary,
                         );
-                    }
-
-                    if focused {
-                        focus_ring(scene, card_bounds, theme);
                     }
 
                     let tile_node_id = tree.alloc();

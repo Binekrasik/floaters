@@ -1332,7 +1332,7 @@ impl Shell {
                     .find(|output| output.id == id)
                     .is_some_and(|output| !output.blur_suspended)
             });
-        self.theme.with_blur_available(available)
+        crate::glass::material(&self.theme.with_blur_available(available))
     }
 
     pub(crate) fn surface_theme_for_display(&self, display: DisplayId, namespace: &str) -> Theme {

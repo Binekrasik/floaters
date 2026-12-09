@@ -2,6 +2,7 @@
 use super::{GAP, Glyph, MENU_NAMESPACE, PICKER_NAMESPACE, PickerHit, Shell, layout};
 use crate::{
     a11y::{self, A11yTarget, TreeBuilder},
+    glass::{self, MENU_INSET, MENU_RADIUS, TOOLTIP_RADIUS},
     runtime::{InputRegionUpdate, PaintOutput},
     surface_protocols::BlurRequest,
 };
@@ -9,15 +10,18 @@ use accesskit::{Action, Role};
 use thornyui::{
     Bounds, FontWeight, Glyphs, Quad, Rect, Scene, TextSystem,
     controls::{
-        ControlState, app_icon, destructive_control, drop_shadow, flat_control, focus_ring, glyph,
-        label, panel_surface,
+        ControlState, app_icon, destructive_control, flat_control, focus_ring, glyph, label,
     },
-    geometry::coordinate,
     text::single_line,
     theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
-const SHADOW_BLUR: f32 = 24.0;
+/// Corner radius of a picker card's selection, concentric with the panel around it.
+const CARD_RADIUS: f32 = 6.0;
+/// Corner radius of the well behind a window preview.
+const PREVIEW_RADIUS: f32 = 4.0;
+/// Space between a menu row's edge and its glyphs and label.
+const ROW_PADDING: f32 = 8.0;
 
 impl Shell {
     #[expect(
@@ -41,12 +45,16 @@ impl Shell {
         let scroll = menu.scroll.min(menu.max_scroll(row_height));
         let visible = menu.visible_rows(row_height);
         let full = Rect::new(0, 0, logical_size.0, logical_size.1);
-        panel_surface(scene, full, &theme, theme.menu_fill, 0);
+        // Menus round their corners when Start and the picker do: rounded corners leave
+        // transparent pixels, which only a shaped blur keeps clear.
+        let shaped = self.shaped_panels() && theme.transparency != Transparency::Opaque;
+        let radius = if shaped { MENU_RADIUS } else { 0 };
+        glass::panel(scene, full, &theme, theme.menu_fill, radius);
 
         let blur = if theme.transparency == Transparency::Opaque {
             BlurRequest::Off
         } else {
-            BlurRequest::Surface
+            self.popup_blur(full, radius, shaped)
         };
 
         let mut tree = TreeBuilder::new(self.strings().a11y_menu.clone(), logical_size);
@@ -64,7 +72,13 @@ impl Shell {
             .enumerate()
         {
             let y = GAP / 2 + u32::try_from(position).unwrap_or(0) * row_height;
-            let rect = Rect::new(0, y, logical_size.0, row_height).clamped_to(full);
+            let rect = Rect::new(
+                MENU_INSET,
+                y,
+                logical_size.0.saturating_sub(MENU_INSET * 2),
+                row_height,
+            )
+            .clamped_to(full);
             let is_selected = menu.selected == Some(index);
             let is_hovered = menu.hovered == Some(index);
             let focused = is_selected && menu.keyboard;
@@ -81,7 +95,7 @@ impl Shell {
                 flat_control(scene, rect, &theme, state);
             }
 
-            let inset = 12.0_f32;
+            let inset = ROW_PADDING;
             let gap = 8.0_f32;
             let bounds = Bounds::from(rect);
             let mut left = bounds.x + inset;
@@ -159,6 +173,7 @@ impl Shell {
         PaintOutput {
             blur: Some(blur),
             reduced_motion: self.preferences.reduced_motion,
+            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(full, radius))),
             a11y: Some(tree.finish()),
             ..PaintOutput::default()
         }
@@ -195,9 +210,9 @@ impl Shell {
         let previews = Self::picker_previews(picker);
 
         if picker.shaped {
-            drop_shadow(scene, panel, coordinate(radius), SHADOW_BLUR);
+            glass::shadow(scene, panel, radius);
         }
-        panel_surface(scene, panel, &theme, theme.panel_fill, radius);
+        glass::panel(scene, panel, &theme, theme.panel_fill, radius);
 
         let mut tree = TreeBuilder::new(self.strings().a11y_picker.clone(), logical_size);
         let list_id = tree.alloc();
@@ -240,7 +255,7 @@ impl Shell {
             );
 
             if selected {
-                scene.quad(Quad::filled(card_rect, theme.selected).rounded(5.0));
+                scene.quad(Quad::filled(card_rect, theme.selected).rounded(CARD_RADIUS));
             }
             let target = self.window(card.window);
             let title = target.map_or_else(
@@ -284,7 +299,7 @@ impl Shell {
                 16,
                 theme.text_primary,
             );
-            scene.quad(Quad::filled(preview_rect, theme.tile_fill).rounded(4.0));
+            scene.quad(Quad::filled(preview_rect, theme.tile_fill).rounded(PREVIEW_RADIUS));
 
             let item_id = tree.alloc();
             let close_id = tree.alloc();
@@ -344,7 +359,7 @@ impl Shell {
         let mut fill = theme.menu_fill;
         fill.alpha = 1.0;
         let surface_rect = Rect::new(0, 0, logical_size.0, logical_size.1);
-        panel_surface(scene, surface_rect, theme, fill, 0);
+        glass::panel(scene, surface_rect, theme, fill, TOOLTIP_RADIUS);
         let size = theme.text(TEXT_CAPTION);
         let shaped = text.shape(&tooltip.text, size, FontWeight::NORMAL, scene.scale());
         let bounds = Bounds::from(surface_rect);
