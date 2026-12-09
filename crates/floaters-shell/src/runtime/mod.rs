@@ -189,6 +189,7 @@ pub(crate) struct PaintOutput {
     pub(crate) clear: Rgba,
     pub(crate) blur: Option<BlurRequest>,
     pub(crate) reduced_motion: bool,
+    pub(crate) animating: bool,
     pub(crate) previews: Option<Vec<PreviewRequest>>,
     pub(crate) session_name: SessionNameUpdate,
     pub(crate) input_region: InputRegionUpdate,
@@ -201,6 +202,7 @@ impl Default for PaintOutput {
             clear: Rgba::TRANSPARENT,
             blur: None,
             reduced_motion: false,
+            animating: false,
             previews: None,
             session_name: SessionNameUpdate::Keep,
             input_region: InputRegionUpdate::Keep,
@@ -425,6 +427,8 @@ impl ShellContext<'_> {
                 input_region: spec.input_region,
                 input_region_applied: true,
                 frame_pending: false,
+                animating: false,
+                anim_retry: None,
                 dirty: true,
                 respond: false,
                 focused: false,
@@ -452,6 +456,14 @@ impl ShellContext<'_> {
         };
         effects.dismiss();
         true
+    }
+
+    pub(crate) fn resize_layer(&mut self, id: SurfaceId, size: (u32, u32), exclusive_zone: i32) {
+        if let Some(surface) = self.inner.surfaces.get_mut(&id) {
+            surface.layer.set_size(size.0, size.1);
+            surface.layer.set_exclusive_zone(exclusive_zone);
+            surface.layer.commit();
+        }
     }
 
     pub(crate) fn set_keyboard_focus(&mut self, id: SurfaceId, focused: bool) {
@@ -681,10 +693,27 @@ impl RuntimeState {
             };
             self.shell.handle_timer(action, &mut cx);
         }
+        let now = Instant::now();
+        for surface in self.inner.surfaces.values_mut() {
+            if surface.anim_retry.is_some_and(|at| at <= now) {
+                surface.anim_retry = None;
+                surface.dirty = true;
+            }
+        }
     }
 
     fn next_timeout(&self) -> Option<Duration> {
-        let earliest = self.inner.timers.iter().map(|entry| entry.at).min()?;
+        let timer = self.inner.timers.iter().map(|entry| entry.at).min();
+        let retry = self
+            .inner
+            .surfaces
+            .values()
+            .filter_map(|surface| surface.anim_retry)
+            .min();
+        let earliest = match (timer, retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
         Some(earliest.saturating_duration_since(Instant::now()))
     }
 
@@ -693,10 +722,15 @@ impl RuntimeState {
             .inner
             .surfaces
             .iter()
-            .filter(|(_, surface)| surface.dirty && surface.size.is_some())
+            .filter(|(_, surface)| {
+                surface.dirty
+                    && surface.size.is_some()
+                    && (!surface.frame_pending || surface.respond)
+            })
             .map(|(&id, _)| id)
             .collect();
         if ids.is_empty() {
+            let _ = self.connection.flush();
             return;
         }
         let mut device_lost = false;
@@ -712,6 +746,8 @@ impl RuntimeState {
             for surface in self.inner.surfaces.values_mut() {
                 surface.target = None;
                 surface.frames.presented = None;
+                surface.frame_pending = false;
+                surface.anim_retry = None;
                 surface.dirty = true;
             }
             self.gpu.reset();
@@ -762,6 +798,8 @@ impl RuntimeState {
         {
             a11y.update(a11y_tree);
         }
+        surface.animating = output.animating;
+        surface.anim_retry = None;
 
         let unchanged = !surface.respond
             && output.session_name == SessionNameUpdate::Keep
@@ -770,11 +808,26 @@ impl RuntimeState {
         if unchanged {
             surface.frames.spare = scene;
             surface.dirty = false;
+            if output.animating {
+                surface.anim_retry = Some(Instant::now() + Duration::from_millis(8));
+            }
             return DrawOutcome::Skipped;
         }
 
         apply_scale(surface, logical, scale);
-        self.present_surface(id, physical, scene, output.clear)
+        if output.animating && !surface.frame_pending {
+            let wl_surface = surface.wl_surface();
+            wl_surface.frame(&self.inner.qh, wl_surface.clone());
+            let _ = self.connection.flush();
+        }
+        let outcome = self.present_surface(id, physical, scene, output.clear);
+        if matches!(outcome, DrawOutcome::Presented)
+            && output.animating
+            && let Some(surface) = self.inner.surfaces.get_mut(&id)
+        {
+            surface.frame_pending = true;
+        }
+        outcome
     }
 
     fn present_surface(
@@ -1083,12 +1136,9 @@ pub(crate) fn run(
     state.draw_dirty();
 
     while !state.inner.exit {
-        let timeout = if state
-            .inner
-            .surfaces
-            .values()
-            .any(|surface| surface.dirty && surface.size.is_some())
-        {
+        let timeout = if state.inner.surfaces.values().any(|surface| {
+            surface.dirty && surface.size.is_some() && (!surface.frame_pending || surface.respond)
+        }) {
             Some(Duration::from_millis(8))
         } else {
             state.next_timeout()
@@ -1152,6 +1202,9 @@ impl CompositorHandler for RuntimeState {
             && let Some(surface) = self.inner.surfaces.get_mut(&id)
         {
             surface.frame_pending = false;
+            if surface.animating {
+                surface.dirty = true;
+            }
         }
     }
 

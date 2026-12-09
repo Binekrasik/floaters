@@ -33,6 +33,9 @@ fit = "fill"
 
 [wallpaper.outputs.DP-1]
 color = "#203040"
+
+[experimental]
+compact_taskbar = false
 ```
 
 | Key | Values | Meaning |
@@ -43,7 +46,7 @@ color = "#203040"
 | `start.groups` | At most 32 groups of at most 128 tiles | Named tile groups. Tile sizes are `small`, `medium` and `wide`. |
 | `appearance.transparency` | `translucent`, `strong`, `opaque` | Panel material. `opaque` also turns off compositor blur for shell panels. |
 | `appearance.high_contrast` | Boolean | Opaque fills and clear outlines. |
-| `appearance.reduced_motion` | Boolean | Popups appear and disappear immediately. |
+| `appearance.reduced_motion` | Boolean | Popups appear and disappear immediately, and taskbar icon animations snap. |
 | `appearance.large_targets` | Boolean | Taller controls and rows for touch. |
 | `appearance.text_percent` | 100 to 200 | Text scale. Controls and rows grow to fit. Above about 120% the clock shows only the time, with the date in its tooltip and accessible name. |
 | `appearance.accent` | `#rrggbb` | Active indicators and selected emphasis. |
@@ -54,6 +57,7 @@ color = "#203040"
 | `wallpaper.image` | Absolute path | Static PNG or JPEG image. |
 | `wallpaper.fit` | `fill`, `fit` | Cover the output, cropping, or fit inside it over the solid color. |
 | `wallpaper.outputs.<connector>` | Same keys as `wallpaper` | Per-output override, by connector name. |
+| `experimental.compact_taskbar` | Boolean | Halves the taskbar height to 22 px with 16 px icons and a single-line locale date and time (`date, time`). |
 
 Files are limited to 256 KiB. Unknown keys are rejected. Translucent and strong materials use an opaque fallback while blur is unavailable on a panel's output or namespace. A configuration reload or load recovery restores the chosen material.
 

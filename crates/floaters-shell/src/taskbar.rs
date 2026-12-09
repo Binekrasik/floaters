@@ -3,11 +3,14 @@
 //!
 //! Children are positioned from the panel's [`BarLayout`], the same rectangles the compositor
 //! receives as minimize targets. Clicks and keys resolve their target from the current snapshot.
+pub(crate) mod anim;
+
+use self::anim::{AppVisual, ChromeVisual};
 use crate::{
     a11y::{self, A11yTarget, TreeBuilder},
     glass,
     groups::{GroupKey, TaskGroup},
-    layout::{self, AppSlot, BarLayout},
+    layout::{self, AppSlot, BarDensity, BarLayout},
     locale::Strings,
     popup::{HOVER_OPEN, TOOLTIP_DELAY},
     runtime::{
@@ -20,37 +23,20 @@ use crate::{
 use accesskit::{Action, Role};
 use floaters_ipc::WindowAction;
 use image::{RgbaImage, imageops::FilterType};
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, sync::Arc, time::Instant};
 use thornyui::{
-    Bounds, FontWeight, Glyph, Glyphs, Image, Quad, Rect, Scene, TextSystem, Theme,
-    controls::{ControlState, app_icon, flat_control, focus_ring, glyph},
+    Bounds, FontWeight, Glyph, Glyphs, Image, Quad, Rect, Rgba, Scene, TextSystem, Theme,
+    geometry::coordinate,
     text::single_line,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
-const APP_ICON: u32 = 24;
-/// Size of the Start mark and the Search glyph.
-const START_MARK: u32 = 18;
 /// Distinct pixel sizes of the Start mark kept at once, one per output scale in use.
 const START_MARK_SIZES: usize = 4;
-/// How far a control's square highlight tile sits inside its slot's height.
-const TILE_INSET: u32 = 4;
 /// How far Show desktop's tile sits inside its sliver of a slot, across.
 const SLIVER_INSET: u32 = 2;
-/// The running pill of a group with a focused window, and of one without.
-const PILL_ACTIVE_WIDTH: u32 = 16;
-const PILL_INACTIVE_WIDTH: u32 = 6;
-const PILL_HEIGHT: u32 = 3;
-/// Gap between the pill's bottom and the tile's.
+/// Gap between the pill's bottom and the tile's in the regular taskbar.
 const PILL_BOTTOM: u32 = 2;
-/// The dot beside the pill when a group has several windows.
-const MULTI_MARK: u32 = 3;
-const MULTI_GAP: u32 = 2;
-/// The launching mark along the top of a tile.
-const PENDING_WIDTH: u32 = 16;
-const PENDING_HEIGHT: u32 = 2;
-/// Height of the divider before show desktop.
-const DIVIDER_HEIGHT: u32 = 16;
 /// Pointer travel before a press on a pinned button becomes a reorder.
 const DRAG_THRESHOLD: f32 = 8.0;
 
@@ -94,20 +80,18 @@ impl StartMark {
     }
 
     /// Draws the mark in `color`, `size` logical pixels square and centred in `slot`.
-    fn paint(&self, scene: &mut Scene, slot: Rect, size: u32, color: thornyui::Rgba) {
-        let logical = thornyui::geometry::coordinate(size);
+    fn paint(&self, scene: &mut Scene, slot: Bounds, size: f32, color: Rgba) {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "the mark is small and scale factors positive"
         )]
-        let physical = (logical * scene.scale()).ceil() as u32;
-        let slot = Bounds::from(slot);
+        let physical = (size * scene.scale()).ceil() as u32;
         let bounds = Bounds::new(
-            slot.x + (slot.width - logical) / 2.0,
-            slot.y + (slot.height - logical) / 2.0,
-            logical,
-            logical,
+            slot.x + (slot.width - size) / 2.0,
+            slot.y + (slot.height - size) / 2.0,
+            size,
+            size,
         );
         scene.mask(bounds, &self.at(physical), color);
     }
@@ -139,9 +123,27 @@ pub(crate) struct TaskbarState {
     hovered: Option<BarHit>,
     pressed: Option<(PointerButton, BarHit)>,
     pin_press: Option<PinPress>,
+    pub(crate) anim: anim::TaskbarAnim,
 }
 
 impl Shell {
+    fn sync_taskbar_pointer(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let reduced_motion = self.preferences.reduced_motion;
+        if let Some(panel) = self.panels.get_mut(&display) {
+            let hovered = panel.ui.hovered.clone();
+            let pressed =
+                panel.ui.pressed.as_ref().and_then(|(button, hit)| {
+                    (*button == PointerButton::Left).then(|| hit.clone())
+                });
+            panel.ui.anim.set_pointer(
+                hovered.as_ref(),
+                pressed.as_ref(),
+                reduced_motion,
+                Instant::now(),
+            );
+            cx.mark_dirty(panel.surface);
+        }
+    }
     pub(crate) fn taskbar_key_down(
         &mut self,
         display: DisplayId,
@@ -215,6 +217,7 @@ impl Shell {
         {
             if !press.dragging && (x - press.start_x).abs() >= DRAG_THRESHOLD {
                 press.dragging = true;
+                panel.ui.pressed = None;
             }
             if press.dragging {
                 let pinned: Vec<&AppSlot> = panel
@@ -235,8 +238,8 @@ impl Shell {
                 dragging_changed = true;
             }
         }
-        if dragging_changed && let Some(panel) = self.panels.get(&display) {
-            cx.mark_dirty(panel.surface);
+        if dragging_changed {
+            self.sync_taskbar_pointer(display, cx);
         }
 
         let hit = self.taskbar_hit(display, x, y);
@@ -250,8 +253,8 @@ impl Shell {
         }
         if let Some(panel) = self.panels.get_mut(&display) {
             panel.ui.hovered.clone_from(&hit_kind);
-            cx.mark_dirty(panel.surface);
         }
+        self.sync_taskbar_pointer(display, cx);
 
         // Update hover-picker timers.
         self.cancel_hover_timer(cx);
@@ -299,9 +302,7 @@ impl Shell {
         if matches!(was_hovered, Some(BarHit::App(_))) {
             self.picker_schedule_hide(cx);
         }
-        if let Some(panel) = self.panels.get(&display) {
-            cx.mark_dirty(panel.surface);
-        }
+        self.sync_taskbar_pointer(display, cx);
     }
 
     fn taskbar_pointer_press(
@@ -333,6 +334,9 @@ impl Shell {
                 });
             }
         }
+        if button == PointerButton::Left {
+            self.sync_taskbar_pointer(display, cx);
+        }
     }
 
     fn taskbar_pointer_release(
@@ -356,6 +360,7 @@ impl Shell {
             if let Some(panel) = self.panels.get_mut(&display) {
                 panel.ui.pressed = None;
             }
+            self.sync_taskbar_pointer(display, cx);
             if let GroupKey::Desktop(desktop_id) = press.key {
                 self.move_pin(desktop_id, press.target, cx);
             }
@@ -366,6 +371,7 @@ impl Shell {
             .panels
             .get_mut(&display)
             .and_then(|panel| panel.ui.pressed.take());
+        self.sync_taskbar_pointer(display, cx);
         let Some((pressed_button, target)) = pressed else {
             return;
         };
@@ -439,10 +445,44 @@ impl Shell {
                 .map(|group| group_tooltip(self, group)),
             BarHit::Overflow => Some(self.strings().more_applications.clone()),
             BarHit::ShowDesktop => Some(self.strings().show_desktop.clone()),
-            BarHit::Clock => (!self.theme.clock_fits_two_lines(layout::BAR_HEIGHT))
-                .then(|| self.clock.date.clone()),
+            BarHit::Clock => {
+                let preferred = self.bar_density();
+                let panel = self.panels.get(&display)?;
+                match panel.density(preferred) {
+                    BarDensity::Compact => (panel.clock_width
+                        > panel.bar.clock.map_or(0, |rect| rect.width))
+                    .then(|| self.clock.inline.clone()),
+                    BarDensity::Regular => (!self.theme.clock_fits_two_lines(layout::BAR_HEIGHT))
+                        .then(|| self.clock.date.clone()),
+                }
+            }
         }
     }
+}
+
+pub(crate) fn measure_clock_width(
+    theme: &Theme,
+    clock: &crate::clock::Display,
+    density: BarDensity,
+    text: &mut TextSystem,
+) -> u32 {
+    let widest = match density {
+        BarDensity::Compact => text.measure(
+            &clock.inline,
+            compact_clock_font_size(theme, density),
+            FontWeight::MEDIUM,
+        ),
+        BarDensity::Regular => {
+            let time = text.measure(&clock.time, theme.text(TEXT_CONTROL), FontWeight::MEDIUM);
+            if theme.clock_fits_two_lines(density.height()) {
+                let date = text.measure(&clock.date, theme.text(TEXT_CAPTION), FontWeight::MEDIUM);
+                time.max(date)
+            } else {
+                time
+            }
+        }
+    };
+    layout::whole_pixels(widest).saturating_add(16)
 }
 
 /// Paints the taskbar on `display` into `scene` and builds its accessibility tree.
@@ -451,7 +491,7 @@ impl Shell {
     reason = "one frame of the taskbar in layout order"
 )]
 pub(crate) fn paint(
-    shell: &Shell,
+    shell: &mut Shell,
     display: DisplayId,
     logical_size: (u32, u32),
     scale: f32,
@@ -459,6 +499,23 @@ pub(crate) fn paint(
     text: &mut TextSystem,
     glyphs: &mut Glyphs,
 ) -> PaintOutput {
+    let now = Instant::now();
+    let preferred_density = shell.bar_density();
+    let reduced_motion = shell.preferences.reduced_motion;
+    let start_open = shell.start.is_some();
+    let (density, animating) = {
+        let Some(panel) = shell.panels.get_mut(&display) else {
+            return PaintOutput::default();
+        };
+        let density = panel.density(preferred_density);
+        panel
+            .ui
+            .anim
+            .set_start_open(start_open, reduced_motion, now);
+        let animating = panel.ui.anim.settle(now, reduced_motion);
+        (density, animating)
+    };
+
     let Some(panel) = shell.panels.get(&display) else {
         return PaintOutput::default();
     };
@@ -478,85 +535,95 @@ pub(crate) fn paint(
     let mut toolbar_children = Vec::new();
 
     let bar: &BarLayout = &panel.bar;
-    let hovered = panel.ui.hovered.as_ref();
     let keyboard = panel.keyboard.as_ref();
+    let radius = density.tile_radius();
+    let icon_size = density.app_icon();
+    let mark_size = coordinate(density.chrome_mark());
+
+    scene.push_clip(Bounds::from(full));
 
     if let Some(rect) = bar.start {
-        let state = ControlState {
-            hovered: hovered == Some(&BarHit::Start),
-            selected: shell.start.is_some(),
-            focused: keyboard == Some(&BarTarget::Start),
-        };
-        flat_control(scene, tile(rect), &theme, state);
+        let focused = keyboard == Some(&BarTarget::Start);
+        let visual = panel.ui.anim.start_visual(now);
+        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        let scaled = mark_size * (1.0 - 0.10 * visual.press);
         shell
             .start_mark
-            .paint(scene, rect, START_MARK, theme.text_primary);
-        if state.focused {
-            focus_ring(scene, tile(rect), &theme);
-        }
+            .paint(scene, Bounds::from(rect), scaled, theme.text_primary);
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().start.clone(), rect);
-        node.set_expanded(shell.start.is_some());
+        node.set_expanded(start_open);
         a11y::clickable(&mut node);
         tree.push(id, node);
         tree.bind_target(id, A11yTarget::TaskbarStart);
-        if state.focused {
+        if focused {
             tree.set_focus(id);
         }
         toolbar_children.push(id);
     }
 
     if let Some(rect) = bar.search {
-        let state = ControlState {
-            hovered: hovered == Some(&BarHit::Search),
-            selected: false,
-            focused: keyboard == Some(&BarTarget::Search),
-        };
-        flat_control(scene, tile(rect), &theme, state);
-        glyph(
+        let focused = keyboard == Some(&BarTarget::Search);
+        let visual = panel.ui.anim.search_visual(now);
+        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        let scaled = mark_size * (1.0 - 0.10 * visual.press);
+        paint_glyph(
             scene,
             glyphs,
             Glyph::Search,
-            rect,
-            START_MARK,
+            Bounds::from(rect),
+            scaled,
             theme.text_primary,
         );
-        if state.focused {
-            focus_ring(scene, tile(rect), &theme);
-        }
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().search.clone(), rect);
         node.set_expanded(false);
         a11y::clickable(&mut node);
         tree.push(id, node);
         tree.bind_target(id, A11yTarget::TaskbarSearch);
-        if state.focused {
+        if focused {
             tree.set_focus(id);
         }
         toolbar_children.push(id);
+    }
+
+    for exiting in panel
+        .ui
+        .anim
+        .exiting_slots(&theme, density, reduced_motion, now)
+    {
+        let icon = shell.app_icon(exiting.icon, icon_size, scale);
+        paint_app_slot(
+            scene,
+            &theme,
+            density,
+            &icon,
+            exiting.slot_width,
+            false,
+            exiting.visual,
+        );
     }
 
     for slot in &bar.apps {
         let Some(group) = panel.groups.get(slot.group) else {
             continue;
         };
-        let state = ControlState {
-            hovered: hovered == Some(&BarHit::App(group.key.clone())),
-            selected: group.focused,
-            focused: keyboard == Some(&BarTarget::App(group.key.clone())),
-        };
-        flat_control(scene, tile(slot.rect), &theme, state);
-        let icon = shell.app_icon(&group.icon, APP_ICON, scale);
-        app_icon(scene, &icon, slot.rect, APP_ICON);
-        if !group.windows.is_empty() {
-            paint_running_marks(scene, group, &theme, tile(slot.rect));
-        }
-        if group.pending {
-            paint_pending_mark(scene, &theme, tile(slot.rect));
-        }
-        if state.focused {
-            focus_ring(scene, tile(slot.rect), &theme);
-        }
+        let focused = keyboard == Some(&BarTarget::App(group.key.clone()));
+        let visual =
+            panel
+                .ui
+                .anim
+                .app_visual(group, slot.rect.x, &theme, density, reduced_motion, now);
+        let icon = shell.app_icon(&group.icon, icon_size, scale);
+        paint_app_slot(
+            scene,
+            &theme,
+            density,
+            &icon,
+            slot.rect.width,
+            focused,
+            visual,
+        );
 
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, group.name.clone(), slot.rect);
@@ -569,23 +636,43 @@ pub(crate) fn paint(
         node.add_action(Action::ShowContextMenu);
         tree.push(id, node);
         tree.bind_target(id, A11yTarget::TaskbarApp(group.key.clone()));
-        if state.focused {
+        if focused {
             tree.set_focus(id);
         }
         toolbar_children.push(id);
     }
 
     if let Some(rect) = bar.overflow {
-        let state = ControlState {
-            hovered: hovered == Some(&BarHit::Overflow),
-            selected: false,
-            focused: keyboard == Some(&BarTarget::Overflow),
-        };
-        flat_control(scene, tile(rect), &theme, state);
-        glyph(scene, glyphs, Glyph::More, rect, 18, theme.text_primary);
-        if state.focused {
-            focus_ring(scene, tile(rect), &theme);
-        }
+        let focused = keyboard == Some(&BarTarget::Overflow);
+        let visual = panel.ui.anim.overflow_visual(now);
+        let x = panel.ui.anim.overflow_x(rect.x, now);
+        let tile = tile_bounds(x, rect.width, density);
+        paint_tile(
+            scene,
+            tile,
+            &theme,
+            radius,
+            visual.selected,
+            visual.hover,
+            visual.press,
+            focused,
+            1.0,
+        );
+        let glyph_bounds = Bounds::new(
+            x,
+            coordinate(rect.y),
+            coordinate(rect.width),
+            coordinate(rect.height),
+        );
+        let scaled = mark_size * (1.0 - 0.10 * visual.press);
+        paint_glyph(
+            scene,
+            glyphs,
+            Glyph::More,
+            glyph_bounds,
+            scaled,
+            theme.text_primary,
+        );
         let id = tree.alloc();
         let mut node = a11y::node(
             Role::Button,
@@ -595,17 +682,20 @@ pub(crate) fn paint(
         a11y::clickable(&mut node);
         tree.push(id, node);
         tree.bind_target(id, A11yTarget::TaskbarOverflow);
-        if state.focused {
+        if focused {
             tree.set_focus(id);
         }
         toolbar_children.push(id);
     }
 
     if let Some(rect) = bar.clock {
-        paint_clock(scene, text, &theme, &shell.clock, rect);
+        paint_clock(scene, text, &theme, &shell.clock, density, rect);
         let id = tree.alloc();
         let mut node = a11y::node(Role::Label, shell.strings().a11y_clock.clone(), rect);
-        node.set_value(format!("{} {}", shell.clock.time, shell.clock.date));
+        node.set_value(match density {
+            BarDensity::Compact => shell.clock.inline.clone(),
+            BarDensity::Regular => format!("{} {}", shell.clock.time, shell.clock.date),
+        });
         node.set_description(shell.strings().a11y_clock.clone());
         a11y::set_live_polite(&mut node);
         tree.push(id, node);
@@ -613,23 +703,22 @@ pub(crate) fn paint(
     }
 
     if let Some(rect) = bar.desktop {
-        let state = ControlState {
-            hovered: hovered == Some(&BarHit::ShowDesktop),
-            selected: false,
-            focused: keyboard == Some(&BarTarget::ShowDesktop),
-        };
-        flat_control(scene, tile(rect), &theme, state);
-        paint_divider(scene, &theme, rect, theme.is_rtl());
+        let focused = keyboard == Some(&BarTarget::ShowDesktop);
+        let visual = panel.ui.anim.desktop_visual(now);
+        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        paint_divider(scene, &theme, density, rect, theme.is_rtl());
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().show_desktop.clone(), rect);
         a11y::clickable(&mut node);
         tree.push(id, node);
         tree.bind_target(id, A11yTarget::TaskbarShowDesktop);
-        if state.focused {
+        if focused {
             tree.set_focus(id);
         }
         toolbar_children.push(id);
     }
+
+    scene.pop_clip();
 
     let mut toolbar_node = a11y::node(Role::Toolbar, shell.strings().a11y_taskbar.clone(), full);
     toolbar_node.set_children(toolbar_children);
@@ -637,70 +726,201 @@ pub(crate) fn paint(
 
     PaintOutput {
         blur: Some(blur),
-        reduced_motion: shell.preferences.reduced_motion,
+        reduced_motion,
+        animating,
         a11y: Some(tree.finish()),
         ..PaintOutput::default()
     }
 }
 
-/// The square highlight tile centred in a taskbar control's full-height `slot`, or a narrow one
-/// in Show desktop's sliver.
-fn tile(slot: Rect) -> Rect {
-    let side = slot.height.saturating_sub(TILE_INSET * 2);
-    let width = side.min(slot.width.saturating_sub(SLIVER_INSET * 2));
-    Rect::new(
-        slot.x + (slot.width - width) / 2,
-        slot.y + TILE_INSET,
-        width,
-        side,
+fn tile_bounds(x: f32, slot_width: u32, density: BarDensity) -> Bounds {
+    let inset = density.tile_inset();
+    let side = density.height().saturating_sub(inset * 2);
+    let width = if slot_width <= inset * 2 + 4 {
+        slot_width.saturating_sub(SLIVER_INSET * 2)
+    } else {
+        slot_width.saturating_sub(inset * 2)
+    };
+    Bounds::new(
+        x + (coordinate(slot_width) - coordinate(width)) / 2.0,
+        coordinate(inset),
+        coordinate(width),
+        coordinate(side),
     )
 }
 
-fn pill(scene: &mut Scene, rect: Rect, color: thornyui::Rgba) {
-    let radius = thornyui::geometry::coordinate(rect.height) / 2.0;
-    scene.quad(Quad::filled(rect, color).rounded(radius));
+fn paint_chrome_tile(
+    scene: &mut Scene,
+    slot: Rect,
+    theme: &Theme,
+    density: BarDensity,
+    radius: f32,
+    focused: bool,
+    visual: ChromeVisual,
+) {
+    paint_tile(
+        scene,
+        tile_bounds(coordinate(slot.x), slot.width, density),
+        theme,
+        radius,
+        visual.selected,
+        visual.hover,
+        visual.press,
+        focused,
+        1.0,
+    );
 }
 
-/// A pill along the bottom of the group's `tile`: a long accent one while a window of the group
-/// has focus, a short neutral one otherwise, with a dot beside it for several windows.
-fn paint_running_marks(scene: &mut Scene, group: &TaskGroup, theme: &Theme, tile: Rect) {
-    let (color, width) = if group.focused {
-        (theme.accent, PILL_ACTIVE_WIDTH)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat tile highlights combine hover, press, selection, focus and opacity"
+)]
+fn paint_tile(
+    scene: &mut Scene,
+    bounds: Bounds,
+    theme: &Theme,
+    radius: f32,
+    selected: f32,
+    hover: f32,
+    press: f32,
+    focused: bool,
+    opacity: f32,
+) {
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+    if alpha_scale <= 0.0 {
+        return;
+    }
+    let sel = selected.clamp(0.0, 1.0) * alpha_scale;
+    if sel > 0.0 {
+        let mut color = theme.selected;
+        color.alpha *= sel;
+        scene.quad(Quad::filled(bounds, color).rounded(radius));
+    }
+    let press_level = press.clamp(0.0, 1.0);
+    let hover_level = hover.clamp(0.0, 1.0) * (1.0 - press_level);
+    let hover_or_focus = if focused {
+        hover_level.max(1.0 - press_level)
     } else {
-        (theme.running_mark, PILL_INACTIVE_WIDTH)
+        hover_level
     };
-    let multi = group.windows.len() > 1;
-    let total = width + if multi { MULTI_GAP + MULTI_MARK } else { 0 };
-    let x = tile.x + tile.width.saturating_sub(total) / 2;
-    let y = tile.bottom().saturating_sub(PILL_BOTTOM + PILL_HEIGHT);
-    pill(scene, Rect::new(x, y, width, PILL_HEIGHT), color);
-    if multi {
-        pill(
-            scene,
-            Rect::new(x + width + MULTI_GAP, y, MULTI_MARK, PILL_HEIGHT),
-            color,
+    if hover_or_focus > 0.0 {
+        let mut color = theme.hover;
+        color.alpha *= hover_or_focus * alpha_scale;
+        scene.quad(Quad::filled(bounds, color).rounded(radius));
+    }
+    if press_level > 0.0 {
+        let mut color = theme.pressed;
+        color.alpha *= press_level * alpha_scale;
+        scene.quad(Quad::filled(bounds, color).rounded(radius));
+    }
+}
+
+fn paint_glyph(
+    scene: &mut Scene,
+    glyphs: &mut Glyphs,
+    glyph: Glyph,
+    slot: Bounds,
+    size: f32,
+    color: Rgba,
+) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "glyph sizes are small and scale factors positive"
+    )]
+    let physical = (size * scene.scale()).ceil() as u32;
+    let mask = glyphs.get(glyph, physical.max(1));
+    let bounds = Bounds::new(
+        slot.x + (slot.width - size) / 2.0,
+        slot.y + (slot.height - size) / 2.0,
+        size,
+        size,
+    );
+    scene.mask(bounds, &mask, color);
+}
+
+fn paint_app_slot(
+    scene: &mut Scene,
+    theme: &Theme,
+    density: BarDensity,
+    icon: &Arc<Image>,
+    slot_width: u32,
+    focused: bool,
+    visual: AppVisual,
+) {
+    if visual.opacity <= 0.0 {
+        return;
+    }
+    let tile = tile_bounds(visual.x, slot_width, density);
+    paint_tile(
+        scene,
+        tile,
+        theme,
+        density.tile_radius(),
+        visual.selected,
+        visual.hover,
+        visual.press,
+        focused,
+        visual.opacity,
+    );
+    let icon_size = coordinate(density.app_icon()) * visual.icon_scale;
+    let icon_bounds = Bounds::new(
+        visual.x + (coordinate(slot_width) - icon_size) / 2.0,
+        (coordinate(density.height()) - icon_size) / 2.0 + visual.y_offset,
+        icon_size,
+        icon_size,
+    );
+    scene.image(icon_bounds, icon, visual.opacity);
+    paint_pill(scene, density, tile, visual);
+}
+
+fn paint_pill(scene: &mut Scene, density: BarDensity, tile: Bounds, visual: AppVisual) {
+    let pill_w = visual.pill_width;
+    if pill_w <= 0.1 || visual.pill_color.alpha <= 0.002 {
+        return;
+    }
+    let pill_h = coordinate(density.pill_height());
+    let pill_y = match density {
+        BarDensity::Regular => tile.bottom() - coordinate(PILL_BOTTOM) - pill_h,
+        BarDensity::Compact => coordinate(density.height()) - pill_h,
+    };
+    let mut color = visual.pill_color;
+    color.alpha *= visual.opacity;
+    let multi_w = coordinate(density.multi_mark());
+    let multi_gap = coordinate(density.multi_gap());
+    let total_w = pill_w + (multi_gap + multi_w) * visual.multi_alpha;
+    let pill_x = tile.x + (tile.width - total_w).max(0.0) / 2.0;
+    let radius = pill_h / 2.0;
+    scene.quad(Quad::filled(Bounds::new(pill_x, pill_y, pill_w, pill_h), color).rounded(radius));
+    if visual.multi_alpha > 0.002 {
+        let mut dot_color = color;
+        dot_color.alpha *= visual.multi_alpha;
+        scene.quad(
+            Quad::filled(
+                Bounds::new(pill_x + pill_w + multi_gap, pill_y, multi_w, pill_h),
+                dot_color,
+            )
+            .rounded(radius),
         );
     }
 }
 
-fn paint_pending_mark(scene: &mut Scene, theme: &Theme, tile: Rect) {
-    let x = tile.x + tile.width.saturating_sub(PENDING_WIDTH) / 2;
-    pill(
-        scene,
-        Rect::new(x, tile.y + PILL_BOTTOM, PENDING_WIDTH, PENDING_HEIGHT),
-        theme.accent,
-    );
-}
-
 /// A short vertical hairline at the inline-start edge of `slot`.
-fn paint_divider(scene: &mut Scene, theme: &Theme, slot: Rect, rtl: bool) {
+fn paint_divider(scene: &mut Scene, theme: &Theme, density: BarDensity, slot: Rect, rtl: bool) {
+    let divider_height = density.divider_height();
     let x = if rtl {
         slot.right().saturating_sub(1)
     } else {
         slot.x
     };
-    let y = slot.y + slot.height.saturating_sub(DIVIDER_HEIGHT) / 2;
-    scene.fill(Rect::new(x, y, 1, DIVIDER_HEIGHT), theme.outline);
+    let y = slot.y + slot.height.saturating_sub(divider_height) / 2;
+    scene.fill(Rect::new(x, y, 1, divider_height), theme.outline);
+}
+
+fn compact_clock_font_size(theme: &Theme, density: BarDensity) -> f32 {
+    #[expect(clippy::cast_precision_loss, reason = "bar height is at most 44 px")]
+    let max_size = (density.height().saturating_sub(2)) as f32 / LINE_HEIGHT;
+    theme.text(TEXT_CAPTION).min(max_size).max(8.0)
 }
 
 fn paint_clock(
@@ -708,29 +928,44 @@ fn paint_clock(
     text: &mut TextSystem,
     theme: &Theme,
     clock: &crate::clock::Display,
+    density: BarDensity,
     rect: Rect,
 ) {
     let bounds = Bounds::from(rect);
-    let time_size = theme.text(TEXT_CONTROL);
-    let date_size = theme.text(TEXT_CAPTION);
-    let time_h = time_size * LINE_HEIGHT;
-    let date_h = date_size * LINE_HEIGHT;
-    let two_lines = theme.clock_fits_two_lines(layout::BAR_HEIGHT);
     scene.push_clip(bounds);
-    if two_lines {
-        let total = time_h + date_h;
-        let top = bounds.y + (bounds.height - total) / 2.0;
-        let time_line = text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
-        let date_line = text.shape(&clock.date, date_size, FontWeight::MEDIUM, scene.scale());
-        let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
-        let date_x = bounds.x + (bounds.width - date_line.width()) / 2.0;
-        scene.text(&time_line, time_x, top, theme.text_primary);
-        scene.text(&date_line, date_x, top + time_h, theme.text_secondary);
-    } else {
-        let top = bounds.y + (bounds.height - time_h) / 2.0;
-        let time_line = text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
-        let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
-        scene.text(&time_line, time_x, top, theme.text_primary);
+    match density {
+        BarDensity::Compact => {
+            let size = compact_clock_font_size(theme, density);
+            let line = text.shape(&clock.inline, size, FontWeight::MEDIUM, scene.scale());
+            let top = bounds.y + (bounds.height - size * LINE_HEIGHT) / 2.0;
+            let x = bounds.x + (bounds.width - line.width()) / 2.0;
+            scene.text(&line, x, top, theme.text_primary);
+        }
+        BarDensity::Regular => {
+            let time_size = theme.text(TEXT_CONTROL);
+            let date_size = theme.text(TEXT_CAPTION);
+            let time_h = time_size * LINE_HEIGHT;
+            let date_h = date_size * LINE_HEIGHT;
+            let two_lines = theme.clock_fits_two_lines(density.height());
+            if two_lines {
+                let total = time_h + date_h;
+                let top = bounds.y + (bounds.height - total) / 2.0;
+                let time_line =
+                    text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
+                let date_line =
+                    text.shape(&clock.date, date_size, FontWeight::MEDIUM, scene.scale());
+                let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
+                let date_x = bounds.x + (bounds.width - date_line.width()) / 2.0;
+                scene.text(&time_line, time_x, top, theme.text_primary);
+                scene.text(&date_line, date_x, top + time_h, theme.text_secondary);
+            } else {
+                let top = bounds.y + (bounds.height - time_h) / 2.0;
+                let time_line =
+                    text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
+                let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
+                scene.text(&time_line, time_x, top, theme.text_primary);
+            }
+        }
     }
     scene.pop_clip();
 }

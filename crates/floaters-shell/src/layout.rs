@@ -8,13 +8,124 @@ use floaters_ipc::{TaskbarButton, TaskbarLayout};
 use thornyui::{Direction, Rect};
 
 pub(crate) const BAR_HEIGHT: u32 = 44;
+pub(crate) const COMPACT_BAR_HEIGHT: u32 = 22;
 const START_WIDTH: u32 = 44;
 const SEARCH_WIDTH: u32 = 44;
 const APP_WIDTH: u32 = 44;
 const OVERFLOW_WIDTH: u32 = 44;
+const COMPACT_BUTTON_WIDTH: u32 = 26;
 const CLOCK_WIDTH: u32 = 88;
 const DESKTOP_WIDTH: u32 = 8;
 const GROUP_GAP: u32 = 8;
+const COMPACT_GROUP_GAP: u32 = 6;
+
+/// Visual density of the taskbar, derived from its configured height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BarDensity {
+    #[default]
+    Regular,
+    Compact,
+}
+
+impl BarDensity {
+    pub(crate) const fn height(self) -> u32 {
+        match self {
+            Self::Regular => BAR_HEIGHT,
+            Self::Compact => COMPACT_BAR_HEIGHT,
+        }
+    }
+
+    pub(crate) const fn button_width(self) -> u32 {
+        match self {
+            Self::Regular => APP_WIDTH,
+            Self::Compact => COMPACT_BUTTON_WIDTH,
+        }
+    }
+
+    pub(crate) const fn group_gap(self) -> u32 {
+        match self {
+            Self::Regular => GROUP_GAP,
+            Self::Compact => COMPACT_GROUP_GAP,
+        }
+    }
+
+    pub(crate) const fn app_icon(self) -> u32 {
+        match self {
+            Self::Regular => 24,
+            Self::Compact => 16,
+        }
+    }
+
+    pub(crate) const fn chrome_mark(self) -> u32 {
+        match self {
+            Self::Regular => 18,
+            Self::Compact => 12,
+        }
+    }
+
+    pub(crate) const fn tile_inset(self) -> u32 {
+        match self {
+            Self::Regular => 4,
+            Self::Compact => 2,
+        }
+    }
+
+    pub(crate) const fn tile_radius(self) -> f32 {
+        match self {
+            Self::Regular => 5.0,
+            Self::Compact => 4.0,
+        }
+    }
+
+    pub(crate) const fn pill_active_width(self) -> u32 {
+        match self {
+            Self::Regular => 16,
+            Self::Compact => 12,
+        }
+    }
+
+    pub(crate) const fn pill_inactive_width(self) -> u32 {
+        match self {
+            Self::Regular => 6,
+            Self::Compact => 4,
+        }
+    }
+
+    pub(crate) const fn pill_height(self) -> u32 {
+        match self {
+            Self::Regular => 3,
+            Self::Compact => 2,
+        }
+    }
+
+    pub(crate) const fn multi_mark(self) -> u32 {
+        match self {
+            Self::Regular => 3,
+            Self::Compact => 2,
+        }
+    }
+
+    pub(crate) const fn multi_gap(self) -> u32 {
+        match self {
+            Self::Regular | Self::Compact => 2,
+        }
+    }
+
+    pub(crate) const fn divider_height(self) -> u32 {
+        match self {
+            Self::Regular => 16,
+            Self::Compact => 10,
+        }
+    }
+
+    pub(crate) const fn from_height(height: u32) -> Option<Self> {
+        match height {
+            BAR_HEIGHT => Some(Self::Regular),
+            COMPACT_BAR_HEIGHT => Some(Self::Compact),
+            _ => None,
+        }
+    }
+}
 /// Below these widths the clock, then Search, then Start give up their space to applications.
 const CLOCK_MINIMUM_WIDTH: u32 = 360;
 const SEARCH_MINIMUM_WIDTH: u32 = 200;
@@ -51,8 +162,8 @@ impl BarLayout {
     }
 }
 
-fn slot(x: u32, width: u32) -> Rect {
-    Rect::new(x, 0, width, BAR_HEIGHT)
+fn slot(x: u32, width: u32, height: u32) -> Rect {
+    Rect::new(x, 0, width, height)
 }
 
 /// What a panel's layout depends on besides its width and groups.
@@ -61,6 +172,7 @@ pub(crate) struct BarOptions {
     pub(crate) direction: Direction,
     /// Width the clock's labels need; the clock never gets less than its default width.
     pub(crate) clock_width: u32,
+    pub(crate) density: BarDensity,
 }
 
 impl Default for BarOptions {
@@ -68,6 +180,7 @@ impl Default for BarOptions {
         Self {
             direction: Direction::LeftToRight,
             clock_width: CLOCK_WIDTH,
+            density: BarDensity::Regular,
         }
     }
 }
@@ -81,7 +194,12 @@ impl Default for BarOptions {
 /// right-to-left language mirrors the whole bar, so Show desktop still reaches a screen edge and
 /// Start the other.
 pub(crate) fn bar_layout(width: u32, group_count: usize, options: BarOptions) -> BarLayout {
-    let layout = bar_layout_left_to_right(width, group_count, options.clock_width.max(CLOCK_WIDTH));
+    let layout = bar_layout_left_to_right(
+        width,
+        group_count,
+        options.clock_width.max(CLOCK_WIDTH),
+        options.density,
+    );
     match options.direction {
         Direction::LeftToRight => layout,
         Direction::RightToLeft => mirror_bar(layout, width),
@@ -108,36 +226,53 @@ fn mirror_bar(layout: BarLayout, width: u32) -> BarLayout {
     }
 }
 
-fn bar_layout_left_to_right(width: u32, group_count: usize, clock_width: u32) -> BarLayout {
-    let desktop = (width >= DESKTOP_WIDTH).then(|| slot(width - DESKTOP_WIDTH, DESKTOP_WIDTH));
-    let start = (width >= START_MINIMUM_WIDTH).then(|| slot(0, START_WIDTH));
-    let search = (width >= SEARCH_MINIMUM_WIDTH).then(|| slot(START_WIDTH, SEARCH_WIDTH));
+fn bar_layout_left_to_right(
+    width: u32,
+    group_count: usize,
+    clock_width: u32,
+    density: BarDensity,
+) -> BarLayout {
+    let bar_height = density.height();
+    let (start_width, search_width, app_width, overflow_width_full) = match density {
+        BarDensity::Regular => (START_WIDTH, SEARCH_WIDTH, APP_WIDTH, OVERFLOW_WIDTH),
+        BarDensity::Compact => {
+            let bw = density.button_width();
+            (bw, bw, bw, bw)
+        }
+    };
+    let group_gap = density.group_gap();
+    let desktop =
+        (width >= DESKTOP_WIDTH).then(|| slot(width - DESKTOP_WIDTH, DESKTOP_WIDTH, bar_height));
+    let start = (width >= START_MINIMUM_WIDTH).then(|| slot(0, start_width, bar_height));
+    let search =
+        (width >= SEARCH_MINIMUM_WIDTH).then(|| slot(start_width, search_width, bar_height));
     // A wide clock label yields before it can eat the application buttons.
     let clock_width = clock_width
         .min(width.saturating_sub(DESKTOP_WIDTH) / 3)
         .max(CLOCK_WIDTH);
     let clock_shown = width >= CLOCK_MINIMUM_WIDTH.max(clock_width + DESKTOP_WIDTH);
-    let clock = clock_shown.then(|| slot(width - DESKTOP_WIDTH - clock_width, clock_width));
+    let clock =
+        clock_shown.then(|| slot(width - DESKTOP_WIDTH - clock_width, clock_width, bar_height));
     let apps_left = match (&start, &search) {
-        (_, Some(search)) => search.right() + GROUP_GAP,
-        (Some(start), None) => start.right() + GROUP_GAP,
+        (_, Some(search)) => search.right() + group_gap,
+        (Some(start), None) => start.right() + group_gap,
         (None, None) => 0,
     };
     let apps_right = match &clock {
-        Some(clock) => clock.x.saturating_sub(GROUP_GAP),
+        Some(clock) => clock.x.saturating_sub(group_gap),
         None => desktop.map_or(width, |desktop| desktop.x),
     };
     let available = apps_right.saturating_sub(apps_left);
-    let capacity = usize::try_from(available / APP_WIDTH).unwrap_or(0);
+    let capacity = usize::try_from(available / app_width).unwrap_or(0);
     let overflowing = group_count > capacity;
     let visible = if overflowing {
         capacity.saturating_sub(1)
     } else {
         group_count
     };
-    let buttons_width = u32::try_from(visible).expect("visible groups fit the bar") * APP_WIDTH;
+    let buttons_width = u32::try_from(visible).expect("visible groups fit the bar") * app_width;
     let overflow_width = if overflowing {
-        OVERFLOW_WIDTH.min(available - buttons_width)
+        overflow_width_full.min(available - buttons_width)
     } else {
         0
     };
@@ -150,12 +285,14 @@ fn bar_layout_left_to_right(width: u32, group_count: usize, clock_width: u32) ->
         .map(|group| AppSlot {
             group,
             rect: slot(
-                first + u32::try_from(group).expect("visible groups fit the bar") * APP_WIDTH,
-                APP_WIDTH,
+                first + u32::try_from(group).expect("visible groups fit the bar") * app_width,
+                app_width,
+                bar_height,
             ),
         })
         .collect();
-    let overflow = (overflow_width > 0).then(|| slot(first + buttons_width, overflow_width));
+    let overflow =
+        (overflow_width > 0).then(|| slot(first + buttons_width, overflow_width, bar_height));
     let overflowed = if overflowing {
         (visible..group_count).collect()
     } else {
@@ -734,13 +871,13 @@ mod tests {
     #[test]
     fn taskbar_order_widths_and_gaps_match_the_specification() {
         let layout = bar_layout(1920, 3, BarOptions::default());
-        assert_eq!(layout.start, Some(slot(0, 44)));
-        assert_eq!(layout.search, Some(slot(44, 44)));
-        assert_eq!(layout.apps[0].rect, slot(894, 44));
-        assert_eq!(layout.apps[2].rect, slot(982, 44));
+        assert_eq!(layout.start, Some(slot(0, 44, BAR_HEIGHT)));
+        assert_eq!(layout.search, Some(slot(44, 44, BAR_HEIGHT)));
+        assert_eq!(layout.apps[0].rect, slot(894, 44, BAR_HEIGHT));
+        assert_eq!(layout.apps[2].rect, slot(982, 44, BAR_HEIGHT));
         assert_eq!(layout.overflow, None);
-        assert_eq!(layout.clock, Some(slot(1920 - 8 - 88, 88)));
-        assert_eq!(layout.desktop, Some(slot(1912, 8)));
+        assert_eq!(layout.clock, Some(slot(1920 - 8 - 88, 88, BAR_HEIGHT)));
+        assert_eq!(layout.desktop, Some(slot(1912, 8, BAR_HEIGHT)));
     }
 
     #[test]
@@ -758,39 +895,54 @@ mod tests {
 
     #[test]
     fn overflow_keeps_hit_sizes_and_reaches_every_group() {
-        for width in [
-            0, 7, 8, 50, 99, 100, 150, 199, 200, 300, 359, 360, 500, 700, 1280, 3840,
-        ] {
-            for count in [0_usize, 1, 2, 3, 8, 40, 512] {
-                let layout = bar_layout(width, count, BarOptions::default());
-                let rects: Vec<Rect> = layout
-                    .start
-                    .iter()
-                    .chain(layout.search.iter())
-                    .chain(layout.apps.iter().map(|slot| &slot.rect))
-                    .chain(layout.overflow.iter())
-                    .chain(layout.clock.iter())
-                    .chain(layout.desktop.iter())
-                    .copied()
-                    .collect();
-                for (index, rect) in rects.iter().enumerate() {
-                    assert!(rect.right() <= width, "{width}x{count}: {rect:?}");
-                    assert_eq!(rect.height, BAR_HEIGHT);
-                    for other in &rects[index + 1..] {
+        for density in [BarDensity::Regular, BarDensity::Compact] {
+            let options = BarOptions {
+                density,
+                ..BarOptions::default()
+            };
+            let height = density.height();
+            let app_width = density.button_width();
+            for width in [
+                0, 7, 8, 50, 99, 100, 150, 199, 200, 300, 359, 360, 500, 700, 1280, 3840,
+            ] {
+                for count in [0_usize, 1, 2, 3, 8, 40, 512] {
+                    let layout = bar_layout(width, count, options);
+                    let rects: Vec<Rect> = layout
+                        .start
+                        .iter()
+                        .chain(layout.search.iter())
+                        .chain(layout.apps.iter().map(|slot| &slot.rect))
+                        .chain(layout.overflow.iter())
+                        .chain(layout.clock.iter())
+                        .chain(layout.desktop.iter())
+                        .copied()
+                        .collect();
+                    for (index, rect) in rects.iter().enumerate() {
                         assert!(
-                            rect.right() <= other.x || other.right() <= rect.x,
-                            "{width}x{count}: {rect:?} overlaps {other:?}"
+                            rect.right() <= width,
+                            "{density:?} {width}x{count}: {rect:?}"
                         );
+                        assert_eq!(rect.height, height);
+                        for other in &rects[index + 1..] {
+                            assert!(
+                                rect.right() <= other.x || other.right() <= rect.x,
+                                "{density:?} {width}x{count}: {rect:?} overlaps {other:?}"
+                            );
+                        }
                     }
-                }
-                for app in &layout.apps {
-                    assert_eq!(app.rect.width, APP_WIDTH);
-                }
-                let mut shown: Vec<usize> = layout.apps.iter().map(|slot| slot.group).collect();
-                shown.extend(&layout.overflowed);
-                assert_eq!(shown, (0..count).collect::<Vec<_>>(), "{width}x{count}");
-                if !layout.overflowed.is_empty() && width >= 56 {
-                    assert!(layout.overflow.is_some(), "{width}x{count}");
+                    for app in &layout.apps {
+                        assert_eq!(app.rect.width, app_width);
+                    }
+                    let mut shown: Vec<usize> = layout.apps.iter().map(|slot| slot.group).collect();
+                    shown.extend(&layout.overflowed);
+                    assert_eq!(
+                        shown,
+                        (0..count).collect::<Vec<_>>(),
+                        "{density:?} {width}x{count}"
+                    );
+                    if !layout.overflowed.is_empty() && width >= 56 {
+                        assert!(layout.overflow.is_some(), "{density:?} {width}x{count}");
+                    }
                 }
             }
         }
@@ -1058,6 +1210,49 @@ mod tests {
     }
 
     #[test]
+    fn compact_taskbar_halves_height_and_centers_and_mirrors_cleanly() {
+        assert_eq!(BarDensity::from_height(44), Some(BarDensity::Regular));
+        assert_eq!(BarDensity::from_height(22), Some(BarDensity::Compact));
+        assert_eq!(BarDensity::from_height(30), None);
+        let options = BarOptions {
+            density: BarDensity::Compact,
+            clock_width: 140,
+            ..BarOptions::default()
+        };
+        let ltr = bar_layout(1280, 3, options);
+        assert_eq!(ltr.start, Some(slot(0, 26, COMPACT_BAR_HEIGHT)));
+        assert_eq!(ltr.search, Some(slot(26, 26, COMPACT_BAR_HEIGHT)));
+        assert_eq!(
+            ltr.apps[0].rect,
+            slot((1280 - 3 * 26) / 2, 26, COMPACT_BAR_HEIGHT)
+        );
+        assert_eq!(
+            ltr.clock,
+            Some(slot(1280 - DESKTOP_WIDTH - 140, 140, COMPACT_BAR_HEIGHT))
+        );
+        assert_eq!(
+            ltr.desktop,
+            Some(slot(
+                1280 - DESKTOP_WIDTH,
+                DESKTOP_WIDTH,
+                COMPACT_BAR_HEIGHT
+            ))
+        );
+
+        let rtl = bar_layout(
+            1280,
+            3,
+            BarOptions {
+                direction: Direction::RightToLeft,
+                ..options
+            },
+        );
+        assert_eq!(rtl.desktop, Some(slot(0, 8, COMPACT_BAR_HEIGHT)));
+        assert_eq!(rtl.start, Some(slot(1280 - 26, 26, COMPACT_BAR_HEIGHT)));
+        assert_eq!(rtl.apps[0].rect, ltr.apps[0].rect.mirrored(1280));
+    }
+
+    #[test]
     fn the_taskbar_mirrors_for_right_to_left_languages_and_keeps_both_screen_edges() {
         let options = BarOptions {
             direction: Direction::RightToLeft,
@@ -1067,12 +1262,12 @@ mod tests {
         let ltr = bar_layout(1920, 3, BarOptions::default());
         assert_eq!(
             layout.desktop,
-            Some(slot(0, 8)),
+            Some(slot(0, 8, BAR_HEIGHT)),
             "Show desktop reaches the screen edge"
         );
         assert_eq!(
             layout.start,
-            Some(slot(1920 - 44, 44)),
+            Some(slot(1920 - 44, 44, BAR_HEIGHT)),
             "Start reaches the other edge"
         );
         assert!(layout.apps[0].rect.x < layout.search.unwrap().x);
@@ -1094,7 +1289,7 @@ mod tests {
             ..BarOptions::default()
         };
         let layout = bar_layout(1280, 2, wide);
-        assert_eq!(layout.clock, Some(slot(1280 - 8 - 160, 160)));
+        assert_eq!(layout.clock, Some(slot(1280 - 8 - 160, 160, BAR_HEIGHT)));
         let narrow = BarOptions {
             clock_width: 2000,
             ..BarOptions::default()

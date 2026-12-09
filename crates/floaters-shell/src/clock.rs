@@ -19,11 +19,13 @@ pub(crate) fn until_next_tick(now: DateTime<Local>, seconds: bool) -> Duration {
     until.max(Duration::from_millis(1)) + margin
 }
 
-/// The clock's two lines.
+/// The clock's lines: separate time and date for the regular taskbar, and a combined line for
+/// the compact bar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Display {
     pub(crate) time: String,
     pub(crate) date: String,
+    pub(crate) inline: String,
 }
 
 /// Whether `locale`'s `LC_TIME` time format uses a 12-hour clock.
@@ -64,10 +66,9 @@ pub(crate) fn format(
             .format_localized("%-I:%M:%S %p", meridiem_locale(locale))
             .to_string(),
     };
-    Display {
-        time,
-        date: now.format_localized("%x", locale).to_string(),
-    }
+    let date = now.format_localized("%x", locale).to_string();
+    let inline = format!("{date}, {time}");
+    Display { time, date, inline }
 }
 
 #[cfg(test)]
@@ -103,6 +104,24 @@ mod tests {
         assert_eq!(date(de_DE), "07.03.2026");
         assert_eq!(date(ja_JP), "2026年03月07日");
         assert_eq!(date(POSIX), "03/07/26");
+    }
+
+    #[test]
+    fn inline_clock_combines_locale_date_and_time() {
+        use chrono::Locale::{cs_CZ, de_DE, en_GB, en_US, fr_FR};
+        let inline = |cycle, seconds, locale| format(moment(), cycle, seconds, locale).inline;
+        assert_eq!(inline(HourCycle::Locale, false, cs_CZ), "7.3.2026, 14:05");
+        assert_eq!(
+            inline(HourCycle::Locale, false, en_US),
+            "03/07/2026, 2:05 PM"
+        );
+        assert_eq!(inline(HourCycle::Locale, false, en_GB), "07/03/26, 14:05");
+        assert_eq!(inline(HourCycle::Locale, false, de_DE), "07.03.2026, 14:05");
+        assert_eq!(inline(HourCycle::Locale, false, fr_FR), "07/03/2026, 14:05");
+        assert_eq!(
+            inline(HourCycle::TwentyFour, true, cs_CZ),
+            "7.3.2026, 14:05:09"
+        );
     }
 
     #[test]

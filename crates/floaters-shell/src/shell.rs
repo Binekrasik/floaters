@@ -41,7 +41,7 @@ const MAX_PANELS: usize = 16;
 /// Application icons kept in memory before the oldest are forgotten.
 const MAX_ICONS: usize = 512;
 /// Physical icon sizes cached, chosen so each logical size has a sharp source.
-const ICON_BUCKETS: [u32; 3] = [26, 52, 104];
+const ICON_BUCKETS: [u32; 5] = [16, 26, 32, 52, 104];
 /// Retry cadence for taskbar layouts the compositor has not applied.
 const PUBLISH_RETRY: Duration = Duration::from_millis(250);
 /// Shortest time between redraws of the overlay for the next Alt+Tab session.
@@ -89,6 +89,10 @@ pub(crate) struct Panel {
     pub(crate) surface: SurfaceId,
     /// Width from the panel's configure; zero until the compositor has sized it.
     pub(crate) width: u32,
+    /// Height from the panel's configure; zero until the compositor has sized it.
+    pub(crate) height: u32,
+    /// Height last requested from the compositor through `set_size`.
+    requested_height: u32,
     /// The layout last accepted by, or in flight to, the compositor.
     sent: Option<floaters_ipc::TaskbarLayout>,
     pub(crate) groups: Vec<TaskGroup>,
@@ -103,6 +107,12 @@ pub(crate) struct Panel {
     pub(crate) clock_width: u32,
     /// Pointer hover and pin-reorder state for this panel.
     pub(crate) ui: TaskbarState,
+}
+
+impl Panel {
+    pub(crate) fn density(&self, preferred: layout::BarDensity) -> layout::BarDensity {
+        layout::BarDensity::from_height(self.height).unwrap_or(preferred)
+    }
 }
 
 pub(crate) struct SwitcherSurface {
@@ -401,6 +411,15 @@ impl Shell {
         &self.locale.strings
     }
 
+    /// Preferred taskbar density from user settings.
+    pub(crate) const fn bar_density(&self) -> layout::BarDensity {
+        if self.preferences.compact_taskbar {
+            layout::BarDensity::Compact
+        } else {
+            layout::BarDensity::Regular
+        }
+    }
+
     /// Windows of the current workspace in first-opened order.
     pub(crate) fn window(&self, id: u64) -> Option<&floaters_ipc::Window> {
         self.snapshot.windows.iter().find(|window| window.id == id)
@@ -687,6 +706,29 @@ impl Shell {
         }
         self.theme = Theme::new(self.preferences.theme_options(self.locale.direction));
         self.wallpaper_generation = self.wallpaper_generation.saturating_add(1);
+        if self.preferences.reduced_motion {
+            for panel in self.panels.values_mut() {
+                panel.ui.anim.snap_all();
+            }
+        }
+        let desired_height = self.bar_density().height();
+        let to_resize: Vec<(SurfaceId, u32)> = self
+            .panels
+            .values_mut()
+            .filter_map(|panel| {
+                (panel.requested_height != desired_height).then(|| {
+                    panel.requested_height = desired_height;
+                    (panel.surface, desired_height)
+                })
+            })
+            .collect();
+        if !to_resize.is_empty() {
+            self.close_start(cx);
+            self.dismiss_all_popups(cx);
+            for (surface, height) in to_resize {
+                cx.resize_layer(surface, (0, height), i32::try_from(height).unwrap_or(44));
+            }
+        }
         self.refresh_clock(cx);
         self.refresh_panels(cx);
         self.refresh_wallpapers(cx);
@@ -753,13 +795,15 @@ impl Shell {
     }
 
     fn open_panel(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let density = self.bar_density();
+        let height = density.height();
         let surface = cx.open_layer(LayerSpec {
             display,
             namespace: "floaters-taskbar".to_owned(),
             layer: ShellLayer::Top,
             anchor: LayerAnchor::BOTTOM | LayerAnchor::LEFT | LayerAnchor::RIGHT,
-            size: (0, layout::BAR_HEIGHT),
-            exclusive_zone: i32::try_from(layout::BAR_HEIGHT).unwrap_or(44),
+            size: (0, height),
+            exclusive_zone: i32::try_from(height).unwrap_or(44),
             margin: (0, 0, 0, 0),
             keyboard: LayerKeyboard::OnDemand,
             input_region: None,
@@ -775,9 +819,18 @@ impl Shell {
             Panel {
                 surface,
                 width: 0,
+                height: 0,
+                requested_height: height,
                 sent: None,
                 groups: Vec::new(),
-                bar: layout::bar_layout(0, 0, BarOptions::default()),
+                bar: layout::bar_layout(
+                    0,
+                    0,
+                    BarOptions {
+                        density,
+                        ..BarOptions::default()
+                    },
+                ),
                 keyboard: None,
                 output: None,
                 scale: 1.0,
@@ -892,18 +945,22 @@ impl Shell {
         &mut self,
         surface: SurfaceId,
         width: u32,
-        _height: u32,
+        height: u32,
         scale: f32,
         cx: &mut ShellContext<'_>,
     ) {
         if let Some(SurfaceRole::Taskbar(display)) = self.surface_roles.get(&surface).copied() {
-            let clock_width = self.measure_clock_width(cx);
+            let preferred = self.bar_density();
+            let density = layout::BarDensity::from_height(height).unwrap_or(preferred);
+            let clock_width = self.measure_clock_width(density, cx);
             if let Some(panel) = self.panels.get_mut(&display)
                 && (panel.width != width
+                    || panel.height != height
                     || !same_scale(panel.scale, scale)
                     || panel.clock_width != clock_width)
             {
                 panel.width = width;
+                panel.height = height;
                 panel.scale = scale;
                 panel.clock_width = clock_width;
                 self.refresh_panels(cx);
@@ -911,36 +968,31 @@ impl Shell {
         }
     }
 
-    pub(crate) fn measure_clock_width(&self, cx: &mut ShellContext<'_>) -> u32 {
-        let theme = &self.theme;
-        let text = cx.text_mut();
-        let time = text.measure(
-            &self.clock.time,
-            theme.text(thornyui::theme::TEXT_CONTROL),
-            thornyui::FontWeight::NORMAL,
-        );
-        let date = text.measure(
-            &self.clock.date,
-            theme.text(thornyui::theme::TEXT_CAPTION),
-            thornyui::FontWeight::NORMAL,
-        );
-        let widest = if theme.clock_fits_two_lines(layout::BAR_HEIGHT) {
-            time.max(date)
-        } else {
-            time
-        };
-        layout::whole_pixels(widest).saturating_add(16)
+    pub(crate) fn measure_clock_width(
+        &self,
+        density: layout::BarDensity,
+        cx: &mut ShellContext<'_>,
+    ) -> u32 {
+        taskbar::measure_clock_width(&self.theme, &self.clock, density, cx.text_mut())
     }
 
     /// Recomputes every panel's groups and layout from the current state and republishes.
     pub(crate) fn refresh_panels(&mut self, cx: &mut ShellContext<'_>) {
         let pending: HashSet<String> = self.pending_launches.keys().cloned().collect();
-        let clock_width = self.measure_clock_width(cx);
-        let mut icons: Vec<(String, f32)> = Vec::new();
+        let preferred_density = self.bar_density();
+        let reduced_motion = self.preferences.reduced_motion;
+        let start_open = self.start.is_some();
+        let now = Instant::now();
+        let mut icons: Vec<(String, f32, u32)> = Vec::new();
         let displays: Vec<DisplayId> = self.panels.keys().copied().collect();
         for display in displays {
             let output_id =
                 Self::find_display_output(&self.snapshot, display, cx).map(|output| output.id);
+            let density = self
+                .panels
+                .get(&display)
+                .map_or(preferred_density, |panel| panel.density(preferred_density));
+            let clock_width = self.measure_clock_width(density, cx);
             let groups = groups::build(&groups::GroupSource {
                 snapshot: &self.snapshot,
                 catalog: &self.catalog,
@@ -955,21 +1007,39 @@ impl Shell {
             let options = BarOptions {
                 direction: self.locale.direction,
                 clock_width,
+                density,
             };
+            let theme = self.surface_theme_for_output(output_id, "floaters-taskbar");
             let Some(panel) = self.panels.get_mut(&display) else {
                 continue;
             };
             let scale = panel.scale;
-            icons.extend(groups.iter().map(|group| (group.icon.clone(), scale)));
+            let icon_size = density.app_icon();
+            icons.extend(
+                groups
+                    .iter()
+                    .map(|group| (group.icon.clone(), scale, icon_size)),
+            );
             let bar = layout::bar_layout(panel.width, groups.len(), options);
             panel.output = output_id;
             panel.clock_width = clock_width;
             panel.groups = groups;
             panel.bar = bar;
+            panel.ui.anim.sync(taskbar::anim::SyncInput {
+                groups: &panel.groups,
+                bar: &panel.bar,
+                snapshot: &self.snapshot,
+                theme: &theme,
+                density,
+                width: panel.width,
+                start_open,
+                reduced_motion,
+                now,
+            });
             cx.mark_dirty(panel.surface);
         }
-        for (name, scale) in icons {
-            self.queue_icons([name], 24, scale, cx);
+        for (name, scale, icon_size) in icons {
+            self.queue_icons([name], icon_size, scale, cx);
         }
         self.publish_taskbars(cx);
     }

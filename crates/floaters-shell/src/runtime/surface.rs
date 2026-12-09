@@ -6,6 +6,7 @@ use crate::{
     surface_protocols::{SessionName, SurfaceEffects},
 };
 use smithay_client_toolkit::shell::{WaylandSurface, wlr_layer::LayerSurface};
+use std::time::Instant;
 use thornyui::{Rect, Rgba, Scene};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::{
@@ -86,6 +87,8 @@ pub(super) struct Surface {
     pub(super) input_region: Option<Vec<Rect>>,
     pub(super) input_region_applied: bool,
     pub(super) frame_pending: bool,
+    pub(super) animating: bool,
+    pub(super) anim_retry: Option<Instant>,
     pub(super) dirty: bool,
     pub(super) respond: bool,
     pub(super) focused: bool,

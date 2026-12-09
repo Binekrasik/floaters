@@ -139,6 +139,7 @@ pub(crate) struct Preferences {
     pub(crate) taskbar_scope: TaskbarScope,
     pub(crate) hour_cycle: HourCycle,
     pub(crate) show_seconds: bool,
+    pub(crate) compact_taskbar: bool,
     pub(crate) wallpaper: WallpaperSpec,
     /// Per-output overrides keyed by connector name.
     pub(crate) wallpaper_outputs: BTreeMap<String, WallpaperSpec>,
@@ -159,6 +160,7 @@ impl Default for Preferences {
             taskbar_scope: TaskbarScope::Output,
             hour_cycle: HourCycle::Locale,
             show_seconds: false,
+            compact_taskbar: false,
             wallpaper: WallpaperSpec::default(),
             wallpaper_outputs: BTreeMap::new(),
         }
@@ -199,6 +201,14 @@ struct Document {
     clock: ClockSection,
     #[serde(default)]
     wallpaper: WallpaperSection,
+    #[serde(default)]
+    experimental: ExperimentalSection,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ExperimentalSection {
+    compact_taskbar: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -282,6 +292,7 @@ fn validate(document: Document) -> Result<Preferences> {
         appearance,
         clock,
         wallpaper,
+        experimental,
     } = document;
     ensure!(taskbar.pins.len() <= MAX_PINS, "too many taskbar pins");
     let mut pins = Vec::with_capacity(taskbar.pins.len());
@@ -329,6 +340,7 @@ fn validate(document: Document) -> Result<Preferences> {
         taskbar_scope: taskbar.scope,
         hour_cycle: clock.format,
         show_seconds: clock.seconds,
+        compact_taskbar: experimental.compact_taskbar,
         wallpaper: default_wallpaper,
         wallpaper_outputs,
     })
@@ -432,6 +444,9 @@ pub(crate) fn to_text(preferences: &Preferences) -> Result<String> {
         wallpaper: WallpaperSection {
             default: preferences.wallpaper.clone(),
             outputs: preferences.wallpaper_outputs.clone(),
+        },
+        experimental: ExperimentalSection {
+            compact_taskbar: preferences.compact_taskbar,
         },
     };
     let text = toml_edit::ser::to_string_pretty(&document).context("serialize shell.toml")?;
@@ -541,6 +556,9 @@ fit = "fit"
 
 [wallpaper.outputs.DP-1]
 color = "#ffffff"
+
+[experimental]
+compact_taskbar = true
 "##;
 
     #[test]
@@ -584,6 +602,7 @@ color = "#ffffff"
         assert_eq!(parsed.accent, 0x10_2030);
         assert_eq!(parsed.hour_cycle, HourCycle::TwentyFour);
         assert!(parsed.show_seconds && parsed.high_contrast && parsed.large_targets);
+        assert!(parsed.compact_taskbar);
         assert_eq!(parsed.wallpaper.fit, WallpaperFit::Fit);
         assert_eq!(parsed.wallpaper_outputs["DP-1"].color, "#ffffff");
         let text = to_text(&parsed).expect("serializes");
@@ -596,6 +615,7 @@ color = "#ffffff"
             parse("schema_version = 1\n[taskbar]\npins = [\"a\", \"a\", \"b\"]\n").expect("valid");
         assert_eq!(parsed.taskbar_pins, ["a", "b"]);
         assert_eq!(parsed.text_percent, 100);
+        assert!(!parsed.compact_taskbar);
         let text = to_text(&parse("schema_version = 1\n").expect("minimal")).expect("serializes");
         assert!(parse(&text).is_ok());
     }
@@ -611,6 +631,7 @@ color = "#ffffff"
             "schema_version = 1\n[taskbar]\npins = [\"\"]\n",
             "schema_version = 1\n[taskbar]\npins = [\"a/b\"]\n",
             "schema_version = 1\n[clock]\nformat = \"bogus\"\n",
+            "schema_version = 1\n[experimental]\nunknown = true\n",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }

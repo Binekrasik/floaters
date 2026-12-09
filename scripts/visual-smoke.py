@@ -243,6 +243,7 @@ class Session:
         self.check_popups(bar_y)
         self.check_pin_replacement(bar_y)
         self.check_tile_editing(bar_y)
+        self.check_compact_taskbar(width, height)
         self.click(width - 4, bar_y)
         self.wait_for(lambda: all(window["minimized"] for window in self.snapshot()["windows"]), "taskbar show desktop")
         self.click(width - 4, bar_y)
@@ -450,6 +451,27 @@ class Session:
         self.combination(KEY_ESCAPE)
         self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Start after the tile edit")
         self.write_settings(original)
+
+    def check_compact_taskbar(self, width, height):
+        original = self.read_settings()
+        self.write_settings(
+            'schema_version = 1\n\n[taskbar]\npins = ["zenity"]\n\n[experimental]\ncompact_taskbar = true\n'
+        )
+        self.wait_for(
+            lambda: (self.layer("floaters-taskbar") or {}).get("geometry") == [0, height - 22, width, 22],
+            "compact taskbar resizing to 22 px",
+        )
+        assert self.snapshot()["outputs"][0]["work_area"] == [0, 0, width, height - 22]
+        self.capture("shell-taskbar-compact")
+        self.toggle_start(13, height - 11, "Start from compact taskbar")
+        self.combination(KEY_ESCAPE)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Start from compact taskbar")
+        self.write_settings(original)
+        self.wait_for(
+            lambda: (self.layer("floaters-taskbar") or {}).get("geometry") == [0, height - 44, width, 44],
+            "regular taskbar restoring to 44 px",
+        )
+        assert self.snapshot()["outputs"][0]["work_area"] == [0, 0, width, height - 44]
 
     def child_pid(self, name):
         pending = [self.processes[0].pid]
