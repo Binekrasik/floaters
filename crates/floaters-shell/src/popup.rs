@@ -9,8 +9,10 @@ pub(crate) use view::rounded_rect_region;
 use crate::{
     catalog::Catalog,
     groups::{GroupKey, TaskGroup},
+    icons,
     layout::{self, CardLayout, PopupSurface, SHADOW_MARGIN},
     locale::Strings,
+    preferences::Preferences,
     runtime::{
         DisplayId, LayerAnchor, LayerKeyboard, LayerSpec, ShellContext, ShellLayer, SurfaceId,
         TimerAction,
@@ -21,16 +23,19 @@ use crate::{
     surface_protocols::PreviewRequest,
 };
 use floaters_ipc::{MAX_PREVIEW_CARDS, WindowAction};
+use std::time::Instant;
 use thornyui::{
-    Bounds, Glyph, Rect,
-    theme::{GAP, Transparency},
+    Bounds, Icon, Rect, Theme,
+    menu::{self, Kind},
+    theme::Transparency,
 };
 
 const MENU_NAMESPACE: &str = "floaters-menu";
 pub(crate) const PICKER_NAMESPACE: &str = "floaters-picker";
-const MENU_WIDTH: u32 = 248;
 /// Rows a menu keeps; the overflow list must hold every group a bounded snapshot can produce.
 const MAX_MENU_ROWS: usize = 512;
+/// Side of the application icons the overflow list shows.
+pub(super) const MENU_APP_ICON: u32 = 16;
 const TOOLTIP_NAMESPACE: &str = "floaters-tooltip";
 const TOOLTIP_PADDING: u32 = 8;
 /// Delay before a taskbar control shows its tooltip.
@@ -60,35 +65,115 @@ pub(crate) enum MenuAction {
     CloseAll(GroupKey),
     Group(GroupKey),
     TileAction(start::TileAction),
+    /// Turns a setting on or off.
+    Toggle(Setting),
+}
+
+/// A shell setting that a menu row turns on and off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setting {
+    /// The shorter taskbar with smaller buttons.
+    CompactTaskbar,
+}
+
+impl Setting {
+    /// The settings the taskbar's own menu offers, top to bottom.
+    pub(crate) const TASKBAR: [Self; 1] = [Self::CompactTaskbar];
+
+    fn label(self, strings: &Strings) -> String {
+        match self {
+            Self::CompactTaskbar => strings.compact_taskbar.clone(),
+        }
+    }
+
+    const fn icon(self) -> Icon {
+        match self {
+            Self::CompactTaskbar => icons::TASKBAR,
+        }
+    }
+
+    /// Whether the setting is on in `preferences`.
+    pub(crate) const fn is_on(self, preferences: &Preferences) -> bool {
+        match self {
+            Self::CompactTaskbar => preferences.compact_taskbar,
+        }
+    }
+
+    fn set(self, preferences: &mut Preferences, on: bool) {
+        match self {
+            Self::CompactTaskbar => preferences.compact_taskbar = on,
+        }
+    }
+}
+
+/// What a menu row shows before its label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RowIcon {
+    #[default]
+    None,
+    /// One of the shell's [`icons`].
+    Icon(Icon),
+    /// An application's icon, by icon name.
+    App(String),
 }
 
 /// One menu row and its optional submenu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MenuEntry {
     pub(crate) label: String,
-    pub(crate) glyph: Option<Glyph>,
+    pub(crate) icon: RowIcon,
     pub(crate) action: Option<MenuAction>,
     pub(crate) submenu: Vec<MenuEntry>,
     pub(crate) destructive: bool,
+    /// Whether a toggle row is on; `None` for rows that are not toggles.
+    pub(crate) toggled: Option<bool>,
+    pub(crate) separator: bool,
 }
 
 impl MenuEntry {
-    fn new(label: impl Into<String>, glyph: Option<Glyph>, action: MenuAction) -> Self {
+    fn new(label: impl Into<String>, icon: RowIcon, action: MenuAction) -> Self {
         Self {
             label: label.into(),
-            glyph,
+            icon,
             action: Some(action),
             submenu: Vec::new(),
             destructive: false,
+            toggled: None,
+            separator: false,
         }
     }
 
-    pub(crate) fn action(label: impl Into<String>, glyph: Glyph, action: MenuAction) -> Self {
-        Self::new(label, Some(glyph), action)
+    pub(crate) fn action(label: impl Into<String>, icon: Icon, action: MenuAction) -> Self {
+        Self::new(label, RowIcon::Icon(icon), action)
     }
 
     pub(crate) fn plain(label: impl Into<String>, action: MenuAction) -> Self {
-        Self::new(label, None, action)
+        Self::new(label, RowIcon::None, action)
+    }
+
+    /// A row that flips `setting`, ticked while it is on in `preferences`.
+    fn setting(setting: Setting, strings: &Strings, preferences: &Preferences) -> Self {
+        Self {
+            toggled: Some(setting.is_on(preferences)),
+            ..Self::action(
+                setting.label(strings),
+                setting.icon(),
+                MenuAction::Toggle(setting),
+            )
+        }
+    }
+
+    /// A hairline between groups of rows.
+    pub(crate) fn separator() -> Self {
+        Self {
+            label: String::new(),
+            icon: RowIcon::None,
+            action: None,
+            submenu: Vec::new(),
+            destructive: false,
+            toggled: None,
+            separator: true,
+        }
     }
 
     fn destructive(mut self) -> Self {
@@ -96,15 +181,43 @@ impl MenuEntry {
         self
     }
 
-    fn submenu(label: impl Into<String>, rows: Vec<MenuEntry>) -> Self {
+    fn submenu(label: impl Into<String>, icon: RowIcon, rows: Vec<MenuEntry>) -> Self {
         Self {
             label: label.into(),
-            glyph: None,
+            icon,
             action: None,
             submenu: rows,
             destructive: false,
+            toggled: None,
+            separator: false,
         }
     }
+
+    /// The kind of row [`menu`] draws.
+    pub(crate) fn kind(&self) -> Kind {
+        if self.separator {
+            Kind::Separator
+        } else if let Some(on) = self.toggled {
+            Kind::Toggle(on)
+        } else if self.action.is_none() && !self.submenu.is_empty() {
+            Kind::Submenu
+        } else {
+            Kind::Action
+        }
+    }
+}
+
+/// `rows` with groups separated by hairlines: empty groups drop out, and no separator starts,
+/// ends or doubles up.
+pub(crate) fn grouped(groups: impl IntoIterator<Item = Vec<MenuEntry>>) -> Vec<MenuEntry> {
+    let mut rows = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if !rows.is_empty() {
+            rows.push(MenuEntry::separator());
+        }
+        rows.extend(group);
+    }
+    rows
 }
 
 /// An open menu at one depth.
@@ -114,52 +227,41 @@ pub(crate) struct MenuState {
     pub(crate) display: DisplayId,
     pub(crate) rows: Vec<MenuEntry>,
     pub(crate) selected: Option<usize>,
-    /// Whether the selection came from the keyboard, which draws the focus outline.
+    /// Whether the selection came from the keyboard, which outlines the highlight.
     pub(crate) keyboard: bool,
     /// First row shown; menus taller than the work area scroll.
     pub(crate) scroll: usize,
-    /// Output-local panel position, parent of submenu placement.
+    /// Output-local panel rectangle, the parent of submenu placement.
     pub(crate) panel: Rect,
+    /// The surface around the panel, with room for its shadow when shaped.
+    pub(crate) placement: PopupSurface,
+    /// Whether the panel has rounded corners, a shadow and a shaped blur.
+    pub(crate) shaped: bool,
     pub(crate) surface: SurfaceId,
     pub(crate) hovered: Option<usize>,
-    pressed: Option<(PointerButton, usize)>,
+    pub(crate) pressed: Option<(PointerButton, usize)>,
+    pub(crate) motion: menu::Motion,
 }
 
 impl MenuState {
-    /// Rows that fit in the panel at `row_height`, at least one.
-    pub(super) fn visible_rows(&self, row_height: u32) -> usize {
-        usize::try_from(self.panel.height.saturating_sub(GAP) / row_height.max(1))
-            .unwrap_or(1)
-            .max(1)
+    /// Where the rows sit in the panel under `theme`.
+    pub(super) fn layout(&self, theme: &Theme) -> menu::Layout {
+        menu::Layout::new(
+            theme,
+            self.rows.iter().map(MenuEntry::kind),
+            self.panel.width,
+            self.panel.height,
+            self.scroll,
+        )
     }
 
-    /// The largest scroll position that still fills the panel.
-    pub(super) fn max_scroll(&self, row_height: u32) -> usize {
-        self.rows
-            .len()
-            .saturating_sub(self.visible_rows(row_height))
-    }
-
-    fn hit_row(&self, x: f32, y: f32, row_height: u32) -> Option<usize> {
-        let scroll = self.scroll.min(self.max_scroll(row_height));
-        let visible = self.visible_rows(row_height);
-        for position in 0..visible {
-            let index = scroll + position;
-            if index >= self.rows.len() {
-                break;
-            }
-            let top = GAP / 2 + u32::try_from(position).unwrap_or(0) * row_height;
-            let rect = Rect::new(0, top, self.panel.width, row_height).clamped_to(Rect::new(
-                0,
-                0,
-                self.panel.width,
-                self.panel.height,
-            ));
-            if Bounds::from(rect).contains(x, y) {
-                return Some(index);
-            }
-        }
-        None
+    /// The row at surface-local `(x, y)`.
+    fn hit_row(&self, x: f32, y: f32, theme: &Theme) -> Option<usize> {
+        let panel = self.placement.panel;
+        self.layout(theme).row_at(
+            x - thornyui::geometry::coordinate(panel.x),
+            y - thornyui::geometry::coordinate(panel.y),
+        )
     }
 }
 
@@ -227,9 +329,11 @@ impl PickerState {
 /// Where a root menu appears.
 #[derive(Clone, Copy)]
 pub(crate) enum MenuAnchor {
-    /// Above the taskbar at this output-local x, for taskbar menus.
+    /// Above this taskbar control, lined up with its inline-start edge.
+    Control(Rect),
+    /// Above the taskbar, starting at this output-local x in the reading direction.
     Taskbar(u32),
-    /// Top-left at this output-local point, for menus inside Start.
+    /// Starting at this output-local point in the reading direction, for menus inside Start.
     Point(u32, u32),
 }
 
@@ -320,7 +424,7 @@ impl Shell {
             Some(Vec::new()),
             String::new(),
             false,
-            false,
+            true,
         ));
         self.surface_roles
             .insert(surface, SurfaceRole::BarTooltip(generation));
@@ -331,10 +435,10 @@ impl Shell {
         });
     }
 
+    /// Fades the taskbar tooltip out; the compositor runs the transition on its last frame.
     pub(crate) fn hide_bar_tooltip(&mut self, cx: &mut ShellContext<'_>) {
         if let Some(tooltip) = self.bar_tooltip.take() {
-            self.surface_roles.remove(&tooltip.surface);
-            cx.close_layer(tooltip.surface);
+            self.dismiss_surface(tooltip.surface, cx);
         }
     }
 
@@ -352,26 +456,48 @@ impl Shell {
         self.hide_bar_tooltip(cx);
         self.close_all_menus(cx);
         let rows: Vec<MenuEntry> = rows.into_iter().take(MAX_MENU_ROWS).collect();
-        let row_height = self.theme.control_height();
-        let height = u32::try_from(rows.len()).unwrap_or(1).max(1) * row_height + GAP;
-        let width = self.menu_width();
+        let (width, height) = self.menu_size(&rows, cx);
+        let rtl = self.theme.is_rtl();
+        let start_at = |x: u32| if rtl { x.saturating_sub(width) } else { x };
         let panel = match anchor {
-            MenuAnchor::Taskbar(x) => layout::menu_above(work_area, x, width, height),
-            MenuAnchor::Point(x, y) => {
-                let x = if self.theme.is_rtl() {
-                    x.saturating_sub(width)
-                } else {
-                    x
-                };
-                layout::menu_at(work_area, x, y, width, height)
-            }
+            MenuAnchor::Control(rect) => layout::menu_above(
+                work_area,
+                layout::anchored_x(rect, width, self.locale.direction),
+                width,
+                height,
+            ),
+            MenuAnchor::Taskbar(x) => layout::menu_above(work_area, start_at(x), width, height),
+            MenuAnchor::Point(x, y) => layout::menu_at(work_area, start_at(x), y, width, height),
         };
         self.open_menu_window(display, panel, rows, 0, cx);
     }
 
-    /// A menu's width at the current text size.
-    fn menu_width(&self) -> u32 {
-        self.theme.scaled_width(MENU_WIDTH)
+    /// The panel size that fits `rows` at the current text size, before the work area limits it.
+    fn menu_size(&self, rows: &[MenuEntry], cx: &mut ShellContext<'_>) -> (u32, u32) {
+        let items: Vec<menu::Item<'_>> = rows
+            .iter()
+            .map(|row| menu::Item {
+                kind: row.kind(),
+                label: &row.label,
+                leading: match &row.icon {
+                    RowIcon::None => menu::Leading::None,
+                    RowIcon::Icon(icon) => menu::Leading::Icon(*icon),
+                    // Any image holds the icon column; the width does not depend on which.
+                    RowIcon::App(_) => menu::Leading::Icon(icons::LAUNCH),
+                },
+                detail: "",
+                destructive: row.destructive,
+            })
+            .collect();
+        let width = menu::width(&self.theme, cx.text_mut(), &items);
+        let natural = menu::Layout::new(
+            &self.theme,
+            rows.iter().map(MenuEntry::kind),
+            width,
+            u32::MAX,
+            0,
+        );
+        natural.size()
     }
 
     fn open_menu_window(
@@ -385,17 +511,41 @@ impl Shell {
         self.close_menu_level(level, cx);
         let id = self.next_menu_id;
         self.next_menu_id = self.next_menu_id.saturating_add(1);
+        // Menus round their corners and cast a shadow when Start and the picker do: rounded
+        // corners leave transparent pixels, which only a shaped blur keeps clear.
+        let shaped = self.shaped_panels() && self.theme.transparency != Transparency::Opaque;
+        let margin = if shaped { SHADOW_MARGIN } else { 0 };
+        let (output_width, output_height) = self
+            .output_size(display, cx)
+            .unwrap_or((panel.right(), panel.bottom()));
+        let placement = layout::popup_surface(panel, margin, output_width, output_height);
+        let radius = if shaped {
+            thornyui::theme::PANEL_RADIUS
+        } else {
+            0
+        };
         let surface = cx.open_layer(popup_layer_spec(
             display,
             MENU_NAMESPACE,
-            panel,
+            placement.surface,
             LayerKeyboard::Exclusive,
-            None,
+            Some(rounded_rect_region(placement.panel, radius)),
             self.strings().a11y_menu.clone(),
             true,
             true,
         ));
         self.surface_roles.insert(surface, SurfaceRole::Menu(id));
+        let applications: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match &row.icon {
+                RowIcon::App(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        if !applications.is_empty() {
+            let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
+            self.queue_icons(applications, MENU_APP_ICON, scale, cx);
+        }
         self.menus.push(MenuState {
             id,
             display,
@@ -404,9 +554,12 @@ impl Shell {
             keyboard: false,
             scroll: 0,
             panel,
+            placement,
+            shaped,
             surface,
             hovered: None,
             pressed: None,
+            motion: menu::Motion::new(Instant::now(), self.preferences.reduced_motion),
         });
     }
 
@@ -431,20 +584,41 @@ impl Shell {
         if rows.is_empty() {
             return;
         }
-        let direction = self.locale.direction;
-        let width = self.menu_width();
-        let x = anchor.map_or(8, |rect| layout::anchored_x(rect, width, direction));
+        let anchor = anchor.map_or(MenuAnchor::Taskbar(8), MenuAnchor::Control);
+        self.show_menu(display, rows, anchor, cx);
+    }
+
+    /// Opens the taskbar's own menu above the taskbar at output-local `x`.
+    pub(crate) fn open_taskbar_menu(
+        &mut self,
+        display: DisplayId,
+        x: u32,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let rows = self.taskbar_menu_rows();
         self.show_menu(display, rows, MenuAnchor::Taskbar(x), cx);
     }
 
+    /// The rows of the taskbar's own menu: its settings, then anything added after them.
+    fn taskbar_menu_rows(&self) -> Vec<MenuEntry> {
+        let strings = self.strings();
+        Setting::TASKBAR
+            .iter()
+            .map(|&setting| MenuEntry::setting(setting, strings, &self.preferences))
+            .collect()
+    }
+
     /// The context menu rows of `group`; unavailable actions are omitted.
+    ///
+    /// Application actions come first, then the window actions, then closing, each group set
+    /// apart by a hairline.
     fn group_menu_rows(&self, group: &TaskGroup) -> Vec<MenuEntry> {
         let key = &group.key;
         let strings = std::sync::Arc::clone(&self.locale.strings);
-        let mut rows = Vec::new();
+        let mut application = Vec::new();
         if let Some(desktop_id) = &group.desktop_id {
             if group.missing_entry {
-                rows.extend(missing_pin_rows(
+                application.extend(missing_pin_rows(
                     &strings,
                     desktop_id,
                     &self.catalog,
@@ -456,39 +630,41 @@ impl Shell {
                     .find(desktop_id)
                     .is_some_and(|application| application.single_main_window);
                 if group.windows.is_empty() {
-                    rows.push(MenuEntry::action(
+                    application.push(MenuEntry::action(
                         strings.launch.clone(),
-                        Glyph::Start,
+                        icons::LAUNCH,
                         MenuAction::Launch(desktop_id.clone()),
                     ));
                 } else if !single {
-                    rows.push(MenuEntry::action(
+                    application.push(MenuEntry::action(
                         strings.new_window.clone(),
-                        Glyph::Plus,
+                        icons::NEW_WINDOW,
                         MenuAction::NewInstance(key.clone()),
                     ));
                 }
-                let (pin_label, pin_glyph) = if self.pinned_to_taskbar(desktop_id) {
-                    (strings.unpin_from_taskbar.clone(), Glyph::Unpin)
+                let (pin_label, pin_icon) = if self.pinned_to_taskbar(desktop_id) {
+                    (strings.unpin_from_taskbar.clone(), icons::UNPIN)
                 } else {
-                    (strings.pin_to_taskbar.clone(), Glyph::Pin)
+                    (strings.pin_to_taskbar.clone(), icons::PIN)
                 };
-                rows.push(MenuEntry::action(
+                application.push(MenuEntry::action(
                     pin_label,
-                    pin_glyph,
+                    pin_icon,
                     MenuAction::ToggleTaskbarPin(desktop_id.clone()),
                 ));
             }
         }
-        rows.extend(self.window_menu_rows(group));
-        rows
+        let (windows, closing) = self.window_menu_rows(group);
+        grouped([application, windows, closing])
     }
 
-    /// The rows acting on `group`'s windows: one window directly, several through a submenu.
-    fn window_menu_rows(&self, group: &TaskGroup) -> Vec<MenuEntry> {
+    /// The rows acting on `group`'s windows, and the rows closing them: one window directly,
+    /// several through a submenu.
+    fn window_menu_rows(&self, group: &TaskGroup) -> (Vec<MenuEntry>, Vec<MenuEntry>) {
         let key = &group.key;
         let strings = std::sync::Arc::clone(&self.locale.strings);
         let mut rows = Vec::new();
+        let mut closing = Vec::new();
         match group.windows.as_slice() {
             [] => {}
             [window] => {
@@ -497,7 +673,7 @@ impl Shell {
                 if snapshot_window.as_ref().is_some_and(|w| !w.minimized) {
                     rows.push(MenuEntry::action(
                         strings.minimize.clone(),
-                        Glyph::Minimize,
+                        icons::MINIMIZE,
                         MenuAction::Minimize(window),
                     ));
                 }
@@ -505,19 +681,19 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|w| w.placement == "maximized")
                 {
-                    (strings.restore.clone(), Glyph::Restore)
+                    (strings.restore.clone(), icons::RESTORE)
                 } else {
-                    (strings.maximize.clone(), Glyph::Maximize)
+                    (strings.maximize.clone(), icons::MAXIMIZE)
                 };
                 rows.push(MenuEntry::action(
                     label,
                     icon,
                     MenuAction::ToggleMaximize(window),
                 ));
-                rows.push(
+                closing.push(
                     MenuEntry::action(
                         strings.close.clone(),
-                        Glyph::Close,
+                        icons::CLOSE,
                         MenuAction::Close(window),
                     )
                     .destructive(),
@@ -533,7 +709,13 @@ impl Shell {
                         } else {
                             target.title.clone()
                         };
-                        Some(MenuEntry::plain(name, MenuAction::Activate(*window)))
+                        Some(MenuEntry {
+                            icon: RowIcon::App(target.app_id.clone()),
+                            ..MenuEntry::plain(
+                                thornyui::text::single_line(&name),
+                                MenuAction::Activate(*window),
+                            )
+                        })
                     })
                     .collect();
                 rows.push(MenuEntry::submenu(
@@ -541,19 +723,20 @@ impl Shell {
                         &strings.windows_count,
                         &[("count", &windows.len().to_string())],
                     ),
+                    RowIcon::Icon(icons::WINDOWS),
                     named,
                 ));
-                rows.push(
+                closing.push(
                     MenuEntry::action(
                         strings.close_all.clone(),
-                        Glyph::Close,
+                        icons::CLOSE,
                         MenuAction::CloseAll(key.clone()),
                     )
                     .destructive(),
                 );
             }
         }
-        rows
+        (rows, closing)
     }
 
     /// Opens the list of overflowed groups.
@@ -571,14 +754,14 @@ impl Shell {
             .filter_map(|index| panel.groups.get(*index))
             .map(|group| MenuEntry {
                 submenu: self.group_menu_rows(group),
+                icon: RowIcon::App(group.icon.clone()),
                 ..MenuEntry::plain(group.name.clone(), MenuAction::Group(group.key.clone()))
             })
             .collect();
         if rows.is_empty() {
             return;
         }
-        let x = layout::anchored_x(overflow, self.menu_width(), self.locale.direction);
-        self.show_menu(display, rows, MenuAnchor::Taskbar(x), cx);
+        self.show_menu(display, rows, MenuAnchor::Control(overflow), cx);
     }
 
     /// Opens the context menu for a Start item.
@@ -595,20 +778,17 @@ impl Shell {
     }
 
     /// Moves the keyboard selection to `next`, scrolling it into view.
-    fn menu_select(&mut self, level: usize, next: usize, cx: &mut ShellContext<'_>) {
-        let row_height = self.theme.control_height();
+    fn menu_select(&mut self, level: usize, next: Option<usize>, cx: &mut ShellContext<'_>) {
+        let theme = self.theme.clone();
         let Some(menu) = self.menus.get_mut(level) else {
             return;
         };
-        let next = next.min(menu.rows.len().saturating_sub(1));
-        let visible = menu.visible_rows(row_height);
+        let Some(next) = next else {
+            return;
+        };
         menu.selected = Some(next);
         menu.keyboard = true;
-        if next < menu.scroll {
-            menu.scroll = next;
-        } else if next >= menu.scroll + visible {
-            menu.scroll = next + 1 - visible;
-        }
+        menu.scroll = menu.layout(&theme).revealing(next);
         cx.mark_dirty(menu.surface);
     }
 
@@ -616,17 +796,23 @@ impl Shell {
         let Some(menu) = self.menus.get(level) else {
             return;
         };
-        let next = menu
-            .selected
-            .map_or(0, |current| current.saturating_add_signed(delta));
+        let next = menu.layout(&self.theme).step(menu.selected, delta);
+        self.menu_select(level, next, cx);
+    }
+
+    fn menu_edge(&mut self, level: usize, last: bool, cx: &mut ShellContext<'_>) {
+        let Some(menu) = self.menus.get(level) else {
+            return;
+        };
+        let next = menu.layout(&self.theme).edge(last);
         self.menu_select(level, next, cx);
     }
 
     /// Scrolls a menu taller than the work area by one row.
     fn menu_scroll(&mut self, level: usize, down: bool, cx: &mut ShellContext<'_>) {
-        let row_height = self.theme.control_height();
+        let theme = self.theme.clone();
         if let Some(menu) = self.menus.get_mut(level) {
-            let furthest = menu.max_scroll(row_height);
+            let furthest = menu.layout(&theme).max_scroll();
             menu.scroll = if down {
                 menu.scroll.saturating_add(1).min(furthest)
             } else {
@@ -643,21 +829,26 @@ impl Shell {
         index: usize,
         cx: &mut ShellContext<'_>,
     ) {
-        let row_height = self.theme.control_height();
-        let Some((display, panel, scroll, submenu)) = self.menus.get(level).and_then(|menu| {
-            let row = menu.rows.get(index)?;
-            (!row.submenu.is_empty())
-                .then(|| (menu.display, menu.panel, menu.scroll, row.submenu.clone()))
+        let Some((display, panel, row, submenu)) = self.menus.get(level).and_then(|menu| {
+            let entry = menu.rows.get(index)?;
+            let row = menu.layout(&self.theme).row(index)?;
+            (!entry.submenu.is_empty())
+                .then(|| (menu.display, menu.panel, row, entry.submenu.clone()))
         }) else {
             return;
         };
         let work_area = self.work_area(display, cx).unwrap_or(panel);
         let rows: Vec<MenuEntry> = submenu.into_iter().take(MAX_MENU_ROWS).collect();
-        let height = u32::try_from(rows.len()).unwrap_or(1).max(1) * row_height + GAP;
-        let shown = u32::try_from(index.saturating_sub(scroll)).unwrap_or(0);
-        let row_y = panel.y + shown * row_height;
-        let size = (self.menu_width(), height);
-        let submenu = layout::submenu_beside(work_area, panel, row_y, size, self.locale.direction);
+        let size = self.menu_size(&rows, cx);
+        // The submenu's first row lines up with the row that opened it.
+        let row_top = layout::whole_pixels(row.y - menu::PADDING);
+        let submenu = layout::submenu_beside(
+            work_area,
+            panel,
+            panel.y + row_top,
+            size,
+            self.locale.direction,
+        );
         self.open_menu_window(display, submenu, rows, level + 1, cx);
     }
 
@@ -718,6 +909,10 @@ impl Shell {
             }
             MenuAction::Group(key) => self.group_click(display, &key, cx),
             MenuAction::TileAction(action) => self.tile_action(action, cx),
+            MenuAction::Toggle(setting) => self.edit_preferences(
+                |preferences| setting.set(preferences, !setting.is_on(preferences)),
+                cx,
+            ),
         }
     }
 
@@ -738,8 +933,8 @@ impl Shell {
             }
             "up" => self.menu_move(level, -1, cx),
             "down" => self.menu_move(level, 1, cx),
-            "home" => self.menu_select(level, 0, cx),
-            "end" => self.menu_select(level, usize::MAX, cx),
+            "home" => self.menu_edge(level, false, cx),
+            "end" => self.menu_edge(level, true, cx),
             "enter" => {
                 if let Some(selected) = self.menus.get(level).and_then(|menu| menu.selected) {
                     self.menu_activate(level, selected, cx);
@@ -760,11 +955,11 @@ impl Shell {
         event: PointerEvent,
         cx: &mut ShellContext<'_>,
     ) {
-        let row_height = self.theme.control_height();
+        let theme = self.theme.clone();
         match event {
             PointerEvent::Enter { x, y } | PointerEvent::Motion { x, y } => {
                 if let Some(menu) = self.menus.get_mut(level) {
-                    let hit = menu.hit_row(x, y, row_height);
+                    let hit = menu.hit_row(x, y, &theme);
                     let mut dirty = menu.hovered != hit;
                     menu.hovered = hit;
                     if let Some(index) = hit
@@ -780,24 +975,31 @@ impl Shell {
                 }
             }
             PointerEvent::Leave => {
-                if let Some(menu) = self.menus.get_mut(level)
-                    && menu.hovered.take().is_some()
-                {
-                    cx.mark_dirty(menu.surface);
+                if let Some(menu) = self.menus.get_mut(level) {
+                    let had_hover = menu.hovered.take().is_some();
+                    // A pointer selection follows the pointer out; a keyboard one stays.
+                    if !menu.keyboard {
+                        menu.selected = None;
+                    }
+                    if had_hover {
+                        cx.mark_dirty(menu.surface);
+                    }
                 }
             }
             PointerEvent::Press { button, x, y } => {
                 if let Some(menu) = self.menus.get_mut(level) {
-                    menu.pressed = menu.hit_row(x, y, row_height).map(|idx| (button, idx));
+                    menu.pressed = menu.hit_row(x, y, &theme).map(|idx| (button, idx));
+                    cx.mark_dirty(menu.surface);
                 }
             }
             PointerEvent::Release { button, x, y } => {
                 let release = self.menus.get_mut(level).and_then(|menu| {
                     let (pressed_button, index) = menu.pressed.take()?;
+                    cx.mark_dirty(menu.surface);
                     if pressed_button != button {
                         return None;
                     }
-                    let current = menu.hit_row(x, y, row_height)?;
+                    let current = menu.hit_row(x, y, &theme)?;
                     (current == index).then_some(index)
                 });
                 if let Some(index) = release {
@@ -1329,12 +1531,13 @@ fn missing_pin_rows(
     if !replacements.is_empty() {
         rows.push(MenuEntry::submenu(
             strings.replace_missing.clone(),
+            RowIcon::Icon(icons::REPLACE),
             replacements,
         ));
     }
     rows.push(MenuEntry::action(
         strings.remove_missing.clone(),
-        Glyph::Trash,
+        icons::TRASH,
         MenuAction::ToggleTaskbarPin(desktop_id.to_owned()),
     ));
     rows
@@ -1380,23 +1583,6 @@ pub(crate) fn popup_layer_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn menu_with(rows: usize, height: u32) -> MenuState {
-        MenuState {
-            id: 1,
-            display: DisplayId(1),
-            rows: (0..rows)
-                .map(|row| MenuEntry::plain(row.to_string(), MenuAction::Activate(1)))
-                .collect(),
-            selected: None,
-            keyboard: false,
-            scroll: 0,
-            panel: Rect::new(0, 0, 248, height),
-            surface: SurfaceId(1),
-            hovered: None,
-            pressed: None,
-        }
-    }
 
     fn strings() -> std::sync::Arc<Strings> {
         crate::locale::Locale::resolve("en").strings
@@ -1444,15 +1630,37 @@ mod tests {
     }
 
     #[test]
-    fn tall_menus_scroll_every_row_into_reach_and_short_ones_do_not_scroll() {
-        let tall = menu_with(100, 32 * 10 + GAP);
-        assert_eq!(tall.visible_rows(32), 10);
-        assert_eq!(tall.max_scroll(32), 90);
-        let short = menu_with(4, 32 * 4 + GAP);
-        assert_eq!(short.visible_rows(32), 4);
-        assert_eq!(short.max_scroll(32), 0);
-        // A tiny output still shows one row rather than none.
-        assert_eq!(menu_with(3, 1).visible_rows(32), 1);
+    fn groups_are_separated_once_and_empty_groups_drop_out() {
+        let row = |label: &str| MenuEntry::plain(label, MenuAction::Activate(1));
+        let rows = grouped([
+            vec![row("a")],
+            Vec::new(),
+            vec![row("b"), row("c")],
+            Vec::new(),
+        ]);
+        let kinds: Vec<Kind> = rows.iter().map(MenuEntry::kind).collect();
+        assert_eq!(
+            kinds,
+            [Kind::Action, Kind::Separator, Kind::Action, Kind::Action]
+        );
+        assert_eq!(grouped([Vec::new(), Vec::new()]).len(), 0);
+    }
+
+    #[test]
+    fn setting_rows_tick_what_is_on_and_toggling_flips_it() {
+        let strings = strings();
+        let mut preferences = Preferences::default();
+        let row = MenuEntry::setting(Setting::CompactTaskbar, &strings, &preferences);
+        assert_eq!(row.kind(), Kind::Toggle(false));
+        assert_eq!(row.label, "Compact taskbar");
+        assert_eq!(
+            row.action,
+            Some(MenuAction::Toggle(Setting::CompactTaskbar))
+        );
+        Setting::CompactTaskbar.set(&mut preferences, true);
+        assert!(preferences.compact_taskbar);
+        let row = MenuEntry::setting(Setting::CompactTaskbar, &strings, &preferences);
+        assert_eq!(row.kind(), Kind::Toggle(true));
     }
 
     #[test]

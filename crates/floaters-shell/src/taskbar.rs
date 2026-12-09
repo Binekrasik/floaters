@@ -25,7 +25,7 @@ use floaters_ipc::WindowAction;
 use image::{RgbaImage, imageops::FilterType};
 use std::{cell::RefCell, sync::Arc, time::Instant};
 use thornyui::{
-    Bounds, FontWeight, Glyph, Glyphs, Image, Quad, Rect, Rgba, Scene, TextSystem, Theme,
+    Bounds, FontWeight, Glyphs, Icon, Image, Quad, Rect, Rgba, Scene, TextSystem, Theme,
     geometry::coordinate,
     text::single_line,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
@@ -33,10 +33,22 @@ use thornyui::{
 
 /// Distinct pixel sizes of the Start mark kept at once, one per output scale in use.
 const START_MARK_SIZES: usize = 4;
+/// The Search mark, a ring and handle weighted to match the solid Start mark.
+const SEARCH_MARK: Icon = Icon::new(
+    "taskbar-search",
+    include_bytes!("../assets/taskbar/search.svg"),
+);
+/// The overflow button's mark.
+const MORE_MARK: Icon = Icon::new("taskbar-more", include_bytes!("../assets/taskbar/more.svg"));
+/// How much larger than the Start mark the round Search and More marks draw to look the same
+/// size: a triangle's point reads smaller than its box, a circle's edge larger.
+const ROUND_MARK_SCALE: f32 = 1.06;
 /// How far Show desktop's tile sits inside its sliver of a slot, across.
 const SLIVER_INSET: u32 = 2;
 /// Gap between the pill's bottom and the tile's in the regular taskbar.
 const PILL_BOTTOM: u32 = 2;
+/// How far down an application icon its squash and stretch pivot, as a fraction of its size.
+const ICON_PIVOT: f32 = 0.7;
 /// Pointer travel before a press on a pinned button becomes a reorder.
 const DRAG_THRESHOLD: f32 = 8.0;
 
@@ -106,6 +118,8 @@ pub(crate) enum BarHit {
     Overflow,
     Clock,
     ShowDesktop,
+    /// The bar between its controls, which opens the taskbar's own menu.
+    Background,
 }
 
 /// A pointer press on a pinned button that may become a reorder.
@@ -166,17 +180,38 @@ impl Shell {
             "home" => self.taskbar_focus_edge(display, false, cx),
             "end" => self.taskbar_focus_edge(display, true, cx),
             "enter" | "space" => self.taskbar_activate(display, cx),
-            "f10" if shift => {
-                if let Some(BarTarget::App(key)) = self
-                    .panels
-                    .get(&display)
-                    .and_then(|panel| panel.keyboard.clone())
-                {
-                    self.open_group_menu(display, &key, cx);
-                }
-            }
+            "f10" if shift => self.taskbar_context_menu(display, cx),
             _ => {}
         }
+    }
+
+    /// Opens the context menu of the control with keyboard focus: a group's own menu, or the
+    /// taskbar's menu above any other control.
+    pub(crate) fn taskbar_context_menu(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let Some(panel) = self.panels.get(&display) else {
+            return;
+        };
+        let focused = panel.keyboard.clone();
+        if let Some(BarTarget::App(key)) = &focused {
+            self.open_group_menu(display, key, cx);
+            return;
+        }
+        let bar = &panel.bar;
+        let anchor = match focused {
+            Some(BarTarget::Start) => bar.start,
+            Some(BarTarget::Search) => bar.search,
+            Some(BarTarget::Overflow) => bar.overflow,
+            Some(BarTarget::ShowDesktop) => bar.desktop,
+            Some(BarTarget::App(_)) | None => bar.clock,
+        };
+        let x = anchor.map_or(0, |rect| {
+            if self.theme.is_rtl() {
+                rect.right()
+            } else {
+                rect.x
+            }
+        });
+        self.open_taskbar_menu(display, x, cx);
     }
 
     pub(crate) fn taskbar_pointer(
@@ -387,6 +422,9 @@ impl Shell {
             (PointerButton::Left, BarHit::Search) => self.toggle_start(display, true, cx),
             (PointerButton::Left, BarHit::App(key)) => self.group_click(display, &key, cx),
             (PointerButton::Right, BarHit::App(key)) => self.open_group_menu(display, &key, cx),
+            (PointerButton::Right, BarHit::Background | BarHit::Clock) => {
+                self.open_taskbar_menu(display, layout::whole_pixels(x), cx);
+            }
             (PointerButton::Middle, BarHit::App(key)) => self.group_new_instance(display, &key, cx),
             (PointerButton::Left, BarHit::Overflow) => self.open_overflow_menu(display, cx),
             (PointerButton::Left, BarHit::ShowDesktop) => {
@@ -401,8 +439,13 @@ impl Shell {
     fn taskbar_hit(&self, display: DisplayId, x: f32, y: f32) -> Option<(BarHit, Rect)> {
         let panel = self.panels.get(&display)?;
         let contains = |rect: Rect| Bounds::from(rect).contains(x, y);
+        // Start takes the sliver between its slot and the screen edge, so the corner hits it.
         if let Some(rect) = panel.bar.start
-            && contains(rect)
+            && contains(if self.theme.is_rtl() {
+                Rect::new(rect.x, 0, panel.width.saturating_sub(rect.x), rect.height)
+            } else {
+                Rect::new(0, 0, rect.right(), rect.height)
+            })
         {
             return Some((BarHit::Start, rect));
         }
@@ -433,7 +476,8 @@ impl Shell {
         {
             return Some((BarHit::ShowDesktop, rect));
         }
-        None
+        let bar = Rect::new(0, 0, panel.width, panel.height);
+        contains(bar).then_some((BarHit::Background, bar))
     }
 
     fn taskbar_tooltip_text(&self, display: DisplayId, hit: &BarHit) -> Option<String> {
@@ -444,6 +488,7 @@ impl Shell {
                 .group(display, key)
                 .map(|group| group_tooltip(self, group)),
             BarHit::Overflow => Some(self.strings().more_applications.clone()),
+            BarHit::Background => None,
             BarHit::ShowDesktop => Some(self.strings().show_desktop.clone()),
             BarHit::Clock => {
                 let preferred = self.bar_density();
@@ -546,10 +591,12 @@ pub(crate) fn paint(
         let focused = keyboard == Some(&BarTarget::Start);
         let visual = panel.ui.anim.start_visual(now);
         paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
-        let scaled = mark_size * (1.0 - 0.10 * visual.press);
-        shell
-            .start_mark
-            .paint(scene, Bounds::from(rect), scaled, theme.text_primary);
+        shell.start_mark.paint(
+            scene,
+            mark_slot(rect, visual),
+            mark_size * visual.mark_scale,
+            theme.text_primary,
+        );
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().start.clone(), rect);
         node.set_expanded(start_open);
@@ -566,13 +613,12 @@ pub(crate) fn paint(
         let focused = keyboard == Some(&BarTarget::Search);
         let visual = panel.ui.anim.search_visual(now);
         paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
-        let scaled = mark_size * (1.0 - 0.10 * visual.press);
-        paint_glyph(
+        paint_mark(
             scene,
             glyphs,
-            Glyph::Search,
-            Bounds::from(rect),
-            scaled,
+            SEARCH_MARK,
+            mark_slot(rect, visual),
+            mark_size * ROUND_MARK_SCALE * visual.mark_scale,
             theme.text_primary,
         );
         let id = tree.alloc();
@@ -660,17 +706,16 @@ pub(crate) fn paint(
         );
         let glyph_bounds = Bounds::new(
             x,
-            coordinate(rect.y),
+            coordinate(rect.y) + visual.mark_y,
             coordinate(rect.width),
             coordinate(rect.height),
         );
-        let scaled = mark_size * (1.0 - 0.10 * visual.press);
-        paint_glyph(
+        paint_mark(
             scene,
             glyphs,
-            Glyph::More,
+            MORE_MARK,
             glyph_bounds,
-            scaled,
+            mark_size * ROUND_MARK_SCALE * visual.mark_scale,
             theme.text_primary,
         );
         let id = tree.alloc();
@@ -722,7 +767,9 @@ pub(crate) fn paint(
 
     let mut toolbar_node = a11y::node(Role::Toolbar, shell.strings().a11y_taskbar.clone(), full);
     toolbar_node.set_children(toolbar_children);
+    toolbar_node.add_action(Action::ShowContextMenu);
     tree.push(toolbar_id, toolbar_node);
+    tree.bind_target(toolbar_id, A11yTarget::Taskbar);
 
     PaintOutput {
         blur: Some(blur),
@@ -733,17 +780,24 @@ pub(crate) fn paint(
     }
 }
 
+/// Where a chrome mark centres in its control's slot `rect`, moved by its hop.
+fn mark_slot(rect: Rect, visual: ChromeVisual) -> Bounds {
+    let slot = Bounds::from(rect);
+    Bounds::new(slot.x, slot.y + visual.mark_y, slot.width, slot.height)
+}
+
+/// The highlight tile of a slot `slot_width` wide at `x`: a square tile centred in a button's
+/// slot, or a narrow one in Show desktop's sliver.
 fn tile_bounds(x: f32, slot_width: u32, density: BarDensity) -> Bounds {
-    let inset = density.tile_inset();
-    let side = density.height().saturating_sub(inset * 2);
-    let width = if slot_width <= inset * 2 + 4 {
+    let side = density.tile();
+    let width = if slot_width < side {
         slot_width.saturating_sub(SLIVER_INSET * 2)
     } else {
-        slot_width.saturating_sub(inset * 2)
+        side
     };
     Bounds::new(
         x + (coordinate(slot_width) - coordinate(width)) / 2.0,
-        coordinate(inset),
+        coordinate(density.gap()),
         coordinate(width),
         coordinate(side),
     )
@@ -815,10 +869,10 @@ fn paint_tile(
     }
 }
 
-fn paint_glyph(
+fn paint_mark(
     scene: &mut Scene,
     glyphs: &mut Glyphs,
-    glyph: Glyph,
+    icon: Icon,
     slot: Bounds,
     size: f32,
     color: Rgba,
@@ -826,10 +880,12 @@ fn paint_glyph(
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "glyph sizes are small and scale factors positive"
+        reason = "mark sizes are small and scale factors positive"
     )]
     let physical = (size * scene.scale()).ceil() as u32;
-    let mask = glyphs.get(glyph, physical.max(1));
+    let Some(mask) = glyphs.icon(icon, physical.max(1)) else {
+        return;
+    };
     let bounds = Bounds::new(
         slot.x + (slot.width - size) / 2.0,
         slot.y + (slot.height - size) / 2.0,
@@ -863,12 +919,15 @@ fn paint_app_slot(
         focused,
         visual.opacity,
     );
-    let icon_size = coordinate(density.app_icon()) * visual.icon_scale;
+    // Squash and stretch pivot low in the icon, so it lands on its base rather than its middle.
+    let size = coordinate(density.app_icon());
+    let (width, height) = (size * visual.scale_x, size * visual.scale_y);
+    let pivot = (coordinate(density.height()) - size) / 2.0 + size * ICON_PIVOT;
     let icon_bounds = Bounds::new(
-        visual.x + (coordinate(slot_width) - icon_size) / 2.0,
-        (coordinate(density.height()) - icon_size) / 2.0 + visual.y_offset,
-        icon_size,
-        icon_size,
+        visual.x + (coordinate(slot_width) - width) / 2.0,
+        pivot - height * ICON_PIVOT + visual.y_offset,
+        width,
+        height,
     );
     scene.image(icon_bounds, icon, visual.opacity);
     paint_pill(scene, density, tile, visual);
@@ -879,7 +938,7 @@ fn paint_pill(scene: &mut Scene, density: BarDensity, tile: Bounds, visual: AppV
     if pill_w <= 0.1 || visual.pill_color.alpha <= 0.002 {
         return;
     }
-    let pill_h = coordinate(density.pill_height());
+    let pill_h = coordinate(layout::PILL_HEIGHT);
     let pill_y = match density {
         BarDensity::Regular => tile.bottom() - coordinate(PILL_BOTTOM) - pill_h,
         BarDensity::Compact => coordinate(density.height()) - pill_h,
@@ -887,7 +946,7 @@ fn paint_pill(scene: &mut Scene, density: BarDensity, tile: Bounds, visual: AppV
     let mut color = visual.pill_color;
     color.alpha *= visual.opacity;
     let multi_w = coordinate(density.multi_mark());
-    let multi_gap = coordinate(density.multi_gap());
+    let multi_gap = coordinate(layout::MULTI_GAP);
     let total_w = pill_w + (multi_gap + multi_w) * visual.multi_alpha;
     let pill_x = tile.x + (tile.width - total_w).max(0.0) / 2.0;
     let radius = pill_h / 2.0;

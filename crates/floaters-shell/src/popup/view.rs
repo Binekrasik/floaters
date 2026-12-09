@@ -1,27 +1,28 @@
 //! Painting and accessibility trees for context menus, window pickers and taskbar tooltips.
-use super::{GAP, Glyph, MENU_NAMESPACE, PICKER_NAMESPACE, PickerHit, Shell, layout};
+use super::{
+    MENU_APP_ICON, MENU_NAMESPACE, MenuEntry, PICKER_NAMESPACE, PickerHit, RowIcon, Shell, layout,
+};
 use crate::{
     a11y::{self, A11yTarget, TreeBuilder},
-    glass::{self, MENU_INSET, MENU_RADIUS, TOOLTIP_RADIUS},
+    glass::{self, TOOLTIP_RADIUS},
     runtime::{InputRegionUpdate, PaintOutput},
     surface_protocols::BlurRequest,
 };
 use accesskit::{Action, Role};
+use std::time::Instant;
 use thornyui::{
-    Bounds, FontWeight, Glyphs, Quad, Rect, Scene, TextSystem,
-    controls::{
-        ControlState, app_icon, destructive_control, flat_control, focus_ring, glyph, label,
-    },
+    Bounds, FontWeight, Glyph, Glyphs, Quad, Rect, Scene, TextSystem,
+    controls::{ControlState, app_icon, destructive_control, glyph, label},
+    geometry::coordinate,
+    menu::{self, Kind},
     text::single_line,
-    theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, Transparency},
+    theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, Transparency},
 };
 
 /// Corner radius of a picker card's selection, concentric with the panel around it.
 const CARD_RADIUS: f32 = 6.0;
 /// Corner radius of the well behind a window preview.
 const PREVIEW_RADIUS: f32 = 4.0;
-/// Space between a menu row's edge and its glyphs and label.
-const ROW_PADDING: f32 = 8.0;
 
 impl Shell {
     #[expect(
@@ -29,132 +30,123 @@ impl Shell {
         reason = "one frame of a context menu with its accessibility tree"
     )]
     pub(crate) fn paint_menu(
-        &self,
+        &mut self,
         id: u64,
         logical_size: (u32, u32),
-        _scale: f32,
+        scale: f32,
         scene: &mut Scene,
         text: &mut TextSystem,
         glyphs: &mut Glyphs,
     ) -> PaintOutput {
+        let now = Instant::now();
+        let Some(display) = self
+            .menus
+            .iter()
+            .find(|menu| menu.id == id)
+            .map(|menu| menu.display)
+        else {
+            return PaintOutput::default();
+        };
+        let theme = self.surface_theme_for_display(display, MENU_NAMESPACE);
+        let animating = {
+            let Some(menu) = self.menus.iter_mut().find(|menu| menu.id == id) else {
+                return PaintOutput::default();
+            };
+            let layout = menu.layout(&theme);
+            let target = menu.hovered.or(menu.selected);
+            let row = target.and_then(|index| menu.rows.get(index));
+            menu.motion.track(
+                &layout,
+                target,
+                row.is_some_and(|row| row.destructive),
+                row.is_some_and(|row| row.kind() == Kind::Submenu),
+                now,
+            );
+            let pressed = menu
+                .pressed
+                .is_some_and(|(_, index)| Some(index) == target && menu.hovered == target);
+            menu.motion.set_pressed(pressed, now);
+            menu.motion.settle(now)
+        };
         let Some(menu) = self.menus.iter().find(|menu| menu.id == id) else {
             return PaintOutput::default();
         };
-        let theme = self.surface_theme_for_display(menu.display, MENU_NAMESPACE);
-        let row_height = theme.control_height();
-        let scroll = menu.scroll.min(menu.max_scroll(row_height));
-        let visible = menu.visible_rows(row_height);
-        let full = Rect::new(0, 0, logical_size.0, logical_size.1);
-        // Menus round their corners when Start and the picker do: rounded corners leave
-        // transparent pixels, which only a shaped blur keeps clear.
-        let shaped = self.shaped_panels() && theme.transparency != Transparency::Opaque;
-        let radius = if shaped { MENU_RADIUS } else { 0 };
-        glass::panel(scene, full, &theme, theme.menu_fill, radius);
-
+        let layout = menu.layout(&theme);
+        let panel = menu.placement.panel;
+        let radius = if menu.shaped { PANEL_RADIUS } else { 0 };
+        if menu.shaped {
+            glass::popup_shadow(scene, panel, radius);
+        }
+        glass::popup(scene, panel, &theme, theme.menu_fill, radius);
         let blur = if theme.transparency == Transparency::Opaque {
             BlurRequest::Off
         } else {
-            self.popup_blur(full, radius, shaped)
+            self.popup_blur(panel, radius, menu.shaped)
         };
+
+        let items: Vec<menu::Item<'_>> = menu
+            .rows
+            .iter()
+            .map(|row| self.menu_item(row, scale))
+            .collect();
+        let origin = (coordinate(panel.x), coordinate(panel.y));
+        menu::paint(
+            scene,
+            text,
+            glyphs,
+            &theme,
+            &items,
+            menu::Frame {
+                origin,
+                layout: &layout,
+                motion: &menu.motion,
+                keyboard: menu.keyboard,
+                now,
+            },
+        );
 
         let mut tree = TreeBuilder::new(self.strings().a11y_menu.clone(), logical_size);
         let menu_node_id = tree.alloc();
         tree.add_root_child(menu_node_id);
         let mut children = Vec::new();
-        let set_size = menu.rows.len();
-
-        for (position, (index, row)) in menu
-            .rows
-            .iter()
-            .enumerate()
-            .skip(scroll)
-            .take(visible)
-            .enumerate()
-        {
-            let y = GAP / 2 + u32::try_from(position).unwrap_or(0) * row_height;
-            let rect = Rect::new(
-                MENU_INSET,
-                y,
-                logical_size.0.saturating_sub(MENU_INSET * 2),
-                row_height,
-            )
-            .clamped_to(full);
-            let is_selected = menu.selected == Some(index);
-            let is_hovered = menu.hovered == Some(index);
-            let focused = is_selected && menu.keyboard;
-            let has_submenu = !row.submenu.is_empty();
-
-            let state = ControlState {
-                hovered: is_hovered || is_selected,
-                selected: false,
-                focused,
+        let selectable: Vec<usize> = (0..menu.rows.len())
+            .filter(|&index| menu.rows[index].kind().is_selectable())
+            .collect();
+        for (index, row_bounds) in layout.visible() {
+            let Some(row) = menu.rows.get(index) else {
+                break;
             };
-            if row.destructive {
-                destructive_control(scene, rect, &theme, state);
-            } else {
-                flat_control(scene, rect, &theme, state);
+            let kind = row.kind();
+            if !kind.is_selectable() {
+                continue;
             }
-
-            let inset = ROW_PADDING;
-            let gap = 8.0_f32;
-            let bounds = Bounds::from(rect);
-            let mut left = bounds.x + inset;
-            let mut right = bounds.right() - inset;
-
-            if let Some(row_glyph) = row.glyph {
-                let g = if theme.is_rtl() {
-                    right -= 16.0;
-                    let b = Bounds::new(right, bounds.y, 16.0, bounds.height);
-                    right -= gap;
-                    b
-                } else {
-                    let b = Bounds::new(left, bounds.y, 16.0, bounds.height);
-                    left += 16.0 + gap;
-                    b
-                };
-                glyph(scene, glyphs, row_glyph, g, 16, theme.text_secondary);
-            }
-
-            if has_submenu {
-                let chevron = if theme.is_rtl() {
-                    Glyph::ChevronLeft
-                } else {
-                    Glyph::ChevronRight
-                };
-                let c = if theme.is_rtl() {
-                    let b = Bounds::new(left, bounds.y, 14.0, bounds.height);
-                    left += 14.0 + gap;
-                    b
-                } else {
-                    right -= 14.0;
-                    let b = Bounds::new(right, bounds.y, 14.0, bounds.height);
-                    right -= gap;
-                    b
-                };
-                glyph(scene, glyphs, chevron, c, 14, theme.text_secondary);
-            }
-
-            let label_bounds = Bounds::new(left, bounds.y, (right - left).max(0.0), bounds.height);
-            label(
-                scene,
-                text,
-                &theme,
-                label_bounds,
-                &row.label,
-                TEXT_CONTROL,
-                theme.text_primary,
+            let rect = Rect::new(
+                panel.x + layout::whole_pixels(row_bounds.x),
+                panel.y + layout::whole_pixels(row_bounds.y),
+                layout::whole_pixels(row_bounds.width),
+                layout::whole_pixels(row_bounds.height),
             );
-            if focused {
-                focus_ring(scene, rect, &theme);
-            }
-
+            let is_selected = menu.selected == Some(index);
             let item_id = tree.alloc();
-            let mut node = a11y::node(Role::MenuItem, row.label.clone(), rect);
+            let role = match kind {
+                Kind::Toggle(_) => Role::MenuItemCheckBox,
+                _ => Role::MenuItem,
+            };
+            let mut node = a11y::node(role, row.label.clone(), rect);
             node.set_selected(is_selected);
-            node.set_position_in_set(index + 1);
-            node.set_size_of_set(set_size);
+            if let Kind::Toggle(on) = kind {
+                node.set_toggled(if on {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                });
+            }
+            if let Some(position) = selectable.iter().position(|&i| i == index) {
+                node.set_position_in_set(position + 1);
+            }
+            node.set_size_of_set(selectable.len());
             a11y::clickable(&mut node);
-            if has_submenu {
+            if kind == Kind::Submenu {
                 node.set_expanded(false);
                 node.add_action(Action::Expand);
             }
@@ -166,16 +158,34 @@ impl Shell {
             children.push(item_id);
         }
 
-        let mut menu_node = a11y::node(Role::Menu, self.strings().a11y_menu.clone(), full);
+        let mut menu_node = a11y::node(Role::Menu, self.strings().a11y_menu.clone(), panel);
         menu_node.set_children(children);
         tree.push(menu_node_id, menu_node);
 
         PaintOutput {
             blur: Some(blur),
             reduced_motion: self.preferences.reduced_motion,
-            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(full, radius))),
+            animating,
+            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
             a11y: Some(tree.finish()),
             ..PaintOutput::default()
+        }
+    }
+
+    /// `row` as the menu draws it, with an application icon at `scale` where it shows one.
+    fn menu_item<'a>(&self, row: &'a MenuEntry, scale: f32) -> menu::Item<'a> {
+        menu::Item {
+            kind: row.kind(),
+            label: &row.label,
+            leading: match &row.icon {
+                RowIcon::None => menu::Leading::None,
+                RowIcon::Icon(icon) => menu::Leading::Icon(*icon),
+                RowIcon::App(name) => {
+                    menu::Leading::Image(self.app_icon(name, MENU_APP_ICON, scale))
+                }
+            },
+            detail: "",
+            destructive: row.destructive,
         }
     }
 
@@ -359,7 +369,7 @@ impl Shell {
         let mut fill = theme.menu_fill;
         fill.alpha = 1.0;
         let surface_rect = Rect::new(0, 0, logical_size.0, logical_size.1);
-        glass::panel(scene, surface_rect, theme, fill, TOOLTIP_RADIUS);
+        glass::popup(scene, surface_rect, theme, fill, TOOLTIP_RADIUS);
         let size = theme.text(TEXT_CAPTION);
         let shaped = text.shape(&tooltip.text, size, FontWeight::NORMAL, scene.scale());
         let bounds = Bounds::from(surface_rect);
@@ -368,7 +378,11 @@ impl Shell {
         scene.push_clip(bounds);
         scene.text(&shaped, x, y, theme.text_primary);
         scene.pop_clip();
-        PaintOutput::default()
+        PaintOutput {
+            blur: Some(BlurRequest::Off),
+            reduced_motion: self.preferences.reduced_motion,
+            ..PaintOutput::default()
+        }
     }
 }
 

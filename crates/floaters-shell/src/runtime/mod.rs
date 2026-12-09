@@ -432,6 +432,7 @@ impl ShellContext<'_> {
                 dirty: true,
                 respond: false,
                 focused: false,
+                dismissed: false,
             },
         );
         id
@@ -448,13 +449,15 @@ impl ShellContext<'_> {
     }
 
     pub(crate) fn dismiss_layer(&mut self, id: SurfaceId) -> bool {
-        let Some(surface) = self.inner.surfaces.get(&id) else {
+        let Some(surface) = self.inner.surfaces.get_mut(&id) else {
             return false;
         };
         let Some(effects) = &surface.effects else {
             return false;
         };
         effects.dismiss();
+        surface.dismissed = true;
+        surface.animating = false;
         true
     }
 
@@ -722,11 +725,7 @@ impl RuntimeState {
             .inner
             .surfaces
             .iter()
-            .filter(|(_, surface)| {
-                surface.dirty
-                    && surface.size.is_some()
-                    && (!surface.frame_pending || surface.respond)
-            })
+            .filter(|(_, surface)| surface.wants_draw())
             .map(|(&id, _)| id)
             .collect();
         if ids.is_empty() {
@@ -1136,9 +1135,7 @@ pub(crate) fn run(
     state.draw_dirty();
 
     while !state.inner.exit {
-        let timeout = if state.inner.surfaces.values().any(|surface| {
-            surface.dirty && surface.size.is_some() && (!surface.frame_pending || surface.respond)
-        }) {
+        let timeout = if state.inner.surfaces.values().any(Surface::wants_draw) {
             Some(Duration::from_millis(8))
         } else {
             state.next_timeout()

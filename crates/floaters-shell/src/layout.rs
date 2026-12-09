@@ -8,18 +8,20 @@ use floaters_ipc::{TaskbarButton, TaskbarLayout};
 use thornyui::{Direction, Rect};
 
 pub(crate) const BAR_HEIGHT: u32 = 44;
-pub(crate) const COMPACT_BAR_HEIGHT: u32 = 22;
-const START_WIDTH: u32 = 44;
-const SEARCH_WIDTH: u32 = 44;
-const APP_WIDTH: u32 = 44;
-const OVERFLOW_WIDTH: u32 = 44;
-const COMPACT_BUTTON_WIDTH: u32 = 26;
+pub(crate) const COMPACT_BAR_HEIGHT: u32 = 32;
 const CLOCK_WIDTH: u32 = 88;
 const DESKTOP_WIDTH: u32 = 8;
-const GROUP_GAP: u32 = 8;
-const COMPACT_GROUP_GAP: u32 = 6;
+/// Height of the running indicator under an application button.
+pub(crate) const PILL_HEIGHT: u32 = 2;
+/// Space between the running indicator and the dot that marks more windows.
+pub(crate) const MULTI_GAP: u32 = 3;
 
 /// Visual density of the taskbar, derived from its configured height.
+///
+/// Both densities space the bar with one length, [`BarDensity::gap`]: between the bar's edges
+/// and its tiles, between neighbouring tiles, and from the screen edge to Start. Groups of
+/// controls, such as Search and the application buttons when they crowd together, sit two gaps
+/// apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BarDensity {
     #[default]
@@ -35,38 +37,36 @@ impl BarDensity {
         }
     }
 
-    pub(crate) const fn button_width(self) -> u32 {
+    /// The bar's one spacing length.
+    pub(crate) const fn gap(self) -> u32 {
         match self {
-            Self::Regular => APP_WIDTH,
-            Self::Compact => COMPACT_BUTTON_WIDTH,
+            Self::Regular => 4,
+            Self::Compact => 2,
         }
     }
 
-    pub(crate) const fn group_gap(self) -> u32 {
-        match self {
-            Self::Regular => GROUP_GAP,
-            Self::Compact => COMPACT_GROUP_GAP,
-        }
+    /// The side of a button's square highlight tile.
+    pub(crate) const fn tile(self) -> u32 {
+        self.height() - self.gap() * 2
+    }
+
+    /// The width of a button's slot: its tile and one gap, half on each side.
+    pub(crate) const fn button_width(self) -> u32 {
+        self.tile() + self.gap()
     }
 
     pub(crate) const fn app_icon(self) -> u32 {
         match self {
             Self::Regular => 24,
-            Self::Compact => 16,
+            Self::Compact => 22,
         }
     }
 
+    /// The size the Start mark is drawn at. Other marks scale from it to look the same size.
     pub(crate) const fn chrome_mark(self) -> u32 {
         match self {
-            Self::Regular => 18,
-            Self::Compact => 12,
-        }
-    }
-
-    pub(crate) const fn tile_inset(self) -> u32 {
-        match self {
-            Self::Regular => 4,
-            Self::Compact => 2,
+            Self::Regular => 19,
+            Self::Compact => 16,
         }
     }
 
@@ -79,8 +79,8 @@ impl BarDensity {
 
     pub(crate) const fn pill_active_width(self) -> u32 {
         match self {
-            Self::Regular => 16,
-            Self::Compact => 12,
+            Self::Regular => 12,
+            Self::Compact => 8,
         }
     }
 
@@ -91,13 +91,6 @@ impl BarDensity {
         }
     }
 
-    pub(crate) const fn pill_height(self) -> u32 {
-        match self {
-            Self::Regular => 3,
-            Self::Compact => 2,
-        }
-    }
-
     pub(crate) const fn multi_mark(self) -> u32 {
         match self {
             Self::Regular => 3,
@@ -105,16 +98,10 @@ impl BarDensity {
         }
     }
 
-    pub(crate) const fn multi_gap(self) -> u32 {
-        match self {
-            Self::Regular | Self::Compact => 2,
-        }
-    }
-
     pub(crate) const fn divider_height(self) -> u32 {
         match self {
             Self::Regular => 16,
-            Self::Compact => 10,
+            Self::Compact => 12,
         }
     }
 
@@ -233,19 +220,14 @@ fn bar_layout_left_to_right(
     density: BarDensity,
 ) -> BarLayout {
     let bar_height = density.height();
-    let (start_width, search_width, app_width, overflow_width_full) = match density {
-        BarDensity::Regular => (START_WIDTH, SEARCH_WIDTH, APP_WIDTH, OVERFLOW_WIDTH),
-        BarDensity::Compact => {
-            let bw = density.button_width();
-            (bw, bw, bw, bw)
-        }
-    };
-    let group_gap = density.group_gap();
+    let gap = density.gap();
+    let button = density.button_width();
     let desktop =
         (width >= DESKTOP_WIDTH).then(|| slot(width - DESKTOP_WIDTH, DESKTOP_WIDTH, bar_height));
-    let start = (width >= START_MINIMUM_WIDTH).then(|| slot(0, start_width, bar_height));
+    // Start's tile is one gap from the screen edge, as far as from Search's.
+    let start = (width >= START_MINIMUM_WIDTH).then(|| slot(gap / 2, button, bar_height));
     let search =
-        (width >= SEARCH_MINIMUM_WIDTH).then(|| slot(start_width, search_width, bar_height));
+        (width >= SEARCH_MINIMUM_WIDTH).then(|| slot(gap / 2 + button, button, bar_height));
     // A wide clock label yields before it can eat the application buttons.
     let clock_width = clock_width
         .min(width.saturating_sub(DESKTOP_WIDTH) / 3)
@@ -254,25 +236,25 @@ fn bar_layout_left_to_right(
     let clock =
         clock_shown.then(|| slot(width - DESKTOP_WIDTH - clock_width, clock_width, bar_height));
     let apps_left = match (&start, &search) {
-        (_, Some(search)) => search.right() + group_gap,
-        (Some(start), None) => start.right() + group_gap,
+        (_, Some(search)) => search.right() + gap,
+        (Some(start), None) => start.right() + gap,
         (None, None) => 0,
     };
     let apps_right = match &clock {
-        Some(clock) => clock.x.saturating_sub(group_gap),
+        Some(clock) => clock.x.saturating_sub(gap),
         None => desktop.map_or(width, |desktop| desktop.x),
     };
     let available = apps_right.saturating_sub(apps_left);
-    let capacity = usize::try_from(available / app_width).unwrap_or(0);
+    let capacity = usize::try_from(available / button).unwrap_or(0);
     let overflowing = group_count > capacity;
     let visible = if overflowing {
         capacity.saturating_sub(1)
     } else {
         group_count
     };
-    let buttons_width = u32::try_from(visible).expect("visible groups fit the bar") * app_width;
+    let buttons_width = u32::try_from(visible).expect("visible groups fit the bar") * button;
     let overflow_width = if overflowing {
-        overflow_width_full.min(available - buttons_width)
+        button.min(available - buttons_width)
     } else {
         0
     };
@@ -285,8 +267,8 @@ fn bar_layout_left_to_right(
         .map(|group| AppSlot {
             group,
             rect: slot(
-                first + u32::try_from(group).expect("visible groups fit the bar") * app_width,
-                app_width,
+                first + u32::try_from(group).expect("visible groups fit the bar") * button,
+                button,
                 bar_height,
             ),
         })
@@ -871,26 +853,56 @@ mod tests {
     #[test]
     fn taskbar_order_widths_and_gaps_match_the_specification() {
         let layout = bar_layout(1920, 3, BarOptions::default());
-        assert_eq!(layout.start, Some(slot(0, 44, BAR_HEIGHT)));
-        assert_eq!(layout.search, Some(slot(44, 44, BAR_HEIGHT)));
-        assert_eq!(layout.apps[0].rect, slot(894, 44, BAR_HEIGHT));
-        assert_eq!(layout.apps[2].rect, slot(982, 44, BAR_HEIGHT));
+        assert_eq!(layout.start, Some(slot(2, 40, BAR_HEIGHT)));
+        assert_eq!(layout.search, Some(slot(42, 40, BAR_HEIGHT)));
+        assert_eq!(layout.apps[0].rect, slot(900, 40, BAR_HEIGHT));
+        assert_eq!(layout.apps[2].rect, slot(980, 40, BAR_HEIGHT));
         assert_eq!(layout.overflow, None);
         assert_eq!(layout.clock, Some(slot(1920 - 8 - 88, 88, BAR_HEIGHT)));
         assert_eq!(layout.desktop, Some(slot(1912, 8, BAR_HEIGHT)));
     }
 
     #[test]
+    fn one_gap_spaces_the_tiles_from_each_other_and_from_every_edge() {
+        for density in [BarDensity::Regular, BarDensity::Compact] {
+            let gap = density.gap();
+            let tile = density.tile();
+            assert_eq!(
+                density.height(),
+                tile + gap * 2,
+                "{density:?} top and bottom"
+            );
+            let layout = bar_layout(
+                1280,
+                3,
+                BarOptions {
+                    density,
+                    ..BarOptions::default()
+                },
+            );
+            let start = layout.start.expect("Start");
+            let search = layout.search.expect("Search");
+            // Tiles sit centred in their slots, half a gap from each side.
+            let tile_x = |rect: Rect| rect.x + (rect.width - tile) / 2;
+            assert_eq!(tile_x(start), gap, "{density:?} screen edge");
+            assert_eq!(tile_x(search) - (tile_x(start) + tile), gap);
+            let apps = &layout.apps;
+            assert_eq!(tile_x(apps[1].rect) - (tile_x(apps[0].rect) + tile), gap);
+        }
+    }
+
+    #[test]
     fn application_buttons_centre_until_they_would_cover_search_or_the_clock() {
         let layout = bar_layout(1280, 5, BarOptions::default());
-        let block = 5 * APP_WIDTH;
+        let block = 5 * BarDensity::Regular.button_width();
         assert_eq!(layout.apps[0].rect.x, (1280 - block) / 2);
         let crowded = bar_layout(640, 10, BarOptions::default());
         let search = crowded.search.expect("Search fits");
         let clock = crowded.clock.expect("the clock fits");
         let last = crowded.apps.last().expect("buttons fit").rect;
-        assert!(crowded.apps[0].rect.x >= search.right() + GROUP_GAP);
-        assert!(last.right() <= clock.x - GROUP_GAP);
+        let gap = BarDensity::Regular.gap();
+        assert!(crowded.apps[0].rect.x >= search.right() + gap);
+        assert!(last.right() <= clock.x - gap);
     }
 
     #[test]
@@ -970,7 +982,7 @@ mod tests {
                 vec![[expected.x, expected.y, expected.width, expected.height]; 2]
             );
             if group < visible {
-                assert_eq!(expected.width, APP_WIDTH);
+                assert_eq!(expected.width, BarDensity::Regular.button_width());
             } else {
                 assert_eq!(Some(expected), layout.overflow);
             }
@@ -1210,21 +1222,25 @@ mod tests {
     }
 
     #[test]
-    fn compact_taskbar_halves_height_and_centers_and_mirrors_cleanly() {
+    fn compact_taskbar_shrinks_and_centers_and_mirrors_cleanly() {
         assert_eq!(BarDensity::from_height(44), Some(BarDensity::Regular));
-        assert_eq!(BarDensity::from_height(22), Some(BarDensity::Compact));
+        assert_eq!(BarDensity::from_height(32), Some(BarDensity::Compact));
         assert_eq!(BarDensity::from_height(30), None);
         let options = BarOptions {
             density: BarDensity::Compact,
             clock_width: 140,
             ..BarOptions::default()
         };
+        let button = BarDensity::Compact.button_width();
         let ltr = bar_layout(1280, 3, options);
-        assert_eq!(ltr.start, Some(slot(0, 26, COMPACT_BAR_HEIGHT)));
-        assert_eq!(ltr.search, Some(slot(26, 26, COMPACT_BAR_HEIGHT)));
+        assert_eq!(ltr.start, Some(slot(1, button, COMPACT_BAR_HEIGHT)));
+        assert_eq!(
+            ltr.search,
+            Some(slot(1 + button, button, COMPACT_BAR_HEIGHT))
+        );
         assert_eq!(
             ltr.apps[0].rect,
-            slot((1280 - 3 * 26) / 2, 26, COMPACT_BAR_HEIGHT)
+            slot((1280 - 3 * button) / 2, button, COMPACT_BAR_HEIGHT)
         );
         assert_eq!(
             ltr.clock,
@@ -1248,7 +1264,10 @@ mod tests {
             },
         );
         assert_eq!(rtl.desktop, Some(slot(0, 8, COMPACT_BAR_HEIGHT)));
-        assert_eq!(rtl.start, Some(slot(1280 - 26, 26, COMPACT_BAR_HEIGHT)));
+        assert_eq!(
+            rtl.start,
+            Some(slot(1280 - 1 - button, button, COMPACT_BAR_HEIGHT))
+        );
         assert_eq!(rtl.apps[0].rect, ltr.apps[0].rect.mirrored(1280));
     }
 
@@ -1267,8 +1286,8 @@ mod tests {
         );
         assert_eq!(
             layout.start,
-            Some(slot(1920 - 44, 44, BAR_HEIGHT)),
-            "Start reaches the other edge"
+            Some(slot(1920 - 42, 40, BAR_HEIGHT)),
+            "Start sits at the other edge"
         );
         assert!(layout.apps[0].rect.x < layout.search.unwrap().x);
         assert!(layout.apps[1].rect.right() <= layout.apps[0].rect.x);

@@ -29,19 +29,30 @@ pub(crate) const ROOT_ID: NodeId = NodeId(1);
 /// A semantic action triggered on a node through AT-SPI.
 #[derive(Clone, Debug)]
 pub(crate) enum A11yTarget {
+    /// The taskbar itself, whose context menu holds its settings.
+    Taskbar,
     TaskbarStart,
     TaskbarSearch,
     TaskbarApp(GroupKey),
     TaskbarOverflow,
     TaskbarShowDesktop,
-    MenuRow { menu_id: u64, index: usize },
+    MenuRow {
+        menu_id: u64,
+        index: usize,
+    },
     PickerCard(usize),
     PickerClose(usize),
     StartSearch,
     StartClearQuery,
     StartTab(StartTab),
-    StartApp { index: usize, selection: usize },
-    StartTile { tile: TileRef, desktop_id: String },
+    StartApp {
+        index: usize,
+        selection: usize,
+    },
+    StartTile {
+        tile: TileRef,
+        desktop_id: String,
+    },
 }
 
 /// An incoming AT-SPI action waiting for the main shell loop.

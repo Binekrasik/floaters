@@ -3,9 +3,12 @@
 //!
 //! The compositor owns the session and its keys and publishes it as
 //! [`floaters_ipc::KeyboardLayouts::switcher`]; this surface only draws it. The surface opens
-//! while a session is open and closes with it, and takes no input.
+//! while a session is open and closes with it, and takes no input. It is drawn as a menu, so
+//! the highlight glides to each layout the session selects.
 use crate::{
     a11y::{self, TreeBuilder},
+    glass,
+    layout::{self, PopupSurface, SHADOW_MARGIN},
     runtime::{
         DisplayId, LayerAnchor, LayerKeyboard, LayerSpec, PaintOutput, ShellContext, ShellLayer,
         SurfaceId,
@@ -15,27 +18,29 @@ use crate::{
 };
 use accesskit::Role;
 use floaters_ipc::{KeyboardLayout, KeyboardLayouts};
+use std::time::Instant;
 use thornyui::{
-    Bounds, FontWeight, Quad, Rect, Scene, TextSystem, Theme,
-    controls::{label, panel_surface},
+    Glyphs, Rect, Scene, TextSystem, Theme,
     geometry::coordinate,
+    menu::{self, Kind},
     text::single_line,
-    theme::{PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, Transparency},
+    theme::{PANEL_RADIUS, Transparency},
 };
 
 /// Namespace of the switcher surface, selected for backdrop blur by default.
 pub(crate) const NAMESPACE: &str = "floaters-layouts";
 const WIDTH: u32 = 280;
-const PADDING: u32 = 8;
-const ROW_RADIUS: u32 = 5;
-const ROW_INSET: u32 = 12;
 
 /// The open switcher surface.
 pub(crate) struct LayoutPopup {
     pub(crate) generation: u64,
     pub(crate) display: DisplayId,
+    /// Output-local panel rectangle.
     pub(crate) panel: Rect,
+    /// The surface around the panel, with room for its shadow.
+    placement: PopupSurface,
     pub(crate) surface: SurfaceId,
+    motion: menu::Motion,
 }
 
 /// One row as drawn.
@@ -77,8 +82,8 @@ fn code(layout: &KeyboardLayout) -> String {
 /// The switcher panel centered in `work_area`.
 fn panel(work_area: Rect, theme: &Theme, rows: usize) -> Rect {
     let width = theme.scaled_width(WIDTH).min(work_area.width);
-    let rows = u32::try_from(rows).unwrap_or(1).max(1);
-    let height = (rows * theme.control_height() + PADDING * 2).min(work_area.height);
+    let natural = menu::Layout::new(theme, vec![Kind::Action; rows.max(1)], width, u32::MAX, 0);
+    let height = natural.size().1.min(work_area.height);
     Rect::new(
         work_area.x + (work_area.width - width) / 2,
         work_area.y + (work_area.height - height) / 2,
@@ -131,18 +136,27 @@ impl Shell {
     fn open_layout_switcher(&mut self, display: DisplayId, rect: Rect, cx: &mut ShellContext<'_>) {
         self.next_layout_popup = self.next_layout_popup.wrapping_add(1);
         let generation = self.next_layout_popup;
+        let (output_width, output_height) = self
+            .output_size(display, cx)
+            .unwrap_or((rect.right(), rect.bottom()));
+        let margin = if self.shaped_panels() {
+            SHADOW_MARGIN
+        } else {
+            0
+        };
+        let placement = layout::popup_surface(rect, margin, output_width, output_height);
         let surface = cx.open_layer(LayerSpec {
             display,
             namespace: NAMESPACE.to_owned(),
             layer: ShellLayer::Overlay,
             anchor: LayerAnchor::TOP | LayerAnchor::LEFT,
-            size: (rect.width, rect.height),
+            size: (placement.surface.width, placement.surface.height),
             exclusive_zone: 0,
             margin: (
-                i32::try_from(rect.y).unwrap_or(0),
+                i32::try_from(placement.surface.y).unwrap_or(0),
                 0,
                 0,
-                i32::try_from(rect.x).unwrap_or(0),
+                i32::try_from(placement.surface.x).unwrap_or(0),
             ),
             keyboard: LayerKeyboard::None,
             input_region: Some(Vec::new()),
@@ -157,7 +171,9 @@ impl Shell {
             generation,
             display,
             panel: rect,
+            placement,
             surface,
+            motion: menu::Motion::new(Instant::now(), self.preferences.reduced_motion),
         });
     }
 
@@ -175,92 +191,102 @@ impl Shell {
 
 /// Paints the keyboard layout switcher popup into `scene`.
 pub(crate) fn paint(
-    shell: &Shell,
+    shell: &mut Shell,
     generation: u64,
     logical_size: (u32, u32),
     scene: &mut Scene,
     text: &mut TextSystem,
+    glyphs: &mut Glyphs,
 ) -> PaintOutput {
-    let Some(popup) = shell
+    let now = Instant::now();
+    let Some(display) = shell
         .layout_popup
         .as_ref()
         .filter(|popup| popup.generation == generation)
+        .map(|popup| popup.display)
     else {
         return PaintOutput::default();
     };
-    let theme = shell.surface_theme_for_display(popup.display, NAMESPACE);
+    let theme = shell.surface_theme_for_display(display, NAMESPACE);
     let rows = rows(&shell.snapshot.keyboard);
+    let selected = rows.iter().position(|row| row.selected);
+    let Some(popup) = shell.layout_popup.as_mut() else {
+        return PaintOutput::default();
+    };
+    let panel = popup.placement.panel;
+    let layout = menu::Layout::new(
+        &theme,
+        vec![Kind::Action; rows.len()],
+        panel.width,
+        panel.height,
+        0,
+    );
+    let scroll = selected.map_or(0, |index| layout.revealing(index));
+    let layout = menu::Layout::new(
+        &theme,
+        vec![Kind::Action; rows.len()],
+        panel.width,
+        panel.height,
+        scroll,
+    );
+    popup.motion.track(&layout, selected, false, false, now);
+    let animating = popup.motion.settle(now);
+    let shaped = popup.placement.surface != popup.panel;
     let blur = if theme.transparency == Transparency::Opaque {
         BlurRequest::Off
     } else {
         BlurRequest::Region {
-            x: 0,
-            y: 0,
-            width: popup.panel.width,
-            height: popup.panel.height,
+            x: panel.x,
+            y: panel.y,
+            width: panel.width,
+            height: panel.height,
             radius: PANEL_RADIUS,
         }
     };
-    let full = Rect::new(0, 0, logical_size.0, logical_size.1);
-    panel_surface(scene, full, &theme, theme.menu_fill, PANEL_RADIUS);
+    if shaped {
+        glass::popup_shadow(scene, panel, PANEL_RADIUS);
+    }
+    glass::popup(scene, panel, &theme, theme.menu_fill, PANEL_RADIUS);
+    let items: Vec<menu::Item<'_>> = rows
+        .iter()
+        .map(|row| menu::Item::action(&row.name).detail(&row.code))
+        .collect();
+    menu::paint(
+        scene,
+        text,
+        glyphs,
+        &theme,
+        &items,
+        menu::Frame {
+            origin: (coordinate(panel.x), coordinate(panel.y)),
+            layout: &layout,
+            motion: &popup.motion,
+            keyboard: false,
+            now,
+        },
+    );
 
-    let row_height = theme.control_height();
-    let row_width = logical_size.0.saturating_sub(PADDING * 2);
-    let inset = coordinate(ROW_INSET);
     let mut tree = TreeBuilder::new(shell.strings().a11y_layouts.clone(), logical_size);
     let list_id = tree.alloc();
     tree.add_root_child(list_id);
     let mut list_children = Vec::with_capacity(rows.len());
-
-    for (index, row) in rows.iter().enumerate() {
-        let y = PADDING + u32::try_from(index).unwrap_or(0) * row_height;
-        let rect = Rect::new(PADDING, y, row_width, row_height);
-        if row.selected {
-            scene.quad(Quad::filled(rect, theme.selected).rounded(coordinate(ROW_RADIUS)));
-        }
-        let code_size = theme.text(TEXT_CAPTION);
-        let code_w = text
-            .measure(&row.code, code_size, FontWeight::NORMAL)
-            .ceil();
-        let inner = Bounds::from(rect).inset(inset, 0.0);
-        let name_w = (inner.width - code_w - inset).max(0.0);
-        let (name_bounds, code_bounds) = if theme.is_rtl() {
-            (
-                Bounds::new(inner.x + code_w + inset, inner.y, name_w, inner.height),
-                Bounds::new(inner.x, inner.y, code_w, inner.height),
-            )
-        } else {
-            (
-                Bounds::new(inner.x, inner.y, name_w, inner.height),
-                Bounds::new(inner.right() - code_w, inner.y, code_w, inner.height),
-            )
+    for (index, bounds) in layout.visible() {
+        let Some(row) = rows.get(index) else {
+            break;
         };
-        label(
-            scene,
-            text,
-            &theme,
-            name_bounds,
-            &row.name,
-            TEXT_CONTROL,
-            theme.text_primary,
+        let rect = Rect::new(
+            panel.x + layout::whole_pixels(bounds.x),
+            panel.y + layout::whole_pixels(bounds.y),
+            layout::whole_pixels(bounds.width),
+            layout::whole_pixels(bounds.height),
         );
-        label(
-            scene,
-            text,
-            &theme,
-            code_bounds,
-            &row.code,
-            TEXT_CAPTION,
-            theme.text_secondary,
-        );
-
         let item_id = tree.alloc();
         let mut item = a11y::node(Role::ListItem, row.name.clone(), rect);
         item.set_selected(row.selected);
         tree.push(item_id, item);
         list_children.push(item_id);
     }
-
+    let full = Rect::new(0, 0, logical_size.0, logical_size.1);
     let mut list_node = a11y::node(Role::List, shell.strings().a11y_layouts.clone(), full);
     list_node.set_children(list_children);
     tree.push(list_id, list_node);
@@ -268,6 +294,7 @@ pub(crate) fn paint(
     PaintOutput {
         blur: Some(blur),
         reduced_motion: shell.preferences.reduced_motion,
+        animating,
         a11y: Some(tree.finish()),
         ..PaintOutput::default()
     }
@@ -320,7 +347,8 @@ mod tests {
         let work_area = Rect::new(0, 0, 1920, 1036);
         let centered = panel(work_area, &theme, 2);
         assert_eq!(centered.x * 2 + centered.width, 1920);
-        assert_eq!(centered.height, 2 * theme.control_height() + PADDING * 2);
+        let padding = layout::whole_pixels(menu::PADDING * 2.0);
+        assert_eq!(centered.height, 2 * theme.control_height() + padding);
         let tiny = panel(Rect::new(10, 20, 100, 30), &theme, 4);
         assert_eq!((tiny.x, tiny.y, tiny.width, tiny.height), (10, 20, 100, 30));
     }

@@ -14,7 +14,7 @@ use std::{cell::RefCell, rc::Rc};
 use thornyui_app::{
     Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, Size, Status, Widget,
     thornyui::{
-        Bounds, FontWeight, Quad, TextAlign, TextStyle, TextWrap,
+        Bounds, FontFamily, FontWeight, Quad, TextAlign, TextStyle, TextWrap,
         anim::{Curve, Easing, Transition},
         controls::{Levels, field_surface},
         geometry::coordinate,
@@ -110,6 +110,7 @@ impl<M> PasswordField<M> {
         TextStyle {
             size: cx_theme.text(TEXT_CONTROL),
             weight: FontWeight::MEDIUM,
+            family: FontFamily::Sans,
             wrap: TextWrap::None,
             align: TextAlign::Start,
             direction: cx_theme.direction,

@@ -1,14 +1,17 @@
 //! Opening and closing transitions of the shell's popup surfaces.
 //!
-//! Opacity, the Start panel's 8 px lift and the backdrop strength all follow one eased progress, so
-//! the blur cannot appear as a bare rectangle before the tint. Nothing runs while no transition is
-//! active: the timer starts when one begins and drops itself once none remain.
+//! Opacity, the upward lift and the backdrop strength all follow one eased progress, so the blur
+//! cannot appear as a bare rectangle before the tint. Nothing runs while no transition is active:
+//! the timer starts when one begins and drops itself once none remain.
 use crate::{animations, config::schema::Animations};
 use std::time::{Duration, Instant};
 
-const LIFT: f32 = 8.0;
 const START_OPEN: Duration = Duration::from_millis(120);
 const START_CLOSE: Duration = Duration::from_millis(90);
+const MENU_OPEN: Duration = Duration::from_millis(140);
+const MENU_CLOSE: Duration = Duration::from_millis(90);
+const TOOLTIP_OPEN: Duration = Duration::from_millis(110);
+const TOOLTIP_CLOSE: Duration = Duration::from_millis(70);
 const POPUP_FADE: Duration = Duration::from_millis(80);
 
 /// How a namespace moves on screen.
@@ -16,7 +19,11 @@ const POPUP_FADE: Duration = Duration::from_millis(80);
 pub(crate) enum Style {
     /// Opacity plus an 8 px upward movement, for Start.
     Lift,
-    /// Opacity only, for menus and previews.
+    /// Opacity plus a 6 px upward movement, for menus, which rise out of what opened them.
+    Rise,
+    /// Opacity plus a 3 px upward movement, for taskbar tooltips.
+    Float,
+    /// Opacity only, for previews.
     Fade,
 }
 
@@ -25,7 +32,9 @@ impl Style {
     pub(crate) fn of(namespace: &str) -> Option<Self> {
         match namespace {
             "floaters-launcher" => Some(Self::Lift),
-            "floaters-menu" | "floaters-picker" => Some(Self::Fade),
+            "floaters-menu" => Some(Self::Rise),
+            "floaters-tooltip" => Some(Self::Float),
+            "floaters-picker" => Some(Self::Fade),
             _ => None,
         }
     }
@@ -34,7 +43,21 @@ impl Style {
         match (self, phase) {
             (Self::Lift, Phase::Opening) => START_OPEN,
             (Self::Lift, Phase::Closing) => START_CLOSE,
+            (Self::Rise, Phase::Opening) => MENU_OPEN,
+            (Self::Rise, Phase::Closing) => MENU_CLOSE,
+            (Self::Float, Phase::Opening) => TOOLTIP_OPEN,
+            (Self::Float, Phase::Closing) => TOOLTIP_CLOSE,
             (Self::Fade, _) => POPUP_FADE,
+        }
+    }
+
+    /// How far below its place the surface starts, in logical pixels.
+    const fn lift(self) -> f32 {
+        match self {
+            Self::Lift => 8.0,
+            Self::Rise => 6.0,
+            Self::Float => 3.0,
+            Self::Fade => 0.0,
         }
     }
 }
@@ -130,7 +153,7 @@ impl Transition {
     /// The surface's appearance at `now`, using the configured easing.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "the eased progress stays in 0..=1 and the offset within 0..=8"
+        reason = "the eased progress stays in 0..=1 and the offset within the style's lift"
     )]
     pub(crate) fn sample(&self, settings: &Animations, now: Instant) -> Visual {
         let elapsed = now.saturating_duration_since(self.started).as_secs_f64();
@@ -146,10 +169,7 @@ impl Transition {
         };
         Visual {
             alpha: visible,
-            y_offset: match self.style {
-                Style::Lift => ((1.0 - visible) * LIFT).round() as i32,
-                Style::Fade => 0,
-            },
+            y_offset: ((1.0 - visible) * self.style.lift()).round() as i32,
             blur: visible,
         }
     }
@@ -170,7 +190,8 @@ mod tests {
     #[test]
     fn popup_namespaces_select_their_transition_and_others_have_none() {
         assert_eq!(Style::of("floaters-launcher"), Some(Style::Lift));
-        assert_eq!(Style::of("floaters-menu"), Some(Style::Fade));
+        assert_eq!(Style::of("floaters-menu"), Some(Style::Rise));
+        assert_eq!(Style::of("floaters-tooltip"), Some(Style::Float));
         assert_eq!(Style::of("floaters-picker"), Some(Style::Fade));
         assert_eq!(Style::of("floaters-taskbar"), None);
         assert_eq!(Style::of("floaters-switcher"), None);

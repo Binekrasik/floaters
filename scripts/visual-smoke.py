@@ -24,15 +24,15 @@ KEY_LEFT = 105
 KEY_RIGHT = 106
 KEY_DOWN = 108
 SHELL_SETTLE = 1.0
-# The shell's taskbar geometry: 44 px Start and Search buttons at the left edge, and 44 px
-# application buttons centred on the bar.
+# The shell's taskbar geometry: 40 px Start and Search slots 2 px from the left edge, and 40 px
+# application slots centred on the bar.
 START_X = 22
-SEARCH_X = 66
+SEARCH_X = 62
 
 
 def app_x(slot, count, width):
     """The centre of application button `slot` among `count` groups on a bar `width` wide."""
-    return (width - 44 * count) // 2 + 44 * slot + 22
+    return (width - 40 * count) // 2 + 40 * slot + 20
 
 
 class Session:
@@ -452,25 +452,32 @@ class Session:
         self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Start after the tile edit")
         self.write_settings(original)
 
+    def toggle_compact_from_menu(self, width, bar_y):
+        # The taskbar's own menu opens on its empty space and starts with the compact toggle.
+        self.click(width * 3 // 4, bar_y, code=273)
+        self.wait_for(lambda: self.layers_named("floaters-menu"), "the taskbar menu")
+        self.combination(KEY_DOWN)
+        self.combination(KEY_ENTER)
+        self.wait_for(lambda: not self.layers_named("floaters-menu"), "the taskbar menu closing")
+
     def check_compact_taskbar(self, width, height):
-        original = self.read_settings()
-        self.write_settings(
-            'schema_version = 1\n\n[taskbar]\npins = ["zenity"]\n\n[experimental]\ncompact_taskbar = true\n'
-        )
+        self.toggle_compact_from_menu(width, height - 22)
         self.wait_for(
-            lambda: (self.layer("floaters-taskbar") or {}).get("geometry") == [0, height - 22, width, 22],
-            "compact taskbar resizing to 22 px",
+            lambda: (self.layer("floaters-taskbar") or {}).get("geometry") == [0, height - 32, width, 32],
+            "compact taskbar resizing to 32 px",
         )
-        assert self.snapshot()["outputs"][0]["work_area"] == [0, 0, width, height - 22]
+        self.wait_for(lambda: "compact_taskbar = true" in self.read_settings(), "the compact setting being saved")
+        assert self.snapshot()["outputs"][0]["work_area"] == [0, 0, width, height - 32]
         self.capture("shell-taskbar-compact")
-        self.toggle_start(13, height - 11, "Start from compact taskbar")
+        self.toggle_start(16, height - 16, "Start from compact taskbar")
         self.combination(KEY_ESCAPE)
         self.wait_for(lambda: not self.layer("floaters-launcher"), "Escape closing Start from compact taskbar")
-        self.write_settings(original)
+        self.toggle_compact_from_menu(width, height - 16)
         self.wait_for(
             lambda: (self.layer("floaters-taskbar") or {}).get("geometry") == [0, height - 44, width, 44],
             "regular taskbar restoring to 44 px",
         )
+        self.wait_for(lambda: "compact_taskbar = true" not in self.read_settings(), "the regular setting being saved")
         assert self.snapshot()["outputs"][0]["work_area"] == [0, 0, width, height - 44]
 
     def child_pid(self, name):

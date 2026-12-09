@@ -7,9 +7,10 @@ mod view;
 
 use crate::{
     catalog::{Application, Catalog},
+    icons,
     layout::{self, PopupSurface, SHADOW_MARGIN, StartLayout, StartMetrics, StartTab},
     locale::Strings,
-    popup::{MenuAction, MenuEntry, popup_layer_spec, rounded_rect_region},
+    popup::{MenuAction, MenuEntry, grouped, popup_layer_spec, rounded_rect_region},
     preferences::{
         MAX_NAME_LENGTH, MAX_TILE_GROUPS, MAX_TILES_PER_GROUP, Tile, TileGroup, TileSize,
     },
@@ -22,7 +23,7 @@ use crate::{
 };
 use std::sync::Arc;
 use thornyui::{
-    Bounds, Glyph, Rect,
+    Bounds, Rect,
     geometry::coordinate,
     theme::{PANEL_RADIUS, Transparency},
 };
@@ -803,34 +804,35 @@ impl Shell {
             .tile_groups
             .iter()
             .any(|group| group.tiles.iter().any(|tile| tile.desktop_id == desktop_id));
-        let mut rows = vec![MenuEntry::action(
+        let open = vec![MenuEntry::action(
             Strings::fill(&strings.open_app, &[("name", &name)]),
-            Glyph::Start,
+            icons::LAUNCH,
             MenuAction::Launch(desktop_id.clone()),
         )];
-        rows.push(if pinned_start {
+        let start_pin = if pinned_start {
             MenuEntry::action(
                 strings.unpin_from_start.clone(),
-                Glyph::Unpin,
+                icons::UNPIN,
                 MenuAction::RemoveFromStart(desktop_id.clone()),
             )
         } else {
             MenuEntry::action(
                 strings.pin_to_start.clone(),
-                Glyph::Pin,
+                icons::PIN,
                 MenuAction::PinToStart(desktop_id.clone()),
             )
-        });
-        let (taskbar_label, taskbar_glyph) = if self.pinned_to_taskbar(&desktop_id) {
-            (strings.unpin_from_taskbar.clone(), Glyph::Unpin)
-        } else {
-            (strings.pin_to_taskbar.clone(), Glyph::Pin)
         };
-        rows.push(MenuEntry::action(
+        let (taskbar_label, taskbar_icon) = if self.pinned_to_taskbar(&desktop_id) {
+            (strings.unpin_from_taskbar.clone(), icons::UNPIN)
+        } else {
+            (strings.pin_to_taskbar.clone(), icons::PIN)
+        };
+        let taskbar_pin = MenuEntry::action(
             taskbar_label,
-            taskbar_glyph,
+            taskbar_icon,
             MenuAction::ToggleTaskbarPin(desktop_id),
-        ));
+        );
+        let rows = grouped([open, vec![start_pin, taskbar_pin]]);
         self.open_start_menu(display, rows, at, cx);
     }
 
@@ -849,31 +851,33 @@ impl Shell {
         };
         let installed = self.catalog.find(&entry.desktop_id).is_some();
         let strings = Arc::clone(&self.locale.strings);
-        let mut rows = Vec::new();
+        let mut open = Vec::new();
         if installed {
-            rows.push(MenuEntry::action(
+            open.push(MenuEntry::action(
                 strings.open.clone(),
-                Glyph::Start,
+                icons::LAUNCH,
                 MenuAction::Launch(entry.desktop_id.clone()),
             ));
         }
-        for (name, size) in [
+        let sizes = [
             (&strings.tile_small, TileSize::Small),
             (&strings.tile_medium, TileSize::Medium),
             (&strings.tile_wide, TileSize::Wide),
-        ] {
-            if size != entry.size {
-                rows.push(MenuEntry::plain(
-                    name.clone(),
-                    MenuAction::TileAction(TileAction::Resize(tile, size)),
-                ));
-            }
-        }
-        rows.push(MenuEntry::action(
+        ]
+        .into_iter()
+        .filter(|(_, size)| *size != entry.size)
+        .map(|(name, size)| {
+            MenuEntry::plain(
+                name.clone(),
+                MenuAction::TileAction(TileAction::Resize(tile, size)),
+            )
+        })
+        .collect();
+        let mut arrange = vec![MenuEntry::action(
             strings.move_tile.clone(),
-            Glyph::Move,
+            icons::MOVE,
             MenuAction::TileAction(TileAction::BeginMove(tile)),
-        ));
+        )];
         let names: Vec<String> = self
             .preferences
             .tile_groups
@@ -882,38 +886,42 @@ impl Shell {
             .collect();
         for (target, name) in names.into_iter().enumerate() {
             if target != tile.group {
-                rows.push(MenuEntry::plain(
+                arrange.push(MenuEntry::plain(
                     Strings::fill(&strings.move_to_group, &[("name", &name)]),
                     MenuAction::TileAction(TileAction::MoveToGroup(tile, target)),
                 ));
             }
         }
         if self.preferences.tile_groups.len() < MAX_TILE_GROUPS {
-            rows.push(MenuEntry::plain(
+            arrange.push(MenuEntry::action(
                 strings.move_to_new_group.clone(),
+                icons::PLUS,
                 MenuAction::TileAction(TileAction::MoveToNewGroup(tile)),
             ));
         }
-        rows.push(MenuEntry::action(
+        arrange.push(MenuEntry::action(
             strings.rename_group.clone(),
-            Glyph::Rename,
+            icons::RENAME,
             MenuAction::TileAction(TileAction::RenameGroup(tile.group)),
         ));
+        let mut removal = Vec::new();
         if !installed {
-            rows.push(MenuEntry::plain(
+            removal.push(MenuEntry::action(
                 strings.replace_application.clone(),
+                icons::REPLACE,
                 MenuAction::TileAction(TileAction::BeginReplace(tile)),
             ));
         }
-        rows.push(MenuEntry::action(
+        removal.push(MenuEntry::action(
             if installed {
                 strings.remove_from_start.clone()
             } else {
                 strings.remove_missing.clone()
             },
-            Glyph::Trash,
+            icons::TRASH,
             MenuAction::TileAction(TileAction::RemoveTile(tile)),
         ));
+        let rows = grouped([open, sizes, arrange, removal]);
         self.open_start_menu(display, rows, at, cx);
     }
 

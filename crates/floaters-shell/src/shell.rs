@@ -1214,6 +1214,9 @@ impl Shell {
             ) => {
                 self.open_group_menu(display, &key, cx);
             }
+            (SurfaceRole::Taskbar(display), A11yTarget::Taskbar, A11yAction::ShowContextMenu) => {
+                self.taskbar_context_menu(display, cx);
+            }
             (SurfaceRole::Taskbar(display), A11yTarget::TaskbarOverflow, A11yAction::Click) => {
                 self.open_overflow_menu(display, cx);
             }
@@ -1326,7 +1329,7 @@ impl Shell {
                 self.paint_bar_tooltip(generation, logical_size, scene, text)
             }
             SurfaceRole::Layouts(generation) => {
-                layouts::paint(self, generation, logical_size, scene, text)
+                layouts::paint(self, generation, logical_size, scene, text, glyphs)
             }
         }
     }

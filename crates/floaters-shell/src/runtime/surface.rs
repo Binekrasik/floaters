@@ -92,9 +92,20 @@ pub(super) struct Surface {
     pub(super) dirty: bool,
     pub(super) respond: bool,
     pub(super) focused: bool,
+    /// The compositor is running this surface's closing transition on its last frame, which
+    /// stays as it is until the surface closes.
+    pub(super) dismissed: bool,
 }
 
 impl Surface {
+    /// Whether the surface has a change to draw and may draw it now.
+    pub(super) fn wants_draw(&self) -> bool {
+        self.dirty
+            && !self.dismissed
+            && self.size.is_some()
+            && (!self.frame_pending || self.respond)
+    }
+
     pub(super) fn wl_surface(&self) -> &WlSurface {
         self.layer.wl_surface()
     }

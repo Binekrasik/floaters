@@ -57,7 +57,7 @@ compact_taskbar = false
 | `wallpaper.image` | Absolute path | Static PNG or JPEG image. |
 | `wallpaper.fit` | `fill`, `fit` | Cover the output, cropping, or fit inside it over the solid color. |
 | `wallpaper.outputs.<connector>` | Same keys as `wallpaper` | Per-output override, by connector name. |
-| `experimental.compact_taskbar` | Boolean | Halves the taskbar height to 22 px with 16 px icons and a single-line locale date and time (`date, time`). |
+| `experimental.compact_taskbar` | Boolean | Shortens the taskbar to 32 px with 22 px icons and a single-line locale date and time (`date, time`). The **Compact taskbar** switch in the taskbar's right-click menu sets it. |
 
 Files are limited to 256 KiB. Unknown keys are rejected. Translucent and strong materials use an opaque fallback while blur is unavailable on a panel's output or namespace. A configuration reload or load recovery restores the chosen material.
 

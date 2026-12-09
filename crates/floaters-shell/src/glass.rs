@@ -2,28 +2,29 @@
 //! edged by a hairline outline and a rim that catches light from above.
 //!
 //! [`material`] sets the tint of translucent panels, [`panel`] paints a floating panel in that
-//! material and [`docked`] the taskbar. The controls on the acrylic keep `ThornyUI`'s flat look.
+//! material and [`docked`] the taskbar. [`popup`] paints the denser material of menus, tooltips
+//! and the layout switcher, which sit above everything else. The controls on the acrylic keep
+//! `ThornyUI`'s flat look.
 use std::sync::{Arc, LazyLock};
 use thornyui::{
-    Bounds, Image, LinearGradient, Quad, Rgba, Scene, Theme,
+    Bounds, Image, LinearGradient, Quad, Rgba, Scene, Shadow, Theme,
     controls::{drop_shadow, panel_surface},
     geometry::coordinate,
     rgba,
     theme::{ColorScheme, Transparency},
 };
 
-/// Corner radius of menus and tooltips, the menu's row radius plus [`MENU_INSET`] so the rows'
-/// corners run parallel to the panel's.
-pub(crate) const MENU_RADIUS: u32 = 10;
-/// Horizontal inset of a menu's rows from its edge.
-pub(crate) const MENU_INSET: u32 = 5;
 /// Corner radius of tooltips.
 pub(crate) const TOOLTIP_RADIUS: u32 = 6;
 
-/// Tint alphas of translucent panels in the dark scheme: taskbar, panels and menus.
-const DARK_ALPHAS: (f32, f32, f32) = (0.8, 0.84, 0.88);
+/// Tint alphas of translucent panels in the dark scheme: taskbar, panels and menus. Menus are
+/// nearly solid, so a colorful window under one barely tints it.
+const DARK_ALPHAS: (f32, f32, f32) = (0.8, 0.84, 0.94);
 /// The light scheme needs a little more tint to keep dark text readable over bright backdrops.
-const LIGHT_ALPHAS: (f32, f32, f32) = (0.82, 0.86, 0.9);
+const LIGHT_ALPHAS: (f32, f32, f32) = (0.82, 0.86, 0.95);
+/// How far a popup's shadow spreads, and how far below the popup it falls.
+const POPUP_SHADOW_BLUR: f32 = 20.0;
+const POPUP_SHADOW_DROP: f32 = 3.0;
 /// Side of the grain tile in physical pixels.
 const GRAIN_SIZE: u32 = 128;
 /// Opacity of each grain pixel, about 3 %.
@@ -108,6 +109,64 @@ pub(crate) fn panel(
             .border(1.0, theme.outline)
             .rounded(radius),
     );
+}
+
+/// A popup at `bounds` filled with `fill`: menus, tooltips and the layout switcher.
+///
+/// The edge is the same all the way round, whatever lies behind: a dark hairline that holds
+/// the shape against any backdrop and, inside it, a faint light one that keeps it from looking
+/// cut out. High contrast draws `ThornyUI`'s plain panel instead.
+pub(crate) fn popup(
+    scene: &mut Scene,
+    bounds: impl Into<Bounds>,
+    theme: &Theme,
+    fill: Rgba,
+    radius: u32,
+) {
+    let bounds = bounds.into();
+    if theme.high_contrast {
+        panel_surface(scene, bounds, theme, fill, radius);
+        return;
+    }
+    let (edge, light) = match theme.scheme {
+        ColorScheme::Dark => (rgba(0x0000_00a6), rgba(0xffff_ff1f)),
+        ColorScheme::Light => (rgba(0x0000_002e), rgba(0xffff_ffb3)),
+    };
+    let radius = coordinate(radius);
+    let inner = bounds.inset(1.0, 1.0);
+    let inner_radius = (radius - 1.0).max(0.0);
+    scene.quad(Quad::filled(inner, fill).rounded(inner_radius));
+    if grained(theme) {
+        grain(scene, inner, inner_radius);
+    }
+    scene.quad(
+        Quad::filled(inner, rgba(0))
+            .border(1.0, light)
+            .rounded(inner_radius),
+    );
+    scene.quad(
+        Quad::filled(bounds, rgba(0))
+            .border(1.0, edge)
+            .rounded(radius),
+    );
+}
+
+/// The shadow under a popup at `bounds`: soft, and falling a little below it as if lit from
+/// above. It needs [`SHADOW_MARGIN`](crate::layout::SHADOW_MARGIN) around the popup.
+pub(crate) fn popup_shadow(scene: &mut Scene, bounds: impl Into<Bounds>, radius: u32) {
+    let bounds = bounds.into();
+    scene.shadow(Shadow {
+        bounds: Bounds::new(
+            bounds.x,
+            bounds.y + POPUP_SHADOW_DROP,
+            bounds.width,
+            bounds.height,
+        ),
+        corner_radius: coordinate(radius),
+        blur: POPUP_SHADOW_BLUR,
+        color: rgba(0x0000_0059),
+        hollow: true,
+    });
 }
 
 /// The soft shadow under a floating panel, filling the surface's shadow margin.

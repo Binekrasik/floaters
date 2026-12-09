@@ -10,6 +10,7 @@ mod catalog;
 mod clock;
 mod glass;
 mod groups;
+mod icons;
 mod identity;
 mod ipc;
 mod layout;
