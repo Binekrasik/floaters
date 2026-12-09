@@ -1,4 +1,5 @@
-//! Taskbar view: Start, Search, application groups, overflow, clock and show desktop.
+//! Taskbar view: Start and Search at the inline start, application groups and overflow centred,
+//! then the clock and show desktop.
 //!
 //! Children are positioned from the panel's [`BarLayout`], the same rectangles the compositor
 //! receives as minimize targets. Clicks and keys resolve their target from the current snapshot.
@@ -18,16 +19,24 @@ use crate::{
 };
 use accesskit::{Action, Role};
 use floaters_ipc::WindowAction;
+use image::{RgbaImage, imageops::FilterType};
+use std::{cell::RefCell, sync::Arc};
 use thornyui::{
-    Bounds, FontWeight, Glyph, Glyphs, Quad, Rect, Scene, TextSystem, Theme,
+    Bounds, FontWeight, Glyph, Glyphs, Image, Quad, Rect, Scene, TextSystem, Theme,
     controls::{ControlState, app_icon, flat_control, focus_ring, glyph},
     text::single_line,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
 const APP_ICON: u32 = 24;
-/// How far a control's highlight tile sits inside its slot, across and down.
-const TILE_INSET: (u32, u32) = (2, 4);
+/// Size of the Start mark and the Search glyph.
+const START_MARK: u32 = 18;
+/// Distinct pixel sizes of the Start mark kept at once, one per output scale in use.
+const START_MARK_SIZES: usize = 4;
+/// How far a control's square highlight tile sits inside its slot's height.
+const TILE_INSET: u32 = 4;
+/// How far Show desktop's tile sits inside its sliver of a slot, across.
+const SLIVER_INSET: u32 = 2;
 /// The running pill of a group with a focused window, and of one without.
 const PILL_ACTIVE_WIDTH: u32 = 16;
 const PILL_INACTIVE_WIDTH: u32 = 6;
@@ -44,6 +53,65 @@ const PENDING_HEIGHT: u32 = 2;
 const DIVIDER_HEIGHT: u32 = 16;
 /// Pointer travel before a press on a pinned button becomes a reorder.
 const DRAG_THRESHOLD: f32 = 8.0;
+
+/// The Start button's mark, decoded once and downsampled for each pixel size it is drawn at.
+pub(crate) struct StartMark {
+    source: RgbaImage,
+    sized: RefCell<Vec<(u32, Arc<Image>)>>,
+}
+
+impl StartMark {
+    pub(crate) fn load() -> Self {
+        let source = image::load_from_memory_with_format(
+            include_bytes!("../assets/start.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("bundled Start mark decodes")
+        .into_rgba8();
+        Self {
+            source,
+            sized: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The mark `physical` pixels square, whose alpha is the shape.
+    fn at(&self, physical: u32) -> Arc<Image> {
+        let physical = physical.max(1);
+        let mut sized = self.sized.borrow_mut();
+        if let Some((_, image)) = sized.iter().find(|(size, _)| *size == physical) {
+            return Arc::clone(image);
+        }
+        let pixels =
+            image::imageops::resize(&self.source, physical, physical, FilterType::Lanczos3);
+        let image = Arc::new(
+            Image::from_rgba(physical, physical, pixels.into_raw()).expect("resized mark size"),
+        );
+        if sized.len() == START_MARK_SIZES {
+            sized.remove(0);
+        }
+        sized.push((physical, Arc::clone(&image)));
+        image
+    }
+
+    /// Draws the mark in `color`, `size` logical pixels square and centred in `slot`.
+    fn paint(&self, scene: &mut Scene, slot: Rect, size: u32, color: thornyui::Rgba) {
+        let logical = thornyui::geometry::coordinate(size);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the mark is small and scale factors positive"
+        )]
+        let physical = (logical * scene.scale()).ceil() as u32;
+        let slot = Bounds::from(slot);
+        let bounds = Bounds::new(
+            slot.x + (slot.width - logical) / 2.0,
+            slot.y + (slot.height - logical) / 2.0,
+            logical,
+            logical,
+        );
+        scene.mask(bounds, &self.at(physical), color);
+    }
+}
 
 /// Which taskbar control sits under the pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,8 +464,7 @@ pub(crate) fn paint(
     };
     let theme = shell.surface_theme_for_display(display, "floaters-taskbar");
     let full = Rect::new(0, 0, logical_size.0, logical_size.1);
-    scene.fill(full, theme.strip_fill);
-    glass::docked_edge(scene, full, &theme);
+    glass::docked(scene, full, &theme);
 
     let blur = if theme.transparency == Transparency::Opaque {
         BlurRequest::Off
@@ -421,7 +488,9 @@ pub(crate) fn paint(
             focused: keyboard == Some(&BarTarget::Start),
         };
         flat_control(scene, tile(rect), &theme, state);
-        glyph(scene, glyphs, Glyph::Start, rect, 18, theme.text_primary);
+        shell
+            .start_mark
+            .paint(scene, rect, START_MARK, theme.text_primary);
         if state.focused {
             focus_ring(scene, tile(rect), &theme);
         }
@@ -444,7 +513,14 @@ pub(crate) fn paint(
             focused: keyboard == Some(&BarTarget::Search),
         };
         flat_control(scene, tile(rect), &theme, state);
-        glyph(scene, glyphs, Glyph::Search, rect, 18, theme.text_primary);
+        glyph(
+            scene,
+            glyphs,
+            Glyph::Search,
+            rect,
+            START_MARK,
+            theme.text_primary,
+        );
         if state.focused {
             focus_ring(scene, tile(rect), &theme);
         }
@@ -567,14 +643,16 @@ pub(crate) fn paint(
     }
 }
 
-/// The highlight tile of a taskbar control in its full-height `slot`.
+/// The square highlight tile centred in a taskbar control's full-height `slot`, or a narrow one
+/// in Show desktop's sliver.
 fn tile(slot: Rect) -> Rect {
-    let (x, y) = TILE_INSET;
+    let side = slot.height.saturating_sub(TILE_INSET * 2);
+    let width = side.min(slot.width.saturating_sub(SLIVER_INSET * 2));
     Rect::new(
-        slot.x + x,
-        slot.y + y,
-        slot.width.saturating_sub(x * 2),
-        slot.height.saturating_sub(y * 2),
+        slot.x + (slot.width - width) / 2,
+        slot.y + TILE_INSET,
+        width,
+        side,
     )
 }
 

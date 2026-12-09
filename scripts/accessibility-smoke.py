@@ -183,7 +183,7 @@ def exercise(session, assistive, artifacts):
     # Menus: a real row runs its action through AT-SPI, and the pin change persists.
     bar_y = session.layer("floaters-taskbar")["geometry"][1] + 22
     pins_before = settings.read_text()
-    session.click(96 + 24, bar_y, code=273)
+    session.click(session.app_x(0, 1), bar_y, code=273)
     wait_for("the Context menu", lambda: assistive.find("Context menu", "menu"))
     wait_for("the menu's rows", lambda: assistive.find("Unpin from taskbar", "menu item"))
     assert assistive.find("Pin to taskbar", "menu item") is None, "the menu names the current pin state"

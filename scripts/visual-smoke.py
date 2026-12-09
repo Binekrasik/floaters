@@ -24,13 +24,15 @@ KEY_LEFT = 105
 KEY_RIGHT = 106
 KEY_DOWN = 108
 SHELL_SETTLE = 1.0
-# The shell's taskbar geometry: Start, Search, an 8 px gap, then 48 px application buttons.
+# The shell's taskbar geometry: 44 px Start and Search buttons at the left edge, and 44 px
+# application buttons centred on the bar.
 START_X = 22
 SEARCH_X = 66
 
 
-def app_x(slot):
-    return 96 + 48 * slot + 24
+def app_x(slot, count, width):
+    """The centre of application button `slot` among `count` groups on a bar `width` wide."""
+    return (width - 44 * count) // 2 + 44 * slot + 22
 
 
 class Session:
@@ -203,6 +205,9 @@ class Session:
     def layer(self, namespace):
         return next((layer for layer in self.snapshot()["layers"] if layer["namespace"] == namespace), None)
 
+    def app_x(self, slot, count):
+        return app_x(slot, count, self.layer("floaters-taskbar")["geometry"][2])
+
     def click(self, x, y, code=272):
         self.motion(x, y)
         self.input("button", code=code, pressed=True)
@@ -315,19 +320,19 @@ class Session:
     def check_group_clicks(self, bar_y):
         # The pinned smoke application holds both zenity windows, and the Vulkan client follows it.
         # Each click decides from the shell's snapshot, so let the last change reach it first.
-        self.click(app_x(1), bar_y)
+        self.click(self.app_x(1, 2), bar_y)
         self.wait_for(lambda: self.snapshot()["focused"] == self.window_id, "taskbar activation")
         time.sleep(SHELL_SETTLE)
-        self.click(app_x(1), bar_y)
+        self.click(self.app_x(1, 2), bar_y)
         self.wait_for(lambda: self.window()["minimized"], "taskbar minimization")
         time.sleep(SHELL_SETTLE)
-        self.click(app_x(1), bar_y)
+        self.click(self.app_x(1, 2), bar_y)
         self.wait_for(lambda: not self.window()["minimized"], "taskbar restore")
         self.action("activate")
 
     def check_popups(self, bar_y):
         # A multi-window group opens its picker on click and is never minimized as a whole.
-        self.click(app_x(0), bar_y)
+        self.click(self.app_x(0, 2), bar_y)
         self.wait_for(lambda: (self.layer("floaters-picker") or {}).get("previews"), "multi-window picker preview")
         assert not any(window["minimized"] for window in self.snapshot()["windows"]), "click minimized a group"
         self.capture("shell-picker")
@@ -336,14 +341,14 @@ class Session:
         # Hover opens the same panel once the pointer re-enters, and leaving dismisses it.
         self.motion(600, 200)
         time.sleep(0.1)
-        self.motion(app_x(0), bar_y)
+        self.motion(self.app_x(0, 2), bar_y)
         self.wait_for(lambda: self.layer("floaters-picker"), "hover picker", timeout=3)
         self.motion(600, 200)
         self.wait_for(lambda: not self.layer("floaters-picker"), "hover picker dismissal", timeout=3)
         # Keyboard selection in a clicked picker activates the chosen window.
         windows = [window for window in self.snapshot()["windows"] if window["id"] != self.window_id]
         ordered = sorted(windows, key=lambda window: window["id"])
-        self.click(app_x(0), bar_y)
+        self.click(self.app_x(0, 2), bar_y)
         self.wait_for(lambda: self.layer("floaters-picker"), "clicked picker")
         self.combination(106)
         self.combination(28)
@@ -351,14 +356,14 @@ class Session:
         self.wait_for(lambda: not self.layer("floaters-picker"), "picker closing after activation")
         # Menus open on right-click, and an outside click closes them without reaching a window.
         self.action("activate")
-        self.click(app_x(1), bar_y, code=273)
+        self.click(self.app_x(1, 2), bar_y, code=273)
         self.wait_for(lambda: self.layer("floaters-menu"), "group context menu")
         self.capture("shell-menu")
         focused = self.snapshot()["focused"]
         self.click(600, 200)
         self.wait_for(lambda: not self.layer("floaters-menu"), "outside click closing the menu")
         assert self.snapshot()["focused"] == focused, "a menu's outside click reached a window"
-        self.click(app_x(0), bar_y, code=273)
+        self.click(self.app_x(0, 2), bar_y, code=273)
         self.wait_for(lambda: self.layer("floaters-menu"), "group menu by keyboard")
         self.combination(1)
         self.wait_for(lambda: not self.layer("floaters-menu"), "Escape closing the menu")
@@ -388,7 +393,7 @@ class Session:
 
     def check_submenu_navigation(self, bar_y):
         # A submenu is its own surface: going back and replacing it never touches the root menu.
-        self.click(app_x(0), bar_y, code=273)
+        self.click(self.app_x(0, 2), bar_y, code=273)
         self.wait_for(lambda: len(self.layers_named("floaters-menu")) == 1, "the group menu")
         root = self.layers_named("floaters-menu")[0]["geometry"]
         for _ in range(3):
@@ -411,7 +416,7 @@ class Session:
         original = self.read_settings()
         # A missing pin is replaced where it stands; its menu offers no launch.
         self.write_settings('schema_version = 1\n\n[taskbar]\npins = ["zenity", "flsmoke-gone"]\n')
-        self.click(app_x(1), bar_y, code=273)
+        self.click(self.app_x(1, 3), bar_y, code=273)
         self.wait_for(lambda: self.layers_named("floaters-menu"), "the missing pin's menu")
         self.combination(KEY_DOWN)
         self.combination(KEY_RIGHT)
@@ -494,7 +499,7 @@ class Session:
         # The pin file survives the restart, so the pinned group keeps the first slot.
         bar_y = self.layer("floaters-taskbar")["geometry"][1] + 22
         shm = next(window for window in self.snapshot()["windows"] if window["title"] == "Floaters SHM test")
-        self.click(app_x(0), bar_y)
+        self.click(self.app_x(0, 2), bar_y)
         self.wait_for(lambda: self.snapshot()["focused"] == shm["id"], "pinned group after restart")
         # Leaving the bar closes a hover preview, whose outside clicks would otherwise be consumed.
         self.motion(600, 200)

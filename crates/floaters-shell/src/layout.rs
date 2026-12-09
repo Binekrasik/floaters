@@ -10,8 +10,8 @@ use thornyui::{Direction, Rect};
 pub(crate) const BAR_HEIGHT: u32 = 44;
 const START_WIDTH: u32 = 44;
 const SEARCH_WIDTH: u32 = 44;
-const APP_WIDTH: u32 = 48;
-const OVERFLOW_WIDTH: u32 = 48;
+const APP_WIDTH: u32 = 44;
+const OVERFLOW_WIDTH: u32 = 44;
 const CLOCK_WIDTH: u32 = 88;
 const DESKTOP_WIDTH: u32 = 8;
 const GROUP_GAP: u32 = 8;
@@ -74,9 +74,12 @@ impl Default for BarOptions {
 
 /// Lays out `group_count` application groups on a panel `width` pixels wide.
 ///
-/// Groups that do not fit go behind an overflow button, so every group stays reachable. On very
-/// narrow panels the clock, then Search, then Start, give up their space first. A right-to-left
-/// language mirrors the whole bar, so Show desktop still reaches a screen edge and Start the other.
+/// Start and Search sit at the start edge, the clock and Show desktop at the end, and the
+/// application buttons are centred on the bar, moving aside only when they would cover Search or
+/// the clock. Groups that do not fit go behind an overflow button, so every group stays reachable.
+/// On very narrow panels the clock, then Search, then Start, give up their space first. A
+/// right-to-left language mirrors the whole bar, so Show desktop still reaches a screen edge and
+/// Start the other.
 pub(crate) fn bar_layout(width: u32, group_count: usize, options: BarOptions) -> BarLayout {
     let layout = bar_layout_left_to_right(width, group_count, options.clock_width.max(CLOCK_WIDTH));
     match options.direction {
@@ -126,33 +129,38 @@ fn bar_layout_left_to_right(width: u32, group_count: usize, clock_width: u32) ->
     };
     let available = apps_right.saturating_sub(apps_left);
     let capacity = usize::try_from(available / APP_WIDTH).unwrap_or(0);
-    let mut apps = Vec::with_capacity(group_count.min(capacity));
-    let mut overflow = None;
-    let mut overflowed = Vec::new();
-    if group_count <= capacity {
-        for group in 0..group_count {
-            let index = u32::try_from(group).expect("groups bounded by bar capacity");
-            apps.push(AppSlot {
-                group,
-                rect: slot(apps_left + index * APP_WIDTH, APP_WIDTH),
-            });
-        }
+    let overflowing = group_count > capacity;
+    let visible = if overflowing {
+        capacity.saturating_sub(1)
     } else {
-        let visible = capacity.saturating_sub(1);
-        for group in 0..visible {
-            let index = u32::try_from(group).expect("groups bounded by bar capacity");
-            apps.push(AppSlot {
-                group,
-                rect: slot(apps_left + index * APP_WIDTH, APP_WIDTH),
-            });
-        }
-        overflowed = (visible..group_count).collect();
-        let x = apps_left + u32::try_from(visible).expect("visible fits") * APP_WIDTH;
-        let width = OVERFLOW_WIDTH.min(apps_right.saturating_sub(x));
-        if width > 0 {
-            overflow = Some(slot(x, width));
-        }
-    }
+        group_count
+    };
+    let buttons_width = u32::try_from(visible).expect("visible groups fit the bar") * APP_WIDTH;
+    let overflow_width = if overflowing {
+        OVERFLOW_WIDTH.min(available - buttons_width)
+    } else {
+        0
+    };
+    let block = buttons_width + overflow_width;
+    // Centred on the whole bar, then pushed clear of Search and the clock.
+    let first = (width.saturating_sub(block) / 2)
+        .min(apps_right - block)
+        .max(apps_left);
+    let apps = (0..visible)
+        .map(|group| AppSlot {
+            group,
+            rect: slot(
+                first + u32::try_from(group).expect("visible groups fit the bar") * APP_WIDTH,
+                APP_WIDTH,
+            ),
+        })
+        .collect();
+    let overflow = (overflow_width > 0).then(|| slot(first + buttons_width, overflow_width));
+    let overflowed = if overflowing {
+        (visible..group_count).collect()
+    } else {
+        Vec::new()
+    };
     BarLayout {
         start,
         search,
@@ -728,11 +736,24 @@ mod tests {
         let layout = bar_layout(1920, 3, BarOptions::default());
         assert_eq!(layout.start, Some(slot(0, 44)));
         assert_eq!(layout.search, Some(slot(44, 44)));
-        assert_eq!(layout.apps[0].rect, slot(96, 48));
-        assert_eq!(layout.apps[2].rect, slot(192, 48));
+        assert_eq!(layout.apps[0].rect, slot(894, 44));
+        assert_eq!(layout.apps[2].rect, slot(982, 44));
         assert_eq!(layout.overflow, None);
         assert_eq!(layout.clock, Some(slot(1920 - 8 - 88, 88)));
         assert_eq!(layout.desktop, Some(slot(1912, 8)));
+    }
+
+    #[test]
+    fn application_buttons_centre_until_they_would_cover_search_or_the_clock() {
+        let layout = bar_layout(1280, 5, BarOptions::default());
+        let block = 5 * APP_WIDTH;
+        assert_eq!(layout.apps[0].rect.x, (1280 - block) / 2);
+        let crowded = bar_layout(640, 10, BarOptions::default());
+        let search = crowded.search.expect("Search fits");
+        let clock = crowded.clock.expect("the clock fits");
+        let last = crowded.apps.last().expect("buttons fit").rect;
+        assert!(crowded.apps[0].rect.x >= search.right() + GROUP_GAP);
+        assert!(last.right() <= clock.x - GROUP_GAP);
     }
 
     #[test]

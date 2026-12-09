@@ -152,6 +152,7 @@ pub(crate) struct Shell {
     switcher_icons: HashMap<(String, u32), Arc<Image>>,
     fallback_icon: Arc<Image>,
     close_buttons: switcher::CloseButtons,
+    pub(crate) start_mark: crate::taskbar::StartMark,
     /// Icons waiting for the running loader, or the next one.
     icons_to_load: HashMap<(String, u32), String>,
     icon_loading: bool,
@@ -213,6 +214,7 @@ impl Shell {
             switcher_icons: HashMap::new(),
             fallback_icon: thornyui::images::fallback_icon(),
             close_buttons: switcher::CloseButtons::load(),
+            start_mark: crate::taskbar::StartMark::load(),
             icons_to_load: HashMap::new(),
             icon_loading: false,
             icon_generation: 0,
