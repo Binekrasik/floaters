@@ -40,7 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
-thornyui-app = { git = "ssh://git@github.com/Binekrasik/thornyui.git", rev = "c3f545d" }
+thornyui-app = { git = "ssh://git@github.com/Binekrasik/thornyui.git", rev = "d025de7" }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"
