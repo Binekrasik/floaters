@@ -48,7 +48,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window: arguments.next().map(|id| id.parse()).transpose()?,
             }
         }
-        _ => return Err("use snapshot, exit, workspace INDEX, or a window action [ID]".into()),
+        "capture" => Command::Capture {
+            output: arguments.next().ok_or("capture needs an output")?,
+            path: arguments.next().ok_or("capture needs a PNG path")?,
+        },
+        _ => {
+            return Err(
+                "use snapshot, exit, workspace INDEX, capture OUTPUT PATH, or a window action [ID]"
+                    .into(),
+            );
+        }
     };
     let socket = socket
         .or_else(floaters_ipc::default_socket_path)

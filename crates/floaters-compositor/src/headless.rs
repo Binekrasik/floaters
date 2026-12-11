@@ -179,10 +179,18 @@ pub(crate) struct HeadlessOutput {
     pixel_probe: Option<(u32, u32)>,
     /// Presented frames that showed the display confirmation card.
     pub(crate) card_frames: u64,
+    /// Modes and simulated EDID from `--headless-output`.
+    spec: HeadlessOutputSpec,
+    /// Whether the output shows part of the desktop; a disabled output has no `wl_output`.
+    enabled: bool,
+    global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
 }
 
 impl HeadlessOutput {
     fn area(&self) -> Option<Rect> {
+        if !self.enabled {
+            return None;
+        }
         let mode = self.output.current_mode()?;
         Rect::new(
             self.origin.0,
@@ -214,6 +222,9 @@ impl HeadlessOutput {
     }
 
     fn next_wakeup(&self, now: Duration) -> Option<Duration> {
+        if !self.enabled {
+            return None;
+        }
         self.prepared_commit_at(now)
             .into_iter()
             .chain(self.schedule.deadline(now))
@@ -555,9 +566,21 @@ pub(crate) struct HeadlessBackend {
     pub(crate) renderer: VulkanRenderer,
     pub(crate) outputs: Vec<HeadlessOutput>,
     input_clients: usize,
+    display: DisplayHandle,
+}
+
+fn output_mode(width: u32, height: u32, refresh_hz: u32) -> Result<OutputMode> {
+    Ok(OutputMode {
+        size: (i32::try_from(width)?, i32::try_from(height)?).into(),
+        refresh: i32::try_from(refresh_hz.saturating_mul(1000))?,
+    })
 }
 
 impl HeadlessBackend {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Each simulated output's mode, schedule, swapchain and global start together"
+    )]
     fn new(
         device: Option<&Path>,
         specs: &[HeadlessOutputSpec],
@@ -576,23 +599,27 @@ impl HeadlessBackend {
         let mut x = 0i32;
         let count = specs.len().max(1);
         for (index, spec) in specs.iter().enumerate() {
+            let (width, height, refresh_hz) = spec.preferred();
             let name = format!("Headless-{}", index + 1);
+            let (make, model) = spec.edid.as_ref().map_or_else(
+                || {
+                    (
+                        "Floaters".to_owned(),
+                        format!("Simulated {width}x{height}@{refresh_hz}Hz"),
+                    )
+                },
+                |(make, model, _)| (make.clone(), model.clone()),
+            );
             let output = Output::new(
                 name.clone(),
                 PhysicalProperties {
                     size: (0, 0).into(),
                     subpixel: Subpixel::Unknown,
-                    make: "Floaters".into(),
-                    model: format!(
-                        "Simulated {}x{}@{}Hz",
-                        spec.width, spec.height, spec.refresh_hz
-                    ),
+                    make,
+                    model,
                 },
             );
-            let mode = OutputMode {
-                size: (i32::try_from(spec.width)?, i32::try_from(spec.height)?).into(),
-                refresh: i32::try_from(spec.refresh_hz.saturating_mul(1000))?,
-            };
+            let mode = output_mode(width, height, refresh_hz)?;
             output.change_current_state(
                 Some(mode),
                 Some(Transform::Normal),
@@ -600,10 +627,10 @@ impl HeadlessBackend {
                 Some((x, 0).into()),
             );
             output.set_preferred(mode);
-            output.create_global::<State>(display);
+            let global = output.create_global::<State>(display);
             let damage = OutputDamageTracker::from_output(&output);
-            let swapchain = HeadlessSwapchain::new(&mut renderer, spec.width, spec.height)?;
-            let refresh_interval = Duration::from_nanos(1_000_000_000 / u64::from(spec.refresh_hz));
+            let swapchain = HeadlessSwapchain::new(&mut renderer, width, height)?;
+            let refresh_interval = Duration::from_nanos(1_000_000_000 / u64::from(refresh_hz));
             // Stagger multi-output vblank phases deterministically across the refresh interval.
             let phase = Duration::from_nanos(
                 u64::try_from(refresh_interval.as_nanos()).unwrap_or(0)
@@ -623,9 +650,9 @@ impl HeadlessBackend {
                 ?id,
                 connector = %name,
                 origin_x = x,
-                width = spec.width,
-                height = spec.height,
-                refresh_hz = spec.refresh_hz,
+                width,
+                height,
+                refresh_hz,
                 phase_us = u64::try_from(phase.as_micros()).unwrap_or(u64::MAX),
                 composition = ?renderer.composition(),
                 device = renderer.device_name(),
@@ -653,8 +680,11 @@ impl HeadlessBackend {
                 last_submission_id: 0,
                 pixel_probe: None,
                 card_frames: 0,
+                spec: spec.clone(),
+                enabled: true,
+                global: Some(global),
             });
-            x = x.saturating_add(i32::try_from(spec.width)?);
+            x = x.saturating_add(i32::try_from(width)?);
         }
         // Each output holds at most one prepared and one queued frame.
         renderer.set_submission_slots(outputs.len().saturating_mul(2));
@@ -663,6 +693,7 @@ impl HeadlessBackend {
                 renderer,
                 outputs,
                 input_clients: 0,
+                display: display.clone(),
             },
             render_path,
         ))
@@ -1077,11 +1108,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         u32::try_from(state.clock.id() as i32).expect("monotonic clock ID is positive"),
     );
     let specs = if options.headless_outputs.is_empty() {
-        vec![HeadlessOutputSpec {
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60,
-        }]
+        vec![HeadlessOutputSpec::single(1920, 1080, 60)]
     } else {
         options.headless_outputs.clone()
     };
@@ -1238,7 +1265,10 @@ impl State {
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
-            if !output.schedule.can_render(now) || !output.schedule.desktop_due(now) {
+            if !output.enabled
+                || !output.schedule.can_render(now)
+                || !output.schedule.desktop_due(now)
+            {
                 continue;
             }
             if !backend.renderer.has_submission_capacity() {
@@ -1303,85 +1333,261 @@ impl State {
     }
 }
 
-impl crate::outputs::OutputBackend for HeadlessBackend {
-    fn describe(&self) -> Vec<crate::outputs::OutputDescription> {
-        self.outputs
+impl HeadlessOutput {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn modes(&self) -> Vec<crate::outputs::ModeDescription> {
+        self.spec
+            .modes
             .iter()
-            .map(|output| {
-                let name = output.output.name();
-                let mode = output.output.current_mode().map(|mode| {
-                    let width = u32::try_from(mode.size.w).unwrap_or(0);
-                    let height = u32::try_from(mode.size.h).unwrap_or(0);
-                    let refresh = u32::try_from(mode.refresh).unwrap_or(0);
-                    crate::outputs::ModeDescription {
-                        id: crate::outputs::mode_id(width, height, refresh),
-                        width,
-                        height,
-                        refresh_mhz: refresh,
-                        preferred: true,
-                        interlaced: false,
-                    }
-                });
-                let mut supports =
-                    crate::outputs::unsupported_all("Simulated outputs can't change this");
-                supports.position = crate::outputs::Support::Live;
-                crate::outputs::OutputDescription {
-                    identity: floaters_ipc::outputs::Identity {
-                        connector: name.clone(),
-                        make: None,
-                        model: None,
-                        serial: None,
-                    },
-                    session_output: Some(output.id.0),
-                    label: name,
-                    physical_mm: None,
-                    primary: false,
-                    current: crate::outputs::plain_settings(
-                        true,
-                        mode.as_ref().map(|mode| mode.id.clone()),
-                        output.origin,
-                    ),
-                    modes: mode.into_iter().collect(),
-                    supports,
+            .enumerate()
+            .map(|(index, (width, height, hz))| {
+                let refresh = hz.saturating_mul(1000);
+                crate::outputs::ModeDescription {
+                    id: crate::outputs::mode_id(*width, *height, refresh),
+                    width: *width,
+                    height: *height,
+                    refresh_mhz: refresh,
+                    preferred: index == 0,
+                    interlaced: false,
                 }
             })
             .collect()
+    }
+
+    fn describe(&self) -> crate::outputs::OutputDescription {
+        use crate::outputs::{Support, unsupported};
+        let name = self.output.name();
+        let current = self.output.current_mode().map(|mode| {
+            crate::outputs::mode_id(
+                u32::try_from(mode.size.w).unwrap_or(0),
+                u32::try_from(mode.size.h).unwrap_or(0),
+                u32::try_from(mode.refresh).unwrap_or(0),
+            )
+        });
+        let mut supports = crate::outputs::unsupported_all("Simulated outputs can't change this");
+        supports.enable = Support::Confirm;
+        supports.mode = Support::Confirm;
+        supports.position = Support::Live;
+        supports.vrr = unsupported(if self.spec.vrr {
+            "Floaters can't drive variable refresh rate yet"
+        } else {
+            "This display doesn't support variable refresh rate"
+        });
+        supports.hdr = unsupported(if self.spec.hdr {
+            "Floaters can't drive HDR displays yet"
+        } else {
+            "This display doesn't support HDR"
+        });
+        let (make, model, serial) = self
+            .spec
+            .edid
+            .clone()
+            .map_or((None, None, None), |(make, model, serial)| {
+                (Some(make), Some(model), serial)
+            });
+        let label = match (&make, &model) {
+            (Some(make), Some(model)) => format!("{make} {model}"),
+            _ => name.clone(),
+        };
+        crate::outputs::OutputDescription {
+            identity: floaters_ipc::outputs::Identity {
+                connector: name,
+                make,
+                model,
+                serial,
+            },
+            session_output: self.enabled.then_some(self.id.0),
+            label,
+            physical_mm: None,
+            primary: false,
+            current: crate::outputs::plain_settings(self.enabled, current, self.origin),
+            modes: self.modes(),
+            supports,
+        }
+    }
+
+    /// Drops frames in flight to the old mode or to a disabled output.
+    fn discard_frames(&mut self) {
+        self.cancel_prepared();
+        if let Some(mut queued) = self.queued.take() {
+            queued.feedback.discarded();
+        }
+    }
+
+    /// Switches to `mode`, whose buffers the caller allocated so a failure changes nothing.
+    fn set_mode(&mut self, mode: (u32, u32, u32), swapchain: HeadlessSwapchain) -> Result<()> {
+        let (width, height, refresh_hz) = mode;
+        self.discard_frames();
+        self.swapchain = swapchain;
+        self.output.change_current_state(
+            Some(output_mode(width, height, refresh_hz)?),
+            None,
+            None,
+            None,
+        );
+        self.damage = OutputDamageTracker::from_output(&self.output);
+        self.backdrops = crate::scene::blur::Backdrops::default();
+        self.refresh_interval = Duration::from_nanos(1_000_000_000 / u64::from(refresh_hz.max(1)));
+        let now =
+            Duration::from_micros(smithay::utils::Clock::<Monotonic>::new().now().as_micros());
+        self.next_vblank = now.saturating_add(self.refresh_interval);
+        self.schedule
+            .completed(Some(now), Some(self.refresh_interval));
+        tracing::info!(
+            output = %self.output.name(),
+            width,
+            height,
+            refresh_hz,
+            "simulated headless mode changed"
+        );
+        Ok(())
+    }
+}
+
+impl HeadlessBackend {
+    /// Writes the last presented frame of `output_name` to a new PNG file at `path`.
+    ///
+    /// Waits up to five seconds for the GPU copy, so only `--test-input` sessions offer it.
+    ///
+    /// # Errors
+    /// Fails for an unknown or disabled output, an output that has presented nothing yet, a
+    /// relative or existing `path`, and readback, encoding or write errors.
+    pub(crate) fn capture(&mut self, output_name: &str, path: &Path) -> Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        if !path.is_absolute() {
+            anyhow::bail!("capture path must be absolute");
+        }
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| output.output.name() == output_name && output.enabled)
+            .context("unknown or disabled output")?;
+        let slot = output
+            .swapchain
+            .displayed
+            .context("the output has not presented a frame yet")?;
+        let mode = output.output.current_mode().context("output has no mode")?;
+        let size = resvg::tiny_skia::IntSize::from_wh(
+            u32::try_from(mode.size.w)?,
+            u32::try_from(mode.size.h)?,
+        )
+        .context("invalid capture size")?;
+        let buffer = output
+            .swapchain
+            .buffers
+            .get(slot)
+            .context("displayed slot out of range")?;
+        let mut pixels = self.renderer.readback(buffer).context("read back output")?;
+        // ARGB8888 is B, G, R, A in memory; tiny-skia expects premultiplied R, G, B, A.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let png = resvg::tiny_skia::Pixmap::from_vec(pixels, size)
+            .context("pixel buffer size")?
+            .encode_png()
+            .context("encode PNG")?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
+        file.write_all(&png)?;
+        file.sync_all()?;
+        tracing::info!(output = output_name, path = %path.display(), "captured headless output");
+        Ok(())
+    }
+}
+
+impl crate::outputs::OutputBackend for HeadlessBackend {
+    fn describe(&self) -> Vec<crate::outputs::OutputDescription> {
+        self.outputs.iter().map(HeadlessOutput::describe).collect()
     }
     fn apply(
         &mut self,
         plan: &crate::outputs::Plan,
     ) -> Result<(), floaters_ipc::config::Diagnostic> {
-        let described = self.describe();
+        let rejected =
+            |message: &str| crate::config::schema::error("unsupported", "outputs.rules", message);
+        let mut changes = Vec::new();
         for planned in &plan.outputs {
-            let Some(current) = described
+            let Some(index) = self
+                .outputs
                 .iter()
-                .find(|output| output.identity.connector == planned.connector)
+                .position(|output| output.output.name() == planned.connector)
             else {
                 continue;
             };
-            if !planned.enabled
-                || planned.mode.as_ref().map(|mode| &mode.id) != current.current.mode.as_ref()
-            {
-                return Err(crate::config::schema::error(
-                    "unsupported",
-                    "outputs.rules",
-                    "Simulated outputs can't change this",
-                ));
-            }
+            let output = &self.outputs[index];
+            let mode = match &planned.mode {
+                Some(wanted) if planned.enabled => Some(
+                    output
+                        .spec
+                        .modes
+                        .iter()
+                        .copied()
+                        .find(|(width, height, hz)| {
+                            crate::outputs::mode_id(*width, *height, hz.saturating_mul(1000))
+                                == wanted.id
+                        })
+                        .ok_or_else(|| rejected("The simulated output doesn't offer that mode"))?,
+                ),
+                _ => None,
+            };
+            let switch_to = mode.filter(|(width, height, hz)| {
+                output.output.current_mode().is_none_or(|current| {
+                    (current.size.w, current.size.h, current.refresh)
+                        != (
+                            i32::try_from(*width).unwrap_or(0),
+                            i32::try_from(*height).unwrap_or(0),
+                            i32::try_from(hz.saturating_mul(1000)).unwrap_or(0),
+                        )
+                })
+            });
+            let swapchain = match switch_to {
+                Some((width, height, _)) => Some(
+                    HeadlessSwapchain::new(&mut self.renderer, width, height).map_err(|error| {
+                        crate::config::schema::error(
+                            "device_failed",
+                            "outputs.rules.mode",
+                            error.to_string(),
+                        )
+                    })?,
+                ),
+                None => None,
+            };
+            changes.push((index, planned, switch_to.zip(swapchain)));
         }
-        for planned in &plan.outputs {
-            if let Some(output) = self
-                .outputs
-                .iter_mut()
-                .find(|output| output.output.name() == planned.connector)
-                && output.origin != planned.position
+        for (index, planned, mode) in changes {
+            let output = &mut self.outputs[index];
+            if output.enabled != planned.enabled {
+                output.enabled = planned.enabled;
+                if planned.enabled {
+                    output.global = Some(output.output.create_global::<State>(&self.display));
+                    output.schedule.request();
+                } else {
+                    output.discard_frames();
+                    if let Some(global) = output.global.take() {
+                        self.display.remove_global::<State>(global);
+                    }
+                }
+                tracing::info!(output = %planned.connector, enabled = planned.enabled, "simulated headless output toggled");
+            }
+            if let Some((mode, swapchain)) = mode
+                && let Err(error) = output.set_mode(mode, swapchain)
             {
+                tracing::error!(?error, output = %planned.connector, "simulated mode change");
+            }
+            if output.origin != planned.position {
                 output.origin = planned.position;
                 output
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
-                output.schedule.request_damage();
             }
+            output.schedule.request_damage();
         }
         Ok(())
     }

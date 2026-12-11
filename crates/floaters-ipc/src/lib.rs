@@ -80,6 +80,14 @@ pub enum Command {
         /// Input to route through the shared seat handlers.
         event: TestInput,
     },
+    /// Write an output's last presented frame to a new PNG file, available only on the headless
+    /// backend with `--test-input`.
+    Capture {
+        /// Connector name, such as `Headless-1`.
+        output: String,
+        /// Absolute path of a file that doesn't exist yet.
+        path: String,
+    },
 }
 /// Taskbar pills in layer-local logical pixels, bounded by the panel surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

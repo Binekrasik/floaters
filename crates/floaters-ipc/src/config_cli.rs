@@ -70,6 +70,7 @@ pub fn run(path: &Path, mut arguments: impl Iterator<Item = String>) -> Result<(
             let expected:Expected=serde_json::from_value(subscription_state["snapshot"]["identities"].clone())?;
             let command=match edit{Some(edit)=>Command::Apply{request_id:id.clone(),expected,edit,save},None=>Command::Reset{request_id:id.clone(),expected,save}};
             let mut response=request(path,command)?;
+            response=follow(path,subscription,&id,response)?;
             if let Some(result)=&mut response.result{result["request_id"]=serde_json::to_value(id)?;}
             response
         }
@@ -80,6 +81,64 @@ pub fn run(path: &Path, mut arguments: impl Iterator<Item = String>) -> Result<(
     }
     println!("{}", serde_json::to_string_pretty(&response)?);
     Ok(())
+}
+/// Longest the client follows a transaction: a 15-second display trial plus preparation,
+/// application and persistence.
+const FOLLOW_LIMIT: Duration = Duration::from_secs(30);
+
+/// Keeps the subscription open until the transaction is terminal, because closing it cancels
+/// the subscription's unconfirmed work, such as a display trial.
+fn follow(
+    path: &Path,
+    subscription: UnixStream,
+    id: &RequestId,
+    mut response: Response,
+) -> Result<Response> {
+    let terminal = |response: &Response| {
+        response
+            .result
+            .as_ref()
+            .and_then(|result| result["state"].as_str())
+            .is_none_or(|state| {
+                matches!(
+                    state,
+                    "committed" | "rejected" | "reverted" | "superseded" | "recovery_required"
+                )
+            })
+    };
+    subscription.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut events = BufReader::new(subscription.take(u64::MAX));
+    let deadline = std::time::Instant::now() + FOLLOW_LIMIT;
+    let mut announced = false;
+    while !terminal(&response) && std::time::Instant::now() < deadline {
+        if !announced
+            && response
+                .result
+                .as_ref()
+                .is_some_and(|result| result["state"] == "trial")
+        {
+            eprintln!("Confirm or revert on the compositor's display settings card.");
+            announced = true;
+        }
+        // Drain events so the subscription isn't disconnected as a slow reader; their content
+        // is not needed here.
+        let mut line = Vec::new();
+        if let Err(error) = (&mut events).take(65_536).read_until(b'\n', &mut line)
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        {
+            return Err(error.into());
+        }
+        response = request(
+            path,
+            Command::Status {
+                request_id: id.clone(),
+            },
+        )?;
+    }
+    Ok(response)
 }
 fn read_document(path: String) -> Result<Edit> {
     let mut text = String::new();

@@ -202,6 +202,7 @@ impl State {
             headless
                 .outputs
                 .iter()
+                .filter(|output| output.enabled())
                 .map(|output| (output.id, output.card_frames))
                 .collect()
         } else {

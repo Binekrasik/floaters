@@ -399,6 +399,17 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
                 return error_response(error);
             }
         }
+        Command::Capture { output, path } => {
+            let Some(headless) = state.headless.as_mut().filter(|_| state.test_input) else {
+                return error_response("capture requires headless --test-input mode");
+            };
+            if output.len() > 128 || path.len() > 4096 {
+                return error_response("capture names are too long");
+            }
+            if let Err(error) = headless.capture(&output, std::path::Path::new(&path)) {
+                return error_response(&format!("{error:#}"));
+            }
+        }
     }
     match serde_json::to_vec(&response) {
         Ok(bytes) if bytes.len() <= floaters_ipc::MAX_RESPONSE => bytes,

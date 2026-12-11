@@ -11,12 +11,35 @@ pub(crate) enum BackendKind {
     Headless,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A simulated output: its modes, the first of which it prefers and starts with, and what its
+/// simulated EDID advertises.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HeadlessOutputSpec {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) refresh_hz: u32,
+    /// Width, height and refresh rate in Hz of each mode, at most [`MAX_HEADLESS_MODES`].
+    pub(crate) modes: Vec<(u32, u32, u32)>,
+    /// The output advertises variable refresh rate.
+    pub(crate) vrr: bool,
+    /// The output advertises HDR metadata.
+    pub(crate) hdr: bool,
+    /// Make, model and serial of the simulated EDID.
+    pub(crate) edid: Option<(String, String, Option<String>)>,
 }
+impl HeadlessOutputSpec {
+    pub(crate) fn single(width: u32, height: u32, refresh_hz: u32) -> Self {
+        Self {
+            modes: vec![(width, height, refresh_hz)],
+            vrr: false,
+            hdr: false,
+            edid: None,
+        }
+    }
+    /// The preferred mode, which the output starts with.
+    pub(crate) fn preferred(&self) -> (u32, u32, u32) {
+        self.modes.first().copied().unwrap_or((1920, 1080, 60))
+    }
+}
+/// Most modes one simulated output lists.
+pub(crate) const MAX_HEADLESS_MODES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PointerSettings {
@@ -84,7 +107,7 @@ impl Options {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output WxH@HZ in headless mode (repeatable, up to 16)\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
@@ -217,14 +240,13 @@ impl Options {
     }
 }
 
-fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
-    let raw = value.ok_or_else(|| anyhow::anyhow!("--headless-output needs WxH@HZ"))?;
-    let (dimensions, refresh) = raw
-        .split_once('@')
-        .ok_or_else(|| anyhow::anyhow!("--headless-output must be WxH@HZ, got {raw:?}"))?;
-    let (width, height) = dimensions
-        .split_once('x')
-        .ok_or_else(|| anyhow::anyhow!("--headless-output must be WxH@HZ, got {raw:?}"))?;
+const HEADLESS_OUTPUT_USAGE: &str =
+    "--headless-output takes WxH@HZ[,WxH@HZ...][;vrr][;hdr][;edid=MAKE:MODEL[:SERIAL]]";
+
+fn parse_headless_mode(raw: &str) -> Result<(u32, u32, u32)> {
+    let usage = || anyhow::anyhow!("{HEADLESS_OUTPUT_USAGE}, got {raw:?}");
+    let (dimensions, refresh) = raw.split_once('@').ok_or_else(usage)?;
+    let (width, height) = dimensions.split_once('x').ok_or_else(usage)?;
     let width: u32 = width.parse()?;
     let height: u32 = height.parse()?;
     let refresh_hz: u32 = refresh.parse()?;
@@ -234,11 +256,54 @@ fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
     {
         bail!("--headless-output dimensions must be 64..=7680 x 64..=4320 and refresh 1..=1000 Hz");
     }
-    Ok(HeadlessOutputSpec {
-        width,
-        height,
-        refresh_hz,
-    })
+    Ok((width, height, refresh_hz))
+}
+
+fn parse_edid_name(name: &str) -> Result<String> {
+    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        bail!("--headless-output edid names need 1 to 64 bytes without control characters");
+    }
+    Ok(name.to_owned())
+}
+
+fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
+    let raw = value.ok_or_else(|| anyhow::anyhow!("{HEADLESS_OUTPUT_USAGE}"))?;
+    let mut parts = raw.split(';');
+    let modes = parts
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .map(parse_headless_mode)
+        .collect::<Result<Vec<_>>>()?;
+    if modes.len() > MAX_HEADLESS_MODES {
+        bail!("--headless-output lists at most {MAX_HEADLESS_MODES} modes");
+    }
+    let mut spec = HeadlessOutputSpec {
+        modes,
+        vrr: false,
+        hdr: false,
+        edid: None,
+    };
+    for flag in parts {
+        match flag {
+            "vrr" => spec.vrr = true,
+            "hdr" => spec.hdr = true,
+            _ => {
+                let identity = flag
+                    .strip_prefix("edid=")
+                    .ok_or_else(|| anyhow::anyhow!("{HEADLESS_OUTPUT_USAGE}, got {raw:?}"))?;
+                let mut names = identity.split(':');
+                let make = parse_edid_name(names.next().unwrap_or_default())?;
+                let product = parse_edid_name(names.next().unwrap_or_default())?;
+                let serial = names.next().map(parse_edid_name).transpose()?;
+                if names.next().is_some() {
+                    bail!("{HEADLESS_OUTPUT_USAGE}, got {raw:?}");
+                }
+                spec.edid = Some((make, product, serial));
+            }
+        }
+    }
+    Ok(spec)
 }
 
 fn parse_pointer_speed(value: Option<String>) -> Result<f64> {
@@ -262,7 +327,7 @@ fn parse_composition(value: Option<&str>) -> Result<floaters_vulkan::Composition
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendKind, HeadlessOutputSpec, ModeSelection, Options};
+    use super::{BackendKind, HeadlessOutputSpec, ModeSelection, Options, parse_headless_output};
 
     #[test]
     fn max_refresh_rate_is_opt_in_for_native_outputs() {
@@ -307,16 +372,8 @@ mod tests {
         assert_eq!(
             options.headless_outputs,
             vec![
-                HeadlessOutputSpec {
-                    width: 1920,
-                    height: 1080,
-                    refresh_hz: 165
-                },
-                HeadlessOutputSpec {
-                    width: 1920,
-                    height: 1080,
-                    refresh_hz: 165
-                }
+                HeadlessOutputSpec::single(1920, 1080, 165),
+                HeadlessOutputSpec::single(1920, 1080, 165),
             ]
         );
         assert_eq!(options.composition, floaters_vulkan::Composition::Graphics);
@@ -326,6 +383,36 @@ mod tests {
         assert!(parse(&["--headless-output", "1920x1080@165"]).is_err());
         assert!(parse(&["--backend", "headless", "--headless-output", "10x10@165"]).is_err());
         assert!(parse(&["--backend", "headless", "--headless-output", "1920x1080@0"]).is_err());
+    }
+
+    #[test]
+    fn headless_outputs_take_mode_lists_and_simulated_edid_flags() {
+        let spec = parse_headless_output(Some(
+            "2560x1440@165,1920x1080@60;vrr;hdr;edid=MSI:G2712:SN-1",
+        ))
+        .unwrap();
+        assert_eq!(spec.modes, [(2560, 1440, 165), (1920, 1080, 60)]);
+        assert_eq!(spec.preferred(), (2560, 1440, 165));
+        assert!(spec.vrr && spec.hdr);
+        assert_eq!(
+            spec.edid,
+            Some(("MSI".into(), "G2712".into(), Some("SN-1".into())))
+        );
+        let plain = parse_headless_output(Some("1280x1024@75;edid=Samsung:S27F358")).unwrap();
+        assert_eq!(plain.edid, Some(("Samsung".into(), "S27F358".into(), None)));
+        assert!(!plain.vrr && !plain.hdr);
+        for bad in [
+            "1280x1024@75;bogus",
+            "1280x1024@75;edid=MSI",
+            "1280x1024@75;edid=MSI::",
+            "1280x1024@75;edid=a:b:c:d",
+            "1280x1024@75,",
+            "1280x1024@75,64x64@2000",
+            &format!("1280x1024@75;edid={}:x", "m".repeat(65)),
+            &["1920x1080@60"; 17].join(","),
+        ] {
+            assert!(parse_headless_output(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
