@@ -84,6 +84,9 @@ pub enum Command {
     /// Read supported schema fields, bounds and backend restrictions.
     #[serde(rename = "config.capabilities")]
     Capabilities,
+    /// Describe every connected output as [`crate::outputs::Outputs`].
+    #[serde(rename = "config.outputs")]
+    Outputs,
     /// Validate without publishing or persisting anything.
     #[serde(rename = "config.validate")]
     Validate {

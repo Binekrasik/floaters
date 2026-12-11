@@ -51,12 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("use snapshot, exit, workspace INDEX, or a window action [ID]".into()),
     };
     let socket = socket
-        .or_else(|| std::env::var_os("FLOATERS_SOCKET").map(PathBuf::from))
-        .or_else(|| {
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-            let display = std::env::var("WAYLAND_DISPLAY").ok()?;
-            Some(PathBuf::from(runtime).join(format!("{display}.floaters-ipc")))
-        })
+        .or_else(floaters_ipc::default_socket_path)
         .ok_or("use --socket PATH or set FLOATERS_SOCKET")?;
     if configuration {
         return floaters_ipc::config_cli::run(&socket, arguments);

@@ -58,6 +58,7 @@ pub fn run(path: &Path, mut arguments: impl Iterator<Item = String>) -> Result<(
     let response=match action.as_str(){
         "get"|"inspect"=>request(path,Command::Get)?,
         "capabilities"=>request(path,Command::Capabilities)?,
+        "outputs"=>request(path,Command::Outputs)?,
         "status"=>request(path,Command::Status{request_id:RequestId{epoch:arguments.next().ok_or("status needs EPOCH SEQUENCE")?,sequence:arguments.next().ok_or("status needs EPOCH SEQUENCE")?.parse()?}})?,
         "validate"=>request(path,Command::Validate{edit:read_document(arguments.next().ok_or("validate needs a TOML file path")?)?})?,
         "apply"|"patch"|"reset"=>{

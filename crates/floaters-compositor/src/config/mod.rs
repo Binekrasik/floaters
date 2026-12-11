@@ -375,6 +375,13 @@ impl Coordinator {
                 capabilities["available_modes"] = self.available_modes.clone();
                 return Ok(capabilities);
             }
+            Command::Outputs => {
+                return Err(error(
+                    "unsupported",
+                    "",
+                    "This compositor doesn't describe outputs yet",
+                ));
+            }
             Command::Validate { edit } => {
                 self.defaults.check_edit(edit, &self.preferences)?;
                 let document = schema::edit(&self.preferences, edit)?;
