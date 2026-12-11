@@ -1630,6 +1630,12 @@ impl NativeOutput {
         }
         self.pending_buffers = frame.buffers;
         if std::mem::take(&mut self.modeset_pending) {
+            if self.vrr_hold == crate::backend::VrrHold::Modeset {
+                self.vrr_hold = crate::backend::VrrHold::Until(
+                    std::time::Instant::now() + std::time::Duration::from_secs(1),
+                );
+                self.schedule.request_damage();
+            }
             tracing::info!(
                 output = %self.output.name(),
                 elapsed_us = u64::try_from(commit_started.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -1780,6 +1786,22 @@ impl NativeOutput {
         let submission_before = renderer.submission_id();
         // Fullscreen clients commonly present XRGB buffers while the swapchain is ARGB; KMS
         // test commits decide whether the primary plane accepts a buffer's format.
+        if let crate::backend::VrrHold::Until(at) = self.vrr_hold
+            && at <= std::time::Instant::now()
+        {
+            self.vrr_hold = crate::backend::VrrHold::Released;
+            if self.vrr {
+                match self.scanout.use_vrr(true) {
+                    Ok(()) => {
+                        tracing::info!(output = %self.output.name(), "variable refresh rate resumed after the modeset");
+                    }
+                    Err(error) => {
+                        tracing::warn!(?error, output = %self.output.name(), "variable refresh rate refused after the modeset");
+                        self.vrr = false;
+                    }
+                }
+            }
+        }
         let flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
         let flags = if self.cursor_plane_disabled {
             flags.difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)

@@ -93,6 +93,10 @@ pub(crate) struct PreparedDesktop {
     pub(crate) timing: crate::latency::FrameTiming,
     pub(crate) hardware_cursor: bool,
 }
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "cursor, modeset and variable refresh flags change independently"
+)]
 pub(crate) struct NativeOutput {
     pub(crate) prepared: Option<PreparedDesktop>,
     pub(crate) last_rendered: std::time::Duration,
@@ -144,6 +148,21 @@ pub(crate) struct NativeOutput {
     pub(crate) color_profile: Option<String>,
     /// Entries in the CRTC's gamma table; zero when it has none.
     pub(crate) gamma_size: usize,
+    /// Variable refresh as configured.
+    pub(crate) vrr: bool,
+    /// Whether variable refresh is held off around a modeset.
+    pub(crate) vrr_hold: VrrHold,
+}
+
+/// Variable refresh held off while a monitor resyncs to a new mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VrrHold {
+    /// Not held.
+    Released,
+    /// Held until the modeset is committed.
+    Modeset,
+    /// Held until this instant, a moment after the modeset.
+    Until(std::time::Instant),
 }
 
 impl NativeOutput {
@@ -477,6 +496,8 @@ impl NativeBackend {
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
                 color_profile: None,
+                vrr: false,
+                vrr_hold: VrrHold::Released,
                 gamma_size: {
                     use smithay::reexports::drm::control::Device as _;
                     self.device
@@ -671,7 +692,7 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 .clone_from(&output.color_profile);
             description.current.transform = output.transform;
             description.current.overscan = output.overscan;
-            description.current.vrr = output.scanout.vrr_enabled();
+            description.current.vrr = output.vrr;
             description
         });
         let disabled = self.disabled.iter().map(|output| {
@@ -731,11 +752,20 @@ impl crate::outputs::OutputBackend for NativeBackend {
             if mode == previous {
                 continue;
             }
+            // Some monitors show garbage when they resync to a new mode with variable refresh
+            // on, so it stays off until the new mode has been on screen for a moment.
+            let held = output.scanout.vrr_enabled() && output.scanout.use_vrr(false).is_ok();
             if let Err(error) = output.scanout.use_mode(mode) {
-                for (index, previous) in switched {
+                if held && let Err(error) = output.scanout.use_vrr(true) {
+                    tracing::error!(?error, output = %output.output.name(), "restore VRR");
+                }
+                for (index, previous, held) in switched {
                     let output: &mut NativeOutput = &mut self.outputs[index];
                     if let Err(error) = output.scanout.use_mode(previous) {
                         tracing::error!(?error, output = %output.output.name(), "restore mode");
+                    }
+                    if held && let Err(error) = output.scanout.use_vrr(true) {
+                        tracing::error!(?error, output = %output.output.name(), "restore VRR");
                     }
                 }
                 return Err(failed(
@@ -743,7 +773,7 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     format!("The display refused the mode: {error}"),
                 ));
             }
-            switched.push((index, previous));
+            switched.push((index, previous, held));
         }
         // Variable refresh on enabled outputs, also checked with TEST_ONLY commits.
         let mut toggled = Vec::new();
@@ -756,21 +786,33 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 continue;
             };
             let output = &mut self.outputs[index];
-            if output.scanout.vrr_enabled() == planned.vrr {
+            let held = switched
+                .iter()
+                .any(|(switched, _, held)| *switched == index && *held)
+                || output.vrr_hold != VrrHold::Released;
+            if output.vrr == planned.vrr {
+                continue;
+            }
+            if held {
+                // Applied when the held variable refresh resumes.
+                output.vrr = planned.vrr;
                 continue;
             }
             if let Err(error) = output.scanout.use_vrr(planned.vrr) {
                 for index in toggled {
                     let output: &mut NativeOutput = &mut self.outputs[index];
-                    let restore = !output.scanout.vrr_enabled();
-                    if let Err(error) = output.scanout.use_vrr(restore) {
+                    output.vrr = !output.vrr;
+                    if let Err(error) = output.scanout.use_vrr(output.vrr) {
                         tracing::error!(?error, output = %output.output.name(), "restore VRR");
                     }
                 }
-                for (index, previous) in switched {
+                for (index, previous, held) in switched {
                     let output: &mut NativeOutput = &mut self.outputs[index];
                     if let Err(error) = output.scanout.use_mode(previous) {
                         tracing::error!(?error, output = %output.output.name(), "restore mode");
+                    }
+                    if held && let Err(error) = output.scanout.use_vrr(true) {
+                        tracing::error!(?error, output = %output.output.name(), "restore VRR");
                     }
                 }
                 return Err(failed(
@@ -779,11 +821,15 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 ));
             }
             tracing::info!(output = %planned.connector, vrr = planned.vrr, "variable refresh rate changed");
+            output.vrr = planned.vrr;
             output.schedule.request_damage();
             toggled.push(index);
         }
-        for (index, _) in &switched {
+        for (index, _, held) in &switched {
             let output = &mut self.outputs[*index];
+            if *held {
+                output.vrr_hold = VrrHold::Modeset;
+            }
             let mode = output.scanout.pending_mode();
             output.cancel_prepared();
             output.backdrops = crate::scene::blur::Backdrops::default();
@@ -848,11 +894,18 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 {
                     self.disable_output(index);
                 }
-                for (index, previous) in switched {
-                    if let Some(output) = self.outputs.get_mut(index)
-                        && let Err(error) = output.scanout.use_mode(previous)
-                    {
+                for (index, previous, held) in switched {
+                    let Some(output) = self.outputs.get_mut(index) else {
+                        continue;
+                    };
+                    if let Err(error) = output.scanout.use_mode(previous) {
                         tracing::error!(?error, "restore mode after a failed enable");
+                    }
+                    if held {
+                        output.vrr_hold = VrrHold::Released;
+                        if let Err(error) = output.scanout.use_vrr(true) {
+                            tracing::error!(?error, "restore VRR after a failed enable");
+                        }
                     }
                 }
                 return Err(failed("outputs.rules.enabled", reason));
@@ -897,10 +950,14 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 }
             }
             // Outputs enabled by this plan start without variable refresh.
-            if output.scanout.vrr_enabled() != planned.vrr
-                && let Err(error) = output.scanout.use_vrr(planned.vrr)
-            {
-                tracing::warn!(?error, output = %planned.connector, "variable refresh rate refused");
+            if output.vrr != planned.vrr {
+                output.vrr = planned.vrr;
+                if output.vrr_hold == VrrHold::Released
+                    && let Err(error) = output.scanout.use_vrr(planned.vrr)
+                {
+                    tracing::warn!(?error, output = %planned.connector, "variable refresh rate refused");
+                    output.vrr = output.scanout.vrr_enabled();
+                }
             }
             if output.transform != planned.transform || output.overscan != planned.overscan {
                 output.cancel_prepared();
