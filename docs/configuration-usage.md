@@ -1,6 +1,6 @@
 # Configuration
 
-Floaters reads UTF-8 TOML from `$XDG_CONFIG_HOME/floaters/config.toml`, or `$HOME/.config/floaters/config.toml`. `--config PATH` selects another source. Missing files select defaults at startup. Deleting a source during a session preserves the active preferences and reports `source_missing`.
+Floaters reads UTF-8 TOML from `$XDG_CONFIG_HOME/floaters/config.toml`, or `$HOME/.config/floaters/config.toml`. `--config PATH` selects another source. When the file is missing at startup, Floaters writes one with `schema_version = 1` and every other setting commented out at its default value, then reads it; `--safe-mode` writes nothing. Deleting a source during a session preserves the active preferences and reports `source_missing`.
 
 ```toml
 schema_version = 1

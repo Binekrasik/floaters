@@ -1151,6 +1151,7 @@ fn managed_saves_reject_symlinks_and_retain_the_active_candidate() {
     let mut f = Fixture::new(None);
     let destination = f.root.join("actual.toml");
     fs::write(&destination, "schema_version=1\n").unwrap();
+    fs::remove_file(f.root.join("config.toml")).unwrap();
     std::os::unix::fs::symlink(&destination, f.root.join("config.toml")).unwrap();
     f.c().observe_source(
         Source {
@@ -1199,7 +1200,6 @@ fn disconnect_during_frozen_preparation_cancels_the_unconfirmed_finish() {
     f.settle();
     assert!(f.c().active.animations.enabled);
     assert_eq!(state(&mut f, &request_id)["state"], "reverted");
-    assert!(!f.root.join("config.toml").exists());
 }
 
 #[test]
@@ -1906,7 +1906,6 @@ fn cancellation_admission_blocks_finish_before_the_rollback_dispatch() {
     assert_eq!(result["error"]["code"], "busy");
     f.settle();
     assert!(f.c().active.animations.enabled);
-    assert!(!f.root.join("config.toml").exists());
     assert_eq!(state(&mut f, &cancel_id)["state"], "committed");
 }
 
@@ -2035,7 +2034,6 @@ fn a_frozen_preview_can_be_cancelled_before_its_final_candidate_is_ready() {
     assert_eq!(state(&mut f, &finish_id)["state"], "reverted");
     assert_eq!(state(&mut f, &cancel_id)["state"], "committed");
     assert!(f.c().active.animations.enabled);
-    assert!(!f.root.join("config.toml").exists());
 }
 
 proptest::proptest! {
@@ -2367,4 +2365,57 @@ fn previews_cannot_change_outputs_that_need_confirmation() {
     let result = state(&mut f, &id);
     assert_eq!(result["state"], "rejected", "{result}");
     assert!(backend.outputs[1].current.enabled);
+}
+
+#[test]
+fn the_default_file_parses_to_the_defaults() {
+    let document = schema::parse(files::DEFAULT_SOURCE).expect("default file parses");
+    assert_eq!(document, Document::default());
+}
+
+#[test]
+fn every_commented_default_is_valid_and_matches_the_defaults() {
+    let uncommented: String = files::DEFAULT_SOURCE
+        .lines()
+        .map(|line| {
+            let body = line.strip_prefix("# ").unwrap_or(line);
+            let setting = body.starts_with('[')
+                || body.split_once(" = ").is_some_and(|(key, _)| {
+                    key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                });
+            if setting { body } else { line }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let document = schema::parse(&uncommented).expect("uncommented defaults parse");
+    let defaults = Document::default();
+    assert_eq!(document.animations, defaults.animations);
+    assert_eq!(document.layer_blur, defaults.layer_blur);
+    assert_eq!(document.decorations, defaults.decorations);
+    assert_eq!(document.outputs, defaults.outputs);
+    assert_eq!(document.keyboard.layouts, Some(vec!["us".to_owned()]));
+}
+
+#[test]
+fn a_missing_file_gets_the_commented_defaults_at_startup() {
+    let root = std::env::temp_dir().join(format!("floaters-default-{}", files::token().unwrap()));
+    let path = root.join("floaters").join("config.toml");
+    let storage = files::Storage::start(path.clone(), root.join("state"), true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let startup = loop {
+        match storage.poll() {
+            Ok(files::Event::Startup(startup)) => break startup,
+            Ok(_) => {}
+            Err(_) => {
+                assert!(Instant::now() < deadline, "no startup event");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    drop(storage);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(text, files::DEFAULT_SOURCE);
+    let source = startup.source.unwrap();
+    assert_eq!(source.revision, files::revision(text.as_bytes()));
 }

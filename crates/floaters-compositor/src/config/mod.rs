@@ -271,7 +271,8 @@ impl Coordinator {
             next_transaction: 1,
             event_sequence: 1,
             last_publication: Instant::now(),
-            storage: Storage::start(path, state)?,
+            // Safe mode ignores the file, so it doesn't create one either.
+            storage: Storage::start(path, state, !safe_mode)?,
             preparation: prepare::Worker::start()?,
             storage_available: true,
             initialized: false,

@@ -1,0 +1,38 @@
+# Floaters configuration. Floaters wrote this file because none existed.
+# Every setting below is commented out and shows its default value; remove the
+# leading "# " to change one. docs/configuration-usage.md describes each field.
+# Display settings and other settings apps save into this file and keep these
+# comments.
+schema_version = 1
+
+# [animations]
+# enabled = true
+# duration_scale = 1.0
+# curve = [0.143, 0.737, 0.397, 1.0]
+
+# [layer_blur]
+# enabled = true
+# namespaces = ["floaters-taskbar", "floaters-launcher", "floaters-menu", "floaters-picker", "floaters-layouts"]
+# size = 12.0
+# passes = 3
+# saturation = 1.0
+# contrast = 1.0
+# color_bias = [0.0, 0.0, 0.0]
+
+# [decorations]
+# title_active = [0.16, 0.21, 0.30, 1.0]
+# title_inactive = [0.14, 0.16, 0.20, 1.0]
+# border_active = [0.32, 0.46, 0.68, 1.0]
+# border_inactive = [0.22, 0.25, 0.31, 1.0]
+
+# Unset keyboard fields come from the system's layout configuration.
+# [keyboard]
+# layouts = ["us"]
+# model = "pc105"
+# options = ""
+
+# Outputs use each display's preferred mode and sit left to right until the
+# Display settings app saves rules here. "max_refresh_rate" picks the fastest
+# mode at the preferred size instead.
+# [outputs]
+# policy = "preferred"

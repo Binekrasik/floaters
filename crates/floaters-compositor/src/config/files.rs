@@ -126,14 +126,20 @@ pub(super) struct Storage {
     thread: Option<JoinHandle<()>>,
 }
 impl Storage {
-    pub(super) fn start(path: PathBuf, state: PathBuf) -> std::io::Result<Self> {
+    pub(super) fn start(
+        path: PathBuf,
+        state: PathBuf,
+        write_default: bool,
+    ) -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::sync_channel(2);
         let (results, receiver) = mpsc::sync_channel(8);
         let stop = Arc::new(AtomicBool::new(false));
         let cancellation = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("floaters-storage".into())
-            .spawn(move || storage_loop(&path, &state, &jobs, &results, &cancellation))?;
+            .spawn(move || {
+                storage_loop(&path, &state, write_default, &jobs, &results, &cancellation);
+            })?;
         Ok(Self {
             sender,
             receiver: Some(receiver),
@@ -165,9 +171,14 @@ impl Drop for Storage {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Jobs, file notifications and the fallback rescan share one worker loop"
+)]
 fn storage_loop(
     path: &Path,
     state: &Path,
+    write_default: bool,
     jobs: &Receiver<Job>,
     results: &SyncSender<Event>,
     stop: &AtomicBool,
@@ -177,8 +188,16 @@ fn storage_loop(
     if let Err(diagnostic) = &state_lock {
         diagnostics.push(diagnostic.clone());
     }
-    let Ok(mut previous) = send_startup(path, state, results, diagnostics, state_lock.is_ok())
-    else {
+    let write_available = state_lock.is_ok();
+    let startup = send_startup(
+        path,
+        state,
+        results,
+        diagnostics,
+        write_available,
+        write_default,
+    );
+    let Ok(mut previous) = startup else {
         return;
     };
     let (mut watcher, watch_events) = create_watcher();
@@ -278,9 +297,26 @@ fn send_startup(
     results: &SyncSender<Event>,
     mut diagnostics: Vec<Diagnostic>,
     write_available: bool,
+    write_default: bool,
 ) -> Result<Option<Revision>, Box<mpsc::SendError<Event>>> {
     let recovery = read_recovery(state, &mut diagnostics);
-    let source = read_source(path);
+    let mut source = read_source(path);
+    if write_available
+        && write_default
+        && source
+            .as_ref()
+            .is_ok_and(|source| source.revision == Revision::Missing)
+    {
+        match write_default_source(path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "wrote the default configuration file");
+                source = read_source(path);
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "write the default configuration file");
+            }
+        }
+    }
     let previous = source.as_ref().ok().map(|source| source.revision.clone());
     results.send(Event::Startup(Startup {
         source,
@@ -289,6 +325,31 @@ fn send_startup(
         write_available,
     }))?;
     Ok(previous)
+}
+
+/// Commented defaults written when the configuration file is missing at startup.
+pub(super) const DEFAULT_SOURCE: &str = include_str!("default.toml");
+
+/// Writes [`DEFAULT_SOURCE`] to `path` unless something already exists there.
+fn write_default_source(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        result => result?,
+    };
+    file.write_all(DEFAULT_SOURCE.as_bytes())?;
+    file.sync_all()?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn create_watcher() -> (Option<notify::RecommendedWatcher>, Receiver<()>) {
