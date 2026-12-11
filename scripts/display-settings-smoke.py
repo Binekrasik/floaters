@@ -34,7 +34,7 @@ APP_ID = "floaters-display-settings"
 BTN_LEFT = 272
 KEY_ENTER = 28
 KEY_ESC = 1
-OUTPUTS = ["1920x1080@60", "1280x1024@60"]
+OUTPUTS = ["1920x1080@60,1280x720@60", "1280x1024@60"]
 
 # The app's layout at scale 1, from crates/floaters-display/src/app.rs.
 TITLE_BAR = 44
@@ -48,6 +48,10 @@ OK_CENTRE = 215
 HEADER_TOGGLES = 332  # from the window's top edge
 SWITCH_X = 38
 MAIN_CHECKBOX_X = 203
+FIELD_X = 326  # the middle of the dropdown buttons
+RESOLUTION_Y = 430
+LIST_FIRST_ROW = 45  # from the dropdown's middle to the middle of its list's first row
+LIST_ROW = 36
 
 
 class Failure(Exception):
@@ -214,9 +218,30 @@ class Session:
 
 
 class Window:
+    """The app's window. Its place is read again before each use, since moving an output moves
+    the windows on it."""
+
     def __init__(self, session, info):
         self.session = session
+        self.id = info["id"]
+        self.refresh()
+
+    def refresh(self):
+        info = next((w for w in self.session.snapshot()["windows"] if w["id"] == self.id), None)
+        if info is None:
+            raise Failure("the display settings window disappeared")
         self.x, self.y, self.width, self.height = info["geometry"]
+        self.output = info["output"]
+        return self
+
+    def capture(self, name):
+        """Writes the output showing the window to `name`.png in the artifacts."""
+        self.refresh()
+        outputs = {o["id"]: o["name"] for o in self.session.snapshot()["outputs"]}
+        path = self.session.artifacts / f"{name}.png"
+        path.unlink(missing_ok=True)
+        self.session.exchange(dict(version=1, command=dict(type="capture", output=outputs[self.output], path=str(path))))
+        self.session.wait(lambda: path.exists() and path.stat().st_size > 0, f"the {name} capture", timeout=5)
 
     def canvas(self):
         return (self.x + PADDING, self.y + TITLE_BAR + PADDING, self.width - 2 * PADDING, CANVAS_HEIGHT)
@@ -260,28 +285,42 @@ class Window:
         return rects
 
     def centre_of(self, outputs, name):
+        self.refresh()
         rects = self.rects(outputs)
         to_screen = self.fit(list(rects.values()))
         x, y, w, h = rects[name]
         return to_screen(x + w / 2, y + h / 2)
 
     def point_for(self, outputs, logical):
+        self.refresh()
         return self.fit(list(self.rects(outputs).values()))(*logical)
 
     def apply(self):
+        self.refresh()
         self.session.click(self.x + self.width - APPLY_CENTRE, self.y + self.height - BUTTON_ROW_CENTRE)
 
     def cancel(self):
+        self.refresh()
         self.session.click(self.x + self.width - CANCEL_CENTRE, self.y + self.height - BUTTON_ROW_CENTRE)
 
     def ok(self):
+        self.refresh()
         self.session.click(self.x + self.width - OK_CENTRE, self.y + self.height - BUTTON_ROW_CENTRE)
 
     def toggle_enabled(self):
+        self.refresh()
         self.session.click(self.x + SWITCH_X, self.y + HEADER_TOGGLES)
 
     def toggle_main(self):
+        self.refresh()
         self.session.click(self.x + MAIN_CHECKBOX_X, self.y + HEADER_TOGGLES)
+
+    def pick_resolution(self, row):
+        """Opens the resolution dropdown and picks its `row`th entry, from 0."""
+        self.refresh()
+        self.session.click(self.x + FIELD_X, self.y + RESOLUTION_Y)
+        time.sleep(0.3)
+        self.session.click(self.x + FIELD_X, self.y + RESOLUTION_Y + LIST_FIRST_ROW + row * LIST_ROW)
 
 
 def expect(condition, message):
@@ -308,6 +347,7 @@ def run(session):
     start = window.centre_of(outputs, second)
     target = window.point_for(outputs, (300 + 640, 1100 + 512))
     session.drag(start, target)
+    window.capture("01-dragged")
     window.apply()
     moved = session.wait(lambda: session.outputs()[second]["current"]["position"] == [300, 1080] and session.outputs(),
                          "output 2 below output 1", timeout=8)
@@ -332,6 +372,7 @@ def run(session):
     outputs = session.outputs()
     session.click(*window.centre_of(outputs, second))
     window.toggle_main()
+    window.capture("02-main-display")
     window.ok()
     session.wait_app_exit("OK to close the window after the commit", timeout=8)
     outputs = session.outputs()
@@ -341,16 +382,35 @@ def run(session):
     results["ok"] = "ok"
     print("ok: output 2 is the main display at the origin")
 
-    # 4. Trials, when enabling an output needs confirmation.
-    if outputs[second]["supports"]["enable"].get("kind") != "confirm":
+    # 4. Trials, when enabling an output or changing its mode needs confirmation.
+    if outputs[first]["supports"]["enable"].get("kind") != "confirm":
         results["trial"] = "skipped: the compositor can't enable or disable simulated outputs"
         print(results["trial"])
         return results
+
     def confirming():
         trial = session.config("config.get").get("trial")
         return trial and trial.get("state") == "confirming"
 
+    # A smaller mode for output 1, kept with Enter. Output 1 shrinks away from the main display,
+    # so the app moves it back against it.
     window = session.start_app()
+    session.click(*window.centre_of(outputs, first))
+    window.pick_resolution(1)
+    window.apply()
+    session.wait(confirming, "the mode trial's card on every output", timeout=8)
+    time.sleep(0.3)
+    window.capture("03-mode-trial")
+    session.key(KEY_ENTER)
+    resized = session.wait(lambda: session.outputs()[first]["current"]["mode"] == "1280x720@60000" and session.outputs(),
+                           "the kept mode", timeout=8)
+    expect(resized[first]["current"]["position"] == [-300, -720], f"output 1 wasn't moved back: {resized[first]['current']}")
+    results["trial_mode"] = "ok"
+    print("trial: 1280x720 kept with Enter, output 1 moved to [-300, -720]")
+    session.stop("app")
+
+    window = session.start_app()
+    outputs = session.outputs()
     session.click(*window.centre_of(outputs, first))
     window.toggle_enabled()
     window.apply()
@@ -384,6 +444,8 @@ def run(session):
     session.wait(lambda: not session.config("config.get").get("trial"), "the countdown to end", timeout=25)
     expect(not session.outputs()[first]["current"]["enabled"], "the timed-out change stayed")
     expect(session.app_running(), "a revert closed the window")
+    time.sleep(0.5)
+    window.capture("04-reverted")
     results["trial_timeout"] = "ok"
     print("trial: reverted after the countdown")
 
