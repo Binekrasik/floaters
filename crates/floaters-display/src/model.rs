@@ -228,6 +228,17 @@ pub struct Model {
     staged_primary: usize,
     /// Rules for outputs that aren't connected, kept verbatim so Apply doesn't drop them.
     stored_rules: Vec<Value>,
+    /// Settings sent with the last Apply that hasn't been committed. Descriptions that arrive
+    /// during and after its trial would otherwise replace them, and a reverted change must leave
+    /// them staged.
+    submitted: Option<Submission>,
+}
+
+/// Staged settings as they were sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Submission {
+    outputs: Vec<(Identity, OutputSettings)>,
+    primary: Option<Identity>,
 }
 
 impl Model {
@@ -250,7 +261,9 @@ impl Model {
         let staged_primary = previous
             .get(self.staged_primary)
             .filter(|_| self.staged_primary != self.applied_primary)
-            .map(|d| d.description.identity.clone());
+            .map(|d| d.description.identity.clone())
+            .or_else(|| self.submitted.as_ref().and_then(|s| s.primary.clone()));
+        let submitted = self.submitted.as_ref();
         self.topology_epoch = topology.outputs.topology_epoch;
         self.displays = topology
             .outputs
@@ -262,7 +275,14 @@ impl Model {
                 let kept = previous
                     .iter()
                     .find(|d| d.description.identity == description.identity && d.edited())
-                    .map(|d| d.staged.clone());
+                    .map(|d| d.staged.clone())
+                    .or_else(|| {
+                        submitted?
+                            .outputs
+                            .iter()
+                            .find(|(identity, _)| identity == &description.identity)
+                            .map(|(_, settings)| settings.clone())
+                    });
                 let mut staged = kept.unwrap_or_else(|| description.current.clone());
                 if staged
                     .mode
@@ -511,10 +531,26 @@ impl Model {
     /// Drops every staged edit, after a change the compositor committed and described: what
     /// it reports is now the truth, even where it rounded a value differently.
     pub fn discard_edits(&mut self) {
+        self.submitted = None;
         for display in &mut self.displays {
             display.staged = display.description.current.clone();
         }
         self.staged_primary = self.applied_primary;
+    }
+
+    /// Remembers the staged settings as sent, so they stay staged until the change commits.
+    pub fn remember_submission(&mut self) {
+        self.submitted = Some(Submission {
+            outputs: self
+                .displays
+                .iter()
+                .map(|d| (d.description.identity.clone(), d.staged.clone()))
+                .collect(),
+            primary: self
+                .displays
+                .get(self.staged_primary)
+                .map(|d| d.description.identity.clone()),
+        });
     }
 
     /// Records the staged settings as applied, for a fixture with no compositor behind it.
@@ -835,6 +871,31 @@ pub(crate) mod tests {
         assert_eq!(model.selected().map(|d| d.number), Some(2));
         assert_eq!(model.displays()[1].staged.overscan, 5);
         assert!(model.is_dirty());
+    }
+
+    #[test]
+    fn a_reverted_change_stays_staged() {
+        let mut model = Model::new(topology());
+        model.set_overscan(1, 5);
+        model.set_primary(1);
+        let sent = model.patch();
+        model.remember_submission();
+        // During the trial the compositor describes the change as current.
+        let mut trial = topology();
+        trial.outputs.topology_epoch = 8;
+        for (index, output) in trial.outputs.outputs.iter_mut().enumerate() {
+            output.current = model.displays()[index].staged.clone();
+            output.primary = index == 1;
+        }
+        model.reload(trial);
+        assert!(!model.is_dirty());
+        // The revert describes the old settings again.
+        let mut reverted = topology();
+        reverted.outputs.topology_epoch = 9;
+        model.reload(reverted);
+        assert_eq!(model.displays()[1].staged.overscan, 5);
+        assert!(model.is_dirty());
+        assert_eq!(model.patch(), sent);
     }
 
     #[test]

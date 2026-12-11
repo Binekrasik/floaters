@@ -233,6 +233,9 @@ impl DisplaySettings {
         }
         self.open = None;
         self.applied_at = Some(epoch);
+        if let Some(model) = self.model_mut() {
+            model.remember_submission();
+        }
         match (&self.source, &self.client) {
             (Source::Fixture(_), _) => {
                 if let Some(model) = self.model_mut() {
