@@ -20,8 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use thornyui_app::{
-    App, AppContext, Decorations, Element, Icon, SendError, TimerId, WidgetExt, WindowId,
-    WindowState, hstack,
+    App, AppContext, AppEvent, Decorations, Element, Icon, Key, KeyEvent, SendError, TimerId,
+    WidgetExt, WindowId, WindowState, hstack,
     thornyui::{Image, Theme, text::FontWeight, theme::TEXT_CAPTION},
     vstack,
     widgets::{
@@ -45,7 +45,9 @@ const FIELD_WIDTH: f32 = 260.0;
 /// Width of the value next to a slider.
 const VALUE_WIDTH: f32 = 72.0;
 /// Height of the arrangement canvas.
-const CANVAS_HEIGHT: f32 = 210.0;
+const CANVAS_HEIGHT: f32 = 260.0;
+/// Widest the content gets; a maximized window centres it.
+const MAX_CONTENT_WIDTH: f32 = 1000.0;
 /// Space between cards.
 const SECTION_GAP: f32 = 14.0;
 /// Rotations in the orientation list's order.
@@ -420,6 +422,19 @@ impl App for DisplaySettings {
         }
     }
 
+    fn event(&self, _window: WindowId, event: &AppEvent) -> Option<Message> {
+        // Escape works like Cancel once no widget, such as an open list, wants it.
+        match event {
+            AppEvent::Key(KeyEvent {
+                key: Key::Escape,
+                pressed: true,
+                repeat: false,
+                ..
+            }) => Some(Message::Cancel),
+            _ => None,
+        }
+    }
+
     fn update(&mut self, message: Message, cx: &mut AppContext<'_, Message>) {
         match message {
             Message::Select(index) => {
@@ -521,6 +536,8 @@ impl App for DisplaySettings {
                 bottom: 16.0,
             }),
         ];
+        let content =
+            container(container(content).max_width(MAX_CONTENT_WIDTH)).align_x(Align::Center);
         let mut view = layers(content);
         if let (Some(field), Some(display)) = (self.open, self.model().and_then(Model::selected)) {
             let (choices, current) = choices(field, display);

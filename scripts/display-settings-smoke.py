@@ -14,7 +14,7 @@ its client, and drives the app with synthetic pointer input:
    Without such a setting, the trial steps are reported as skipped.
 
 Widget positions come from the app's fixed layout at scale 1 with the default theme: a 44 px
-title bar, 18 px of padding, a 210 px arrangement canvas and the button row at the bottom.
+title bar, 18 px of padding, a 260 px arrangement canvas and the button row at the bottom.
 Every log is checked for panics, "Validation Error" and "VUID-".
 """
 import argparse
@@ -39,17 +39,17 @@ OUTPUTS = ["1920x1080@60,1280x720@60", "1280x1024@60"]
 # The app's layout at scale 1, from crates/floaters-display/src/app.rs.
 TITLE_BAR = 44
 PADDING = 18
-CANVAS_HEIGHT = 210
+CANVAS_HEIGHT = 260
 CANVAS_INSET = 20
 BUTTON_ROW_CENTRE = 34  # from the window's bottom edge
 APPLY_CENTRE = 54  # from the window's right edge
 CANCEL_CENTRE = 136
 OK_CENTRE = 215
-HEADER_TOGGLES = 332  # from the window's top edge
+HEADER_TOGGLES = CANVAS_HEIGHT + 122  # from the window's top edge
 SWITCH_X = 38
 MAIN_CHECKBOX_X = 203
 FIELD_X = 326  # the middle of the dropdown buttons
-RESOLUTION_Y = 430
+RESOLUTION_Y = CANVAS_HEIGHT + 220
 LIST_FIRST_ROW = 45  # from the dropdown's middle to the middle of its list's first row
 LIST_ROW = 36
 

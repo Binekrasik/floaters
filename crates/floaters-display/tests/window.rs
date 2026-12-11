@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thornyui_app::{
-    AppHost, HostOptions, Input, PointerButton, Size, WindowId,
+    AppHost, HostOptions, Input, Key, KeyEvent, PointerButton, Size, WindowId,
     thornyui::{Scene, TextSystem, rgba, software},
 };
 
@@ -37,6 +37,7 @@ fn topology(name: &str) -> Topology {
 struct Harness {
     host: AppHost<DisplaySettings>,
     now: Instant,
+    size: Size,
 }
 
 impl Harness {
@@ -53,6 +54,7 @@ impl Harness {
         let mut harness = Self {
             host,
             now: Instant::now(),
+            size: SIZE,
         };
         harness.settle();
         harness
@@ -158,7 +160,13 @@ impl Harness {
         let Some(dir) = std::env::var_os("FLOATERS_DISPLAY_SHOTS") else {
             return;
         };
-        let image = software::render(&scene, 580, 1000, rgba(0x0000_0000)).expect("renders");
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "test window sizes are small whole numbers"
+        )]
+        let (width, height) = (self.size.width as u32, self.size.height as u32);
+        let image = software::render(&scene, width, height, rgba(0x0000_0000)).expect("renders");
         let path = PathBuf::from(dir).join(format!("{name}.png"));
         std::fs::write(&path, image.encode_png().expect("encodes")).expect("writes the shot");
     }
@@ -275,6 +283,39 @@ fn ok_closes_and_cancel_closes() {
     let mut h = Harness::new("three-outputs");
     h.click("cancel");
     assert!(h.host.finished());
+}
+
+#[test]
+fn escape_closes_once_no_list_is_open() {
+    let mut h = Harness::new("three-outputs");
+    h.click("resolution");
+    assert_eq!(h.app().open_dropdown(), Some(Field::Resolution));
+    let escape = || Input::Key(KeyEvent::press(Key::Escape, None));
+    h.host.input(WindowId::MAIN, escape());
+    h.settle();
+    assert_eq!(
+        h.app().open_dropdown(),
+        None,
+        "Escape closes the open list first"
+    );
+    assert!(!h.host.finished());
+    h.host.input(WindowId::MAIN, escape());
+    h.settle();
+    assert!(h.host.finished(), "then it closes the window like Cancel");
+}
+
+#[test]
+fn wide_windows_centre_the_content_at_1000_pixels() {
+    let mut h = Harness::new("three-outputs");
+    h.size = Size::new(1920.0, 1000.0);
+    h.host.resized(WindowId::MAIN, h.size, 1.0);
+    h.settle();
+    let (x, _, width, _) = h.bounds("options");
+    assert!((width - 1000.0).abs() < 1.0, "{width}");
+    assert!((x - 460.0).abs() < 1.0, "{x}");
+    let (_, _, _, height) = h.bounds("arrangement");
+    assert!((height - 260.0).abs() < 1.0, "{height}");
+    h.shot("12-wide");
 }
 
 #[test]
