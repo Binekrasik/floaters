@@ -1,0 +1,82 @@
+{
+  "topology_epoch": 1,
+  "outputs": [
+    {
+      "identity": {
+        "connector": "HEADLESS-1",
+        "make": null,
+        "model": null,
+        "serial": null
+      },
+      "session_output": 1,
+      "label": "HEADLESS-1",
+      "physical_mm": null,
+      "primary": true,
+      "modes": [
+        {
+          "id": "HEADLESS-1:1920x1080@60",
+          "width": 1920,
+          "height": 1080,
+          "refresh_mhz": 60000,
+          "preferred": true,
+          "interlaced": false
+        }
+      ],
+      "current": {
+        "enabled": true,
+        "mode": "HEADLESS-1:1920x1080@60",
+        "position": [
+          0,
+          0
+        ],
+        "scale": 1.0,
+        "transform": "normal",
+        "overscan": 0,
+        "vrr": false,
+        "hdr": false,
+        "color_profile": null
+      },
+      "supports": {
+        "enable": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "mode": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "position": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "scale": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "scales": [],
+        "transform": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "overscan": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "overscan_max": 10,
+        "vrr": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "hdr": {
+          "kind": "unsupported",
+          "reason": "This display doesn't support HDR"
+        },
+        "color_profile": {
+          "kind": "unsupported",
+          "reason": "Floaters can't change this yet"
+        },
+        "color_profiles": []
+      }
+    }
+  ]
+}

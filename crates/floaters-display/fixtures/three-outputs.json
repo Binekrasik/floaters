@@ -1,0 +1,347 @@
+{
+  "topology_epoch": 3,
+  "outputs": [
+    {
+      "identity": {
+        "connector": "DP-1",
+        "make": "MSI",
+        "model": "G2712",
+        "serial": null
+      },
+      "session_output": 1,
+      "label": "MSI G2712",
+      "physical_mm": [
+        597,
+        336
+      ],
+      "primary": false,
+      "modes": [
+        {
+          "id": "DP-1:2560x1440@165",
+          "width": 2560,
+          "height": 1440,
+          "refresh_mhz": 164956,
+          "preferred": true,
+          "interlaced": false
+        },
+        {
+          "id": "DP-1:2560x1440@144",
+          "width": 2560,
+          "height": 1440,
+          "refresh_mhz": 143973,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "DP-1:2560x1440@120",
+          "width": 2560,
+          "height": 1440,
+          "refresh_mhz": 119998,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "DP-1:2560x1440@60",
+          "width": 2560,
+          "height": 1440,
+          "refresh_mhz": 59951,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "DP-1:1920x1080@60",
+          "width": 1920,
+          "height": 1080,
+          "refresh_mhz": 60000,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "DP-1:1920x1080@59.94",
+          "width": 1920,
+          "height": 1080,
+          "refresh_mhz": 59940,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "DP-1:1280x720@60",
+          "width": 1280,
+          "height": 720,
+          "refresh_mhz": 60000,
+          "preferred": false,
+          "interlaced": false
+        }
+      ],
+      "current": {
+        "enabled": true,
+        "mode": "DP-1:2560x1440@165",
+        "position": [
+          -2560,
+          -360
+        ],
+        "scale": 1.0,
+        "transform": "normal",
+        "overscan": 0,
+        "vrr": true,
+        "hdr": false,
+        "color_profile": null
+      },
+      "supports": {
+        "enable": {
+          "kind": "confirm"
+        },
+        "mode": {
+          "kind": "confirm"
+        },
+        "position": {
+          "kind": "live"
+        },
+        "scale": {
+          "kind": "confirm"
+        },
+        "scales": [
+          1.0,
+          1.25,
+          1.5,
+          1.75,
+          2.0
+        ],
+        "transform": {
+          "kind": "confirm"
+        },
+        "overscan": {
+          "kind": "confirm"
+        },
+        "overscan_max": 10,
+        "vrr": {
+          "kind": "confirm"
+        },
+        "hdr": {
+          "kind": "unsupported",
+          "reason": "This display doesn't support HDR"
+        },
+        "color_profile": {
+          "kind": "confirm"
+        },
+        "color_profiles": [
+          {
+            "path": "/usr/share/color/icc/colord/sRGB.icc",
+            "name": "sRGB"
+          },
+          {
+            "path": "/usr/share/color/icc/colord/AdobeRGB1998.icc",
+            "name": "Adobe RGB (1998)"
+          }
+        ]
+      }
+    },
+    {
+      "identity": {
+        "connector": "HDMI-A-1",
+        "make": "Samsung",
+        "model": "S27F358",
+        "serial": "H4ZN404738"
+      },
+      "session_output": 2,
+      "label": "Samsung S27F358",
+      "physical_mm": [
+        598,
+        336
+      ],
+      "primary": true,
+      "modes": [
+        {
+          "id": "HDMI-A-1:1920x1080@75",
+          "width": 1920,
+          "height": 1080,
+          "refresh_mhz": 74973,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "HDMI-A-1:1920x1080@60",
+          "width": 1920,
+          "height": 1080,
+          "refresh_mhz": 60000,
+          "preferred": true,
+          "interlaced": false
+        },
+        {
+          "id": "HDMI-A-1:1600x900@60",
+          "width": 1600,
+          "height": 900,
+          "refresh_mhz": 60000,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "HDMI-A-1:1280x1024@60",
+          "width": 1280,
+          "height": 1024,
+          "refresh_mhz": 60020,
+          "preferred": false,
+          "interlaced": false
+        }
+      ],
+      "current": {
+        "enabled": true,
+        "mode": "HDMI-A-1:1920x1080@60",
+        "position": [
+          0,
+          0
+        ],
+        "scale": 1.0,
+        "transform": "normal",
+        "overscan": 0,
+        "vrr": false,
+        "hdr": false,
+        "color_profile": null
+      },
+      "supports": {
+        "enable": {
+          "kind": "confirm"
+        },
+        "mode": {
+          "kind": "confirm"
+        },
+        "position": {
+          "kind": "live"
+        },
+        "scale": {
+          "kind": "confirm"
+        },
+        "scales": [
+          1.0,
+          1.25,
+          1.5,
+          1.75,
+          2.0
+        ],
+        "transform": {
+          "kind": "confirm"
+        },
+        "overscan": {
+          "kind": "confirm"
+        },
+        "overscan_max": 10,
+        "vrr": {
+          "kind": "confirm"
+        },
+        "hdr": {
+          "kind": "unsupported",
+          "reason": "This display doesn't support HDR"
+        },
+        "color_profile": {
+          "kind": "confirm"
+        },
+        "color_profiles": [
+          {
+            "path": "/usr/share/color/icc/colord/sRGB.icc",
+            "name": "sRGB"
+          },
+          {
+            "path": "/usr/share/color/icc/colord/AdobeRGB1998.icc",
+            "name": "Adobe RGB (1998)"
+          }
+        ]
+      }
+    },
+    {
+      "identity": {
+        "connector": "DP-2",
+        "make": "Dell",
+        "model": "1908FP",
+        "serial": null
+      },
+      "session_output": 3,
+      "label": "Dell 1908FP",
+      "physical_mm": [
+        376,
+        301
+      ],
+      "primary": false,
+      "modes": [
+        {
+          "id": "DP-2:1280x1024@75",
+          "width": 1280,
+          "height": 1024,
+          "refresh_mhz": 75025,
+          "preferred": true,
+          "interlaced": false
+        },
+        {
+          "id": "DP-2:1280x1024@60",
+          "width": 1280,
+          "height": 1024,
+          "refresh_mhz": 60020,
+          "preferred": false,
+          "interlaced": false
+        },
+        {
+          "id": "DP-2:1024x768@60",
+          "width": 1024,
+          "height": 768,
+          "refresh_mhz": 60004,
+          "preferred": false,
+          "interlaced": false
+        }
+      ],
+      "current": {
+        "enabled": true,
+        "mode": "DP-2:1280x1024@75",
+        "position": [
+          1920,
+          56
+        ],
+        "scale": 1.0,
+        "transform": "normal",
+        "overscan": 0,
+        "vrr": false,
+        "hdr": false,
+        "color_profile": null
+      },
+      "supports": {
+        "enable": {
+          "kind": "confirm"
+        },
+        "mode": {
+          "kind": "confirm"
+        },
+        "position": {
+          "kind": "live"
+        },
+        "scale": {
+          "kind": "confirm"
+        },
+        "scales": [
+          1.0,
+          1.25,
+          1.5,
+          1.75,
+          2.0
+        ],
+        "transform": {
+          "kind": "confirm"
+        },
+        "overscan": {
+          "kind": "unsupported",
+          "reason": "Overscan isn't available on this connector"
+        },
+        "overscan_max": 10,
+        "vrr": {
+          "kind": "unsupported",
+          "reason": "This display doesn't support variable refresh rate"
+        },
+        "hdr": {
+          "kind": "unsupported",
+          "reason": "This display doesn't support HDR"
+        },
+        "color_profile": {
+          "kind": "confirm"
+        },
+        "color_profiles": []
+      }
+    }
+  ]
+}

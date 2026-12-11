@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Display settings
+Comment=Arrange monitors and change their resolution, refresh rate and scale
+Exec=floaters-display-settings
+Icon=floaters-display-settings
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=monitor;screen;display;resolution;refresh;scale;rotation;
+StartupNotify=true
+StartupWMClass=floaters-display-settings
