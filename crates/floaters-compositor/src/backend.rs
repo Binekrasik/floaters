@@ -538,11 +538,11 @@ fn drm_supports(info: &crate::outputs::edid::ConnectorInfo, modes: usize) -> Out
     } else {
         crate::outputs::unsupported("This display reports no modes")
     };
-    supports.vrr = crate::outputs::unsupported(if info.vrr_capable {
-        "Floaters can't drive variable refresh rate yet"
+    supports.vrr = if info.vrr_capable {
+        Support::Confirm
     } else {
-        "This display doesn't support variable refresh rate"
-    });
+        crate::outputs::unsupported("This display doesn't support variable refresh rate")
+    };
     let hdr = info.edid.as_ref().is_some_and(|edid| edid.hdr) && info.hdr_metadata;
     supports.hdr = crate::outputs::unsupported(if hdr {
         "Floaters can't drive HDR displays yet"
@@ -621,6 +621,7 @@ impl crate::outputs::OutputBackend for NativeBackend {
             );
             description.current.transform = output.transform;
             description.current.overscan = output.overscan;
+            description.current.vrr = output.scanout.vrr_enabled();
             description
         });
         let disabled = self.disabled.iter().map(|output| {
@@ -685,6 +686,43 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 ));
             }
             switched.push((index, previous));
+        }
+        // Variable refresh on enabled outputs, also checked with TEST_ONLY commits.
+        let mut toggled = Vec::new();
+        for planned in plan.outputs.iter().filter(|planned| planned.enabled) {
+            let Some(index) = self
+                .outputs
+                .iter()
+                .position(|output| output.output.name() == planned.connector)
+            else {
+                continue;
+            };
+            let output = &mut self.outputs[index];
+            if output.scanout.vrr_enabled() == planned.vrr {
+                continue;
+            }
+            if let Err(error) = output.scanout.use_vrr(planned.vrr) {
+                for index in toggled {
+                    let output: &mut NativeOutput = &mut self.outputs[index];
+                    let restore = !output.scanout.vrr_enabled();
+                    if let Err(error) = output.scanout.use_vrr(restore) {
+                        tracing::error!(?error, output = %output.output.name(), "restore VRR");
+                    }
+                }
+                for (index, previous) in switched {
+                    let output: &mut NativeOutput = &mut self.outputs[index];
+                    if let Err(error) = output.scanout.use_mode(previous) {
+                        tracing::error!(?error, output = %output.output.name(), "restore mode");
+                    }
+                }
+                return Err(failed(
+                    "outputs.rules.vrr",
+                    format!("The display refused variable refresh rate: {error}"),
+                ));
+            }
+            tracing::info!(output = %planned.connector, vrr = planned.vrr, "variable refresh rate changed");
+            output.schedule.request_damage();
+            toggled.push(index);
         }
         for (index, _) in &switched {
             let output = &mut self.outputs[*index];
@@ -789,6 +827,12 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
                 output.schedule.request_damage();
+            }
+            // Outputs enabled by this plan start without variable refresh.
+            if output.scanout.vrr_enabled() != planned.vrr
+                && let Err(error) = output.scanout.use_vrr(planned.vrr)
+            {
+                tracing::warn!(?error, output = %planned.connector, "variable refresh rate refused");
             }
             if output.transform != planned.transform || output.overscan != planned.overscan {
                 output.cancel_prepared();

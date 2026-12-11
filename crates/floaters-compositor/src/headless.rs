@@ -188,6 +188,8 @@ pub(crate) struct HeadlessOutput {
     transform: crate::config::schema::Transform,
     /// Overscan inset in percent of the mode on every edge.
     overscan: u8,
+    /// Simulated variable refresh; frames keep their fixed pacing.
+    vrr: bool,
 }
 
 impl HeadlessOutput {
@@ -700,6 +702,7 @@ impl HeadlessBackend {
                 global: Some(global),
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
+                vrr: false,
             });
             x = x.saturating_add(i32::try_from(width)?);
         }
@@ -1391,11 +1394,11 @@ impl HeadlessOutput {
         supports.transform = Support::Confirm;
         supports.overscan = Support::Confirm;
         supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
-        supports.vrr = unsupported(if self.spec.vrr {
-            "Floaters can't drive variable refresh rate yet"
+        supports.vrr = if self.spec.vrr {
+            Support::Confirm
         } else {
-            "This display doesn't support variable refresh rate"
-        });
+            unsupported("This display doesn't support variable refresh rate")
+        };
         supports.hdr = unsupported(if self.spec.hdr {
             "Floaters can't drive HDR displays yet"
         } else {
@@ -1423,6 +1426,7 @@ impl HeadlessOutput {
             current: floaters_ipc::outputs::OutputSettings {
                 transform: self.transform,
                 overscan: self.overscan,
+                vrr: self.vrr,
                 ..crate::outputs::plain_settings(self.enabled, current, self.origin)
             },
             modes: self.modes(),
@@ -1607,6 +1611,10 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
                 output
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
+            }
+            if output.vrr != planned.vrr {
+                output.vrr = planned.vrr;
+                tracing::info!(output = %planned.connector, vrr = planned.vrr, "simulated variable refresh rate changed");
             }
             if output.transform != planned.transform || output.overscan != planned.overscan {
                 output.discard_frames();

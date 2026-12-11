@@ -197,8 +197,10 @@ class Settings:
         )
 
 
-def rule(identity, enabled=True, mode=None, position=(0, 0), transform=None, overscan=None):
+def rule(identity, enabled=True, mode=None, position=(0, 0), transform=None, overscan=None, vrr=None):
     entry = {"identity": identity, "enabled": enabled, "position": list(position)}
+    if vrr is not None:
+        entry["vrr"] = vrr
     if mode is not None:
         entry["mode"] = mode
     if transform is not None:
@@ -232,7 +234,8 @@ def run(profile, artifacts):
         assert first["primary"] and not second["primary"]
         assert first["supports"]["position"] == {"kind": "live"}
         assert first["supports"]["mode"] == {"kind": "confirm"}
-        assert second["supports"]["vrr"]["kind"] == "unsupported"
+        assert second["supports"]["vrr"] == {"kind": "confirm"}, second
+        assert first["supports"]["vrr"]["kind"] == "unsupported", first
         assert first["supports"]["hdr"] == {"kind": "unsupported", "reason": "This display doesn't support HDR"}
         print("config.outputs: ok")
 
@@ -344,6 +347,18 @@ def run(profile, artifacts):
         assert image.getpixel((40, 40)) == CLEAR, image.getpixel((40, 40))
         assert image.getpixel((1880, 1040)) == CLEAR, image.getpixel((1880, 1040))
         print("overscan: ok")
+
+        request = settings.apply(
+            [rule(identity1, overscan=10), rule(identity2, position=(-1024, 0), transform="90", vrr=True)]
+        )
+        result = settings.wait(request, {"trial", "rejected"})
+        assert result["state"] == "trial", result
+        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
+        compositor.key(KEY_ENTER)
+        result = settings.wait(request, {"committed", "reverted"})
+        assert result["state"] == "committed", result
+        assert compositor.outputs()["outputs"][1]["current"]["vrr"] is True
+        print("variable refresh rate: ok")
         client.terminate()
     finally:
         compositor.close()
