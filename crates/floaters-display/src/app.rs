@@ -550,15 +550,18 @@ impl App for DisplaySettings {
     }
 
     fn close_requested(&mut self, _window: WindowId) -> bool {
-        // Closing during a change cancels it like the Cancel button, which needs the update
-        // loop; the next Cancel or the end of the change closes the window.
-        if self.flow.busy() {
-            if let Some(client) = &self.client {
-                client.send(Request::Cancel);
+        // Closing during a change works like Cancel: it reverts the change, and the window
+        // closes once the compositor reports the end of it.
+        match self.flow.cancel() {
+            Action::Close => true,
+            Action::Revert => {
+                if let Some(client) = &self.client {
+                    client.send(Request::Cancel);
+                }
+                false
             }
-            return false;
+            Action::Stay => false,
         }
-        true
     }
 }
 
