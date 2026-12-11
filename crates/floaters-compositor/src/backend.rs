@@ -136,6 +136,28 @@ pub(crate) struct NativeOutput {
     pub(crate) card_frames: u64,
     /// The next commit performs a modeset; its duration is logged.
     pub(crate) modeset_pending: bool,
+    /// Content rotation.
+    pub(crate) transform: crate::config::schema::Transform,
+    /// Overscan inset in percent of the mode on every edge.
+    pub(crate) overscan: u8,
+}
+
+impl NativeOutput {
+    pub(crate) fn mapping(&self) -> Option<crate::outputs::layout::Mapping> {
+        let (width, height) = self.scanout.pending_mode().size();
+        crate::outputs::layout::mapping(
+            self.origin,
+            (u32::from(width), u32::from(height)),
+            self.overscan,
+            self.transform,
+        )
+    }
+
+    /// Desktop point drawn at the top-left corner of the rotated mode.
+    pub(crate) fn render_origin(&self) -> (i32, i32) {
+        self.mapping()
+            .map_or(self.origin, |mapping| mapping.render_origin)
+    }
 }
 
 /// A connected output the configuration turned off. It holds no CRTC.
@@ -431,6 +453,8 @@ impl NativeBackend {
                 rendering_buffers: Vec::new(),
                 card_frames: 0,
                 modeset_pending: false,
+                transform: crate::config::schema::Transform::Normal,
+                overscan: 0,
             });
             if let Some(output) = self.outputs.last_mut() {
                 output.schedule.request();
@@ -443,19 +467,9 @@ impl NativeBackend {
         Ok(())
     }
     pub(crate) fn areas(&self) -> impl Iterator<Item = (OutputId, Rect)> + '_ {
-        self.outputs.iter().filter_map(|output| {
-            let mode = output.output.current_mode()?;
-            Some((
-                output.id,
-                Rect::new(
-                    output.origin.0,
-                    output.origin.1,
-                    u32::try_from(mode.size.w).ok()?,
-                    u32::try_from(mode.size.h).ok()?,
-                )
-                .ok()?,
-            ))
-        })
+        self.outputs
+            .iter()
+            .filter_map(|output| Some((output.id, output.mapping()?.area)))
     }
 }
 
@@ -516,6 +530,9 @@ fn drm_supports(info: &crate::outputs::edid::ConnectorInfo, modes: usize) -> Out
         crate::outputs::unsupported_all("Floaters can't change this on a running display yet");
     supports.enable = Support::Confirm;
     supports.position = Support::Live;
+    supports.transform = Support::Confirm;
+    supports.overscan = Support::Confirm;
+    supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
     supports.mode = if modes > 0 {
         Support::Confirm
     } else {
@@ -593,7 +610,7 @@ impl NativeBackend {
 impl crate::outputs::OutputBackend for NativeBackend {
     fn describe(&self) -> Vec<OutputDescription> {
         let enabled = self.outputs.iter().map(|output| {
-            drm_description(
+            let mut description = drm_description(
                 &output.output.name(),
                 &output.info,
                 &output.modes,
@@ -601,7 +618,10 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 Some(output.id.0),
                 output.origin,
                 physical_mm(&output.output),
-            )
+            );
+            description.current.transform = output.transform;
+            description.current.overscan = output.overscan;
+            description
         });
         let disabled = self.disabled.iter().map(|output| {
             drm_description(
@@ -756,16 +776,32 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 .set_submission_slots(self.outputs.len().saturating_mul(2));
         }
         for planned in &plan.outputs {
-            if let Some(output) = self
+            let Some(output) = self
                 .outputs
                 .iter_mut()
                 .find(|output| output.output.name() == planned.connector)
-                && output.origin != planned.position
-            {
+            else {
+                continue;
+            };
+            if output.origin != planned.position {
                 output.origin = planned.position;
                 output
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
+                output.schedule.request_damage();
+            }
+            if output.transform != planned.transform || output.overscan != planned.overscan {
+                output.cancel_prepared();
+                output.transform = planned.transform;
+                output.overscan = planned.overscan;
+                output.output.change_current_state(
+                    None,
+                    Some(crate::outputs::layout::smithay_transform(planned.transform)),
+                    None,
+                    None,
+                );
+                output.backdrops = crate::scene::blur::Backdrops::default();
+                output.scanout.reset_buffers();
                 output.schedule.request_damage();
             }
         }

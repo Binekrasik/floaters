@@ -402,11 +402,12 @@ impl Renderer for VulkanRenderer {
     where
         'b: 'a,
     {
-        let size = transform.transform_size(output_size);
-        if size.w <= 0
-            || size.h <= 0
-            || u32::try_from(size.w).ok() != Some(framebuffer.width())
-            || u32::try_from(size.h).ok() != Some(framebuffer.height())
+        // Smithay passes the framebuffer's size and the output transform; elements arrive in
+        // the transformed space, which is what the frame keeps as its size.
+        if output_size.w <= 0
+            || output_size.h <= 0
+            || u32::try_from(output_size.w).ok() != Some(framebuffer.width())
+            || u32::try_from(output_size.h).ok() != Some(framebuffer.height())
         {
             return Err(Error::Invalid("output size does not match framebuffer"));
         }
@@ -415,7 +416,7 @@ impl Renderer for VulkanRenderer {
         Ok(VulkanFrame {
             renderer: self,
             framebuffer,
-            size: output_size,
+            size: transform.transform_size(output_size),
             transform,
             commands: Vec::new(),
             command_count: 0,

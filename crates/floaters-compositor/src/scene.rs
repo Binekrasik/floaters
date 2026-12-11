@@ -1503,16 +1503,12 @@ impl NativeOutput {
 
     /// The pointer position as `(x, y)` when it lies on this output, for cursor cadence tracking.
     fn shown_cursor(&self, pointer: Point<f64, Logical>) -> Option<(f64, f64)> {
-        let mode = self.output.current_mode()?;
-        let size = self
-            .output
-            .current_transform()
-            .transform_size(mode.size)
-            .to_f64()
-            .to_logical(self.output.current_scale().fractional_scale());
-        let x = pointer.x - f64::from(self.origin.0);
-        let y = pointer.y - f64::from(self.origin.1);
-        ((0.0..size.w).contains(&x) && (0.0..size.h).contains(&y)).then_some((pointer.x, pointer.y))
+        let area = self.mapping()?.area;
+        let x = pointer.x - f64::from(area.x());
+        let y = pointer.y - f64::from(area.y());
+        ((0.0..f64::from(area.width())).contains(&x)
+            && (0.0..f64::from(area.height())).contains(&y))
+        .then_some((pointer.x, pointer.y))
     }
     /// Records the committed frame's readiness once its fence is first seen signaled.
     fn observe_committed_readiness(&mut self) {
@@ -1567,8 +1563,13 @@ impl NativeOutput {
                 .as_ref()
                 .is_some_and(|frame| frame.hardware_cursor)
             {
-                let (elements, _) =
-                    cursor_elements(renderer, cursor, cursor_theme, pointer.0, self.origin)?;
+                let (elements, _) = cursor_elements(
+                    renderer,
+                    cursor,
+                    cursor_theme,
+                    pointer.0,
+                    self.render_origin(),
+                )?;
                 let refreshed = !drag_icon
                     && elements.len() == 1
                     && self.scanout.refresh_prepared_cursor(renderer, &elements[0]);
@@ -1671,9 +1672,13 @@ impl NativeOutput {
             cursor,
             cursor_theme,
             pointer_location,
-            self.origin,
+            self.render_origin(),
         )?;
-        let update = if elements.len() == 1 && !self.cursor_plane_disabled {
+        // Rotated outputs draw the cursor with the scene rather than on the cursor plane.
+        let update = if elements.len() == 1
+            && !self.cursor_plane_disabled
+            && self.transform == crate::config::schema::Transform::Normal
+        {
             match self.scanout.queue_cursor_position(
                 renderer,
                 &elements[0],
@@ -1768,7 +1773,7 @@ impl NativeOutput {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
         let (elements, surfaces, guards) =
-            scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
+            scene.elements(renderer, self.id, self.render_origin(), &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
         self.latency
             .record(crate::latency::Metric::SceneCpu, scene_cpu);
@@ -1780,6 +1785,16 @@ impl NativeOutput {
             flags.difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
         } else {
             flags
+        };
+        // Rotated outputs composite everything; plane rotation support varies by driver.
+        let flags = if self.transform == crate::config::schema::Transform::Normal {
+            flags
+        } else {
+            flags.difference(
+                FrameFlags::ALLOW_SCANOUT
+                    | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+                    | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+            )
         };
         let overlap = self.schedule.pending();
         let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);

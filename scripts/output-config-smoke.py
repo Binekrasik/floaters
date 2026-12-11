@@ -25,6 +25,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 CARD_BACKGROUND = (24, 29, 35)
 CARD_SIZE = (480, 152)
 KEY_ENTER = 28
+CLEAR = (9, 11, 17)
 
 
 class Compositor:
@@ -196,10 +197,14 @@ class Settings:
         )
 
 
-def rule(identity, enabled=True, mode=None, position=(0, 0)):
+def rule(identity, enabled=True, mode=None, position=(0, 0), transform=None, overscan=None):
     entry = {"identity": identity, "enabled": enabled, "position": list(position)}
     if mode is not None:
         entry["mode"] = mode
+    if transform is not None:
+        entry["transform"] = transform
+    if overscan is not None:
+        entry["overscan"] = overscan
     return entry
 
 
@@ -302,6 +307,43 @@ def run(profile, artifacts):
         result = settings.wait(request, {"committed", "reverted"})
         assert result["state"] == "committed", result
         print("trial confirmed by Enter: ok")
+
+        # Rotation: the logical area swaps its sides and the capture keeps the mode's size.
+        request = settings.apply([rule(identity1), rule(identity2, position=(-1024, 0), transform="90")])
+        result = settings.wait(request, {"trial", "rejected"})
+        assert result["state"] == "trial", result
+        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
+        compositor.key(KEY_ENTER)
+        result = settings.wait(request, {"committed", "reverted"})
+        assert result["state"] == "committed", result
+        assert geometry(compositor)["Headless-2"] == [-1024, 0, 1024, 1280], geometry(compositor)
+        compositor.test_input({"type": "motion", "x": -900.0, "y": 1200.0})
+        image = compositor.wait_for(
+            lambda: (i := compositor.capture("Headless-2", "rotated-Headless-2.png")) and not card_visible(i) and i,
+            "rotated capture",
+        )
+        assert image.size == (1280, 1024), image.size
+        print("rotation: ok")
+
+        # Overscan: the desktop shrinks by the inset and the inset shows the clear colour.
+        request = settings.apply(
+            [rule(identity1, overscan=10), rule(identity2, position=(-1024, 0), transform="90")]
+        )
+        result = settings.wait(request, {"trial", "rejected"})
+        assert result["state"] == "trial", result
+        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
+        compositor.key(KEY_ENTER)
+        result = settings.wait(request, {"committed", "reverted"})
+        assert result["state"] == "committed", result
+        assert geometry(compositor)["Headless-1"] == [0, 0, 1536, 864], geometry(compositor)
+        image = compositor.wait_for(
+            lambda: (i := compositor.capture("Headless-1", "overscan-Headless-1.png")) and i,
+            "overscan capture",
+        )
+        assert image.size == (1920, 1080), image.size
+        assert image.getpixel((40, 40)) == CLEAR, image.getpixel((40, 40))
+        assert image.getpixel((1880, 1040)) == CLEAR, image.getpixel((1880, 1040))
+        print("overscan: ok")
         client.terminate()
     finally:
         compositor.close()

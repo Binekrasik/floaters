@@ -184,30 +184,45 @@ pub(crate) struct HeadlessOutput {
     /// Whether the output shows part of the desktop; a disabled output has no `wl_output`.
     enabled: bool,
     global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
+    /// Content rotation.
+    transform: crate::config::schema::Transform,
+    /// Overscan inset in percent of the mode on every edge.
+    overscan: u8,
 }
 
 impl HeadlessOutput {
+    fn mapping(&self) -> Option<crate::outputs::layout::Mapping> {
+        let mode = self.output.current_mode()?;
+        crate::outputs::layout::mapping(
+            self.origin,
+            (
+                u32::try_from(mode.size.w).ok()?,
+                u32::try_from(mode.size.h).ok()?,
+            ),
+            self.overscan,
+            self.transform,
+        )
+    }
+
     fn area(&self) -> Option<Rect> {
         if !self.enabled {
             return None;
         }
-        let mode = self.output.current_mode()?;
-        Rect::new(
-            self.origin.0,
-            self.origin.1,
-            u32::try_from(mode.size.w).ok()?,
-            u32::try_from(mode.size.h).ok()?,
-        )
-        .ok()
+        self.mapping().map(|mapping| mapping.area)
+    }
+
+    fn render_origin(&self) -> (i32, i32) {
+        self.mapping()
+            .map_or(self.origin, |mapping| mapping.render_origin)
     }
 
     fn shown_cursor(&self, pointer: Point<f64, Logical>) -> Option<(f64, f64)> {
-        let mode = self.output.current_mode()?;
-        let x = pointer.x - f64::from(self.origin.0);
-        let y = pointer.y - f64::from(self.origin.1);
-        let w = f64::from(mode.size.w);
-        let h = f64::from(mode.size.h);
-        ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((pointer.x, pointer.y))
+        let area = self.mapping()?.area;
+        let x = pointer.x - f64::from(area.x());
+        let y = pointer.y - f64::from(area.y());
+        ((0.0..f64::from(area.width())).contains(&x)
+            && (0.0..f64::from(area.height())).contains(&y))
+        .then_some((pointer.x, pointer.y))
     }
 
     fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
@@ -442,7 +457,7 @@ impl HeadlessOutput {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
         let (elements, surfaces, guards) =
-            scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
+            scene.elements(renderer, self.id, self.render_origin(), &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
         self.latency.record(Metric::SceneCpu, scene_cpu);
         let submission_before = renderer.submission_id();
@@ -683,6 +698,8 @@ impl HeadlessBackend {
                 spec: spec.clone(),
                 enabled: true,
                 global: Some(global),
+                transform: crate::config::schema::Transform::Normal,
+                overscan: 0,
             });
             x = x.saturating_add(i32::try_from(width)?);
         }
@@ -1371,6 +1388,9 @@ impl HeadlessOutput {
         supports.enable = Support::Confirm;
         supports.mode = Support::Confirm;
         supports.position = Support::Live;
+        supports.transform = Support::Confirm;
+        supports.overscan = Support::Confirm;
+        supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
         supports.vrr = unsupported(if self.spec.vrr {
             "Floaters can't drive variable refresh rate yet"
         } else {
@@ -1400,7 +1420,11 @@ impl HeadlessOutput {
             label,
             physical_mm: None,
             primary: false,
-            current: crate::outputs::plain_settings(self.enabled, current, self.origin),
+            current: floaters_ipc::outputs::OutputSettings {
+                transform: self.transform,
+                overscan: self.overscan,
+                ..crate::outputs::plain_settings(self.enabled, current, self.origin)
+            },
             modes: self.modes(),
             supports,
         }
@@ -1583,6 +1607,20 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
                 output
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
+            }
+            if output.transform != planned.transform || output.overscan != planned.overscan {
+                output.discard_frames();
+                output.transform = planned.transform;
+                output.overscan = planned.overscan;
+                output.output.change_current_state(
+                    None,
+                    Some(crate::outputs::layout::smithay_transform(planned.transform)),
+                    None,
+                    None,
+                );
+                output.damage = OutputDamageTracker::from_output(&output.output);
+                output.backdrops = crate::scene::blur::Backdrops::default();
+                output.swapchain.reset_ages();
             }
             output.schedule.request_damage();
         }

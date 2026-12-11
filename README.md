@@ -395,7 +395,7 @@ The pointer-lock test runs SDL clients through two nested Floaters seats. It che
 python3 scripts/pointer-lock-smoke.py --release
 ```
 
-The output configuration test runs headless Floaters with two simulated outputs. `--headless-output` takes `WxH@HZ`, more modes after commas (the first is preferred and active), and the flags `;vrr`, `;hdr` and `;edid=MAKE:MODEL[:SERIAL]`, which set what `config.outputs` reports for the output. The test checks `config.outputs`, moves an output with a window on it, rejects an overlapping layout, confirms a mode change by clicking the card, lets a disable trial time out, confirms with Enter, and captures outputs. With `--test-input`, `floatersctl capture OUTPUT PATH` writes a headless output's last presented frame to a new PNG file. It requires a Vulkan render node and Python Pillow:
+The output configuration test runs headless Floaters with two simulated outputs. `--headless-output` takes `WxH@HZ`, more modes after commas (the first is preferred and active), and the flags `;vrr`, `;hdr` and `;edid=MAKE:MODEL[:SERIAL]`, which set what `config.outputs` reports for the output. The test checks `config.outputs`, moves an output with a window on it, rejects an overlapping layout, confirms a mode change by clicking the card, lets a disable trial time out, confirms with Enter, rotates an output by 90 degrees, sets a 10 percent overscan, and captures outputs. With `--test-input`, `floatersctl capture OUTPUT PATH` writes a headless output's last presented frame to a new PNG file. It requires a Vulkan render node and Python Pillow:
 
 ```sh
 cargo build -p floaters-compositor -p floaters-vulkan --example window
@@ -404,7 +404,7 @@ python3 scripts/output-config-smoke.py
 
 ## Remaining scope
 
-Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based shell preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, rounded shadow masks, native output mode and enablement changes, fractional output scaling, complete layer-shell popup and focus handling, text input and shell events.
+Remaining shell work includes wallpaper, pinned applications and application grouping, a clock, application-discovery refresh and file-based shell preferences. Other unfinished work includes Snap Assist, Task View, Aero Shake, rounded shadow masks, output scaling, complete layer-shell popup and focus handling, text input and shell events.
 
 The following protocol extensions are planned:
 
