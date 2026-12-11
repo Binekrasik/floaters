@@ -424,7 +424,13 @@ impl Coordinator {
     }
     fn startup_source(&mut self, source: Result<Source, Diagnostic>, activate: bool, now: Instant) {
         match source {
-            Ok(source) if activate => self.observe_source(source, now),
+            Ok(source) if activate => {
+                let transaction = self.next_transaction;
+                self.observe_source(source, now);
+                if self.next_transaction != transaction {
+                    self.startup_transaction = Some(transaction);
+                }
+            }
             Ok(source) => {
                 if let Some(text) = self.inspect_source(&source)
                     && self.stored.is_none()

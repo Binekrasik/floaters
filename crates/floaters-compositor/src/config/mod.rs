@@ -178,6 +178,8 @@ pub(crate) struct Coordinator {
     safe_mode: bool,
     outputs: Value,
     emergency_requested: bool,
+    /// Transaction that activates the file read at startup.
+    startup_transaction: Option<u64>,
     cancellation: Option<Cancellation>,
     available_modes: Value,
     startup_started: Instant,
@@ -279,6 +281,7 @@ impl Coordinator {
             safe_mode,
             outputs: json!([]),
             emergency_requested: false,
+            startup_transaction: None,
             cancellation: None,
             available_modes: json!([]),
             startup_started: Instant::now(),
@@ -1041,6 +1044,7 @@ impl Coordinator {
         });
         let result = result.and_then(|(document, text, change)| {
             let mut pending = self.pending.take().expect("pending exists");
+            let change = self.startup_class(pending.transaction, change);
             pending.candidate = Some((document, text));
             pending.stage = Stage::Ready;
             let marking = if let Some((plan, class)) = change {
@@ -1181,6 +1185,21 @@ impl Coordinator {
                 unreachable!("record jobs never activate")
             }
         }
+    }
+    /// The file read at startup holds settings the user already confirmed, so its output plan
+    /// applies without a trial.
+    fn startup_class(
+        &self,
+        transaction: u64,
+        change: Option<(Plan, Class)>,
+    ) -> Option<(Plan, Class)> {
+        change.map(|(plan, class)| {
+            if class == Class::Confirm && self.startup_transaction == Some(transaction) {
+                (plan, Class::Live)
+            } else {
+                (plan, class)
+            }
+        })
     }
     /// The output plan a resolved candidate needs and how it applies, or `None` when it shows
     /// the same plan as the active configuration.

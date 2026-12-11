@@ -2419,3 +2419,59 @@ fn a_missing_file_gets_the_commented_defaults_at_startup() {
     let source = startup.source.unwrap();
     assert_eq!(source.revision, files::revision(text.as_bytes()));
 }
+
+#[test]
+fn the_startup_file_applies_risky_output_settings_without_a_trial() {
+    use crate::outputs::OutputBackend;
+    let text = "schema_version = 1\n[outputs]\nrules = [{ identity = { connector = \"DP-1\" }, enabled = true, position = [0, 0] }, { identity = { connector = \"HDMI-A-1\" }, enabled = false, position = [2560, 0] }]\n";
+    let root = std::env::temp_dir().join(format!("floaters-config-{}", files::token().unwrap()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config.toml"), text).unwrap();
+    let config = Coordinator::open(
+        root.join("config.toml"),
+        root.join("state"),
+        Defaults {
+            cursor_theme: "default".into(),
+            cursor_size: 24,
+            keyboard: schema::Keyboard::default(),
+            locks: BTreeMap::new(),
+        },
+        false,
+    )
+    .unwrap();
+    let mut f = Fixture {
+        root,
+        config: Some(config),
+        epoch: String::new(),
+        owner: String::new(),
+        sequence: 0,
+    };
+    // The outputs are known before the startup read arrives, as on a real start.
+    let mut backend = crate::outputs::FakeBackend::two_outputs();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !f.c().initialized {
+        assert!(Instant::now() < deadline, "startup never finished");
+        f.c().update_topology(
+            json!({"fake": true}),
+            Topology::new(backend.describe()),
+            Instant::now(),
+        );
+        f.c().poll(Instant::now());
+        thread::sleep(Duration::from_millis(1));
+    }
+    pump(&mut f, &mut backend, Instant::now());
+    let (owner, subscription) = f.c().subscribe(Instant::now()).unwrap();
+    f.owner = owner;
+    f.epoch = subscription["client_epoch"].as_str().unwrap().into();
+    assert!(
+        f.c().snapshot()["trial"].is_null(),
+        "{}",
+        f.c().snapshot()["trial"]
+    );
+    assert!(!backend.outputs[1].current.enabled);
+    assert!(!f.c().active.outputs.rules[1].enabled);
+    // A later edit of the same kind still needs confirmation.
+    let (id, _) = f.apply(output_rules(true, [2560, 0]), false);
+    pump(&mut f, &mut backend, Instant::now());
+    assert_eq!(state(&mut f, &id)["state"], "trial");
+}
