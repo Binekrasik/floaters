@@ -599,13 +599,9 @@ impl Shell {
         self.show_menu(display, rows, MenuAnchor::Taskbar(x), cx);
     }
 
-    /// The rows of the taskbar's own menu: its settings, then anything added after them.
+    /// The rows of the taskbar's own menu.
     fn taskbar_menu_rows(&self) -> Vec<MenuEntry> {
-        let strings = self.strings();
-        Setting::TASKBAR
-            .iter()
-            .map(|&setting| MenuEntry::setting(setting, strings, &self.preferences))
-            .collect()
+        taskbar_menu_rows(self.strings(), &self.preferences, &self.catalog)
     }
 
     /// The context menu rows of `group`; unavailable actions are omitted.
@@ -1502,6 +1498,34 @@ impl Shell {
     }
 }
 
+/// The desktop entry the taskbar menu's "Display settings" row launches.
+const DISPLAY_SETTINGS: &str = "floaters-display-settings";
+
+/// The rows of the taskbar's own menu: its settings, then "Display settings" when that app is
+/// installed.
+fn taskbar_menu_rows(
+    strings: &Strings,
+    preferences: &Preferences,
+    catalog: &Catalog,
+) -> Vec<MenuEntry> {
+    let settings = Setting::TASKBAR
+        .iter()
+        .map(|&setting| MenuEntry::setting(setting, strings, preferences))
+        .collect();
+    let apps = catalog
+        .find(DISPLAY_SETTINGS)
+        .map(|_| {
+            MenuEntry::action(
+                strings.display_settings.clone(),
+                icons::DISPLAY,
+                MenuAction::Launch(DISPLAY_SETTINGS.to_owned()),
+            )
+        })
+        .into_iter()
+        .collect();
+    grouped([settings, apps])
+}
+
 /// The rows of a pinned application whose desktop entry is gone: replace it or remove it.
 ///
 /// Launching is omitted because there is nothing to launch. Replacements offer installed
@@ -1644,6 +1668,24 @@ mod tests {
             [Kind::Action, Kind::Separator, Kind::Action, Kind::Action]
         );
         assert_eq!(grouped([Vec::new(), Vec::new()]).len(), 0);
+    }
+
+    #[test]
+    fn the_taskbar_menu_offers_display_settings_when_installed() {
+        let preferences = Preferences::default();
+        let without =
+            taskbar_menu_rows(&strings(), &preferences, &crate::catalog::test_catalog(&[]));
+        assert!(without.iter().all(|row| row.label != "Display settings"));
+        let catalog = crate::catalog::test_catalog(&[(DISPLAY_SETTINGS, "Display settings", None)]);
+        let rows = taskbar_menu_rows(&strings(), &preferences, &catalog);
+        let kinds: Vec<Kind> = rows.iter().map(MenuEntry::kind).collect();
+        assert_eq!(kinds, [Kind::Toggle(false), Kind::Separator, Kind::Action]);
+        let last = rows.last().expect("a row");
+        assert_eq!(last.label, "Display settings");
+        assert_eq!(
+            last.action,
+            Some(MenuAction::Launch(DISPLAY_SETTINGS.to_owned()))
+        );
     }
 
     #[test]

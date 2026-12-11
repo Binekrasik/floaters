@@ -18,6 +18,7 @@ pub(crate) struct Strings {
     pub(crate) more_applications: String,
     pub(crate) show_desktop: String,
     pub(crate) compact_taskbar: String,
+    pub(crate) display_settings: String,
     pub(crate) launch: String,
     pub(crate) new_window: String,
     pub(crate) pin_to_taskbar: String,

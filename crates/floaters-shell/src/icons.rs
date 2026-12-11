@@ -16,6 +16,8 @@ macro_rules! icon {
 
 /// Starts an application.
 pub(crate) const LAUNCH: Icon = icon!("launch");
+/// Opens display settings: a monitor on a stand.
+pub(crate) const DISPLAY: Icon = icon!("display");
 /// Opens another window of a running application.
 pub(crate) const NEW_WINDOW: Icon = icon!("new-window");
 /// Pins to the taskbar or Start.
