@@ -222,7 +222,7 @@ def run(profile, artifacts):
         names = [output["identity"]["connector"] for output in described]
         assert names == ["Headless-1", "Headless-2"], names
         first, second = described
-        assert first["label"] == "MSI G2712" and first["identity"]["serial"] == "SN-1", first
+        assert first["label"] == "G2712" and first["identity"]["serial"] == "SN-1", first
         assert [mode["id"] for mode in first["modes"]] == ["1920x1080@60000", "1280x720@60000"], first
         assert first["primary"] and not second["primary"]
         assert first["supports"]["position"] == {"kind": "live"}

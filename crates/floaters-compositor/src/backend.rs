@@ -101,6 +101,8 @@ pub(crate) struct NativeOutput {
         crate::outputs::ModeDescription,
         smithay::reexports::drm::control::Mode,
     )>,
+    /// EDID and display properties read when the connector appeared.
+    pub(crate) info: crate::outputs::edid::ConnectorInfo,
     pub(crate) id: OutputId,
     pub(crate) output: Output,
     pub(crate) scanout: Scanout,
@@ -268,7 +270,9 @@ impl NativeBackend {
                 .device
                 .create_surface(crtc, mode, &[connector.handle()])
                 .context("create DRM output")?;
-            let name = format!("{:?}-{}", connector.interface(), connector.interface_id());
+            let name = connector_name(&connector);
+            let info = crate::outputs::edid::ConnectorInfo::read(&self.device, connector.handle());
+            let edid = info.edid.clone().unwrap_or_default();
             let output = Output::new(
                 name,
                 PhysicalProperties {
@@ -282,8 +286,8 @@ impl NativeBackend {
                         })
                         .into(),
                     subpixel: Subpixel::Unknown,
-                    make: "Unknown".into(),
-                    model: "DRM display".into(),
+                    make: edid.make.clone().unwrap_or_else(|| "Unknown".into()),
+                    model: edid.model.clone().unwrap_or_else(|| "DRM display".into()),
                 },
             );
             let wl_mode = Mode::from(mode);
@@ -347,6 +351,7 @@ impl NativeBackend {
                     .take(floaters_ipc::outputs::MAX_MODES)
                     .map(|mode| (describe_drm_mode(mode), *mode))
                     .collect(),
+                info,
                 id,
                 output,
                 scanout,
@@ -395,6 +400,27 @@ impl NativeBackend {
     }
 }
 
+/// Connector name as the kernel's sysfs and other compositors spell it, such as `DP-1`.
+pub(crate) fn connector_name(connector: &connector::Info) -> String {
+    let interface = match connector.interface() {
+        connector::Interface::DisplayPort => "DP",
+        connector::Interface::HDMIA => "HDMI-A",
+        connector::Interface::HDMIB => "HDMI-B",
+        connector::Interface::EmbeddedDisplayPort => "eDP",
+        connector::Interface::DVII => "DVI-I",
+        connector::Interface::DVID => "DVI-D",
+        connector::Interface::DVIA => "DVI-A",
+        connector::Interface::VGA => "VGA",
+        connector::Interface::LVDS => "LVDS",
+        connector::Interface::DSI => "DSI",
+        connector::Interface::Virtual => "Virtual",
+        connector::Interface::USB => "USB",
+        connector::Interface::Writeback => "Writeback",
+        _ => return format!("{:?}-{}", connector.interface(), connector.interface_id()),
+    };
+    format!("{interface}-{}", connector.interface_id())
+}
+
 fn physical_mm(output: &Output) -> Option<[u32; 2]> {
     let size = output.physical_properties().size;
     u32::try_from(size.w)
@@ -441,16 +467,28 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     "Floaters can't change this on a running display yet",
                 );
                 supports.position = crate::outputs::Support::Live;
+                supports.vrr = crate::outputs::unsupported(if output.info.vrr_capable {
+                    "Floaters can't drive variable refresh rate yet"
+                } else {
+                    "This display doesn't support variable refresh rate"
+                });
+                let edid = output.info.edid.clone().unwrap_or_default();
+                supports.hdr =
+                    crate::outputs::unsupported(if edid.hdr && output.info.hdr_metadata {
+                        "Floaters can't drive HDR displays yet"
+                    } else {
+                        "This display doesn't support HDR"
+                    });
                 crate::outputs::OutputDescription {
+                    label: edid.label().unwrap_or_else(|| name.clone()),
                     identity: floaters_ipc::outputs::Identity {
-                        connector: name.clone(),
-                        make: None,
-                        model: None,
-                        serial: None,
+                        connector: name,
+                        make: edid.make,
+                        model: edid.model,
+                        serial: edid.serial,
                     },
                     session_output: Some(output.id.0),
-                    label: name,
-                    physical_mm: physical_mm(&output.output),
+                    physical_mm: edid.physical_mm.or_else(|| physical_mm(&output.output)),
                     primary: false,
                     current: crate::outputs::plain_settings(true, mode, output.origin),
                     modes: output.modes.iter().map(|(mode, _)| mode.clone()).collect(),

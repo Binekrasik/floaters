@@ -1388,10 +1388,7 @@ impl HeadlessOutput {
             .map_or((None, None, None), |(make, model, serial)| {
                 (Some(make), Some(model), serial)
             });
-        let label = match (&make, &model) {
-            (Some(make), Some(model)) => format!("{make} {model}"),
-            _ => name.clone(),
-        };
+        let label = model.clone().unwrap_or_else(|| name.clone());
         crate::outputs::OutputDescription {
             identity: floaters_ipc::outputs::Identity {
                 connector: name,

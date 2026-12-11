@@ -96,7 +96,7 @@ An active local seat and available DRM device are required:
 ./target/release/floaters --socket wayland-floaters
 ```
 
-`--check` queries DRM connectors and Vulkan capabilities without modesetting. `--device /dev/dri/cardN` selects a primary DRM device. Both backends require a valid `XDG_RUNTIME_DIR`.
+`--check` queries DRM connectors and Vulkan capabilities without modesetting, and logs each connector's name (`DP-1`, `HDMI-A-1`), EDID make, model, serial, size, refresh range and HDR support, and whether it is VRR-capable. `--device /dev/dri/cardN` selects a primary DRM device. Both backends require a valid `XDG_RUNTIME_DIR`.
 
 On a kmscon console, such as Fedora's default virtual terminals, kmscon holds the display. When the native backend finds kmscon among its parent processes, it asks kmscon to release the display before opening the DRM device. On exit it hands the display back, first waiting until the terminal Floaters started from is active again. Under tmux on kmscon this detection does not work, so launch through `kmscon-launch-gui floaters ...`.
 

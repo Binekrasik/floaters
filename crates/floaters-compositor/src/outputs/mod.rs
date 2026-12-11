@@ -10,6 +10,7 @@
 //!
 //! Everything here is pure; backends implement [`OutputBackend`] to apply a plan.
 mod apply;
+pub(crate) mod edid;
 pub(crate) mod layout;
 #[cfg(test)]
 mod tests;

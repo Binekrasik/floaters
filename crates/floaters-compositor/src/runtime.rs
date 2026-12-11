@@ -374,7 +374,22 @@ fn probe(options: &Options) -> Result<()> {
         let connector = fd
             .get_connector(*connector, true)
             .context("query DRM connector")?;
-        tracing::info!(connector = ?connector.handle(), state = ?connector.state(), modes = connector.modes().len(), "DRM connector");
+        let info = crate::outputs::edid::ConnectorInfo::read(&fd, connector.handle());
+        let edid = info.edid.clone().unwrap_or_default();
+        tracing::info!(
+            connector = %crate::backend::connector_name(&connector),
+            state = ?connector.state(),
+            modes = connector.modes().len(),
+            make = edid.make.as_deref().unwrap_or(""),
+            model = edid.model.as_deref().unwrap_or(""),
+            serial = edid.serial.as_deref().unwrap_or(""),
+            physical_mm = ?edid.physical_mm,
+            refresh_range_hz = ?edid.refresh_range,
+            hdr = edid.hdr,
+            vrr_capable = info.vrr_capable,
+            hdr_metadata = info.hdr_metadata,
+            "DRM connector"
+        );
     }
     tracing::info!(
         device = renderer.device_name(),
