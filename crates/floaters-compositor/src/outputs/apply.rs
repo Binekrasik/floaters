@@ -1,0 +1,149 @@
+//! Applies output plans on the event loop and repairs everything that depends on output
+//! geometry: window placement, work areas, layer surfaces and the pointer.
+use super::{OutputBackend, Plan, Topology, classify, resolve};
+use crate::protocol::State;
+use floaters_ipc::config::Diagnostic;
+use std::time::Instant;
+
+impl State {
+    fn output_backend(&mut self) -> Option<&mut dyn OutputBackend> {
+        if let Some(backend) = &mut self.backend {
+            Some(backend)
+        } else if let Some(headless) = &mut self.headless {
+            Some(headless)
+        } else {
+            self.nested
+                .as_mut()
+                .map(|nested| nested as &mut dyn OutputBackend)
+        }
+    }
+
+    /// Connected outputs of the active backend.
+    pub(crate) fn describe_outputs(&self) -> Topology {
+        let outputs = if let Some(backend) = &self.backend {
+            backend.describe()
+        } else if let Some(headless) = &self.headless {
+            headless.describe()
+        } else if let Some(nested) = &self.nested {
+            nested.describe()
+        } else {
+            Vec::new()
+        };
+        Topology::new(outputs)
+    }
+
+    /// Applies `plan` through the backend, then moves windows, layers and the pointer to match.
+    ///
+    /// # Errors
+    /// The backend's diagnostic; outputs are unchanged when it fails.
+    pub(crate) fn apply_output_plan(&mut self, plan: &Plan) -> Result<(), Diagnostic> {
+        let started = Instant::now();
+        let backend = self.output_backend().ok_or_else(|| {
+            crate::config::schema::error("unsupported", "outputs", "No output backend is running")
+        })?;
+        backend.apply(plan)?;
+        tracing::info!(
+            elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            primary = plan.primary.as_deref().unwrap_or(""),
+            "output plan applied"
+        );
+        if let Err(error) = self.sync_output_geometry() {
+            tracing::warn!(?error, "repair desktop after an output change");
+        }
+        Ok(())
+    }
+
+    /// Brings window policy, layers and the pointer in line with the backend's output areas.
+    fn sync_output_geometry(&mut self) -> anyhow::Result<()> {
+        let areas = self.output_areas();
+        let registered: Vec<_> = self.policy.outputs().collect();
+        for (id, area) in &areas {
+            match self.policy.output_bounds(*id) {
+                Some(bounds) if bounds == *area => {}
+                Some(_) => self.policy.move_output(*id, *area, *area)?,
+                None => self.policy.add_output(*id, *area)?,
+            }
+        }
+        for id in registered {
+            if !areas.iter().any(|(area_id, _)| *area_id == id) {
+                self.policy.remove_output(id)?;
+            }
+        }
+        self.cancel_pointer_input();
+        self.refresh_layers()?;
+        self.configure_windows();
+        if let Some(position) = self.clamp_pointer_position(self.pointer_location) {
+            let time = self.clock.now().as_millis();
+            self.motion(position, time);
+        }
+        self.request_redraw();
+        Ok(())
+    }
+
+    /// Applies the active configuration's output plan when the outputs show something else,
+    /// such as after startup, a hotplug or a reverted trial. Transactions apply their own plans.
+    pub(crate) fn reconcile_outputs(&mut self) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        if config.outputs_busy() {
+            return;
+        }
+        let topology = self.describe_outputs();
+        if topology.outputs.is_empty() {
+            return;
+        }
+        let current = Plan::current(&topology, config.primary());
+        let plan = resolve(&config.active().outputs, &topology)
+            .and_then(|plan| classify(&current, &plan, &topology).map(|_| plan));
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(diagnostic) => {
+                if self.output_diagnostic.as_deref() != Some(diagnostic.message.as_str()) {
+                    tracing::warn!(code = %diagnostic.code, field = %diagnostic.field, message = %diagnostic.message, "configured output layout can't be shown");
+                    self.output_diagnostic = Some(diagnostic.message);
+                }
+                return;
+            }
+        };
+        self.output_diagnostic = None;
+        if plan == current {
+            return;
+        }
+        match self.apply_output_plan(&plan) {
+            Ok(()) => {
+                if let Some(config) = &mut self.config {
+                    config.set_primary(plan.primary);
+                }
+            }
+            Err(diagnostic) => {
+                tracing::warn!(code = %diagnostic.code, message = %diagnostic.message, "output reconciliation failed");
+                self.output_diagnostic = Some(diagnostic.message);
+            }
+        }
+    }
+
+    /// Applies the plan of a configuration transaction and reports the result.
+    pub(crate) fn apply_requested_outputs(&mut self, now: Instant) {
+        let Some((transaction, plan)) = self
+            .config
+            .as_mut()
+            .and_then(|config| config.output_request(now))
+        else {
+            return;
+        };
+        let result = self.apply_output_plan(&plan);
+        if result.is_err()
+            && let Err(error) = self.sync_output_geometry()
+        {
+            tracing::warn!(?error, "repair desktop after a failed output change");
+        }
+        // The result and the topology epoch it moved arrive in one event.
+        let value = self.topology_value();
+        let topology = self.describe_outputs();
+        if let Some(config) = &mut self.config {
+            config.update_topology(value, topology, now);
+            config.output_applied(transaction, result, now);
+        }
+    }
+}

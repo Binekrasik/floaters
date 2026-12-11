@@ -177,6 +177,8 @@ pub(crate) struct HeadlessOutput {
     last_rendered: Duration,
     last_submission_id: u64,
     pixel_probe: Option<(u32, u32)>,
+    /// Presented frames that showed the display confirmation card.
+    pub(crate) card_frames: u64,
 }
 
 impl HeadlessOutput {
@@ -324,6 +326,9 @@ impl HeadlessOutput {
                     "headless_pixel"
                 );
             }
+            if queued.timing.trial_card {
+                self.card_frames = self.card_frames.saturating_add(1);
+            }
             let time = Time::<Monotonic>::from(vblank_at);
             queued.feedback.presented(
                 time,
@@ -424,6 +429,7 @@ impl HeadlessOutput {
             return Ok(());
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
+        let trial_card = scene.confirm.is_some();
         let (elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
@@ -520,6 +526,7 @@ impl HeadlessOutput {
             timing.rendered = submitted.saturating_duration_since(render_started);
             timing.cursor = shown_cursor;
             timing.overlap = overlap;
+            timing.trial_card = trial_card;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(HeadlessPrepared {
                 slot,
@@ -645,6 +652,7 @@ impl HeadlessBackend {
                 last_rendered: Duration::ZERO,
                 last_submission_id: 0,
                 pixel_probe: None,
+                card_frames: 0,
             });
             x = x.saturating_add(i32::try_from(spec.width)?);
         }
@@ -1256,6 +1264,7 @@ impl State {
                     animations: &self.animations,
                     switcher: &mut self.switcher,
                     recovery_prompt: self.recovery_prompt.as_mut(),
+                    confirm: self.confirm.as_mut(),
                     title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
@@ -1288,6 +1297,90 @@ impl State {
             ) {
                 output.cancel_prepared();
                 return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::outputs::OutputBackend for HeadlessBackend {
+    fn describe(&self) -> Vec<crate::outputs::OutputDescription> {
+        self.outputs
+            .iter()
+            .map(|output| {
+                let name = output.output.name();
+                let mode = output.output.current_mode().map(|mode| {
+                    let width = u32::try_from(mode.size.w).unwrap_or(0);
+                    let height = u32::try_from(mode.size.h).unwrap_or(0);
+                    let refresh = u32::try_from(mode.refresh).unwrap_or(0);
+                    crate::outputs::ModeDescription {
+                        id: crate::outputs::mode_id(width, height, refresh),
+                        width,
+                        height,
+                        refresh_mhz: refresh,
+                        preferred: true,
+                        interlaced: false,
+                    }
+                });
+                let mut supports =
+                    crate::outputs::unsupported_all("Simulated outputs can't change this");
+                supports.position = crate::outputs::Support::Live;
+                crate::outputs::OutputDescription {
+                    identity: floaters_ipc::outputs::Identity {
+                        connector: name.clone(),
+                        make: None,
+                        model: None,
+                        serial: None,
+                    },
+                    session_output: Some(output.id.0),
+                    label: name,
+                    physical_mm: None,
+                    primary: false,
+                    current: crate::outputs::plain_settings(
+                        true,
+                        mode.as_ref().map(|mode| mode.id.clone()),
+                        output.origin,
+                    ),
+                    modes: mode.into_iter().collect(),
+                    supports,
+                }
+            })
+            .collect()
+    }
+    fn apply(
+        &mut self,
+        plan: &crate::outputs::Plan,
+    ) -> Result<(), floaters_ipc::config::Diagnostic> {
+        let described = self.describe();
+        for planned in &plan.outputs {
+            let Some(current) = described
+                .iter()
+                .find(|output| output.identity.connector == planned.connector)
+            else {
+                continue;
+            };
+            if !planned.enabled
+                || planned.mode.as_ref().map(|mode| &mode.id) != current.current.mode.as_ref()
+            {
+                return Err(crate::config::schema::error(
+                    "unsupported",
+                    "outputs.rules",
+                    "Simulated outputs can't change this",
+                ));
+            }
+        }
+        for planned in &plan.outputs {
+            if let Some(output) = self
+                .outputs
+                .iter_mut()
+                .find(|output| output.output.name() == planned.connector)
+                && output.origin != planned.position
+            {
+                output.origin = planned.position;
+                output
+                    .output
+                    .change_current_state(None, None, None, Some(planned.position.into()));
+                output.schedule.request_damage();
             }
         }
         Ok(())

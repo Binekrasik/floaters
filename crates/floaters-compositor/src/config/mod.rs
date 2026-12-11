@@ -9,12 +9,16 @@ pub(crate) mod schema;
 pub(crate) mod supervisor;
 #[cfg(test)]
 mod tests;
+mod trial;
 
+use crate::outputs::{self, Class, Plan, Topology};
 use files::{Event, Job, Phase, Recovery, Source, Startup, Storage};
 use floaters_ipc::config::{
     Command, Diagnostic, Edit, Expected, RequestId, Response, Revision, VERSION,
 };
 use policy::Defaults;
+/// Seconds a display trial waits for confirmation once its card is on screen.
+pub(crate) const TRIAL_SECONDS: u64 = trial::TRIAL_LIFETIME.as_secs();
 use schema::{Document, error};
 use serde_json::{Value, json};
 use std::{
@@ -22,10 +26,24 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use trial::{OutputChange, Trial};
 
 const EPOCH_LIFETIME: Duration = Duration::from_secs(600);
 const LEASE_LIFETIME: Duration = Duration::from_secs(5);
 const PREVIEW_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// The topology value without output geometry, which changes without a hotplug.
+fn hotplug_key(outputs: &Value) -> Value {
+    let mut key = outputs.clone();
+    if let Some(list) = key.get_mut("outputs").and_then(Value::as_array_mut) {
+        for output in list {
+            if let Some(output) = output.as_object_mut() {
+                output.remove("geometry");
+            }
+        }
+    }
+    key
+}
 
 pub(crate) fn mode_identifier(timing: &Value) -> String {
     files::digest(&serde_json::to_vec(timing).expect("mode timing serializes"))
@@ -93,7 +111,11 @@ enum Kind {
 }
 enum Stage {
     Preparing,
+    /// Writing the pending-trial marker before a change that needs confirmation.
+    Marking,
     Ready,
+    /// Waiting for the event loop to apply an output plan.
+    Applying,
     TimedOut,
     Recording,
     Persisting,
@@ -159,6 +181,12 @@ pub(crate) struct Coordinator {
     cancellation: Option<Cancellation>,
     available_modes: Value,
     startup_started: Instant,
+    /// Connected outputs as the backend describes them.
+    topology: Topology,
+    /// Connector of the primary output in the applied plan.
+    primary: Option<String>,
+    output_change: Option<OutputChange>,
+    trial: Option<Trial>,
 }
 
 impl Coordinator {
@@ -253,6 +281,10 @@ impl Coordinator {
             cancellation: None,
             available_modes: json!([]),
             startup_started: Instant::now(),
+            topology: Topology::default(),
+            primary: None,
+            output_change: None,
+            trial: None,
         })
     }
     pub(crate) fn active(&self) -> &Document {
@@ -291,8 +323,8 @@ impl Coordinator {
             "effective":schema::value(&self.active),"preferences":schema::value(&self.preferences),"stored":self.stored.as_ref().map(schema::value),"stored_document":self.source_text,
             "origins":self.defaults.origins(&self.active,&self.preferences,self.stored.as_ref(),&self.stored_fields,self.lease.is_some()),"locks":self.defaults.locks,
             "persisted_revision":self.persisted_revision,"durability":self.durability,"storage_available":self.storage_available,"initialized":self.initialized,"safe_mode":self.safe_mode,
-            "trial":null,"preview":self.lease.as_ref().map(|l|json!({"lease":l.id,"baseline_generation":l.expected.generation,"accepted_sequence":l.accepted,"received_sequence":l.sequence,"ready":l.ready,"finishing":l.finish.is_some(),"cancelling":self.cancellation.is_some(),"expires_in_ms":l.expires.saturating_duration_since(Instant::now()).as_millis()})),
-            "transaction":self.pending.as_ref().map(|p|json!({"transaction_id":p.transaction,"state":match p.stage{Stage::Preparing=>"preparing",Stage::Ready=>"ready",Stage::Recording|Stage::Persisting=>"persisting",Stage::TimedOut=>"recovery_required"}})),
+            "trial":self.trial_snapshot(Instant::now()),"preview":self.lease.as_ref().map(|l|json!({"lease":l.id,"baseline_generation":l.expected.generation,"accepted_sequence":l.accepted,"received_sequence":l.sequence,"ready":l.ready,"finishing":l.finish.is_some(),"cancelling":self.cancellation.is_some(),"expires_in_ms":l.expires.saturating_duration_since(Instant::now()).as_millis()})),
+            "transaction":self.pending.as_ref().map(|p|json!({"transaction_id":p.transaction,"state":match p.stage{Stage::Preparing|Stage::Marking=>"preparing",Stage::Ready=>"ready",Stage::Applying=>"applying",Stage::Recording|Stage::Persisting=>"persisting",Stage::TimedOut=>"recovery_required"}})),
             "diagnostics":self.diagnostics,"outputs":self.outputs,"quarantined_digests":self.quarantine})
     }
     pub(crate) fn subscription_snapshot(&self) -> Value {
@@ -359,7 +391,12 @@ impl Coordinator {
                 epoch.connected = false;
             }
         }
-        if self.lease.as_ref().is_some_and(|l| l.owner == owner) {
+        if self.lease.as_ref().is_some_and(|l| l.owner == owner)
+            || self
+                .trial
+                .as_ref()
+                .is_some_and(|trial| trial.owner.as_deref() == Some(owner))
+        {
             self.cancellation.get_or_insert(Cancellation {
                 transaction: None,
                 reason: "owner_disconnected",
@@ -376,18 +413,21 @@ impl Coordinator {
                 return Ok(capabilities);
             }
             Command::Outputs => {
-                return Err(error(
-                    "unsupported",
-                    "",
-                    "This compositor doesn't describe outputs yet",
-                ));
+                let outputs = floaters_ipc::outputs::Outputs {
+                    topology_epoch: self.identities.topology_epoch,
+                    outputs: self.current_plan().describe(&self.topology),
+                };
+                return serde_json::to_value(outputs)
+                    .map_err(|e| error("internal", "", e.to_string()));
             }
             Command::Validate { edit } => {
                 self.defaults.check_edit(edit, &self.preferences)?;
                 let document = schema::edit(&self.preferences, edit)?;
-                policy::prepare_diff(&self.active, &self.defaults.resolve(&document))?;
+                let resolved = self.defaults.resolve(&document);
+                policy::prepare_diff(&self.active, &resolved)?;
+                let class = self.output_class(&resolved)?.map(|(_, class)| class);
                 return Ok(
-                    json!({"valid":true,"effective":schema::value(&self.defaults.resolve(&document)),"preparation_required":true}),
+                    json!({"valid":true,"effective":schema::value(&resolved),"preparation_required":true,"confirmation_required":class == Some(Class::Confirm)}),
                 );
             }
             Command::Status { request_id } => return self.status(request_id, now),
@@ -522,6 +562,9 @@ impl Coordinator {
                 Ok(())
             }
             Command::Cancel { owner, lease, .. } => {
+                if self.trial.as_ref().is_some_and(|trial| &trial.id == lease) {
+                    return self.cancel_trial(owner, transaction, now);
+                }
                 self.check_owner(owner, lease, now)?;
                 self.cancellation = Some(Cancellation {
                     transaction: Some(transaction),
@@ -531,6 +574,32 @@ impl Coordinator {
             }
             _ => unreachable!("mutating command required"),
         }
+    }
+    /// Admits `config.cancel` for the running trial; it reverts at the next dispatch boundary.
+    fn cancel_trial(
+        &mut self,
+        owner: &str,
+        transaction: u64,
+        now: Instant,
+    ) -> Result<(), Diagnostic> {
+        self.owner_connected(owner, now)?;
+        if self.cancellation.is_some()
+            || self
+                .trial
+                .as_ref()
+                .is_none_or(|trial| trial.owner.as_deref() != Some(owner))
+        {
+            return Err(error(
+                "unknown_lease",
+                "",
+                "Trial is absent or owned by another subscription",
+            ));
+        }
+        self.cancellation = Some(Cancellation {
+            transaction: Some(transaction),
+            reason: "cancelled",
+        });
+        Ok(())
     }
     fn check_expected(&self, expected: &Expected) -> Result<(), Diagnostic> {
         if expected == &self.identities {
@@ -544,7 +613,11 @@ impl Coordinator {
         }
     }
     fn check_idle(&self) -> Result<(), Diagnostic> {
-        if self.pending.is_some() || self.lease.is_some() || self.cancellation.is_some() {
+        if self.pending.is_some()
+            || self.lease.is_some()
+            || self.cancellation.is_some()
+            || self.trial.is_some()
+        {
             Err(error("busy", "", "Another transaction owns configuration"))
         } else {
             Ok(())
@@ -751,6 +824,7 @@ impl Coordinator {
                 "Durable changes require storage service",
             ));
         }
+        self.output_change = None;
         self.preparation.submit(prepare::Job {
             transaction,
             base,
@@ -797,7 +871,11 @@ impl Coordinator {
             ));
         }
         if let Some(cancellation) = self.cancellation.take() {
-            self.cancel_lease(cancellation.reason, now);
+            if self.lease.is_none() && self.trial.is_some() {
+                self.trial_revert(cancellation.reason, now);
+            } else {
+                self.cancel_lease(cancellation.reason, now);
+            }
             if let Some(transaction) = cancellation.transaction {
                 self.complete(transaction, "committed", None, now);
             }
@@ -827,6 +905,8 @@ impl Coordinator {
         {
             self.activate(now);
         }
+        self.poll_output_change(now);
+        self.poll_trial(now);
         if self.lease.as_ref().is_some_and(|l| l.expires <= now) {
             self.cancel_lease("lease_expired", now);
         }
@@ -847,14 +927,20 @@ impl Coordinator {
         let timed_out = self.pending.as_ref().is_some_and(|pending| {
             !matches!(pending.stage, Stage::TimedOut)
                 && now.saturating_duration_since(pending.started)
-                    >= if matches!(pending.stage, Stage::Recording | Stage::Persisting) {
+                    >= if matches!(
+                        pending.stage,
+                        Stage::Recording | Stage::Persisting | Stage::Marking
+                    ) {
                         Duration::from_secs(5)
                     } else {
                         Duration::from_secs(2)
                     }
         });
         if timed_out && let Some(mut pending) = self.pending.take() {
-            let storage = matches!(pending.stage, Stage::Recording | Stage::Persisting);
+            let storage = matches!(
+                pending.stage,
+                Stage::Recording | Stage::Persisting | Stage::Marking
+            );
             let saves_document = matches!(
                 pending.kind,
                 Kind::Direct { save: true } | Kind::File | Kind::Finish { save: true }
@@ -934,17 +1020,48 @@ impl Coordinator {
             self.start_replacement(now);
             return;
         }
+        let preview = matches!(pending.kind, Kind::Preview { .. });
         let result = prepared.result.and_then(|(document, text)| {
-            policy::prepare_diff(&self.active, &self.defaults.resolve(&document))?;
-            Ok((document, text))
+            let resolved = self.defaults.resolve(&document);
+            policy::prepare_diff(&self.active, &resolved)?;
+            let change = self.output_class(&resolved)?;
+            if preview
+                && change
+                    .as_ref()
+                    .is_some_and(|(_, class)| *class == Class::Confirm)
+            {
+                return Err(error(
+                    "unsupported",
+                    "outputs.rules",
+                    "Display changes that need confirmation can't be previewed; apply them instead",
+                ));
+            }
+            Ok((document, text, change))
+        });
+        let result = result.and_then(|(document, text, change)| {
+            let mut pending = self.pending.take().expect("pending exists");
+            pending.candidate = Some((document, text));
+            pending.stage = Stage::Ready;
+            let marking = if let Some((plan, class)) = change {
+                self.output_change = Some(OutputChange {
+                    transaction: pending.transaction,
+                    plan,
+                    class,
+                    requested: None,
+                });
+                if class == Class::Confirm {
+                    self.start_marking(&mut pending).map(|()| true)
+                } else {
+                    Ok(false)
+                }
+            } else {
+                Ok(false)
+            };
+            self.pending = Some(pending);
+            marking.map(|_| ())
         });
         match result {
-            Ok(candidate) => {
-                let pending = self.pending.as_mut().expect("pending exists");
-                pending.candidate = Some(candidate);
-                pending.stage = Stage::Ready;
-                self.changed();
-            }
+            Ok(()) => self.changed(),
             Err(diagnostic) => {
                 let pending = self.pending.take().expect("pending exists");
                 if matches!(pending.kind, Kind::File) {
@@ -990,9 +1107,32 @@ impl Coordinator {
             );
             return;
         }
+        if self
+            .output_change
+            .as_ref()
+            .is_some_and(|change| change.transaction == pending.transaction)
+        {
+            pending.stage = Stage::Applying;
+            pending.started = now;
+            self.set_result(
+                pending.transaction,
+                json!({"transaction_id":pending.transaction,"state":"applying"}),
+            );
+            self.pending = Some(pending);
+            return;
+        }
         let Some((document, text)) = pending.candidate.take() else {
             return;
         };
+        self.finish_activation(pending, document, text, now);
+    }
+    fn finish_activation(
+        &mut self,
+        mut pending: Pending,
+        document: Document,
+        text: String,
+        now: Instant,
+    ) {
         if document != self.preferences {
             self.publish(document.clone(), now);
         }
@@ -1041,21 +1181,46 @@ impl Coordinator {
             }
         }
     }
+    /// The output plan a resolved candidate needs and how it applies, or `None` when it shows
+    /// the same plan as the active configuration.
+    fn output_class(&self, resolved: &Document) -> Result<Option<(Plan, Class)>, Diagnostic> {
+        let plan = outputs::resolve(&resolved.outputs, &self.topology)?;
+        let current = outputs::resolve(&self.active.outputs, &self.topology)
+            .unwrap_or_else(|_| self.current_plan());
+        let class = outputs::classify(&current, &plan, &self.topology)?;
+        Ok((class != Class::Unchanged).then_some((plan, class)))
+    }
+    #[cfg(test)]
     pub(crate) fn topology(&mut self, outputs: Value, now: Instant) {
-        if outputs == self.outputs {
+        let described = self.topology.clone();
+        self.update_topology(outputs, described, now);
+    }
+    /// Records connected outputs. Any change moves the topology epoch; a hotplug (a change of
+    /// the connected set or of seat activity) also cancels previews, trials and unpublished
+    /// candidates.
+    pub(crate) fn update_topology(&mut self, outputs: Value, described: Topology, now: Instant) {
+        if outputs == self.outputs && described == self.topology {
             return;
         }
+        let hotplug = hotplug_key(&outputs) != hotplug_key(&self.outputs)
+            || !described.connectors().eq(self.topology.connectors());
         self.outputs = outputs;
+        self.topology = described;
         self.identities.topology_epoch = self
             .identities
             .topology_epoch
             .checked_add(1)
             .expect("topology counter exhausted");
+        if !hotplug {
+            self.changed();
+            return;
+        }
         self.cancel_lease("topology_changed", now);
+        self.trial_revert("topology_changed", now);
         if self
             .pending
             .as_ref()
-            .is_some_and(|p| matches!(p.stage, Stage::Preparing | Stage::Ready))
+            .is_some_and(|p| matches!(p.stage, Stage::Preparing | Stage::Ready | Stage::Marking))
         {
             let pending = self.pending.take().expect("pending exists");
             self.complete(
@@ -1068,6 +1233,10 @@ impl Coordinator {
         self.changed();
     }
     pub(crate) fn emergency_reset(&mut self, now: Instant) {
+        if self.trial.is_some() {
+            self.trial_revert("local_revert", now);
+            return;
+        }
         self.cancel_lease("local_recovery", now);
         if let Some(Pending {
             kind: Kind::Recovery { activate, .. },
@@ -1134,19 +1303,24 @@ impl crate::protocol::State {
         self.poll_configuration();
         Ok(())
     }
-    pub(crate) fn poll_configuration(&mut self) {
-        if supervisor::progress()
-            && let Some(config) = &mut self.config
-        {
-            config.request_emergency_reset();
-        }
+    /// Session outputs and seat activity, as `config.get` reports them.
+    pub(crate) fn topology_value(&self) -> Value {
         let native = self.backend.as_ref().map(|backend| {
             backend.outputs.iter().map(|output| json!({
             "identity":{"connector":output.output.name(),"make":null,"model":null,"serial":null},
             "identity_source":"connector_fallback","session_output":output.id.0,
         })).collect::<Vec<_>>()
         });
-        let outputs = json!({"active":self.backend.as_ref().map_or_else(||self.nested.as_ref().is_none_or(|nested|nested.window.has_focus()),|b|b.active),"native":native,"outputs":self.output_areas().into_iter().map(|(id,rect)|json!({"session_output":id.0,"geometry":[rect.x(),rect.y(),i64::from(rect.width()),i64::from(rect.height())]})).collect::<Vec<_>>()});
+        json!({"active":self.backend.as_ref().map_or_else(||self.nested.as_ref().is_none_or(|nested|nested.window.has_focus()),|b|b.active),"native":native,"outputs":self.output_areas().into_iter().map(|(id,rect)|json!({"session_output":id.0,"geometry":[rect.x(),rect.y(),i64::from(rect.width()),i64::from(rect.height())]})).collect::<Vec<_>>()})
+    }
+    pub(crate) fn poll_configuration(&mut self) {
+        if supervisor::progress()
+            && let Some(config) = &mut self.config
+        {
+            config.request_emergency_reset();
+        }
+        let outputs = self.topology_value();
+        let described = self.describe_outputs();
         let Some(config) = &mut self.config else {
             return;
         };
@@ -1154,8 +1328,14 @@ impl crate::protocol::State {
             config.available_modes = self.backend.as_ref().map_or_else(||json!([]),|backend| json!(backend.outputs.iter().map(|output|json!({"connector":output.output.name(),"modes":output.configuration_modes})).collect::<Vec<_>>()));
         }
         let previous = config.generation();
-        config.topology(outputs, Instant::now());
-        config.poll(Instant::now());
+        let now = Instant::now();
+        config.update_topology(outputs, described, now);
+        config.poll(now);
+        self.apply_requested_outputs(now);
+        self.sync_confirm_card(now);
+        let Some(config) = &mut self.config else {
+            return;
+        };
         if previous != config.generation() {
             let settings = config.active().clone();
             self.animations.configure(settings.animations.clone());
@@ -1168,5 +1348,6 @@ impl crate::protocol::State {
                 self.request_output_redraw(id);
             }
         }
+        self.reconcile_outputs();
     }
 }

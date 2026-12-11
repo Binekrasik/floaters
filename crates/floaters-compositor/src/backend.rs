@@ -95,6 +95,12 @@ pub(crate) struct NativeOutput {
     pub(crate) prepared: Option<PreparedDesktop>,
     pub(crate) last_rendered: std::time::Duration,
     pub(crate) configuration_modes: Vec<serde_json::Value>,
+    /// The connector's modes, at most [`floaters_ipc::outputs::MAX_MODES`], with the DRM mode
+    /// each description names.
+    pub(crate) modes: Vec<(
+        crate::outputs::ModeDescription,
+        smithay::reexports::drm::control::Mode,
+    )>,
     pub(crate) id: OutputId,
     pub(crate) output: Output,
     pub(crate) scanout: Scanout,
@@ -122,6 +128,8 @@ pub(crate) struct NativeOutput {
     pub(crate) effects: crate::scene::effects::Effects,
     /// Presented desktop frames for the performance overlay.
     pub(crate) perf: crate::overlay::History,
+    /// Presented frames that showed the display confirmation card.
+    pub(crate) card_frames: u64,
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -323,11 +331,22 @@ impl NativeBackend {
             self.outputs.push(NativeOutput {
                 prepared: None,
                 last_rendered: std::time::Duration::ZERO,
-                configuration_modes: connector.modes().iter().take(256).map(|mode| {
-                    let timing = serde_json::json!({"clock_khz":mode.clock(),"size":mode.size(),"hsync":mode.hsync(),"vsync":mode.vsync(),"hskew":mode.hskew(),"vscan":mode.vscan(),"flags":mode.flags().bits()});
-                    let id = crate::config::mode_identifier(&timing);
-                    serde_json::json!({"id":id,"timing":timing})
-                }).collect(),
+                configuration_modes: connector
+                    .modes()
+                    .iter()
+                    .take(256)
+                    .map(|mode| {
+                        let timing = drm_mode_timing(mode);
+                        let id = crate::config::mode_identifier(&timing);
+                        serde_json::json!({"id":id,"timing":timing})
+                    })
+                    .collect(),
+                modes: connector
+                    .modes()
+                    .iter()
+                    .take(floaters_ipc::outputs::MAX_MODES)
+                    .map(|mode| (describe_drm_mode(mode), *mode))
+                    .collect(),
                 id,
                 output,
                 scanout,
@@ -347,6 +366,7 @@ impl NativeBackend {
                 effects: crate::scene::effects::Effects::default(),
                 perf: crate::overlay::History::default(),
                 rendering_buffers: Vec::new(),
+                card_frames: 0,
             });
             if let Some(output) = self.outputs.last_mut() {
                 output.schedule.request();
@@ -372,6 +392,110 @@ impl NativeBackend {
                 .ok()?,
             ))
         })
+    }
+}
+
+fn physical_mm(output: &Output) -> Option<[u32; 2]> {
+    let size = output.physical_properties().size;
+    u32::try_from(size.w)
+        .ok()
+        .zip(u32::try_from(size.h).ok())
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .map(|(width, height)| [width, height])
+}
+
+fn drm_mode_timing(mode: &smithay::reexports::drm::control::Mode) -> serde_json::Value {
+    serde_json::json!({"clock_khz":mode.clock(),"size":mode.size(),"hsync":mode.hsync(),"vsync":mode.vsync(),"hskew":mode.hskew(),"vscan":mode.vscan(),"flags":mode.flags().bits()})
+}
+
+/// Describes a DRM mode; its id is a digest of the full timings, so modes that round to the
+/// same size and rate stay distinct.
+pub(crate) fn describe_drm_mode(
+    mode: &smithay::reexports::drm::control::Mode,
+) -> crate::outputs::ModeDescription {
+    use smithay::reexports::drm::control::{ModeFlags, ModeTypeFlags};
+    let (width, height) = mode.size();
+    crate::outputs::ModeDescription {
+        id: crate::config::mode_identifier(&drm_mode_timing(mode)),
+        width: u32::from(width),
+        height: u32::from(height),
+        refresh_mhz: u32::try_from(Mode::from(*mode).refresh).unwrap_or(0),
+        preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+        interlaced: mode.flags().contains(ModeFlags::INTERLACE),
+    }
+}
+
+impl crate::outputs::OutputBackend for NativeBackend {
+    fn describe(&self) -> Vec<crate::outputs::OutputDescription> {
+        self.outputs
+            .iter()
+            .map(|output| {
+                let name = output.output.name();
+                let current = output.scanout.pending_mode();
+                let mode = output
+                    .modes
+                    .iter()
+                    .find(|(_, drm)| *drm == current)
+                    .map(|(mode, _)| mode.id.clone());
+                let mut supports = crate::outputs::unsupported_all(
+                    "Floaters can't change this on a running display yet",
+                );
+                supports.position = crate::outputs::Support::Live;
+                crate::outputs::OutputDescription {
+                    identity: floaters_ipc::outputs::Identity {
+                        connector: name.clone(),
+                        make: None,
+                        model: None,
+                        serial: None,
+                    },
+                    session_output: Some(output.id.0),
+                    label: name,
+                    physical_mm: physical_mm(&output.output),
+                    primary: false,
+                    current: crate::outputs::plain_settings(true, mode, output.origin),
+                    modes: output.modes.iter().map(|(mode, _)| mode.clone()).collect(),
+                    supports,
+                }
+            })
+            .collect()
+    }
+    fn apply(
+        &mut self,
+        plan: &crate::outputs::Plan,
+    ) -> Result<(), floaters_ipc::config::Diagnostic> {
+        let described = self.describe();
+        for planned in &plan.outputs {
+            let Some(current) = described
+                .iter()
+                .find(|output| output.identity.connector == planned.connector)
+            else {
+                continue;
+            };
+            if !planned.enabled
+                || planned.mode.as_ref().map(|mode| &mode.id) != current.current.mode.as_ref()
+            {
+                return Err(crate::config::schema::error(
+                    "unsupported",
+                    "outputs.rules",
+                    "Floaters can't change this on a running display yet",
+                ));
+            }
+        }
+        for planned in &plan.outputs {
+            if let Some(output) = self
+                .outputs
+                .iter_mut()
+                .find(|output| output.output.name() == planned.connector)
+                && output.origin != planned.position
+            {
+                output.origin = planned.position;
+                output
+                    .output
+                    .change_current_state(None, None, None, Some(planned.position.into()));
+                output.schedule.request_damage();
+            }
+        }
+        Ok(())
     }
 }
 

@@ -159,6 +159,43 @@ impl WindowManager {
         self.repair_focus();
         Ok(())
     }
+    /// Moves or resizes a registered output. Windows assigned to it keep their position relative
+    /// to the output's origin, then fit the new work area as [`Self::add_output_with_work_area`]
+    /// fits them.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownOutput`] for an unregistered output and the errors of
+    /// [`Self::add_output_with_work_area`].
+    pub fn move_output(
+        &mut self,
+        id: OutputId,
+        bounds: Rect,
+        work_area: Rect,
+    ) -> Result<(), PolicyError> {
+        let old = self
+            .outputs
+            .get(&id)
+            .ok_or(PolicyError::UnknownOutput)?
+            .bounds;
+        if work_area.constrained_to(bounds) != work_area {
+            return Err(PolicyError::InvalidGeometry);
+        }
+        let dx = i64::from(bounds.x()) - i64::from(old.x());
+        let dy = i64::from(bounds.y()) - i64::from(old.y());
+        for slot in &mut self.slots {
+            if let Some(window) = &mut slot.window
+                && window.output == id
+            {
+                window.restore_geometry =
+                    translated(window.restore_geometry, dx, dy).unwrap_or(window.restore_geometry);
+            }
+        }
+        self.add_output_with_work_area(id, bounds, work_area)
+    }
+    /// Registered outputs in identity order.
+    pub fn outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
+        self.outputs.keys().copied()
+    }
     /// Current work area of an output, excluding reserved margins.
     pub fn work_area(&self, output: OutputId) -> Option<Rect> {
         self.outputs.get(&output).map(|output| output.work_area)
@@ -507,6 +544,11 @@ impl WindowManager {
         };
     }
 }
+fn translated(rect: Rect, dx: i64, dy: i64) -> Option<Rect> {
+    let x = i32::try_from(i64::from(rect.x()).checked_add(dx)?).ok()?;
+    let y = i32::try_from(i64::from(rect.y()).checked_add(dy)?).ok()?;
+    Rect::new(x, y, rect.width(), rect.height()).ok()
+}
 impl Snap {
     /// Half or quarter of the supplied work area, with odd pixels assigned to the right and bottom.
     #[expect(
@@ -609,6 +651,25 @@ mod tests {
         assert!(SizeConstraints::new(200, 1, Some(100), None).is_err());
         assert!(SizeConstraints::new(0, 0, Some(0), None).is_err());
         assert!(SizeConstraints::new(u32::MAX, 1, None, None).is_err());
+    }
+
+    #[test]
+    fn moving_an_output_carries_its_windows_along() {
+        let mut m = desktop();
+        let id = create(&mut m);
+        let maximized = create(&mut m);
+        m.maximize(maximized).unwrap();
+        let moved = Rect::new(-1920, 200, 1920, 1040).unwrap();
+        m.move_output(OutputId(1), moved, moved).unwrap();
+        assert_eq!(
+            m.window(id).unwrap().geometry(),
+            Rect::new(-1910, 220, 800, 600).unwrap()
+        );
+        assert_eq!(m.window(maximized).unwrap().geometry(), moved);
+        assert_eq!(
+            m.move_output(OutputId(2), moved, moved),
+            Err(PolicyError::UnknownOutput)
+        );
     }
 
     #[test]

@@ -401,9 +401,11 @@ impl State {
         if state == KeyState::Released {
             self.super_tap = None;
         }
-        let modal = self.recovery_prompt.is_some();
+        let modal = self.recovery_prompt.is_some() || self.confirm.is_some();
+        let card = self.confirm.is_some();
         let secure = self.secure.is_active();
         let mut wait = false;
+        let mut card_choice = None;
         let mut configuration_recovery = false;
         let switcher_open = self.switcher.is_open();
         let mut switcher_key = None;
@@ -491,11 +493,25 @@ impl State {
                     if matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
                         return FilterResult::Intercept(action);
                     }
-                    wait = matches!(
-                        key.modified_sym().raw(),
-                        smithay::input::keyboard::keysyms::KEY_Escape
-                            | smithay::input::keyboard::keysyms::KEY_Return
-                    );
+                    let symbol = key.modified_sym().raw();
+                    if card {
+                        card_choice = match symbol {
+                            smithay::input::keyboard::keysyms::KEY_Escape => {
+                                Some(crate::confirm::Choice::Revert)
+                            }
+                            smithay::input::keyboard::keysyms::KEY_Return
+                            | smithay::input::keyboard::keysyms::KEY_KP_Enter => {
+                                Some(crate::confirm::Choice::Keep)
+                            }
+                            _ => None,
+                        };
+                    } else {
+                        wait = matches!(
+                            symbol,
+                            smithay::input::keyboard::keysyms::KEY_Escape
+                                | smithay::input::keyboard::keysyms::KEY_Return
+                        );
+                    }
                     return FilterResult::Intercept(None);
                 }
                 if switcher_open {
@@ -551,6 +567,11 @@ impl State {
             self.recovery_wait();
         }
         if state == KeyState::Pressed
+            && let Some(choice) = card_choice
+        {
+            self.confirm_choice(choice);
+        }
+        if state == KeyState::Pressed
             && let Some(Some(action)) = action
         {
             self.shortcut_keys.insert(keycode);
@@ -601,7 +622,7 @@ impl State {
         if self.secure.is_active() {
             return self.secure_target_at(position);
         }
-        if self.recovery_prompt.is_some() || self.switcher.is_open() {
+        if self.recovery_prompt.is_some() || self.confirm.is_some() || self.switcher.is_open() {
             return None;
         }
         if let Some(focus) = self.layer_focus_at(position, true) {
@@ -1125,6 +1146,9 @@ impl State {
             return;
         }
         if self.switcher_button(button, state) {
+            return;
+        }
+        if self.confirm_button(button, state) {
             return;
         }
         if self.recovery_button(button, state) {

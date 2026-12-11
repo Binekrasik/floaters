@@ -105,6 +105,13 @@ impl Coordinator {
         match result {
             Ok(()) => {
                 self.reconcile_record_durability();
+                if matches!(pending.stage, Stage::Marking) {
+                    let mut pending = pending;
+                    pending.stage = Stage::Ready;
+                    self.pending = Some(pending);
+                    self.changed();
+                    return;
+                }
                 if matches!(pending.kind, Kind::Recovery { .. }) {
                     self.finalize_startup_recovery(pending, now);
                     return;
@@ -326,6 +333,7 @@ impl Coordinator {
             return;
         }
         self.cancel_lease("source_conflict", now);
+        self.trial_revert("source_changed", now);
         if let Some(Pending {
             kind: Kind::Recovery { activate, .. },
             ..
@@ -334,7 +342,10 @@ impl Coordinator {
             *activate = false;
         }
         if let Some(pending) = &self.pending {
-            if matches!(pending.stage, Stage::Preparing | Stage::Ready) {
+            if matches!(
+                pending.stage,
+                Stage::Preparing | Stage::Ready | Stage::Marking
+            ) {
                 self.identities.source_revision = source.revision.clone();
                 if matches!(pending.stage, Stage::Ready) {
                     let transaction = pending.transaction;

@@ -618,6 +618,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) animations: &'a crate::animations::Animations,
     pub(crate) switcher: &'a mut crate::switcher::WindowSwitcher,
     pub(crate) recovery_prompt: Option<&'a mut crate::responsiveness::Prompt>,
+    /// The display confirmation card, drawn above everything on every output.
+    pub(crate) confirm: Option<&'a mut crate::confirm::Card>,
     pub(crate) title_font: Option<&'a ab_glyph::FontArc>,
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
@@ -827,6 +829,12 @@ impl Scene<'_> {
         };
         if pointer {
             elements.extend(scene.overlay.take());
+        }
+        if let Some(card) = scene.confirm.as_mut()
+            && let Some(area) = scene.policy.output_bounds(output_id)
+            && let Some(element) = card.element(renderer, scene.title_font, area, origin)
+        {
+            elements.push(element);
         }
         if pointer
             && let Some(icon) = scene.drag_icon
@@ -1273,6 +1281,7 @@ impl State {
                     animations: &self.animations,
                     switcher: &mut self.switcher,
                     recovery_prompt: self.recovery_prompt.as_mut(),
+                    confirm: self.confirm.as_mut(),
                     title_font: self.title_font.as_ref(),
                     caption_hover,
                     layers: &self.layers,
@@ -1375,6 +1384,9 @@ impl State {
                     output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
                 }
                 let timing = output.timing.take();
+                if timing.as_ref().is_some_and(|timing| timing.trial_card) {
+                    output.card_frames = output.card_frames.saturating_add(1);
+                }
                 if !output.cursor_only
                     && let Some(timing) = &timing
                 {
@@ -1747,6 +1759,7 @@ impl NativeOutput {
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
     ) -> Result<()> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
+        let trial_card = scene.confirm.is_some();
         let (elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.origin, &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
@@ -1898,6 +1911,7 @@ impl NativeOutput {
             timing.cursor = shown_cursor;
             timing.overlap = overlap;
             timing.scanout = scanout;
+            timing.trial_card = trial_card;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(crate::backend::PreparedDesktop {
                 feedback,

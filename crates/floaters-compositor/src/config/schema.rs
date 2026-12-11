@@ -245,14 +245,9 @@ pub(crate) enum OutputPolicy {
     Preferred,
     MaxRefreshRate,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Identity {
-    pub(crate) connector: String,
-    pub(crate) make: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) serial: Option<String>,
-}
+pub(crate) use floaters_ipc::outputs::{Identity, Transform};
+/// Settings for one output, matched by identity. Fields after `position` default to the
+/// output's unchanged behaviour and are left out of saved documents while at their default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutputRule {
@@ -260,6 +255,104 @@ pub(crate) struct OutputRule {
     pub(crate) enabled: bool,
     pub(crate) mode: Option<String>,
     pub(crate) position: [i32; 2],
+    #[serde(default, skip_serializing_if = "Scale::is_one")]
+    pub(crate) scale: Scale,
+    #[serde(default, skip_serializing_if = "is_normal")]
+    pub(crate) transform: Transform,
+    /// Inset on every edge, in percent of the mode size.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) overscan: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) vrr: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) hdr: bool,
+    /// Absolute path of an ICC profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) color_profile: Option<String>,
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_normal(transform: &Transform) -> bool {
+    *transform == Transform::Normal
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+/// Largest overscan inset, in percent of the mode size on each edge.
+pub(crate) const MAX_OVERSCAN: u8 = 10;
+/// Longest accepted colour profile path in bytes.
+pub(crate) const MAX_PROFILE_PATH: usize = 4096;
+
+/// An output scale factor in 1/120 steps, the unit of `wp_fractional_scale_v1`.
+///
+/// Only [`Scale::STEPS`] parse, so every value is exact and comparisons need no tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub(crate) struct Scale(u16);
+impl Scale {
+    /// Accepted scales in 1/120 units: 1, 1.25, 1.5, 1.75, 2, 2.5 and 3.
+    pub(crate) const STEPS: [u16; 7] = [120, 150, 180, 210, 240, 300, 360];
+    pub(crate) const ONE: Self = Self(120);
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if passes a reference"
+    )]
+    fn is_one(&self) -> bool {
+        *self == Self::ONE
+    }
+    /// The scale in 1/120 units.
+    pub(crate) fn units(self) -> u16 {
+        self.0
+    }
+    pub(crate) fn from_units(units: u16) -> Option<Self> {
+        Self::STEPS.contains(&units).then_some(Self(units))
+    }
+    pub(crate) fn factor(self) -> f64 {
+        f64::from(self.0) / 120.0
+    }
+}
+impl Default for Scale {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+impl TryFrom<f64> for Scale {
+    type Error = String;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::as_conversions,
+        reason = "the value is finite and checked to lie in 1..=3 before conversion"
+    )]
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        let message = || "scale must be 1, 1.25, 1.5, 1.75, 2, 2.5 or 3".to_owned();
+        if !value.is_finite() || !(1.0..=3.0).contains(&value) {
+            return Err(message());
+        }
+        let units = (value * 120.0).round();
+        if (value * 120.0 - units).abs() > 1e-6 {
+            return Err(message());
+        }
+        Self::from_units(units as u16).ok_or_else(message)
+    }
+}
+impl From<Scale> for f64 {
+    fn from(scale: Scale) -> Self {
+        scale.factor()
+    }
 }
 
 pub(crate) fn error(code: &str, field: &str, message: impl Into<String>) -> Diagnostic {
@@ -463,6 +556,16 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
                 "outputs.rules.position",
                 "Output origins must be -32768 through 32767",
             ));
+        }
+        if rule.overscan > MAX_OVERSCAN {
+            return Err(error(
+                "out_of_range",
+                "outputs.rules.overscan",
+                "Overscan must be 0 through 10 percent",
+            ));
+        }
+        if let Some(path) = &rule.color_profile {
+            validate_profile_path(path)?;
         }
     }
     if let Some(primary) = &document.outputs.primary {
@@ -706,6 +809,22 @@ fn bounded_name(name: &str, field: &str, max: usize) -> Result<(), Diagnostic> {
             "invalid_value",
             field,
             format!("Name must contain 1 through {max} bytes without control characters"),
+        ));
+    }
+    Ok(())
+}
+fn validate_profile_path(path: &str) -> Result<(), Diagnostic> {
+    bounded_name(path, "outputs.rules.color_profile", MAX_PROFILE_PATH)?;
+    let path = std::path::Path::new(path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(error(
+            "invalid_value",
+            "outputs.rules.color_profile",
+            "Colour profiles must be absolute paths without '..'",
         ));
     }
     Ok(())

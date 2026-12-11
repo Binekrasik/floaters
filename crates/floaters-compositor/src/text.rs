@@ -138,3 +138,57 @@ pub(crate) fn recovery_pixels(font: Option<&FontArc>, title: &str) -> Vec<u8> {
     }
     pixels
 }
+
+/// Pixels of the display confirmation card, premultiplied BGRA, sized
+/// [`crate::confirm::WIDTH`] by [`crate::confirm::HEIGHT`].
+pub(crate) fn confirm_pixels(font: Option<&FontArc>, seconds: u64) -> Vec<u8> {
+    const W: usize = crate::confirm::WIDTH as usize;
+    const H: usize = crate::confirm::HEIGHT as usize;
+    let mut pixels = [35, 29, 24, 255].repeat(W * H);
+    // A one-pixel light border keeps the card distinct on any background.
+    for y in 0..H {
+        for x in 0..W {
+            if x == 0 || y == 0 || x == W - 1 || y == H - 1 {
+                pixels[(y * W + x) * 4..(y * W + x + 1) * 4].copy_from_slice(&[120, 110, 100, 255]);
+            }
+        }
+    }
+    for (left, right, color) in [
+        (232, 344, [95, 75, 55, 255]),
+        (352, 468, [217, 90, 65, 255]),
+    ] {
+        for y in 100..140 {
+            for x in left..right {
+                pixels[(y * W + x) * 4..(y * W + x + 1) * 4].copy_from_slice(&color);
+            }
+        }
+    }
+    let countdown = if seconds == 1 {
+        "Reverting in 1 second.".to_owned()
+    } else {
+        format!("Reverting in {seconds} seconds.")
+    };
+    for (text, x, y, width) in [
+        ("Keep these display settings?", 16, 12, 448),
+        (countdown.as_str(), 16, 44, 448),
+        ("Revert", 264, 104, 76),
+        ("Keep changes", 366, 104, 100),
+    ] {
+        let line = title_pixels(font, text, width + 132, true);
+        for row in 0..32 {
+            for column in 0..width.min(W - x) {
+                let source = (row * (width + 132) + column) * 4;
+                let target = ((row + y) * W + column + x) * 4;
+                let alpha = u16::from(line[source + 3]);
+                for channel in 0..3 {
+                    pixels[target + channel] = u8::try_from(
+                        u16::from(line[source + channel])
+                            + u16::from(pixels[target + channel]) * (255 - alpha) / 255,
+                    )
+                    .expect("premultiplied composition fits");
+                }
+            }
+        }
+    }
+    pixels
+}

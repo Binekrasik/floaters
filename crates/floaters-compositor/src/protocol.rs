@@ -207,6 +207,10 @@ pub(crate) struct State {
     pub(crate) secure: crate::secure::SecureMode,
     /// The floaters-warden child, absent in unit tests and headless sessions.
     pub(crate) warden: Option<crate::warden::Warden>,
+    /// The last reason the configured output layout couldn't be shown, logged once.
+    pub(crate) output_diagnostic: Option<String>,
+    /// The display confirmation card, shown while a display trial runs.
+    pub(crate) confirm: Option<crate::confirm::Card>,
 }
 impl State {
     #[cfg(test)]
@@ -334,6 +338,8 @@ impl State {
             overlay: None,
             secure: crate::secure::SecureMode::default(),
             warden: None,
+            output_diagnostic: None,
+            confirm: None,
         };
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;

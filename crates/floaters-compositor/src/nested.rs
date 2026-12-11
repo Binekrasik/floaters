@@ -47,6 +47,8 @@ pub(crate) struct NestedBackend {
     backdrops: crate::scene::blur::Backdrops,
     pending: Vec<(SyncPoint, Vec<Buffer>)>,
     callback_deadline: Duration,
+    /// Rendered frames that showed the display confirmation card.
+    pub(crate) card_frames: u64,
 }
 impl NestedBackend {
     pub(crate) fn area(&self) -> Rect {
@@ -296,6 +298,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         backdrops: crate::scene::blur::Backdrops::default(),
         pending: Vec::with_capacity(2),
         callback_deadline: Duration::ZERO,
+        card_frames: 0,
     });
     let size = state
         .nested
@@ -473,6 +476,10 @@ impl State {
         self.configure_windows();
         Ok(())
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Scene assembly, damage retry and frame feedback share one nested frame"
+    )]
     fn render_nested(&mut self) -> Result<()> {
         let caption_hover = self.caption_hover();
         let Some(nested) = &mut self.nested else {
@@ -500,6 +507,7 @@ impl State {
             animations: &self.animations,
             switcher: &mut self.switcher,
             recovery_prompt: self.recovery_prompt.as_mut(),
+            confirm: self.confirm.as_mut(),
             title_font: self.title_font.as_ref(),
             caption_hover,
             layers: &self.layers,
@@ -555,6 +563,7 @@ impl State {
             age = 0;
         }?;
         crate::runtime::watch_sync(&self.handle, &result.sync)?;
+        nested.card_frames += u64::from(self.confirm.is_some());
         let guards = guards
             .into_iter()
             .filter(|guard| result.states.element_was_presented(&guard.surface))
@@ -576,5 +585,45 @@ impl State {
             );
         }
         Ok(())
+    }
+}
+
+impl crate::outputs::OutputBackend for NestedBackend {
+    fn describe(&self) -> Vec<floaters_ipc::outputs::OutputDescription> {
+        let area = self.area();
+        let mode = crate::outputs::ModeDescription {
+            id: crate::outputs::mode_id(area.width(), area.height(), 60_000),
+            width: area.width(),
+            height: area.height(),
+            refresh_mhz: 60_000,
+            preferred: true,
+            interlaced: false,
+        };
+        let name = self.output.name();
+        vec![floaters_ipc::outputs::OutputDescription {
+            identity: floaters_ipc::outputs::Identity {
+                connector: name.clone(),
+                make: None,
+                model: None,
+                serial: None,
+            },
+            session_output: Some(self.id.0),
+            label: name,
+            physical_mm: None,
+            primary: true,
+            current: crate::outputs::plain_settings(true, Some(mode.id.clone()), (0, 0)),
+            modes: vec![mode],
+            supports: crate::outputs::unsupported_all("The parent compositor controls this output"),
+        }]
+    }
+    fn apply(
+        &mut self,
+        _plan: &crate::outputs::Plan,
+    ) -> Result<(), floaters_ipc::config::Diagnostic> {
+        Err(crate::config::schema::error(
+            "unsupported",
+            "outputs",
+            "The parent compositor controls this output",
+        ))
     }
 }

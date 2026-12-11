@@ -194,6 +194,10 @@ impl Diagnostics {
     }
 }
 /// One frame's progress from its scene sample to KMS completion.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each flag records an independent fact about one frame"
+)]
 pub(crate) struct FrameTiming {
     /// Monotonic time the scene or cursor position was sampled.
     pub(crate) sampled: Duration,
@@ -221,6 +225,8 @@ pub(crate) struct FrameTiming {
     pub(crate) gpu: Option<Duration>,
     /// Logical cursor position the commit shows, when it shows a cursor.
     pub(crate) cursor: Option<(f64, f64)>,
+    /// Whether the frame shows the display confirmation card.
+    pub(crate) trial_card: bool,
 }
 impl FrameTiming {
     /// Starts timing a frame sampled at `sampled` and submitted at `submitted`.
@@ -247,6 +253,7 @@ impl FrameTiming {
             scanout: None,
             gpu: None,
             cursor: None,
+            trial_card: false,
         }
     }
     /// Returns submission-to-observation time once, the first time the fence is seen signaled.
