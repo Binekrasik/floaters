@@ -30,6 +30,8 @@ winit.workspace = true
 xcursor = "=0.3.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 resvg = { version = "0.45", default-features = false }
+libdisplay-info = { version = "0.3", features = ["v0_3"] }
+lcms2 = "6.3"
 
 [dev-dependencies]
 drm-ffi = "=0.9.1"
