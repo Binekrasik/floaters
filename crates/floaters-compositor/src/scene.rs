@@ -1628,6 +1628,13 @@ impl NativeOutput {
             return Err(anyhow::Error::new(error).context("queue ready KMS frame"));
         }
         self.pending_buffers = frame.buffers;
+        if std::mem::take(&mut self.modeset_pending) {
+            tracing::info!(
+                output = %self.output.name(),
+                elapsed_us = u64::try_from(commit_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "modeset committed"
+            );
+        }
         let mut timing = frame.timing;
         timing.committed = Some(now);
         timing.commit_cpu = Some(commit_started.elapsed());

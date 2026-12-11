@@ -1,8 +1,10 @@
 //! Native seat, DRM device and per-connector GBM swapchains.
 //! The event loop owns all handles. Rendering never waits for vblank on the input path.
+use crate::outputs::{ModeDescription, OutputDescription, OutputSupport, Support};
 use crate::{output_modes::ModeSelection, protocol::State, scheduling::Schedule};
 use anyhow::{Context, Result, bail};
 use floaters_core::{OutputId, Rect};
+use floaters_ipc::config::Diagnostic;
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
     backend::{
@@ -29,7 +31,7 @@ use smithay::{
     utils::{DeviceFd, Transform},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 pub(crate) type Scanout = DrmCompositor<
@@ -132,6 +134,20 @@ pub(crate) struct NativeOutput {
     pub(crate) perf: crate::overlay::History,
     /// Presented frames that showed the display confirmation card.
     pub(crate) card_frames: u64,
+    /// The next commit performs a modeset; its duration is logged.
+    pub(crate) modeset_pending: bool,
+}
+
+/// A connected output the configuration turned off. It holds no CRTC.
+pub(crate) struct DisabledOutput {
+    name: String,
+    info: crate::outputs::edid::ConnectorInfo,
+    modes: Vec<(
+        crate::outputs::ModeDescription,
+        smithay::reexports::drm::control::Mode,
+    )>,
+    /// The mode it shows when enabled again.
+    mode: Option<smithay::reexports::drm::control::Mode>,
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -144,6 +160,13 @@ pub(crate) struct NativeBackend {
     )>,
     gbm: GbmDevice<DrmDeviceFd>,
     mode_selection: ModeSelection,
+    display: smithay::reexports::wayland_server::DisplayHandle,
+    /// Connectors the configuration turned off; [`Self::refresh_outputs`] leaves them dark.
+    disabled_names: HashSet<String>,
+    /// Connected outputs in `disabled_names`, refreshed with the connector list.
+    disabled: Vec<DisabledOutput>,
+    /// Modes chosen by the configuration, by connector, used when an output is created.
+    chosen_modes: HashMap<String, smithay::reexports::drm::control::Mode>,
 }
 impl NativeBackend {
     pub(crate) fn new(
@@ -192,6 +215,10 @@ impl NativeBackend {
             retired_buffers: Vec::new(),
             gbm,
             mode_selection,
+            display: display.clone(),
+            disabled_names: HashSet::new(),
+            disabled: Vec::new(),
+            chosen_modes: HashMap::new(),
         };
         backend.refresh_outputs(display)?;
         if backend.outputs.is_empty() {
@@ -239,7 +266,33 @@ impl NativeBackend {
             .iter()
             .map(|output| output.scanout.crtc())
             .collect::<HashSet<_>>();
+        self.disabled.clear();
         for connector in connectors {
+            let name = connector_name(&connector);
+            if self.disabled_names.contains(&name) {
+                let modes: Vec<_> = connector
+                    .modes()
+                    .iter()
+                    .take(floaters_ipc::outputs::MAX_MODES)
+                    .map(|mode| (describe_drm_mode(mode), *mode))
+                    .collect();
+                let mode = self
+                    .chosen_modes
+                    .get(&name)
+                    .copied()
+                    .filter(|mode| connector.modes().contains(mode))
+                    .or_else(|| self.mode_selection.select(connector.modes()));
+                self.disabled.push(DisabledOutput {
+                    info: crate::outputs::edid::ConnectorInfo::read(
+                        &self.device,
+                        connector.handle(),
+                    ),
+                    name,
+                    modes,
+                    mode,
+                });
+                continue;
+            }
             if self.outputs.iter().any(|output| {
                 output
                     .scanout
@@ -253,7 +306,13 @@ impl NativeBackend {
                 tracing::warn!("output limit reached");
                 break;
             }
-            let Some(mode) = self.mode_selection.select(connector.modes()) else {
+            let chosen = self
+                .chosen_modes
+                .get(&name)
+                .copied()
+                .filter(|mode| connector.modes().contains(mode));
+            let Some(mode) = chosen.or_else(|| self.mode_selection.select(connector.modes()))
+            else {
                 continue;
             };
             let crtc = connector
@@ -270,7 +329,6 @@ impl NativeBackend {
                 .device
                 .create_surface(crtc, mode, &[connector.handle()])
                 .context("create DRM output")?;
-            let name = connector_name(&connector);
             let info = crate::outputs::edid::ConnectorInfo::read(&self.device, connector.handle());
             let edid = info.edid.clone().unwrap_or_default();
             let output = Output::new(
@@ -372,6 +430,7 @@ impl NativeBackend {
                 perf: crate::overlay::History::default(),
                 rendering_buffers: Vec::new(),
                 card_frames: 0,
+                modeset_pending: false,
             });
             if let Some(output) = self.outputs.last_mut() {
                 output.schedule.request();
@@ -451,73 +510,250 @@ pub(crate) fn describe_drm_mode(
     }
 }
 
-impl crate::outputs::OutputBackend for NativeBackend {
-    fn describe(&self) -> Vec<crate::outputs::OutputDescription> {
-        self.outputs
+/// What a DRM output supports, from its connector properties.
+fn drm_supports(info: &crate::outputs::edid::ConnectorInfo, modes: usize) -> OutputSupport {
+    let mut supports =
+        crate::outputs::unsupported_all("Floaters can't change this on a running display yet");
+    supports.enable = Support::Confirm;
+    supports.position = Support::Live;
+    supports.mode = if modes > 0 {
+        Support::Confirm
+    } else {
+        crate::outputs::unsupported("This display reports no modes")
+    };
+    supports.vrr = crate::outputs::unsupported(if info.vrr_capable {
+        "Floaters can't drive variable refresh rate yet"
+    } else {
+        "This display doesn't support variable refresh rate"
+    });
+    let hdr = info.edid.as_ref().is_some_and(|edid| edid.hdr) && info.hdr_metadata;
+    supports.hdr = crate::outputs::unsupported(if hdr {
+        "Floaters can't drive HDR displays yet"
+    } else {
+        "This display doesn't support HDR"
+    });
+    supports
+}
+
+fn drm_description(
+    name: &str,
+    info: &crate::outputs::edid::ConnectorInfo,
+    modes: &[(ModeDescription, smithay::reexports::drm::control::Mode)],
+    current: Option<smithay::reexports::drm::control::Mode>,
+    session_output: Option<u32>,
+    position: (i32, i32),
+    fallback_mm: Option<[u32; 2]>,
+) -> OutputDescription {
+    let mode = current.and_then(|current| {
+        modes
             .iter()
-            .map(|output| {
-                let name = output.output.name();
-                let current = output.scanout.pending_mode();
-                let mode = output
-                    .modes
-                    .iter()
-                    .find(|(_, drm)| *drm == current)
-                    .map(|(mode, _)| mode.id.clone());
-                let mut supports = crate::outputs::unsupported_all(
-                    "Floaters can't change this on a running display yet",
-                );
-                supports.position = crate::outputs::Support::Live;
-                supports.vrr = crate::outputs::unsupported(if output.info.vrr_capable {
-                    "Floaters can't drive variable refresh rate yet"
-                } else {
-                    "This display doesn't support variable refresh rate"
-                });
-                let edid = output.info.edid.clone().unwrap_or_default();
-                supports.hdr =
-                    crate::outputs::unsupported(if edid.hdr && output.info.hdr_metadata {
-                        "Floaters can't drive HDR displays yet"
-                    } else {
-                        "This display doesn't support HDR"
-                    });
-                crate::outputs::OutputDescription {
-                    label: edid.label().unwrap_or_else(|| name.clone()),
-                    identity: floaters_ipc::outputs::Identity {
-                        connector: name,
-                        make: edid.make,
-                        model: edid.model,
-                        serial: edid.serial,
-                    },
-                    session_output: Some(output.id.0),
-                    physical_mm: edid.physical_mm.or_else(|| physical_mm(&output.output)),
-                    primary: false,
-                    current: crate::outputs::plain_settings(true, mode, output.origin),
-                    modes: output.modes.iter().map(|(mode, _)| mode.clone()).collect(),
-                    supports,
-                }
-            })
-            .collect()
+            .find(|(_, drm)| *drm == current)
+            .map(|(mode, _)| mode.id.clone())
+    });
+    let edid = info.edid.clone().unwrap_or_default();
+    OutputDescription {
+        label: edid.label().unwrap_or_else(|| name.to_owned()),
+        physical_mm: edid.physical_mm.or(fallback_mm),
+        identity: floaters_ipc::outputs::Identity {
+            connector: name.to_owned(),
+            make: edid.make,
+            model: edid.model,
+            serial: edid.serial,
+        },
+        session_output,
+        primary: false,
+        current: crate::outputs::plain_settings(session_output.is_some(), mode, position),
+        modes: modes.iter().map(|(mode, _)| mode.clone()).collect(),
+        supports: drm_supports(info, modes.len()),
     }
-    fn apply(
-        &mut self,
-        plan: &crate::outputs::Plan,
-    ) -> Result<(), floaters_ipc::config::Diagnostic> {
-        let described = self.describe();
-        for planned in &plan.outputs {
-            let Some(current) = described
+}
+
+impl NativeBackend {
+    /// Turns an output off: dropping its compositor disables the CRTC and connector in one
+    /// blocking commit, and the CRTC becomes free for other outputs.
+    fn disable_output(&mut self, index: usize) {
+        let mut output = self.outputs.remove(index);
+        output.cancel_prepared();
+        self.retired_buffers.append(&mut output.rendering_buffers);
+        self.display.remove_global::<State>(output.global.clone());
+        let name = output.output.name();
+        self.chosen_modes
+            .insert(name.clone(), output.scanout.pending_mode());
+        self.disabled_names.insert(name.clone());
+        let started = std::time::Instant::now();
+        drop(output);
+        tracing::info!(
+            output = %name,
+            elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "output disabled"
+        );
+    }
+}
+
+impl crate::outputs::OutputBackend for NativeBackend {
+    fn describe(&self) -> Vec<OutputDescription> {
+        let enabled = self.outputs.iter().map(|output| {
+            drm_description(
+                &output.output.name(),
+                &output.info,
+                &output.modes,
+                Some(output.scanout.pending_mode()),
+                Some(output.id.0),
+                output.origin,
+                physical_mm(&output.output),
+            )
+        });
+        let disabled = self.disabled.iter().map(|output| {
+            drm_description(
+                &output.name,
+                &output.info,
+                &output.modes,
+                output.mode,
+                None,
+                (0, 0),
+                None,
+            )
+        });
+        enabled.chain(disabled).collect()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Mode tests, enables and disables share one rollback path"
+    )]
+    fn apply(&mut self, plan: &crate::outputs::Plan) -> Result<(), Diagnostic> {
+        let failed = |field: &str, message: String| {
+            crate::config::schema::error("device_failed", field, message)
+        };
+        let find_mode = |modes: &[(ModeDescription, smithay::reexports::drm::control::Mode)],
+                         wanted: Option<&ModeDescription>| {
+            wanted.and_then(|wanted| {
+                modes
+                    .iter()
+                    .find(|(mode, _)| mode.id == wanted.id)
+                    .map(|(_, drm)| *drm)
+            })
+        };
+        // Mode changes on enabled outputs: a TEST_ONLY commit each, undone together on failure.
+        let mut switched = Vec::new();
+        for planned in plan.outputs.iter().filter(|planned| planned.enabled) {
+            let Some(index) = self
+                .outputs
                 .iter()
-                .find(|output| output.identity.connector == planned.connector)
+                .position(|output| output.output.name() == planned.connector)
             else {
                 continue;
             };
-            if !planned.enabled
-                || planned.mode.as_ref().map(|mode| &mode.id) != current.current.mode.as_ref()
-            {
-                return Err(crate::config::schema::error(
-                    "unsupported",
-                    "outputs.rules",
-                    "Floaters can't change this on a running display yet",
+            let output = &mut self.outputs[index];
+            let Some(mode) = find_mode(&output.modes, planned.mode.as_ref()) else {
+                continue;
+            };
+            let previous = output.scanout.pending_mode();
+            if mode == previous {
+                continue;
+            }
+            if let Err(error) = output.scanout.use_mode(mode) {
+                for (index, previous) in switched {
+                    let output: &mut NativeOutput = &mut self.outputs[index];
+                    if let Err(error) = output.scanout.use_mode(previous) {
+                        tracing::error!(?error, output = %output.output.name(), "restore mode");
+                    }
+                }
+                return Err(failed(
+                    "outputs.rules.mode",
+                    format!("The display refused the mode: {error}"),
                 ));
             }
+            switched.push((index, previous));
+        }
+        for (index, _) in &switched {
+            let output = &mut self.outputs[*index];
+            let mode = output.scanout.pending_mode();
+            output.cancel_prepared();
+            output.backdrops = crate::scene::blur::Backdrops::default();
+            output
+                .output
+                .change_current_state(Some(Mode::from(mode)), None, None, None);
+            output.modeset_pending = true;
+            output.schedule.request_damage();
+            self.chosen_modes.insert(output.output.name(), mode);
+            tracing::info!(
+                output = %output.output.name(),
+                width = mode.size().0,
+                height = mode.size().1,
+                refresh_millihertz = Mode::from(mode).refresh,
+                "output mode changed"
+            );
+        }
+        // Outputs turned on again get a CRTC and a compositor from the connector list.
+        let enabling: Vec<String> = plan
+            .outputs
+            .iter()
+            .filter(|planned| planned.enabled && self.disabled_names.contains(&planned.connector))
+            .map(|planned| planned.connector.clone())
+            .collect();
+        if !enabling.is_empty() {
+            for planned in plan
+                .outputs
+                .iter()
+                .filter(|planned| enabling.contains(&planned.connector))
+            {
+                if let Some(disabled) = self
+                    .disabled
+                    .iter()
+                    .find(|output| output.name == planned.connector)
+                    && let Some(mode) = find_mode(&disabled.modes, planned.mode.as_ref())
+                {
+                    self.chosen_modes.insert(planned.connector.clone(), mode);
+                }
+                self.disabled_names.remove(&planned.connector);
+            }
+            let display = self.display.clone();
+            let refreshed = self.refresh_outputs(&display);
+            let missing: Vec<&String> = enabling
+                .iter()
+                .filter(|name| {
+                    !self
+                        .outputs
+                        .iter()
+                        .any(|output| output.output.name() == **name)
+                })
+                .collect();
+            if refreshed.is_err() || !missing.is_empty() {
+                let reason = refreshed.err().map_or_else(
+                    || "No free display controller for this output".to_owned(),
+                    |error| format!("{error:#}"),
+                );
+                self.disabled_names.extend(enabling.iter().cloned());
+                if let Some(index) = self
+                    .outputs
+                    .iter()
+                    .position(|output| enabling.contains(&output.output.name()))
+                {
+                    self.disable_output(index);
+                }
+                for (index, previous) in switched {
+                    if let Some(output) = self.outputs.get_mut(index)
+                        && let Err(error) = output.scanout.use_mode(previous)
+                    {
+                        tracing::error!(?error, "restore mode after a failed enable");
+                    }
+                }
+                return Err(failed("outputs.rules.enabled", reason));
+            }
+        }
+        for planned in plan.outputs.iter().filter(|planned| !planned.enabled) {
+            if let Some(index) = self
+                .outputs
+                .iter()
+                .position(|output| output.output.name() == planned.connector)
+            {
+                self.disable_output(index);
+            }
+        }
+        if !enabling.is_empty() || plan.outputs.iter().any(|planned| !planned.enabled) {
+            self.renderer
+                .set_submission_slots(self.outputs.len().saturating_mul(2));
         }
         for planned in &plan.outputs {
             if let Some(output) = self
