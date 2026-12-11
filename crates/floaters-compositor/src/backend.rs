@@ -562,6 +562,7 @@ fn drm_supports(
         crate::outputs::unsupported_all("Floaters can't change this on a running display yet");
     supports.enable = Support::Confirm;
     supports.position = Support::Live;
+    supports.scale = crate::outputs::unsupported("Floaters can't scale displays yet");
     supports.transform = Support::Confirm;
     supports.overscan = Support::Confirm;
     supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
