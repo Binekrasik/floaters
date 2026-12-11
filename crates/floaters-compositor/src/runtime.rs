@@ -325,6 +325,12 @@ fn register_native_sources(
                             tracing::error!(?error, "reset output");
                             state.running = false;
                         }
+                        // Another compositor may have changed the gamma table.
+                        if output.color_profile.is_some()
+                            && let Err(error) = output.load_gamma(&backend.device)
+                        {
+                            tracing::warn!(%error, output = %output.output.name(), "reload colour profile");
+                        }
                         output.schedule.resume();
                     }
                     if let Err(error) = state.refresh_outputs() {

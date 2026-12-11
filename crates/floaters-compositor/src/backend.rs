@@ -140,9 +140,30 @@ pub(crate) struct NativeOutput {
     pub(crate) transform: crate::config::schema::Transform,
     /// Overscan inset in percent of the mode on every edge.
     pub(crate) overscan: u8,
+    /// ICC profile whose calibration curves are on the CRTC's gamma table.
+    pub(crate) color_profile: Option<String>,
+    /// Entries in the CRTC's gamma table; zero when it has none.
+    pub(crate) gamma_size: usize,
 }
 
 impl NativeOutput {
+    /// Loads the calibration curves of [`Self::color_profile`], or the linear ramp, into the
+    /// CRTC's gamma table through the legacy gamma ioctl, which needs no change to Smithay's
+    /// atomic state.
+    pub(crate) fn load_gamma(&self, device: &DrmDevice) -> Result<(), String> {
+        use smithay::reexports::drm::control::Device as _;
+        if self.gamma_size == 0 {
+            return Ok(());
+        }
+        let ramp = match &self.color_profile {
+            Some(path) => crate::outputs::color::ramp(Path::new(path), self.gamma_size)?,
+            None => crate::outputs::color::Ramp::identity(self.gamma_size),
+        };
+        device
+            .set_gamma(self.scanout.crtc(), &ramp.red, &ramp.green, &ramp.blue)
+            .map_err(|error| format!("set gamma: {error}"))
+    }
+
     pub(crate) fn mapping(&self) -> Option<crate::outputs::layout::Mapping> {
         let (width, height) = self.scanout.pending_mode().size();
         crate::outputs::layout::mapping(
@@ -455,6 +476,13 @@ impl NativeBackend {
                 modeset_pending: false,
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
+                color_profile: None,
+                gamma_size: {
+                    use smithay::reexports::drm::control::Device as _;
+                    self.device
+                        .get_crtc(crtc)
+                        .map_or(0, |info| info.gamma_length() as usize)
+                },
             });
             if let Some(output) = self.outputs.last_mut() {
                 output.schedule.request();
@@ -525,7 +553,11 @@ pub(crate) fn describe_drm_mode(
 }
 
 /// What a DRM output supports, from its connector properties.
-fn drm_supports(info: &crate::outputs::edid::ConnectorInfo, modes: usize) -> OutputSupport {
+fn drm_supports(
+    info: &crate::outputs::edid::ConnectorInfo,
+    modes: usize,
+    gamma: bool,
+) -> OutputSupport {
     let mut supports =
         crate::outputs::unsupported_all("Floaters can't change this on a running display yet");
     supports.enable = Support::Confirm;
@@ -533,6 +565,13 @@ fn drm_supports(info: &crate::outputs::edid::ConnectorInfo, modes: usize) -> Out
     supports.transform = Support::Confirm;
     supports.overscan = Support::Confirm;
     supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
+    if gamma {
+        supports.color_profile = Support::Confirm;
+        supports.color_profiles = crate::outputs::color::installed();
+    } else {
+        supports.color_profile =
+            crate::outputs::unsupported("This display controller has no gamma table");
+    }
     supports.mode = if modes > 0 {
         Support::Confirm
     } else {
@@ -552,6 +591,10 @@ fn drm_supports(info: &crate::outputs::edid::ConnectorInfo, modes: usize) -> Out
     supports
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "enabled and disabled outputs keep their state in different structs"
+)]
 fn drm_description(
     name: &str,
     info: &crate::outputs::edid::ConnectorInfo,
@@ -560,6 +603,7 @@ fn drm_description(
     session_output: Option<u32>,
     position: (i32, i32),
     fallback_mm: Option<[u32; 2]>,
+    gamma: bool,
 ) -> OutputDescription {
     let mode = current.and_then(|current| {
         modes
@@ -581,7 +625,7 @@ fn drm_description(
         primary: false,
         current: crate::outputs::plain_settings(session_output.is_some(), mode, position),
         modes: modes.iter().map(|(mode, _)| mode.clone()).collect(),
-        supports: drm_supports(info, modes.len()),
+        supports: drm_supports(info, modes.len(), gamma),
     }
 }
 
@@ -618,7 +662,12 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 Some(output.id.0),
                 output.origin,
                 physical_mm(&output.output),
+                output.gamma_size > 0,
             );
+            description
+                .current
+                .color_profile
+                .clone_from(&output.color_profile);
             description.current.transform = output.transform;
             description.current.overscan = output.overscan;
             description.current.vrr = output.scanout.vrr_enabled();
@@ -633,6 +682,7 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 None,
                 (0, 0),
                 None,
+                true,
             )
         });
         enabled.chain(disabled).collect()
@@ -655,6 +705,13 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     .map(|(_, drm)| *drm)
             })
         };
+        // Profiles are read before anything changes, so a bad file rejects the whole plan.
+        for planned in &plan.outputs {
+            if let Some(path) = &planned.color_profile {
+                crate::outputs::color::ramp(Path::new(path), 256)
+                    .map_err(|error| failed("outputs.rules.color_profile", error))?;
+            }
+        }
         // Mode changes on enabled outputs: a TEST_ONLY commit each, undone together on failure.
         let mut switched = Vec::new();
         for planned in plan.outputs.iter().filter(|planned| planned.enabled) {
@@ -827,6 +884,16 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
                 output.schedule.request_damage();
+            }
+            if output.color_profile != planned.color_profile {
+                let previous =
+                    std::mem::replace(&mut output.color_profile, planned.color_profile.clone());
+                if let Err(error) = output.load_gamma(&self.device) {
+                    tracing::warn!(%error, output = %planned.connector, "colour profile not loaded");
+                    output.color_profile = previous;
+                } else {
+                    tracing::info!(output = %planned.connector, profile = ?planned.color_profile, "colour profile loaded");
+                }
             }
             // Outputs enabled by this plan start without variable refresh.
             if output.scanout.vrr_enabled() != planned.vrr

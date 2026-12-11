@@ -190,6 +190,8 @@ pub(crate) struct HeadlessOutput {
     overscan: u8,
     /// Simulated variable refresh; frames keep their fixed pacing.
     vrr: bool,
+    /// Recorded colour profile; headless outputs have no gamma table.
+    color_profile: Option<String>,
 }
 
 impl HeadlessOutput {
@@ -703,6 +705,7 @@ impl HeadlessBackend {
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
                 vrr: false,
+                color_profile: None,
             });
             x = x.saturating_add(i32::try_from(width)?);
         }
@@ -1394,6 +1397,8 @@ impl HeadlessOutput {
         supports.transform = Support::Confirm;
         supports.overscan = Support::Confirm;
         supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
+        supports.color_profile = Support::Confirm;
+        supports.color_profiles = crate::outputs::color::installed();
         supports.vrr = if self.spec.vrr {
             Support::Confirm
         } else {
@@ -1427,6 +1432,7 @@ impl HeadlessOutput {
                 transform: self.transform,
                 overscan: self.overscan,
                 vrr: self.vrr,
+                color_profile: self.color_profile.clone(),
                 ..crate::outputs::plain_settings(self.enabled, current, self.origin)
             },
             modes: self.modes(),
@@ -1531,12 +1537,27 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
     fn describe(&self) -> Vec<crate::outputs::OutputDescription> {
         self.outputs.iter().map(HeadlessOutput::describe).collect()
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validation, buffer allocation and the per-output changes share one rollback-free order"
+    )]
     fn apply(
         &mut self,
         plan: &crate::outputs::Plan,
     ) -> Result<(), floaters_ipc::config::Diagnostic> {
         let rejected =
             |message: &str| crate::config::schema::error("unsupported", "outputs.rules", message);
+        for planned in &plan.outputs {
+            if let Some(path) = &planned.color_profile {
+                crate::outputs::color::ramp(std::path::Path::new(path), 256).map_err(|error| {
+                    crate::config::schema::error(
+                        "device_failed",
+                        "outputs.rules.color_profile",
+                        error,
+                    )
+                })?;
+            }
+        }
         let mut changes = Vec::new();
         for planned in &plan.outputs {
             let Some(index) = self
@@ -1611,6 +1632,10 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
                 output
                     .output
                     .change_current_state(None, None, None, Some(planned.position.into()));
+            }
+            if output.color_profile != planned.color_profile {
+                output.color_profile.clone_from(&planned.color_profile);
+                tracing::info!(output = %planned.connector, profile = ?planned.color_profile, "simulated colour profile recorded");
             }
             if output.vrr != planned.vrr {
                 output.vrr = planned.vrr;

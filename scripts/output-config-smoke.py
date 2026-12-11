@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageCms
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 CARD_BACKGROUND = (24, 29, 35)
@@ -197,8 +197,10 @@ class Settings:
         )
 
 
-def rule(identity, enabled=True, mode=None, position=(0, 0), transform=None, overscan=None, vrr=None):
+def rule(identity, enabled=True, mode=None, position=(0, 0), transform=None, overscan=None, vrr=None, profile=None):
     entry = {"identity": identity, "enabled": enabled, "position": list(position)}
+    if profile is not None:
+        entry["color_profile"] = profile
     if vrr is not None:
         entry["vrr"] = vrr
     if mode is not None:
@@ -223,6 +225,9 @@ def card_visible(image):
 
 
 def run(profile, artifacts):
+    icc = artifacts / "home" / "data" / "icc"
+    icc.mkdir(parents=True, exist_ok=True)
+    (icc / "smoke-srgb.icc").write_bytes(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
     compositor = Compositor(profile, artifacts)
     try:
         described = compositor.outputs()["outputs"]
@@ -359,6 +364,23 @@ def run(profile, artifacts):
         assert result["state"] == "committed", result
         assert compositor.outputs()["outputs"][1]["current"]["vrr"] is True
         print("variable refresh rate: ok")
+
+        profiles = compositor.outputs()["outputs"][0]["supports"]["color_profiles"]
+        installed = str(icc / "smoke-srgb.icc")
+        assert any(p["path"] == installed for p in profiles), profiles
+        rotated = rule(identity2, position=(-1024, 0), transform="90", vrr=True)
+        request = settings.apply([rule(identity1, overscan=10, profile=str(icc / "missing.icc")), rotated])
+        result = settings.wait(request, {"rejected", "trial", "committed"})
+        assert result["state"] == "rejected" and result["error"]["field"] == "outputs.rules.color_profile", result
+        request = settings.apply([rule(identity1, overscan=10, profile=installed), rotated])
+        result = settings.wait(request, {"trial", "rejected"})
+        assert result["state"] == "trial", result
+        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
+        compositor.key(KEY_ENTER)
+        result = settings.wait(request, {"committed", "reverted"})
+        assert result["state"] == "committed", result
+        assert compositor.outputs()["outputs"][0]["current"]["color_profile"] == installed
+        print("colour profile: ok")
         client.terminate()
     finally:
         compositor.close()
