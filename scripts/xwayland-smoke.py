@@ -79,6 +79,23 @@ print("workareas " + json.dumps([[a.x, a.y, a.width, a.height] for a in areas]),
 Gtk.main()
 '''
 
+# An override-redirect window with no transient parent, as Steam's notification toasts are.
+TOAST = '''
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+toast = Gtk.Window(type=Gtk.WindowType.POPUP)
+toast.set_default_size(240, 90)
+toast.move(60, 60)
+css = Gtk.CssProvider()
+css.load_from_data(b"window { background: #00ffff; }")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+toast.connect("map-event", lambda *_: print("toast mapped", flush=True))
+toast.show_all()
+Gtk.main()
+'''
+
 
 def check_startup_failure(smoke, repository, artifacts, profile, client_path, native_env):
     artifacts.mkdir()
@@ -123,6 +140,8 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=True)
     client_path = artifacts / "client.py"
     client_path.write_text(CLIENT)
+    toast_path = artifacts / "toast.py"
+    toast_path.write_text(TOAST)
     applications = artifacts / "data" / "applications"
     applications.mkdir(parents=True)
     (applications / "floaters-x11-test.desktop").write_text(
@@ -209,11 +228,21 @@ def main():
         assert session.window()["geometry"][2] > before[2]
         session.action("minimize")
         assert session.window()["minimized"]
+        def toast_pixels(name):
+            session.capture(name)
+            with Image.open(artifacts / f"{name}.png").convert("RGB") as screenshot:
+                return sum(1 for r, g, b in screenshot.get_flattened_data() if r < 15 and g > 240 and b > 240)
+        toast = session.launch("x11-toast", ["/usr/bin/python3", str(toast_path)], dict(GDK_BACKEND="x11"))
+        session.wait_for(lambda: "toast mapped" in (artifacts / "x11-toast.log").read_text(), "X11 toast mapping")
+        session.wait_for(lambda: toast_pixels("x11-toast-minimized") > 10000,
+                         "X11 toast drawn while every X11 window is minimized")
         session.action("activate")
         assert not session.window()["minimized"]
         session.combination(29, 125, 106)
         assert session.snapshot()["workspace"] == 1
-        session.capture("x11-workspace-empty")
+        session.wait_for(lambda: toast_pixels("x11-workspace-empty") > 10000, "X11 toast drawn on another workspace")
+        toast.terminate()
+        toast.wait(timeout=5)
         session.combination(29, 125, 105)
         activate(x11["id"])
         session.combination(66)
@@ -279,7 +308,7 @@ def main():
         session.close()
 
     check_startup_failure(smoke, repository, artifacts / "startup-failure", profile, client_path, native_env)
-    print(f"PASS X11 desktop launch, keyboard, menus, clipboard both ways, window controls, remapping, accelerated GLX, Xwayland failure cleanup and shutdown. Artifacts: {artifacts}")
+    print(f"PASS X11 desktop launch, keyboard, menus, parentless toasts, clipboard both ways, window controls, remapping, accelerated GLX, Xwayland failure cleanup and shutdown. Artifacts: {artifacts}")
 
 
 if __name__ == "__main__":

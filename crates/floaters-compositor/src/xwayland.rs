@@ -6,7 +6,7 @@ use crate::{
     window::WindowSurface,
 };
 use anyhow::{Context, Result};
-use floaters_core::{Placement, Rect, SizeConstraints, WindowId, WorkspaceId};
+use floaters_core::{Placement, Rect, SizeConstraints, WindowId};
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
     reexports::{
@@ -40,30 +40,32 @@ pub(crate) struct XwaylandState {
     source: Option<RegistrationToken>,
 }
 
+/// An override-redirect window: a menu, tooltip or notification that its client places itself.
 pub(crate) struct X11Popup {
     pub(crate) window: X11Surface,
     pub(crate) surface: WlSurface,
-    workspace: WorkspaceId,
 }
 
 impl X11Popup {
+    /// X11 draws override-redirect windows whatever the window manager does, and clients unmap
+    /// them when they're done, so they show on every workspace, even while their client has no
+    /// visible window, as Steam's notifications do. The exception is one transient for a managed
+    /// window on another workspace, such as an open menu left behind by a workspace switch.
     pub(crate) fn visible(
         &self,
         policy: &floaters_core::WindowManager,
         windows: &std::collections::HashMap<WindowId, ManagedWindow>,
     ) -> bool {
-        if let Some(parent) = self.window.is_transient_for()
-            && let Some(managed) = windows.values().find(|managed| matches!(&managed.surface, WindowSurface::X11 { window, .. } if window.window_id() == parent)) {
-                return policy.is_visible(managed.id);
-            }
-        policy.workspace() == self.workspace
-            && policy.windows().any(|window| {
-                policy.is_visible(window.id())
-                    && matches!(
-                        windows.get(&window.id()).map(|managed| &managed.surface),
-                        Some(WindowSurface::X11 { .. })
-                    )
+        let Some(parent) = self.window.is_transient_for() else {
+            return true;
+        };
+        windows
+            .values()
+            .find(|managed| {
+                matches!(&managed.surface, WindowSurface::X11 { window, .. } if window.window_id() == parent)
             })
+            .and_then(|managed| policy.window(managed.id))
+            .is_none_or(|window| window.workspace() == policy.workspace())
     }
 }
 
@@ -245,11 +247,7 @@ impl State {
                 .iter()
                 .any(|popup| popup.window == window)
             {
-                self.xwayland.popups.push(X11Popup {
-                    window,
-                    surface,
-                    workspace: self.policy.workspace(),
-                });
+                self.xwayland.popups.push(X11Popup { window, surface });
                 self.request_redraw();
             }
             return;
