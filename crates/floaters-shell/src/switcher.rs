@@ -10,6 +10,7 @@
 pub(crate) mod icons;
 
 use crate::{
+    glass,
     runtime::{PaintOutput, SessionNameUpdate},
     shell::Shell,
 };
@@ -184,9 +185,13 @@ pub(crate) fn paint(
         let panel_bounds = rect_bounds(model.panel);
         drop_shadow(scene, panel_bounds, PANEL_SHADOW_RADIUS, PANEL_SHADOW_BLUR);
         // The overlay is dark in every scheme, over the compositor's own blurred backdrop, and
-        // matches the compositor's tiling indicator.
+        // matches the compositor's tiling indicator. The grain averages out to that fill.
         scene.quad(
-            Quad::filled(panel_bounds, rgba(PANEL_FILL))
+            Quad::filled(panel_bounds, glass::under_grain(rgba(PANEL_FILL))).rounded(PANEL_RADIUS),
+        );
+        glass::grain(scene, panel_bounds, PANEL_RADIUS);
+        scene.quad(
+            Quad::filled(panel_bounds, rgba(0))
                 .border(1.0, rgba(PANEL_BORDER))
                 .rounded(PANEL_RADIUS),
         );

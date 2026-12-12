@@ -46,6 +46,40 @@ static GRAIN: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_rgba(GRAIN_SIZE, GRAIN_SIZE, pixels).expect("grain tile size matches"))
 });
 
+/// Mean gray of the grain tile, from 0 to 1.
+static GRAIN_GRAY: LazyLock<f32> = LazyLock::new(|| {
+    let total: f32 = GRAIN
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| f32::from(pixel[0]))
+        .sum();
+    total / coordinate(GRAIN_SIZE * GRAIN_SIZE) / 255.0
+});
+
+/// The fill that averages to `fill` once [`grain`] is drawn over it.
+///
+/// The grain's own opacity and gray come out of the fill, so a grained surface keeps the
+/// opacity and mean color it had without grain.
+pub(crate) fn under_grain(fill: Rgba) -> Rgba {
+    let grain_alpha = f32::from(GRAIN_ALPHA) / 255.0;
+    let alpha = (fill.alpha - grain_alpha) / (1.0 - grain_alpha);
+    if alpha <= 0.0 {
+        return rgba(0);
+    }
+    let channel = |value: f32| {
+        let premultiplied = (value * fill.alpha - *GRAIN_GRAY * grain_alpha) / (1.0 - grain_alpha);
+        (premultiplied / alpha).clamp(0.0, 1.0)
+    };
+    Rgba {
+        red: channel(fill.red),
+        green: channel(fill.green),
+        blue: channel(fill.blue),
+        alpha,
+    }
+}
+
 /// `theme` with the shell's acrylic tint while its panels are translucent.
 ///
 /// Strong and opaque materials, high contrast and surfaces without blur keep `ThornyUI`'s fills.
@@ -185,47 +219,25 @@ fn grained(theme: &Theme) -> bool {
     theme.transparency != Transparency::Opaque && !theme.high_contrast
 }
 
-/// Tiles the grain over `bounds`, leaving out the corner squares a `radius` rounds off.
+/// Tiles the grain over `bounds`, clipped to its corners rounded to `radius`.
 ///
 /// The grain draws one tile pixel per physical pixel, anchored at the panel's corner.
-fn grain(scene: &mut Scene, bounds: Bounds, radius: f32) {
-    let radius = radius
-        .min(bounds.width / 2.0)
-        .min(bounds.height / 2.0)
-        .max(0.0);
-    let middle_height = bounds.height - radius * 2.0;
-    let parts = [
-        Bounds::new(
-            bounds.x + radius,
-            bounds.y,
-            bounds.width - radius * 2.0,
-            bounds.height,
-        ),
-        Bounds::new(bounds.x, bounds.y + radius, radius, middle_height),
-        Bounds::new(
-            bounds.right() - radius,
-            bounds.y + radius,
-            radius,
-            middle_height,
-        ),
-    ];
-    let side = coordinate(GRAIN_SIZE) / scene.scale().max(0.1);
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        scene.push_clip(part);
-        let mut y = bounds.y + ((part.y - bounds.y) / side).floor() * side;
-        while y < part.bottom() {
-            let mut x = bounds.x + ((part.x - bounds.x) / side).floor() * side;
-            while x < part.right() {
-                scene.image(Bounds::new(x, y, side, side), &GRAIN, 1.0);
-                x += side;
-            }
-            y += side;
-        }
-        scene.pop_clip();
+pub(crate) fn grain(scene: &mut Scene, bounds: Bounds, radius: f32) {
+    if bounds.is_empty() {
+        return;
     }
+    let side = coordinate(GRAIN_SIZE) / scene.scale().max(0.1);
+    scene.push_rounded_clip(bounds, radius.max(0.0));
+    let mut y = bounds.y;
+    while y < bounds.bottom() {
+        let mut x = bounds.x;
+        while x < bounds.right() {
+            scene.image(Bounds::new(x, y, side, side), &GRAIN, 1.0);
+            x += side;
+        }
+        y += side;
+    }
+    scene.pop_clip();
 }
 
 /// A panel docked to the bottom of the screen: the strip tint with its grain under a lit
@@ -271,5 +283,53 @@ mod tests {
         }
         let without_blur = translucent.with_blur_available(false);
         assert_eq!(material(&without_blur), without_blur);
+    }
+
+    #[test]
+    fn grain_reaches_into_rounded_corners_and_stops_at_their_curve() {
+        let mut scene = Scene::new(1.0);
+        let bounds = Bounds::new(0.0, 0.0, 64.0, 64.0);
+        scene.quad(Quad::filled(bounds, rgba(0x2020_20ff)).rounded(16.0));
+        grain(&mut scene, bounds, 16.0);
+        let image = thornyui::software::render(&scene, 64, 64, rgba(0)).expect("rendered");
+        // Inside the top-left corner square, past the curve and well clear of its edge.
+        let corner: Vec<u8> = [(6, 8), (7, 7), (8, 6), (9, 9), (10, 7), (7, 10)]
+            .iter()
+            .map(|&(x, y)| image.pixel(x, y).expect("in image")[0])
+            .collect();
+        assert!(
+            corner.iter().any(|&value| value != corner[0]),
+            "no grain in the corner: {corner:?}"
+        );
+        assert_eq!(
+            image.pixel(1, 1).expect("in image")[3],
+            0,
+            "grain outside the curve"
+        );
+    }
+
+    #[test]
+    fn grain_over_its_compensated_fill_averages_to_the_fill() {
+        let grain_alpha = f32::from(GRAIN_ALPHA) / 255.0;
+        for fill in [rgba(0x2020_2040), rgba(0xf3f3_f3d9), rgba(0x8040_c0ff)] {
+            let under = under_grain(fill);
+            let alpha = grain_alpha + under.alpha * (1.0 - grain_alpha);
+            assert!(
+                (alpha - fill.alpha).abs() < 1.0e-4,
+                "{fill:?}: alpha {alpha}"
+            );
+            for (value, under_value) in [
+                (fill.red, under.red),
+                (fill.green, under.green),
+                (fill.blue, under.blue),
+            ] {
+                let mean =
+                    *GRAIN_GRAY * grain_alpha + under_value * under.alpha * (1.0 - grain_alpha);
+                assert!(
+                    (mean - value * fill.alpha).abs() < 1.0e-4,
+                    "{fill:?}: {mean}"
+                );
+            }
+        }
     }
 }

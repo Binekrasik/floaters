@@ -98,6 +98,10 @@ def matches(actual, expected, tolerance=1):
     return max(abs(a - b) for a, b in zip(actual, expected)) <= tolerance
 
 
+# How far the shell's grain moves a chrome pixel from the panel's mean color.
+GRAIN = 5
+
+
 def chrome_surface(selected):
     """Premultiplied (rgb, alpha) of the shell's 8-bit card surface, each blend rounded to a whole value."""
     rgb, alpha = round(32 * 64 / 255), 64
@@ -290,7 +294,7 @@ color_bias = {bias!r}
         def selected_card(index, name, close_hover=False):
             image = capture(session, name)
             if not all(
-                matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), candidate == index))
+                matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), candidate == index), GRAIN)
                 for candidate, (x, y) in enumerate(positions)
             ):
                 return None
@@ -307,11 +311,11 @@ color_bias = {bias!r}
         assert all(back * 0.75 - 1 <= actual <= back + 1 for actual, back in zip(*corner_pixels)), \
             f"panel corner is not rounded: {corner_pixels} at {panel_corner}"
         border_point = (panel_x + 100, panel_y)
-        assert matches(image.getpixel(border_point), composite(card_pixel(border_point, False), (96,) * 3, 128)), "missing translucent panel border"
+        assert matches(image.getpixel(border_point), composite(card_pixel(border_point, False), (96,) * 3, 128), GRAIN), "missing translucent panel border"
         shadow_point = (panel_x + 100, panel_y - 8)
         assert image.getpixel(shadow_point)[0] < background.getpixel(shadow_point)[0] - 5, "missing panel shadow"
         for index, (x, y) in enumerate(positions):
-            assert matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), index == 1))
+            assert matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), index == 1), GRAIN)
             assert image.getpixel((x + 21, y + 21)) == [(30, 220, 100), (240, 80, 30), (230, 230, 230)][index]
             title = image.crop((x + 44, y + 5, x + 239, y + 37))
             assert any(min(title.getpixel((px, py))) > 150 for py in range(title.height)
@@ -326,11 +330,11 @@ color_bias = {bias!r}
             preview_y = int(y + 42 + (container_height - source_height * scale) / 2 + 0.5)
             corner = (preview_x, preview_y)
             base = card_pixel(corner, index == 1)
-            assert all(expected * 0.75 - 1 <= actual <= expected + 1 for actual, expected in
+            assert all(expected * 0.75 - GRAIN <= actual <= expected + GRAIN for actual, expected in
                        zip(image.getpixel(corner), base)), "preview corner is not rounded"
             if preview_x > x + 15:
                 gutter = [(x + 7, y + offset) for offset in range(55, 79)]
-                assert all(matches(image.getpixel(point), card_pixel(point, index == 1))
+                assert all(matches(image.getpixel(point), card_pixel(point, index == 1), GRAIN)
                            for point in gutter), "preview gutter should have no pattern"
                 if index < 2:
                     shadow_point = (preview_x - 1, y + 42 + container_height // 2)
@@ -366,7 +370,7 @@ color_bias = {bias!r}
                                  "single close-button selection and hover")
         for point in [(246, 11), (279, 11), (263, 4), (253, 37)]:
             position = (x + point[0], y + point[1])
-            assert matches(image.getpixel(position), card_pixel(position, True)), "close button exceeds its inset"
+            assert matches(image.getpixel(position), card_pixel(position, True), GRAIN), "close button exceeds its inset"
         for point in [(247, 11), (278, 11), (263, 5), (253, 36)]:
             assert image.getpixel((x + point[0], y + point[1])) == (255, 0, 0), "missing 32 px close button"
         tab(session, backwards=True)
@@ -538,7 +542,7 @@ color_bias = {bias!r}
             return image if all(
                 matches(image.getpixel((card["geometry"][0] + 5, card["geometry"][1] + 5)),
                         card_pixel((card["geometry"][0] + 5, card["geometry"][1] + 5),
-                                   card["window"] == switcher["selected"]))
+                                   card["window"] == switcher["selected"]), GRAIN)
                 for card in switcher["cards"]
             ) else None
 

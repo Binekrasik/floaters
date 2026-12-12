@@ -137,6 +137,66 @@ fn composed_pixels(renderer: &mut VulkanRenderer) -> TestResult {
 
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
+fn colors_between_steps_dither_over_both_neighbours() -> TestResult {
+    each_composition(dithered_pixels)
+}
+fn dithered_pixels(renderer: &mut VulkanRenderer) -> TestResult {
+    let size = (32, 32);
+    let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+    let white = renderer.import_memory(
+        &[255, 255, 255, 255].repeat(16),
+        Fourcc::Argb8888,
+        (4, 4).into(),
+        false,
+    )?;
+    let mut framebuffer = renderer.bind(&mut target)?;
+    let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+    let full = Rectangle::from_size(size.into());
+    frame.clear([0.0, 0.0, 0.0, 1.0].into(), &[full])?;
+    // An opaque solid halfway between 100 and 101 on the left, white at half opacity over
+    // black, which blends to 127.5, on the right.
+    let between = 100.5 / 255.0;
+    frame.draw_solid(
+        Rectangle::new((0, 0).into(), (16, 32).into()),
+        &[Rectangle::from_size((16, 32).into())],
+        [between, between, between, 1.0].into(),
+    )?;
+    frame.render_texture_from_to(
+        &white,
+        Rectangle::from_size((4.0, 4.0).into()),
+        Rectangle::new((16, 0).into(), (16, 32).into()),
+        &[Rectangle::from_size((16, 32).into())],
+        &[],
+        Transform::Normal,
+        0.5,
+    )?;
+    let _sync = frame.finish()?;
+    let pixels = renderer.readback(&target)?;
+    for (left, low, name) in [(0, 100u8, "solid"), (16, 127, "blend")] {
+        let mut counts = [0usize; 2];
+        for y in 0..size.1 {
+            for x in left..left + 16 {
+                let at = pixel_index(size, x, y);
+                let value = pixels[at];
+                assert!(
+                    value == low || value == low + 1,
+                    "{name} at ({x}, {y}): {:?}",
+                    &pixels[at..at + 4]
+                );
+                counts[usize::from(value - low)] += 1;
+            }
+        }
+        // Half each, within the noise's slack.
+        assert!(
+            counts.iter().all(|&count| count > 16 * 32 / 3),
+            "{name} pixels per step: {counts:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
 fn partial_upload_preserves_pixels_and_collects_completed_gpu_timestamps() -> TestResult {
     each_composition(partial_upload)
 }

@@ -3,12 +3,14 @@
 // One workgroup covers one 16x16 tile listed by the CPU encoder, which also lists the
 // batch's commands that touch the tile, in order. Each invocation owns one pixel, applies
 // those commands, reads the target only beneath a translucent source, and stores only
-// pixels a command touched.
+// pixels a command touched, dithered like the graphics pipeline's fragments.
 // Axis-aligned rectangles arrive with exact pixel bounds and linear texture coordinates.
 // Other quads are the triangles (v0, v1, v2) and (v2, v1, v3), matching the graphics pipeline.
 // The pipeline for batches without triangles sets HAS_TRIANGLES to false, which removes the
 // triangle coverage code and the registers it holds.
 #extension GL_EXT_shader_image_load_formatted : require
+
+#include "dither.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -150,6 +152,6 @@ void main() {
         touched = true;
     }
     if (touched) {
-        imageStore(target, pixel, color);
+        imageStore(target, pixel, vec4(color.rgb + dither(pixel), color.a));
     }
 }
