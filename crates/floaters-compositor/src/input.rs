@@ -276,16 +276,7 @@ impl State {
                 .outputs
                 .iter()
                 .find(|output| output.output.name() == target_name)
-                .and_then(|output| {
-                    let mode = output.output.current_mode()?;
-                    Rect::new(
-                        output.origin.0,
-                        output.origin.1,
-                        u32::try_from(mode.size.w).ok()?,
-                        u32::try_from(mode.size.h).ok()?,
-                    )
-                    .ok()
-                })
+                .and_then(|output| Some(output.mapping()?.area))
         {
             return Some(area);
         }

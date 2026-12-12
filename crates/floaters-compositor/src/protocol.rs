@@ -388,11 +388,10 @@ impl State {
             .and_then(|icon| icon.bounds(self.pointer_location));
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
-                let Some(mode) = output.output.current_mode() else {
+                // The desktop area, so rotated and overscanned outputs get the right one.
+                let Some(area) = output.mapping().map(|mapping| mapping.logical()) else {
                     continue;
                 };
-                let area =
-                    smithay::utils::Rectangle::new(output.origin.into(), mode.size.to_logical(1));
                 if crate::cursor::affects(area, old, new)
                     || crate::cursor::affects(area, self.cursor_bounds, new)
                 {
@@ -413,11 +412,10 @@ impl State {
         }
         if let Some(headless) = &mut self.headless {
             for output in &mut headless.outputs {
-                let Some(mode) = output.output.current_mode() else {
+                // The desktop area, so rotated and overscanned outputs get the right one.
+                let Some(area) = output.mapping().map(|mapping| mapping.logical()) else {
                     continue;
                 };
-                let area =
-                    smithay::utils::Rectangle::new(output.origin.into(), mode.size.to_logical(1));
                 if crate::cursor::affects(area, old, new)
                     || crate::cursor::affects(area, self.cursor_bounds, new)
                 {

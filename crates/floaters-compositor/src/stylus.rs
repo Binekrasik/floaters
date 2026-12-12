@@ -1213,19 +1213,19 @@ impl State {
                 backend
                     .outputs
                     .iter_mut()
-                    .map(|output| (&output.output, output.origin, &mut output.schedule))
+                    .map(|output| (output.mapping(), &mut output.schedule))
             })
             .chain(self.headless.iter_mut().flat_map(|headless| {
                 headless
                     .outputs
                     .iter_mut()
-                    .map(|output| (&output.output, output.origin, &mut output.schedule))
+                    .map(|output| (output.mapping(), &mut output.schedule))
             }));
-        for (output, origin, schedule) in outputs {
-            let Some(mode) = output.current_mode() else {
+        for (mapping, schedule) in outputs {
+            // The desktop area, so rotated and overscanned outputs get the right one.
+            let Some(area) = mapping.map(|mapping| mapping.logical()) else {
                 continue;
             };
-            let area = Rectangle::new(origin.into(), mode.size.to_logical(1));
             if crate::cursor::affects(area, old, new) || crate::cursor::affects(area, damaged, new)
             {
                 schedule.request_damage();

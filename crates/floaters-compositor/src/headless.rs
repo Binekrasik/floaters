@@ -195,7 +195,7 @@ pub(crate) struct HeadlessOutput {
 }
 
 impl HeadlessOutput {
-    fn mapping(&self) -> Option<crate::outputs::layout::Mapping> {
+    pub(crate) fn mapping(&self) -> Option<crate::outputs::layout::Mapping> {
         let mode = self.output.current_mode()?;
         crate::outputs::layout::mapping(
             self.origin,

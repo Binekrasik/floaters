@@ -83,6 +83,20 @@ pub(crate) fn mapping(
     })
 }
 
+impl Mapping {
+    /// The desktop area as a Smithay rectangle.
+    pub(crate) fn logical(&self) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+        smithay::utils::Rectangle::new(
+            (self.area.x(), self.area.y()).into(),
+            (
+                i32::try_from(self.area.width()).unwrap_or(i32::MAX),
+                i32::try_from(self.area.height()).unwrap_or(i32::MAX),
+            )
+                .into(),
+        )
+    }
+}
+
 /// Smithay's transform for a configured rotation.
 pub(crate) const fn smithay_transform(transform: Transform) -> smithay::utils::Transform {
     match transform {

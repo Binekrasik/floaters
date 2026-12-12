@@ -331,6 +331,13 @@ def run(profile, artifacts):
             "rotated capture",
         )
         assert image.size == (1280, 1024), image.size
+        # The cursor still redraws below the unrotated mode's height.
+        compositor.test_input({"type": "motion", "x": -600.0, "y": 1150.0})
+        moved = compositor.wait_for(
+            lambda: (i := compositor.capture("Headless-2", "rotated-cursor.png")).tobytes() != image.tobytes() and i,
+            "cursor redraw in the rotated output's lower half",
+        )
+        assert moved.size == image.size
         print("rotation: ok")
 
         # Overscan: the desktop shrinks by the inset and the inset shows the clear colour.
