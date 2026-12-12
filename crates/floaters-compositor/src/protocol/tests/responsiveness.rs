@@ -32,7 +32,10 @@ fn hung_client_prompt_waits_recovers_and_dismisses_without_forwarding_clicks() -
     let serial = ping_serial(&drain(&mut wire)?)?;
     state.check_responsiveness(now + Duration::from_secs(6));
     let prompt = state.recovery_prompt.as_ref().expect("hung client prompt");
-    assert_eq!(prompt.id, id);
+    assert_eq!(
+        prompt.kind,
+        crate::responsiveness::PromptKind::Unresponsive(id)
+    );
     let (x, y) = (prompt.rect.x() + 200, prompt.rect.y() + 120);
     assert!(
         state
@@ -204,8 +207,8 @@ fn all_toplevels_of_a_hung_wayland_shell_client_offer_recovery() -> anyhow::Resu
                 .recovery_prompt
                 .as_ref()
                 .expect("focused sibling prompt")
-                .id,
-            id
+                .kind,
+            crate::responsiveness::PromptKind::Unresponsive(id)
         );
     }
     Ok(())

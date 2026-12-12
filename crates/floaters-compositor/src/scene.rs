@@ -888,10 +888,7 @@ impl Scene<'_> {
             &mut guards,
         );
         if let Some(prompt) = scene.recovery_prompt.as_mut()
-            && scene
-                .policy
-                .window(prompt.id)
-                .is_some_and(|window| window.output() == output_id)
+            && prompt.output == output_id
             && let Some(element) = prompt.element(renderer, scene.title_font, origin)
         {
             elements.push(element);

@@ -1,7 +1,11 @@
 //! Bounded desktop-client probes and a compositor-owned recovery prompt, on the event-loop thread.
 //! Wayland probes belong to shell clients; X11 probes require advertised EWMH ping support.
-use crate::{protocol::State, window::WindowSurface};
-use floaters_core::{Rect, WindowId};
+//!
+//! The same prompt warns, with a single OK button, when the compositor runs short of open files
+//! and clients start losing their connections. That warning stays until it is dismissed, and an
+//! unresponsive window's prompt waits behind it.
+use crate::{fd_limit::Pressure, protocol::State, window::WindowSurface};
+use floaters_core::{OutputId, Rect, WindowId};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -71,16 +75,29 @@ impl Probe {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
+    /// Wait for an unresponsive window, or acknowledge a warning.
     Wait,
     ForceQuit,
 }
+/// What the prompt is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptKind {
+    /// The focused window's application stopped answering.
+    Unresponsive(WindowId),
+    /// The compositor came within [`crate::fd_limit::RESERVE`] descriptors of its limit.
+    FileLimit,
+}
 pub(crate) struct Prompt {
-    pub(crate) id: WindowId,
+    pub(crate) kind: PromptKind,
+    /// The output the prompt is centred on.
+    pub(crate) output: OutputId,
     pub(crate) rect: Rect,
     title: String,
     texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
     pressed: Option<Choice>,
 }
+/// The dialog's right button: "Force quit" for an unresponsive window, "OK" for a warning.
+const RIGHT_BUTTON: (usize, usize) = (296, 424);
 impl Prompt {
     fn choice(&self, x: f64, y: f64) -> Option<Choice> {
         if !self.rect.contains(x, y) {
@@ -88,15 +105,55 @@ impl Prompt {
         }
         let x = (x - f64::from(self.rect.x())) * 440.0 / f64::from(self.rect.width());
         let y = (y - f64::from(self.rect.y())) * 156.0 / f64::from(self.rect.height());
-        if (100.0..140.0).contains(&y) {
-            if (160.0..280.0).contains(&x) {
-                return Some(Choice::Wait);
-            }
-            if (296.0..424.0).contains(&x) {
-                return Some(Choice::ForceQuit);
-            }
+        #[expect(clippy::cast_precision_loss, reason = "button edges are below 440")]
+        let right = (RIGHT_BUTTON.0 as f64..RIGHT_BUTTON.1 as f64).contains(&x);
+        if !(100.0..140.0).contains(&y) {
+            return None;
         }
-        None
+        match self.kind {
+            PromptKind::Unresponsive(_) if (160.0..280.0).contains(&x) => Some(Choice::Wait),
+            PromptKind::Unresponsive(_) if right => Some(Choice::ForceQuit),
+            PromptKind::FileLimit if right => Some(Choice::Wait),
+            _ => None,
+        }
+    }
+    fn pixels(&self, font: Option<&ab_glyph::FontArc>) -> Vec<u8> {
+        use crate::text::DialogButton;
+        let (left, right) = RIGHT_BUTTON;
+        match self.kind {
+            PromptKind::Unresponsive(_) => crate::text::dialog_pixels(
+                font,
+                &self.title,
+                "Application is not responding",
+                "You can wait or force it to quit.",
+                &[
+                    DialogButton {
+                        label: "Wait",
+                        left: 160,
+                        right: 280,
+                        destructive: false,
+                    },
+                    DialogButton {
+                        label: "Force quit",
+                        left,
+                        right,
+                        destructive: true,
+                    },
+                ],
+            ),
+            PromptKind::FileLimit => crate::text::dialog_pixels(
+                font,
+                &self.title,
+                "Out of open files",
+                "Some apps may have lost their windows.",
+                &[DialogButton {
+                    label: "OK",
+                    left,
+                    right,
+                    destructive: false,
+                }],
+            ),
+        }
     }
     pub(crate) fn element(
         &mut self,
@@ -105,7 +162,7 @@ impl Prompt {
         origin: (i32, i32),
     ) -> Option<crate::scene::SceneElement> {
         if self.texture.is_none() {
-            let pixels = crate::text::recovery_pixels(font, &self.title);
+            let pixels = self.pixels(font);
             match TextureBuffer::from_memory(
                 renderer,
                 &pixels,
@@ -199,53 +256,55 @@ impl State {
             }
         }
         self.refresh_recovery_prompt(now);
+        self.check_file_limit();
     }
-    pub(crate) fn refresh_recovery_prompt(&mut self, now: Instant) {
-        let candidate = self.policy.focused().filter(|id| {
-            self.policy.is_visible(*id)
-                && self
-                    .windows
-                    .get(id)
-                    .is_some_and(|window| window.probe.prompts(now))
-        });
-        let next = candidate.and_then(|id| {
-            let window = self.policy.window(id)?;
-            let area = self.policy.output_bounds(window.output())?;
-            let rect = Rect::new(
-                area.x()
-                    .saturating_add(i32::try_from(area.width().saturating_sub(440) / 2).ok()?),
-                area.y()
-                    .saturating_add(i32::try_from(area.height().saturating_sub(156) / 2).ok()?),
-                area.width().min(440),
-                area.height().min(156),
-            )
-            .ok()?;
-            Some((id, rect))
-        });
-        if let (Some((id, rect)), Some(prompt)) = (next, self.recovery_prompt.as_mut())
-            && prompt.id == id
-        {
-            if prompt.rect != rect {
-                prompt.rect = rect;
-                prompt.pressed = None;
-                self.request_redraw();
+    /// Warns once the compositor nears its open-file limit, and again only after the use fell
+    /// back below nine tenths of it.
+    fn check_file_limit(&mut self) {
+        match Pressure::now() {
+            Pressure::Exhausted if self.file_limit_reported != Pressure::Exhausted => {
+                self.file_limit_reported = Pressure::Exhausted;
+                tracing::warn!(
+                    "the compositor is out of open files; clients may lose their connections"
+                );
+                let Some(output) = self
+                    .shortcut_output()
+                    .or_else(|| self.policy.primary_output())
+                else {
+                    return;
+                };
+                let Some(rect) = self.prompt_rect(output) else {
+                    return;
+                };
+                self.show_prompt(Some(Prompt {
+                    kind: PromptKind::FileLimit,
+                    output,
+                    rect,
+                    title: "Floaters".to_owned(),
+                    texture: None,
+                    pressed: None,
+                }));
             }
-            return;
+            Pressure::Low => self.file_limit_reported = Pressure::Low,
+            Pressure::Exhausted | Pressure::Rising => {}
         }
-        if next.is_none() && self.recovery_prompt.is_none() {
-            return;
-        }
-        self.recovery_prompt = next.map(|(id, rect)| Prompt {
-            id,
-            rect,
-            title: self
-                .windows
-                .get(&id)
-                .map(|window| window.surface.metadata().0)
-                .unwrap_or_default(),
-            texture: None,
-            pressed: None,
-        });
+    }
+    /// The prompt's rectangle, centred on `output`.
+    fn prompt_rect(&self, output: OutputId) -> Option<Rect> {
+        let area = self.policy.output_bounds(output)?;
+        Rect::new(
+            area.x()
+                .saturating_add(i32::try_from(area.width().saturating_sub(440) / 2).ok()?),
+            area.y()
+                .saturating_add(i32::try_from(area.height().saturating_sub(156) / 2).ok()?),
+            area.width().min(440),
+            area.height().min(156),
+        )
+        .ok()
+    }
+    /// Replaces the prompt, taking input from the desktop while one shows.
+    fn show_prompt(&mut self, prompt: Option<Prompt>) {
+        self.recovery_prompt = prompt;
         if self.recovery_prompt.is_some() {
             self.finish_switcher(false);
             self.cancel_pointer_input();
@@ -256,10 +315,64 @@ impl State {
         }
         self.request_redraw();
     }
+    pub(crate) fn refresh_recovery_prompt(&mut self, now: Instant) {
+        if self
+            .recovery_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.kind == PromptKind::FileLimit)
+        {
+            return;
+        }
+        let candidate = self.policy.focused().filter(|id| {
+            self.policy.is_visible(*id)
+                && self
+                    .windows
+                    .get(id)
+                    .is_some_and(|window| window.probe.prompts(now))
+        });
+        let next = candidate.and_then(|id| {
+            let output = self.policy.window(id)?.output();
+            Some((id, output, self.prompt_rect(output)?))
+        });
+        if let (Some((id, output, rect)), Some(prompt)) = (next, self.recovery_prompt.as_mut())
+            && prompt.kind == PromptKind::Unresponsive(id)
+        {
+            if prompt.rect != rect {
+                prompt.output = output;
+                prompt.rect = rect;
+                prompt.pressed = None;
+                self.request_redraw();
+            }
+            return;
+        }
+        if next.is_none() && self.recovery_prompt.is_none() {
+            return;
+        }
+        let prompt = next.map(|(id, output, rect)| Prompt {
+            kind: PromptKind::Unresponsive(id),
+            output,
+            rect,
+            title: self
+                .windows
+                .get(&id)
+                .map(|window| window.surface.metadata().0)
+                .unwrap_or_default(),
+            texture: None,
+            pressed: None,
+        });
+        self.show_prompt(prompt);
+    }
+    /// Closes the prompt: an unresponsive window gets more time, a warning is acknowledged.
     pub(crate) fn recovery_wait(&mut self) {
         if let Some(prompt) = self.recovery_prompt.take() {
-            if let Some(window) = self.windows.get_mut(&prompt.id) {
-                window.probe.wait(Instant::now());
+            match prompt.kind {
+                PromptKind::Unresponsive(id) => {
+                    if let Some(window) = self.windows.get_mut(&id) {
+                        window.probe.wait(Instant::now());
+                    }
+                }
+                // A window that stopped answering meanwhile gets its prompt now.
+                PromptKind::FileLimit => self.refresh_recovery_prompt(Instant::now()),
             }
             self.reconcile_focus();
             self.motion(self.pointer_location, self.clock.now().as_millis());
@@ -282,7 +395,10 @@ impl State {
         if choice.is_none() || choice != pressed {
             return true;
         }
-        let id = prompt.id;
+        let PromptKind::Unresponsive(id) = prompt.kind else {
+            self.recovery_wait();
+            return true;
+        };
         if choice == Some(Choice::Wait) {
             self.recovery_wait();
             return true;

@@ -161,6 +161,8 @@ pub(crate) struct State {
     pub(crate) animations: crate::animations::Animations,
     pub(crate) animation_timer: Option<RegistrationToken>,
     pub(crate) recovery_prompt: Option<crate::responsiveness::Prompt>,
+    /// The highest open-file pressure reported since the use was last low.
+    pub(crate) file_limit_reported: crate::fd_limit::Pressure,
     surface_count: usize,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
@@ -303,6 +305,7 @@ impl State {
             animations: crate::animations::Animations::default(),
             animation_timer: None,
             recovery_prompt: None,
+            file_limit_reported: crate::fd_limit::Pressure::Low,
             surface_count: 0,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),

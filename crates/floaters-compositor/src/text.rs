@@ -99,26 +99,51 @@ pub(crate) fn title_pixels(
     pixels
 }
 
-/// Opaque compositor dialog pixels in premultiplied BGRA order.
-pub(crate) fn recovery_pixels(font: Option<&FontArc>, title: &str) -> Vec<u8> {
+/// A button of a compositor dialog: its label and its left and right edges.
+pub(crate) struct DialogButton<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) left: usize,
+    pub(crate) right: usize,
+    /// A button that ends something for good, drawn in red.
+    pub(crate) destructive: bool,
+}
+
+/// Opaque 440 by 156 compositor dialog pixels in premultiplied BGRA order: a title, a headline,
+/// one line of detail and buttons in the row from y 100 to 140.
+pub(crate) fn dialog_pixels(
+    font: Option<&FontArc>,
+    title: &str,
+    headline: &str,
+    detail: &str,
+    buttons: &[DialogButton<'_>],
+) -> Vec<u8> {
     let mut pixels = [35, 29, 24, 255].repeat(440 * 156);
-    for (left, right, color) in [
-        (160, 280, [95, 75, 55, 255]),
-        (296, 424, [48, 42, 160, 255]),
-    ] {
+    for button in buttons {
+        let color = if button.destructive {
+            [48, 42, 160, 255]
+        } else {
+            [95, 75, 55, 255]
+        };
         for y in 100..140 {
-            for x in left..right {
+            for x in button.left..button.right.min(440) {
                 pixels[(y * 440 + x) * 4..(y * 440 + x + 1) * 4].copy_from_slice(&color);
             }
         }
     }
-    for (text, x, y, width) in [
+    let lines = [
         (title, 16, 8, 424),
-        ("Application is not responding", 16, 36, 424),
-        ("You can wait or force it to quit.", 16, 64, 424),
-        ("Wait", 184, 104, 96),
-        ("Force quit", 308, 104, 116),
-    ] {
+        (headline, 16, 36, 424),
+        (detail, 16, 64, 424),
+    ];
+    let labels = buttons.iter().map(|button| {
+        (
+            button.label,
+            button.left + 12,
+            104,
+            button.right - button.left - 12,
+        )
+    });
+    for (text, x, y, width) in lines.into_iter().chain(labels) {
         // The title raster reserves 132 pixels for caption controls; the extra width leaves this line untruncated.
         let line = title_pixels(font, text, width + 132, true);
         for row in 0..32 {
