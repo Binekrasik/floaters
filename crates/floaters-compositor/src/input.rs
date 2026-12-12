@@ -265,10 +265,10 @@ impl State {
 
     /// The area an absolute device's coordinates span.
     ///
-    /// A device bound to an output through udev's `WL_OUTPUT` spans that output. Otherwise a
-    /// tablet spans the bounding box of every output, which is the layout that tablet drivers
-    /// such as `OpenTabletDriver` map their active area onto, and a touchscreen spans the first
-    /// output.
+    /// A device bound to an output through udev's `WL_OUTPUT` spans that output. Otherwise an
+    /// `OpenTabletDriver` device spans [`open_tablet_driver_area`], another tablet spans the
+    /// bounding box of every output, and any other absolute device, such as a touchscreen,
+    /// spans the first output.
     fn output_area_for_device(&self, device: &smithay::reexports::input::Device) -> Option<Rect> {
         if let Some(target_name) = device.output_name()
             && let Some(backend) = &self.backend
@@ -281,7 +281,9 @@ impl State {
             return Some(area);
         }
         let mut areas = self.output_areas().into_iter().map(|(_, area)| area);
-        if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
+        if is_open_tablet_driver(device.name()) {
+            layout_bounds(areas).and_then(open_tablet_driver_area)
+        } else if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
             layout_bounds(areas)
         } else {
             areas.next()
@@ -1660,6 +1662,25 @@ fn window_popup_at(
     })
 }
 
+/// Whether `name` is one of the virtual devices `OpenTabletDriver` creates: the artist-mode
+/// `OpenTabletDriver Virtual Artist Tablet` and the absolute-mode `OpenTabletDriver Virtual
+/// Tablet`.
+fn is_open_tablet_driver(name: &str) -> bool {
+    name.starts_with("OpenTabletDriver Virtual ")
+}
+
+/// The area an `OpenTabletDriver` device spans for an output layout with bounding box `bounds`.
+///
+/// `OpenTabletDriver` builds its virtual screen from the `zxdg_output_v1` positions and sizes
+/// and writes positions in those layout coordinates. Its virtual screen is as wide and tall as
+/// `bounds` but always starts at (0, 0), and the device's coordinate range covers that
+/// rectangle, so a layout that starts elsewhere, such as an output above the main display,
+/// has to map from (0, 0) too. Positions left of or above the origin arrive as negative
+/// coordinates, which libinput passes through unclamped.
+fn open_tablet_driver_area(bounds: Rect) -> Option<Rect> {
+    Rect::new(0, 0, bounds.width(), bounds.height()).ok()
+}
+
 /// The smallest rectangle containing every area, or `None` when there are none.
 fn layout_bounds(areas: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     let mut areas = areas.into_iter();
@@ -1868,6 +1889,30 @@ mod tests {
         );
         assert_eq!(layout_bounds([left]), Some(left));
         assert_eq!(layout_bounds([]), None);
+    }
+
+    #[test]
+    fn open_tablet_driver_devices_map_layout_coordinates_from_the_origin() {
+        assert!(is_open_tablet_driver(
+            "OpenTabletDriver Virtual Artist Tablet"
+        ));
+        assert!(is_open_tablet_driver("OpenTabletDriver Virtual Tablet"));
+        assert!(!is_open_tablet_driver("Wacom Intuos S Pen"));
+        // A main display at the origin and a portrait output to its right, raised by 509.
+        let main = Rect::new(0, 0, 1920, 1080).unwrap();
+        let portrait = Rect::new(1920, -509, 1080, 1920).unwrap();
+        let area = layout_bounds([main, portrait])
+            .and_then(open_tablet_driver_area)
+            .unwrap();
+        assert_eq!(area, Rect::new(0, 0, 3000, 1920).unwrap());
+        // The driver's position for the portrait output's top-left corner, as a fraction of
+        // the device range, lands on that corner.
+        let (x, y) = (1920.0 / 3000.0, -509.0 / 1920.0);
+        let position = (
+            f64::from(area.x()) + x * f64::from(area.width()),
+            f64::from(area.y()) + y * f64::from(area.height()),
+        );
+        assert!((position.0 - 1920.0).abs() < 1e-9 && (position.1 + 509.0).abs() < 1e-9);
     }
 
     #[test]
