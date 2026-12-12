@@ -80,7 +80,8 @@ pub(crate) struct ManagedWindow {
     pub(crate) id: WindowId,
     pub(crate) external_id: u64,
     pub(crate) surface: WindowSurface,
-    pub(crate) last_client_size: Option<Size<i32, Logical>>,
+    /// The client's last committed size plus the title bar drawn above it.
+    pub(crate) last_frame_size: Option<Size<i32, Logical>>,
     pub(crate) decoration: Decoration,
     pub(crate) snapshot: crate::animations::Snapshot,
     pub(crate) probe: crate::responsiveness::Probe,
@@ -805,7 +806,7 @@ impl State {
                         id,
                         external_id,
                         surface: WindowSurface::Wayland(surface),
-                        last_client_size: None,
+                        last_frame_size: None,
                         decoration: Decoration::new(self.title_font.clone()),
                         snapshot: crate::animations::Snapshot::default(),
                         probe: crate::responsiveness::Probe::default(),
@@ -870,14 +871,18 @@ impl State {
         let WindowSurface::Wayland(surface) = &managed.surface else {
             return;
         };
-        let size = crate::scene::surface_geometry(surface.wl_surface()).size;
-        // An acknowledgement can precede the rendering thread's commit with the configured size.
-        if managed.last_client_size.replace(size) == Some(size) {
-            return;
-        }
         let Some(window) = self.policy.window(id) else {
             return;
         };
+        let size = crate::scene::surface_geometry(surface.wl_surface()).size;
+        let title = crate::scene::title_height(&managed.surface, window.placement());
+        // A client switching to its own decorations keeps its size and loses the title bar, so
+        // the frame changes with the title as well as with the client's size.
+        let frame = Size::from((size.w, size.h.saturating_add(title)));
+        // An acknowledgement can precede the rendering thread's commit with the configured size.
+        if managed.last_frame_size.replace(frame) == Some(frame) {
+            return;
+        }
         if window.placement() != floaters_core::Placement::Floating
             || self.interaction.as_ref().is_some_and(|grab| grab.id == id)
         {
@@ -902,21 +907,11 @@ impl State {
         if !settled {
             return;
         }
-        let (Ok(width), Ok(height)) = (u32::try_from(size.w), u32::try_from(size.h)) else {
+        let (Ok(width), Ok(height)) = (u32::try_from(frame.w), u32::try_from(frame.h)) else {
             return;
         };
-        let title = u32::try_from(crate::scene::title_height(
-            &managed.surface,
-            window.placement(),
-        ))
-        .expect("nonnegative title height");
         let geometry = window.geometry();
-        let Ok(committed) = Rect::new(
-            geometry.x(),
-            geometry.y(),
-            width,
-            height.saturating_add(title),
-        ) else {
+        let Ok(committed) = Rect::new(geometry.x(), geometry.y(), width, height) else {
             return;
         };
         if committed == geometry {

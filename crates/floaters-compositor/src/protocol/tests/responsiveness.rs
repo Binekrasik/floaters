@@ -187,7 +187,7 @@ fn all_toplevels_of_a_hung_wayland_shell_client_offer_recovery() -> anyhow::Resu
             id: second,
             external_id: 2,
             surface: WindowSurface::Wayland(toplevel),
-            last_client_size: None,
+            last_frame_size: None,
             decoration: Decoration::new(None),
             snapshot: crate::animations::Snapshot::default(),
             probe: crate::responsiveness::Probe::default(),

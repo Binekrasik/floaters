@@ -289,7 +289,7 @@ impl State {
                     window: window.clone(),
                     surface,
                 },
-                last_client_size: None,
+                last_frame_size: None,
                 decoration: Decoration::new(self.title_font.clone()),
                 snapshot: crate::animations::Snapshot::default(),
                 probe: crate::responsiveness::Probe::default(),
