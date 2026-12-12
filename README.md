@@ -196,7 +196,7 @@ The prototype activates every prompt immediately, and it has no `[prompts]` conf
 | Alt+Tab or Alt+Shift+Tab | Open the window switcher and cycle forward or backward |
 | Super+Space or Super+Shift+Space | Switch keyboard layout, cycling forward or backward while Super is held |
 | Alt+F11 | Toggle fullscreen |
-| Super+Left or Super+Right | Snap to a half |
+| Super+Left or Super+Right | Snap to the left or right half, or the top or bottom half on a portrait output |
 | Super+Up | Toggle maximize |
 | Super+Down | Restore, or minimize a floating window |
 | Ctrl+Super+Left or Ctrl+Super+Right | Switch workspace |
@@ -207,7 +207,7 @@ The prototype activates every prompt immediately, and it has no `[prompts]` conf
 | Super+left mouse drag anywhere on a window | Move the window |
 | Super+right mouse drag anywhere on a floating window | Resize from the starting quadrant's corner, fixed until release |
 | Double-click a title bar | Toggle maximize |
-| Drag a title bar to an edge or corner | Snap or maximize |
+| Drag a title bar to an edge or corner | Snap or maximize; on a portrait output a side edge snaps to the pointer's half |
 
 Window moves use the grabbing cursor, including title-bar drags. Super+right-drag uses the
 selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is

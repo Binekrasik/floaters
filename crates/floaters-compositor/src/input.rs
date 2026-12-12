@@ -1602,6 +1602,15 @@ fn tiling_action(area: Rect, pointer: Point<f64, Logical>) -> Option<Action> {
         (_, true, true, _) => Some(Action::Snap(Snap::TopRight)),
         (true, _, _, true) => Some(Action::Snap(Snap::BottomLeft)),
         (_, true, _, true) => Some(Action::Snap(Snap::BottomRight)),
+        // A portrait area's halves are its top and bottom, so either side edge picks the
+        // pointer's half.
+        (true, _, _, _) | (_, true, _, _) if area.height() > area.width() => {
+            Some(Action::Snap(if y < f64::from(area.height()) / 2.0 {
+                Snap::Left
+            } else {
+                Snap::Right
+            }))
+        }
         (true, _, _, _) => Some(Action::Snap(Snap::Left)),
         (_, true, _, _) => Some(Action::Snap(Snap::Right)),
         (_, _, true, _) => Some(Action::Maximize),
@@ -1851,6 +1860,22 @@ mod tests {
             ((-640.0, 699.0), None),
             ((-1268.0, -88.0), None),
             ((-13.0, 200.0), None),
+        ] {
+            assert_eq!(tiling_action(area, point.into()), expected, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn portrait_side_edges_snap_to_the_pointer_half() {
+        let area = Rect::new(1920, 0, 1080, 1872).unwrap();
+        for (point, expected) in [
+            ((1921.0, 400.0), Some(Action::Snap(Snap::Left))),
+            ((2999.0, 935.0), Some(Action::Snap(Snap::Left))),
+            ((1921.0, 936.0), Some(Action::Snap(Snap::Right))),
+            ((2999.0, 1500.0), Some(Action::Snap(Snap::Right))),
+            ((1921.0, 1.0), Some(Action::Snap(Snap::TopLeft))),
+            ((2999.0, 1871.0), Some(Action::Snap(Snap::BottomRight))),
+            ((2400.0, 1.0), Some(Action::Maximize)),
         ] {
             assert_eq!(tiling_action(area, point.into()), expected, "{point:?}");
         }

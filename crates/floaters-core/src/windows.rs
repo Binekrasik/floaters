@@ -18,9 +18,9 @@ pub struct WindowId {
 /// A half or quarter work-area placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Snap {
-    /// Left half.
+    /// The first half: the left half of a landscape work area, the top half of a portrait one.
     Left,
-    /// Right half.
+    /// The second half: the right half of a landscape work area, the bottom half of a portrait one.
     Right,
     /// Upper left quarter.
     TopLeft,
@@ -551,16 +551,25 @@ fn translated(rect: Rect, dx: i64, dy: i64) -> Option<Rect> {
 }
 impl Snap {
     /// Half or quarter of the supplied work area, with odd pixels assigned to the right and bottom.
+    /// Halves split a landscape area into left and right and a portrait one (taller than wide)
+    /// into top and bottom.
     #[expect(
         clippy::missing_panics_doc,
         reason = "subrectangles of a validated area have positive dimensions and representable edges"
     )]
     pub fn geometry(self, area: Rect) -> Rect {
+        let portrait = area.height() > area.width();
+        // Which side the rectangle takes, and whether it spans the area along each axis.
+        let (right, bottom, full_width, full_height) = match self {
+            Self::Left => (false, false, portrait, !portrait),
+            Self::Right => (!portrait, portrait, portrait, !portrait),
+            Self::TopLeft => (false, false, false, false),
+            Self::TopRight => (true, false, false, false),
+            Self::BottomLeft => (false, true, false, false),
+            Self::BottomRight => (true, true, false, false),
+        };
         let left_width = (area.width() / 2).max(1);
         let top_height = (area.height() / 2).max(1);
-        let right = matches!(self, Self::Right | Self::TopRight | Self::BottomRight);
-        let bottom = matches!(self, Self::BottomLeft | Self::BottomRight);
-        let quarter = !matches!(self, Self::Left | Self::Right);
         let dx = if right {
             left_width.min(area.width().saturating_sub(1))
         } else {
@@ -571,19 +580,25 @@ impl Snap {
         } else {
             0
         };
+        let width = if full_width {
+            area.width()
+        } else if right {
+            area.width() - dx
+        } else {
+            left_width
+        };
+        let height = if full_height {
+            area.height()
+        } else if bottom {
+            area.height() - dy
+        } else {
+            top_height
+        };
         Rect::new(
             i32::try_from(i64::from(area.x()) + i64::from(dx)).expect("inside valid area"),
             i32::try_from(i64::from(area.y()) + i64::from(dy)).expect("inside valid area"),
-            if right { area.width() - dx } else { left_width },
-            if quarter {
-                if bottom {
-                    area.height() - dy
-                } else {
-                    top_height
-                }
-            } else {
-                area.height()
-            },
+            width,
+            height,
         )
         .expect("subrectangle of valid area")
     }
@@ -992,17 +1007,43 @@ mod tests {
         assert!(successful_actions.into_iter().all(|count| count > 0));
     }
     #[test]
+    fn portrait_halves_split_top_and_bottom() {
+        let area = Rect::new(1920, 0, 1080, 1872).unwrap();
+        assert_eq!(
+            Snap::Left.geometry(area),
+            Rect::new(1920, 0, 1080, 936).unwrap()
+        );
+        assert_eq!(
+            Snap::Right.geometry(area),
+            Rect::new(1920, 936, 1080, 936).unwrap()
+        );
+        assert_eq!(
+            Snap::BottomRight.geometry(area),
+            Rect::new(2460, 936, 540, 936).unwrap()
+        );
+    }
+    #[test]
     fn odd_sized_snaps_cover_work_area_without_a_gap() {
         for width in 1..100 {
             for height in 1..100 {
                 let area = Rect::new(-50, -50, width, height).unwrap();
                 let left = Snap::Left.geometry(area);
                 let right = Snap::Right.geometry(area);
-                assert!(i64::from(left.x()) + i64::from(left.width()) >= i64::from(right.x()));
-                assert_eq!(
-                    i64::from(right.x()) + i64::from(right.width()),
-                    i64::from(area.x()) + i64::from(width)
-                );
+                if height > width {
+                    assert!(i64::from(left.y()) + i64::from(left.height()) >= i64::from(right.y()));
+                    assert_eq!(
+                        i64::from(right.y()) + i64::from(right.height()),
+                        i64::from(area.y()) + i64::from(height)
+                    );
+                    assert_eq!((left.width(), right.width()), (width, width));
+                } else {
+                    assert!(i64::from(left.x()) + i64::from(left.width()) >= i64::from(right.x()));
+                    assert_eq!(
+                        i64::from(right.x()) + i64::from(right.width()),
+                        i64::from(area.x()) + i64::from(width)
+                    );
+                    assert_eq!((left.height(), right.height()), (height, height));
+                }
                 for snap in [
                     Snap::TopLeft,
                     Snap::TopRight,
