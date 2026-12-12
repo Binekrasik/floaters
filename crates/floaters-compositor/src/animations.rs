@@ -628,8 +628,13 @@ impl Animations {
         }
         self.departing.retain(|departing| departing.id != id);
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "appends to the two parallel scene lists built by the caller"
+    )]
     pub(crate) fn departing(
         &self,
+        policy: &WindowManager,
         id: WindowId,
         output: OutputId,
         origin: (i32, i32),
@@ -637,15 +642,14 @@ impl Animations {
         elements: &mut Vec<SceneElement>,
         buffers: &mut Vec<SurfaceBuffer>,
     ) {
-        for old in self
-            .departing
-            .iter()
-            .filter(|old| old.id == id && old.output == output)
-        {
+        for old in self.departing.iter().filter(|old| old.id == id) {
             let Some(rect) = old.snapshot.rect else {
                 continue;
             };
             let visual = old.transition.sample(now);
+            if !crate::scene::shows_on(policy, old.output, visual, output) {
+                continue;
+            }
             elements.extend(old.snapshot.elements.iter().map(|element| {
                 MotionElement::new(Rc::clone(element), rect, visual, origin).into()
             }));

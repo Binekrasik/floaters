@@ -302,6 +302,31 @@ impl Decoration {
         elements
     }
 }
+/// How far a window's shadow reaches past its rectangle, in logical pixels.
+const SHADOW_REACH: f64 = 20.0;
+
+/// Whether a window assigned to `assigned` and drawn at `visual` shows on `output`. It always
+/// shows on its own output, and on any other output that it or its shadow overlaps.
+pub(crate) fn shows_on(
+    policy: &floaters_core::WindowManager,
+    assigned: floaters_core::OutputId,
+    visual: crate::animations::VisualRect,
+    output: floaters_core::OutputId,
+) -> bool {
+    if assigned == output {
+        return true;
+    }
+    let Some(bounds) = policy.output_bounds(output) else {
+        return false;
+    };
+    let (x, y) = (f64::from(bounds.x()), f64::from(bounds.y()));
+    let (w, h) = (f64::from(bounds.width()), f64::from(bounds.height()));
+    visual.x - SHADOW_REACH < x + w
+        && visual.x + visual.w + SHADOW_REACH > x
+        && visual.y - SHADOW_REACH < y + h
+        && visual.y + visual.h + SHADOW_REACH > y
+}
+
 pub(crate) fn title_height(surface: &crate::window::WindowSurface, placement: Placement) -> i32 {
     let decorated = match surface {
         crate::window::WindowSurface::Wayland(surface) => surface.current_state().decoration_mode == Some(smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide),
@@ -996,18 +1021,28 @@ impl Scene<'_> {
         let mut guards = Vec::new();
         let now = std::time::Instant::now();
         for id in self.animations.stack().rev() {
-            self.animations
-                .departing(id, output_id, origin, now, &mut elements, &mut guards);
+            self.animations.departing(
+                self.policy,
+                id,
+                output_id,
+                origin,
+                now,
+                &mut elements,
+                &mut guards,
+            );
             let Some(window) = self.policy.window(id) else {
                 continue;
             };
-            if window.output() != output_id || !self.policy.is_visible(window.id()) {
+            let rect = window.geometry();
+            let visual = self.animations.rect(window.id(), rect, now);
+            if !self.policy.is_visible(window.id())
+                || !shows_on(self.policy, window.output(), visual, output_id)
+            {
                 continue;
             }
             let Some(managed) = self.windows.get_mut(&window.id()) else {
                 continue;
             };
-            let rect = window.geometry();
             let position = content_origin(managed, rect, window.placement()) - Point::from(origin);
             for (popup, offset) in PopupManager::popups_for_surface(managed.surface.wl_surface()) {
                 elements.extend(surface_elements(
@@ -1032,7 +1067,6 @@ impl Scene<'_> {
                     .map(|(_, action)| action),
                 !self.effects_suspended,
             );
-            let visual = self.animations.rect(window.id(), rect, now);
             let source = snapshot.rect.expect("live snapshot has window bounds");
             let visual = if viewport.is_some() {
                 crate::animations::VisualRect {
@@ -1158,38 +1192,21 @@ impl Scene<'_> {
         (elements, surfaces, guards)
     }
 }
+/// Picks each surface's primary output from where it was presented. A surface shown on several
+/// outputs keeps the one where most of it is visible, which then sends its frame callbacks.
 pub(crate) fn update_surface_outputs(
     surfaces: &[WlSurface],
     output: &smithay::output::Output,
     states: &RenderElementStates,
 ) {
     for root in surfaces {
-        let pointer_attached = matches!(
-            smithay::wayland::compositor::get_role(root),
-            Some(
-                smithay::wayland::seat::CURSOR_IMAGE_ROLE
-                    | smithay::wayland::selection::data_device::DND_ICON_ROLE
-            )
-        );
         with_surfaces_surface_tree(root, |surface, data| {
             update_surface_primary_scanout_output(
                 surface,
                 output,
                 data,
                 states,
-                |current, current_state, next, next_state| {
-                    // Pointer-attached trees can span outputs; policy surfaces belong to one output.
-                    if pointer_attached {
-                        default_primary_scanout_output_compare(
-                            current,
-                            current_state,
-                            next,
-                            next_state,
-                        )
-                    } else {
-                        next
-                    }
-                },
+                default_primary_scanout_output_compare,
             );
         });
     }

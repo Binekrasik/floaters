@@ -100,7 +100,15 @@ impl PolicyScene {
             workspace: policy.workspace(),
             windows: policy
                 .windows()
-                .filter(|window| window.output() == output && policy.is_visible(window.id()))
+                .filter(|window| {
+                    policy.is_visible(window.id())
+                        && crate::scene::shows_on(
+                            policy,
+                            window.output(),
+                            window.geometry().into(),
+                            output,
+                        )
+                })
                 .map(|window| {
                     (
                         window.id(),
@@ -527,16 +535,27 @@ impl State {
             nested.window.request_redraw();
         }
     }
-    fn committed_output(&self, surface: &WlSurface) -> Option<floaters_core::OutputId> {
+    /// The outputs showing the window that owns `surface`: its own and any it overlaps.
+    fn committed_outputs(&self, surface: &WlSurface) -> Vec<floaters_core::OutputId> {
         let mut root = surface.clone();
         while let Some(parent) = compositor::get_parent(&root) {
             root = parent;
         }
-        if let Some(popup) = self.popups.find_popup(&root) {
-            root = find_popup_root_surface(&popup).ok()?;
+        if let Some(popup) = self.popups.find_popup(&root)
+            && let Ok(parent) = find_popup_root_surface(&popup)
+        {
+            root = parent;
         }
-        self.window_id(&root)
-            .and_then(|id| self.policy.window(id).map(floaters_core::Window::output))
+        let Some(window) = self.window_id(&root).and_then(|id| self.policy.window(id)) else {
+            return Vec::new();
+        };
+        let visual = self
+            .animations
+            .rect(window.id(), window.geometry(), Instant::now());
+        self.policy
+            .outputs()
+            .filter(|output| crate::scene::shows_on(&self.policy, window.output(), visual, *output))
+            .collect()
     }
     pub(crate) fn window_id(&self, surface: &WlSurface) -> Option<WindowId> {
         self.windows
@@ -1169,10 +1188,14 @@ impl CompositorHandler for State {
                     }
                 }
             }
-        } else if !self.stylus_cursor_committed(&root)
-            && let Some(id) = self.committed_output(surface)
-        {
-            self.request_output_frame(id, buffer_changed);
+        } else if !self.stylus_cursor_committed(&root) {
+            let outputs = self.committed_outputs(surface);
+            if outputs.is_empty() {
+                return;
+            }
+            for id in outputs {
+                self.request_output_frame(id, buffer_changed);
+            }
             // A preview on another output shows this window's content too.
             if buffer_changed && self.previews_shown() {
                 self.request_redraw();

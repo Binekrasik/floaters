@@ -3,7 +3,8 @@
 
 Starts an isolated headless compositor with two simulated outputs and `--test-input`, then checks
 `config.outputs`, moves an output with a window on it, confirms a mode change on the card with a
-synthetic click, lets a disable trial time out, and captures every output to PNG. It never
+synthetic click, lets a disable trial time out, snaps on a rotated output, drags a window across
+two outputs, and captures every output to PNG. It never
 touches the running desktop: the compositor gets its own runtime directory, XDG directories and
 configuration file, and runs in its own process group.
 """
@@ -25,6 +26,10 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 CARD_BACKGROUND = (24, 29, 35)
 CARD_SIZE = (480, 152)
 KEY_ENTER = 28
+KEY_LEFTMETA = 125
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
 CLEAR = (9, 11, 17)
 
 
@@ -110,6 +115,24 @@ class Compositor:
     def key(self, code):
         for pressed in (True, False):
             self.test_input({"type": "key", "code": code, "pressed": pressed})
+
+    def drag(self, start, end, steps=10):
+        """Moves a window with Super and the left button from `start` to `end`."""
+        self.test_input({"type": "key", "code": KEY_LEFTMETA, "pressed": True})
+        self.test_input({"type": "motion", "x": start[0], "y": start[1]})
+        self.test_input({"type": "button", "code": 0x110, "pressed": True})
+        for step in range(1, steps + 1):
+            t = step / steps
+            self.test_input(
+                {"type": "motion", "x": start[0] + (end[0] - start[0]) * t, "y": start[1] + (end[1] - start[1]) * t}
+            )
+        self.test_input({"type": "button", "code": 0x110, "pressed": False})
+        self.test_input({"type": "key", "code": KEY_LEFTMETA, "pressed": False})
+
+    def chord(self, modifier, code):
+        self.test_input({"type": "key", "code": modifier, "pressed": True})
+        self.key(code)
+        self.test_input({"type": "key", "code": modifier, "pressed": False})
 
     def capture(self, output, name):
         path = self.artifacts / name
@@ -339,6 +362,34 @@ def run(profile, artifacts):
         )
         assert moved.size == image.size
         print("rotation: ok")
+
+        # A portrait output's halves are its top and bottom.
+        window_id = compositor.snapshot()["windows"][0]["id"]
+        def window_geometry():
+            return next(w for w in compositor.snapshot()["windows"] if w["id"] == window_id)["geometry"]
+        x, y, w, h = window_geometry()
+        compositor.drag((x + w / 2, y + h / 2), (-512.0, 500.0))
+        compositor.wait_for(lambda: window_geometry()[0] < -w / 2, "window on the portrait output")
+        for key, half in ((KEY_LEFT, [-1024, 0, 1024, 640]), (KEY_RIGHT, [-1024, 640, 1024, 640])):
+            compositor.chord(KEY_LEFTMETA, key)
+            compositor.wait_for(lambda: window_geometry() == half, f"portrait half {half}")
+        compositor.chord(KEY_LEFTMETA, KEY_DOWN)
+        compositor.wait_for(lambda: window_geometry()[2] < 1024, "restored window")
+        print("portrait snapping: ok")
+
+        # A window crossing into the next output shows on both.
+        x, y, w, h = window_geometry()
+        before = compositor.capture("Headless-1", "span-before.png")
+        assert before.getpixel((100, y + h // 2)) == CLEAR
+        grab = (x + w / 2, y + h / 2)
+        compositor.drag(grab, (grab[0] + 200 - (x + w), grab[1]))
+        compositor.wait_for(lambda: window_geometry()[0] + window_geometry()[2] == 200, "window across the edge")
+        compositor.test_input({"type": "motion", "x": 1500.0, "y": 900.0})
+        compositor.wait_for(
+            lambda: compositor.capture("Headless-1", "span-after.png").getpixel((100, y + h // 2)) != CLEAR,
+            "the window's part on the neighbouring output",
+        )
+        print("window across outputs: ok")
 
         # Overscan: the desktop shrinks by the inset and the inset shows the clear colour.
         request = settings.apply(
