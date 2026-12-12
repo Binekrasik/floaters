@@ -174,7 +174,9 @@ pub(crate) enum Class {
 
 /// Applies plans to the outputs a backend owns.
 pub(crate) trait OutputBackend {
-    /// Connected outputs with their modes, current settings and what can change.
+    /// Every connected output, disabled ones included, with its modes, current settings and
+    /// what can change. A connector left out counts as unplugged: [`resolve`] ignores its rules,
+    /// so it can't be turned on again.
     fn describe(&self) -> Vec<OutputDescription>;
     /// Changes device state (enablement, mode, position, transform and the rest) to match
     /// `plan`. A plan only reaches this after [`classify`] accepted it against
@@ -184,6 +186,15 @@ pub(crate) trait OutputBackend {
     /// Returns a diagnostic when the device rejects the change. The backend leaves every output
     /// as it was before the call.
     fn apply(&mut self, plan: &Plan) -> Result<(), Diagnostic>;
+}
+
+/// Connectors described in `before` that `after` no longer describes.
+pub(crate) fn lost_connectors(before: &Topology, after: &Topology) -> Vec<String> {
+    before
+        .connectors()
+        .filter(|connector| after.get(connector).is_none())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Orders connector names with embedded numbers compared by value.

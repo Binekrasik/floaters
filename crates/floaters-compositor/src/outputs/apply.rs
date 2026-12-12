@@ -38,10 +38,21 @@ impl State {
     /// The backend's diagnostic; outputs are unchanged when it fails.
     pub(crate) fn apply_output_plan(&mut self, plan: &Plan) -> Result<(), Diagnostic> {
         let started = Instant::now();
+        let before = self.describe_outputs();
         let backend = self.output_backend().ok_or_else(|| {
             crate::config::schema::error("unsupported", "outputs", "No output backend is running")
         })?;
         backend.apply(plan)?;
+        let lost = super::lost_connectors(&before, &self.describe_outputs());
+        if !lost.is_empty() {
+            // Rules for undescribed connectors are ignored, so these can't be configured until
+            // a hotplug or a restart describes them again. Only an unplug during the apply
+            // explains it; anything else is a backend bug.
+            tracing::error!(
+                ?lost,
+                "connectors stopped being described while an output plan applied"
+            );
+        }
         tracing::info!(
             elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             primary = plan.primary.as_deref().unwrap_or(""),

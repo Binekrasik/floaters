@@ -200,7 +200,11 @@ impl NativeOutput {
     }
 }
 
-/// A connected output the configuration turned off. It holds no CRTC.
+/// A connected output the configuration turned off. It holds no CRTC, but stays in
+/// [`crate::outputs::OutputBackend::describe`]: a connector missing there counts as unplugged,
+/// and the configuration ignores rules for unplugged connectors, so it could never be turned on
+/// again.
+#[derive(Clone, Debug)]
 pub(crate) struct DisabledOutput {
     name: String,
     info: crate::outputs::edid::ConnectorInfo,
@@ -210,6 +214,65 @@ pub(crate) struct DisabledOutput {
     )>,
     /// The mode it shows when enabled again.
     mode: Option<smithay::reexports::drm::control::Mode>,
+    /// What the latest plan asked of it, reported back so that plan stays the current one.
+    kept: KeptSettings,
+}
+
+/// Settings of a disabled output that only take effect once it is enabled again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KeptSettings {
+    position: (i32, i32),
+    transform: crate::config::schema::Transform,
+    overscan: u8,
+    vrr: bool,
+    color_profile: Option<String>,
+}
+impl KeptSettings {
+    fn planned(planned: &crate::outputs::Planned) -> Self {
+        Self {
+            position: planned.position,
+            transform: planned.transform,
+            overscan: planned.overscan,
+            vrr: planned.vrr,
+            color_profile: planned.color_profile.clone(),
+        }
+    }
+}
+
+impl DisabledOutput {
+    fn describe(&self) -> OutputDescription {
+        let mut description = drm_description(
+            &self.name,
+            &self.info,
+            &self.modes,
+            self.mode,
+            None,
+            self.kept.position,
+            None,
+            true,
+        );
+        description.current.transform = self.kept.transform;
+        description.current.overscan = self.kept.overscan;
+        description.current.vrr = self.kept.vrr;
+        description
+            .current
+            .color_profile
+            .clone_from(&self.kept.color_profile);
+        description
+    }
+
+    /// Records what `planned` asks of this output while it stays off; `mode` is the DRM mode
+    /// its planned mode names.
+    fn keep(
+        &mut self,
+        planned: &crate::outputs::Planned,
+        mode: Option<smithay::reexports::drm::control::Mode>,
+    ) {
+        if mode.is_some() {
+            self.mode = mode;
+        }
+        self.kept = KeptSettings::planned(planned);
+    }
 }
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
@@ -328,10 +391,15 @@ impl NativeBackend {
             .iter()
             .map(|output| output.scanout.crtc())
             .collect::<HashSet<_>>();
-        self.disabled.clear();
+        let previous = std::mem::take(&mut self.disabled);
         for connector in connectors {
             let name = connector_name(&connector);
             if self.disabled_names.contains(&name) {
+                let kept = previous
+                    .iter()
+                    .find(|output| output.name == name)
+                    .map(|output| output.kept.clone())
+                    .unwrap_or_default();
                 let modes: Vec<_> = connector
                     .modes()
                     .iter()
@@ -352,6 +420,7 @@ impl NativeBackend {
                     name,
                     modes,
                     mode,
+                    kept,
                 });
                 continue;
             }
@@ -653,16 +722,31 @@ fn drm_description(
 
 impl NativeBackend {
     /// Turns an output off: dropping its compositor disables the CRTC and connector in one
-    /// blocking commit, and the CRTC becomes free for other outputs.
+    /// blocking commit, and the CRTC becomes free for other outputs. The connector stays
+    /// described as a [`DisabledOutput`] with the settings it had.
     fn disable_output(&mut self, index: usize) {
         let mut output = self.outputs.remove(index);
         output.cancel_prepared();
         self.retired_buffers.append(&mut output.rendering_buffers);
         self.display.remove_global::<State>(output.global.clone());
         let name = output.output.name();
-        self.chosen_modes
-            .insert(name.clone(), output.scanout.pending_mode());
+        let mode = output.scanout.pending_mode();
+        self.chosen_modes.insert(name.clone(), mode);
         self.disabled_names.insert(name.clone());
+        self.disabled.retain(|disabled| disabled.name != name);
+        self.disabled.push(DisabledOutput {
+            name: name.clone(),
+            info: output.info.clone(),
+            modes: std::mem::take(&mut output.modes),
+            mode: Some(mode),
+            kept: KeptSettings {
+                position: output.origin,
+                transform: output.transform,
+                overscan: output.overscan,
+                vrr: output.vrr,
+                color_profile: output.color_profile.clone(),
+            },
+        });
         let started = std::time::Instant::now();
         drop(output);
         tracing::info!(
@@ -695,18 +779,7 @@ impl crate::outputs::OutputBackend for NativeBackend {
             description.current.vrr = output.vrr;
             description
         });
-        let disabled = self.disabled.iter().map(|output| {
-            drm_description(
-                &output.name,
-                &output.info,
-                &output.modes,
-                output.mode,
-                None,
-                (0, 0),
-                None,
-                true,
-            )
-        });
+        let disabled = self.disabled.iter().map(DisabledOutput::describe);
         enabled.chain(disabled).collect()
     }
 
@@ -855,6 +928,13 @@ impl crate::outputs::OutputBackend for NativeBackend {
             .map(|planned| planned.connector.clone())
             .collect();
         if !enabling.is_empty() {
+            // Restored if enabling fails, so the connectors stay described.
+            let parked: Vec<DisabledOutput> = self
+                .disabled
+                .iter()
+                .filter(|output| enabling.contains(&output.name))
+                .cloned()
+                .collect();
             for planned in plan
                 .outputs
                 .iter()
@@ -887,12 +967,17 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     |error| format!("{error:#}"),
                 );
                 self.disabled_names.extend(enabling.iter().cloned());
-                if let Some(index) = self
+                while let Some(index) = self
                     .outputs
                     .iter()
                     .position(|output| enabling.contains(&output.output.name()))
                 {
                     self.disable_output(index);
+                }
+                for output in parked {
+                    self.disabled
+                        .retain(|disabled| disabled.name != output.name);
+                    self.disabled.push(output);
                 }
                 for (index, previous, held) in switched {
                     let Some(output) = self.outputs.get_mut(index) else {
@@ -930,6 +1015,17 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 .iter_mut()
                 .find(|output| output.output.name() == planned.connector)
             else {
+                if let Some(disabled) = self
+                    .disabled
+                    .iter_mut()
+                    .find(|output| output.name == planned.connector)
+                {
+                    let mode = find_mode(&disabled.modes, planned.mode.as_ref());
+                    disabled.keep(planned, mode);
+                    if let Some(mode) = mode {
+                        self.chosen_modes.insert(planned.connector.clone(), mode);
+                    }
+                }
                 continue;
             };
             if output.origin != planned.position {
@@ -1007,6 +1103,95 @@ mod tests {
 
     type TestFrameError = FrameError<io::Error, io::Error, io::Error>;
     type TestRenderError = RenderFrameError<io::Error, io::Error, io::Error, io::Error>;
+
+    fn drm_mode(clock_khz: u32, preferred: bool) -> smithay::reexports::drm::control::Mode {
+        smithay::reexports::drm::control::Mode::from(drm_ffi::drm_mode_modeinfo {
+            clock: clock_khz,
+            hdisplay: 1920,
+            vdisplay: 1080,
+            htotal: 2200,
+            vtotal: 1125,
+            type_: if preferred {
+                smithay::reexports::drm::control::ModeTypeFlags::PREFERRED.bits()
+            } else {
+                0
+            },
+            ..Default::default()
+        })
+    }
+
+    fn connector_rule(connector: &str, position: [i32; 2]) -> crate::config::schema::OutputRule {
+        crate::config::schema::OutputRule {
+            identity: crate::config::schema::Identity {
+                connector: connector.into(),
+                make: None,
+                model: None,
+                serial: None,
+            },
+            enabled: true,
+            mode: None,
+            position,
+            scale: crate::config::schema::Scale::ONE,
+            transform: crate::config::schema::Transform::Normal,
+            overscan: 0,
+            vrr: false,
+            hdr: false,
+            color_profile: None,
+        }
+    }
+
+    /// A DRM output turned off by the configuration must describe exactly what that plan asked
+    /// for (or reconciliation reapplies it on every poll), and a rule turning it on again must
+    /// resolve to an enable.
+    #[test]
+    fn disabled_outputs_report_their_plan_and_enable_again() {
+        use crate::outputs::{Class, Plan, Topology, classify, resolve};
+        let primary_mode = drm_mode(148_500, true);
+        let primary = drm_description(
+            "DP-1",
+            &crate::outputs::edid::ConnectorInfo::default(),
+            &[(describe_drm_mode(&primary_mode), primary_mode)],
+            Some(primary_mode),
+            Some(98),
+            (0, 0),
+            None,
+            true,
+        );
+        let modes = [drm_mode(148_500, true), drm_mode(177_400, false)];
+        let mut hdmi = DisabledOutput {
+            name: "HDMI-A-1".into(),
+            info: crate::outputs::edid::ConnectorInfo::default(),
+            modes: modes
+                .iter()
+                .map(|mode| (describe_drm_mode(mode), *mode))
+                .collect(),
+            mode: Some(modes[0]),
+            kept: KeptSettings::default(),
+        };
+        let mut off = connector_rule("HDMI-A-1", [1920, -518]);
+        off.enabled = false;
+        off.transform = crate::config::schema::Transform::Rotate90;
+        off.mode = Some(describe_drm_mode(&modes[1]).id);
+        let mut outputs = crate::config::schema::Outputs {
+            rules: vec![connector_rule("DP-1", [0, 0]), off],
+            ..Default::default()
+        };
+        let topology = Topology::new(vec![primary.clone(), hdmi.describe()]);
+        let plan = resolve(&outputs, &topology).expect("plan with HDMI-A-1 off");
+        let planned = plan.get("HDMI-A-1").expect("HDMI-A-1 planned");
+        hdmi.keep(planned, Some(modes[1]));
+
+        let topology = Topology::new(vec![primary, hdmi.describe()]);
+        assert_eq!(Plan::current(&topology, Some("DP-1")), plan);
+
+        outputs.rules[1].enabled = true;
+        let enabled = resolve(&outputs, &topology).expect("plan with HDMI-A-1 on");
+        assert!(enabled.get("HDMI-A-1").is_some_and(|output| output.enabled));
+        assert!(
+            matches!(classify(&plan, &enabled, &topology), Ok(Class::Confirm)),
+            "turning HDMI-A-1 on is a confirmed change"
+        );
+    }
 
     fn access_error(kind: io::ErrorKind) -> DrmError {
         // Smithay keeps AccessError's constructor private; /dev/null cannot acquire a DRM master or change a display.

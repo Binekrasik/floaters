@@ -172,6 +172,17 @@ fn a_unique_serial_follows_its_monitor_to_another_connector() {
 }
 
 #[test]
+fn disabling_keeps_connectors_and_dropping_one_is_reported() {
+    let before = topology();
+    let mut after = before.clone();
+    after.outputs[0].current.enabled = false;
+    after.outputs[0].session_output = None;
+    assert_eq!(lost_connectors(&before, &after), Vec::<String>::new());
+    after.outputs.remove(0);
+    assert_eq!(lost_connectors(&before, &after), ["DP-1"]);
+}
+
+#[test]
 fn layouts_must_stay_enabled_connected_and_apart() {
     let reject = |rules: Vec<OutputRule>, code: &str| {
         let outputs = Outputs {
