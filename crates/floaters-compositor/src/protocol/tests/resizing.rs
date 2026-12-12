@@ -951,6 +951,42 @@ fn title_bar_double_clicks_require_nearby_uninterrupted_clicks() -> anyhow::Resu
 }
 
 #[test]
+fn snapped_windows_are_tiled_on_every_edge() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, _, id) = window_client(&mut display, &mut state, false)?;
+    let edges = [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledRight,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ];
+    let tiled = |state: &State| {
+        let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+            unreachable!("test Wayland client")
+        };
+        toplevel.with_pending_state(|pending| edges.map(|edge| pending.states.contains(edge)))
+    };
+    for snap in [floaters_core::Snap::Left, floaters_core::Snap::BottomRight] {
+        state.policy.snap(id, snap)?;
+        state.configure_windows();
+        assert_eq!(tiled(&state), [true; 4], "{snap:?}");
+    }
+    state.policy.maximize(id)?;
+    state.configure_windows();
+    assert_eq!(
+        tiled(&state),
+        [false; 4],
+        "maximized windows say so instead"
+    );
+    state.policy.restore(id)?;
+    state.configure_windows();
+    assert_eq!(tiled(&state), [false; 4], "floating");
+    Ok(())
+}
+
+#[test]
 fn constrained_title_bar_clicks_preserve_placement() -> anyhow::Result<()> {
     for decorated in [false, true] {
         for placement in [

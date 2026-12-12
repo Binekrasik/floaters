@@ -665,6 +665,22 @@ impl State {
             } else {
                 pending.states.unset(xdg_toplevel::State::Maximized);
             }
+            // Every edge of a half or quarter meets the work area's border or the next tile, so
+            // clients square off all corners and drop their shadows. Smithay strips these
+            // states for clients older than xdg_wm_base version 2.
+            let snapped = matches!(window.placement(), floaters_core::Placement::Snapped(_));
+            for edge in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                if snapped {
+                    pending.states.set(edge);
+                } else {
+                    pending.states.unset(edge);
+                }
+            }
         });
         surface.send_pending_configure();
     }
