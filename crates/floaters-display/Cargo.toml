@@ -15,7 +15,7 @@ anyhow = "1"
 floaters-ipc = { path = "../floaters-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thornyui-app = { git = "ssh://git@github.com/Binekrasik/thornyui.git", rev = "f5c3ae8" }
+thornyui-app = { git = "https://github.com/Binekrasik/thornyui.git", rev = "a3b0d4f" }
 toml_edit = { version = "0.25.13", features = ["serde"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

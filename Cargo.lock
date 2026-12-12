@@ -3752,7 +3752,7 @@ dependencies = [
 [[package]]
 name = "thornyui"
 version = "0.1.0"
-source = "git+ssh://git@github.com/Binekrasik/thornyui.git?rev=f5c3ae8#f5c3ae836bdcb3255ae06714787b5bcb9ede7c1c"
+source = "git+https://github.com/Binekrasik/thornyui.git?rev=a3b0d4f#a3b0d4f2fabe39f4c39052d6e3b0cd806af3dc6a"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -3769,7 +3769,7 @@ dependencies = [
 [[package]]
 name = "thornyui-app"
 version = "0.1.0"
-source = "git+ssh://git@github.com/Binekrasik/thornyui.git?rev=f5c3ae8#f5c3ae836bdcb3255ae06714787b5bcb9ede7c1c"
+source = "git+https://github.com/Binekrasik/thornyui.git?rev=a3b0d4f#a3b0d4f2fabe39f4c39052d6e3b0cd806af3dc6a"
 dependencies = [
  "log",
  "pollster",
@@ -3786,7 +3786,7 @@ dependencies = [
 [[package]]
 name = "thornyui-widgets"
 version = "0.1.0"
-source = "git+ssh://git@github.com/Binekrasik/thornyui.git?rev=f5c3ae8#f5c3ae836bdcb3255ae06714787b5bcb9ede7c1c"
+source = "git+https://github.com/Binekrasik/thornyui.git?rev=a3b0d4f#a3b0d4f2fabe39f4c39052d6e3b0cd806af3dc6a"
 dependencies = [
  "log",
  "thornyui",
