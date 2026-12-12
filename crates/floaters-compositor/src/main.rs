@@ -1,5 +1,6 @@
 //! Native Wayland compositor executable.
 mod actions;
+mod activation;
 mod animations;
 mod backend;
 mod cli;
@@ -50,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        .with_writer(std::io::stderr)
         .init();
     let Some(options) = cli::Options::parse()? else {
         return Ok(());

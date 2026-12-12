@@ -143,14 +143,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .context("bind Wayland socket")?;
     let _ipc = crate::ipc::listen(&handle, listener.socket_name())?;
-    let x11_display = state.start_xwayland(options.xwayland)?;
-    state.companion = Some(crate::companion::Companion::start(
-        options.shell,
-        listener.socket_name(),
-        x11_display.as_deref(),
-        &state.cursor_theme.settings,
-    )?);
-    state.start_warden(crate::warden::Warden::new("all", options.test_prompt)?)?;
+    start_session(&mut state, options, listener.socket_name())?;
     tracing::info!(socket = ?listener.socket_name(), "Wayland server listening; Ctrl+Alt+Delete exits");
     handle
         .insert_source(listener, |stream, (), state| {
@@ -174,6 +167,19 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .context("register Wayland dispatch readiness")?;
     let _cpu_priority = crate::scheduling::prioritize_event_loop();
     run_native_loop(&mut event_loop, &mut display, &mut state)
+}
+
+/// Starts Xwayland, the shell and the warden, and tells D-Bus activation where the session is.
+fn start_session(state: &mut State, options: &Options, socket: &std::ffi::OsStr) -> Result<()> {
+    let x11_display = state.start_xwayland(options.xwayland)?;
+    crate::activation::publish(socket, x11_display.as_deref());
+    state.companion = Some(crate::companion::Companion::start(
+        options.shell,
+        socket,
+        x11_display.as_deref(),
+        &state.cursor_theme.settings,
+    )?);
+    state.start_warden(crate::warden::Warden::new("all", options.test_prompt)?)
 }
 
 fn run_native_loop(
