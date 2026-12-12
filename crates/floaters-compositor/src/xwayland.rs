@@ -231,28 +231,17 @@ impl State {
             }
             return;
         }
-        let Some((output, area)) = self.output_areas().into_iter().next() else {
-            return;
-        };
         let title = if window.is_decorated() {
             0
         } else {
             crate::scene::TITLE_HEIGHT
         };
         let size = window.geometry().size;
-        let width = u32::try_from(size.w.max(1))
-            .unwrap_or(800)
-            .min(area.width());
-        let height = u32::try_from(size.h.max(1).saturating_add(title))
-            .unwrap_or(600)
-            .min(area.height());
-        let geometry = Rect::new(
-            area.x().saturating_add(48),
-            area.y().saturating_add(64),
-            width,
-            height,
-        )
-        .unwrap_or(area);
+        let width = u32::try_from(size.w.max(1)).unwrap_or(800);
+        let height = u32::try_from(size.h.max(1).saturating_add(title)).unwrap_or(600);
+        let Some((output, geometry)) = self.policy.new_window_geometry(width, height) else {
+            return;
+        };
         let id = match self
             .policy
             .create_window(output, self.policy.workspace(), geometry)

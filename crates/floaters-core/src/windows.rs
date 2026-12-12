@@ -3,6 +3,10 @@
 use crate::{MAX_OUTPUTS, MAX_WINDOWS, PolicyError, Rect, ResizeEdge, SizeConstraints};
 use std::collections::BTreeMap;
 
+/// How far each cascaded new window sits below and right of the previous one, about one title
+/// bar, in logical pixels.
+pub const CASCADE_STEP: u32 = 32;
+
 /// Output identity supplied by the platform backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputId(pub u32);
@@ -236,6 +240,54 @@ impl WindowManager {
         self.window(id).is_some_and(|w| {
             !w.minimized && w.workspace == self.workspace && self.outputs.contains_key(&w.output)
         })
+    }
+    /// Where a new window of this size opens: centred in the primary output's work area, shrunk
+    /// to fit it. The primary output is the one at the desktop origin, or the first output when
+    /// none is. While a visible floating window on that output already has its centre within
+    /// half a [`CASCADE_STEP`] of the spot, the new window moves one step down and right. When
+    /// every step that stays inside the work area is taken, windows wrap back along the cascade.
+    /// `None` without outputs.
+    pub fn new_window_geometry(&self, width: u32, height: u32) -> Option<(OutputId, Rect)> {
+        let (&id, output) = self
+            .outputs
+            .iter()
+            .find(|(_, output)| output.bounds.x() == 0 && output.bounds.y() == 0)
+            .or_else(|| self.outputs.iter().next())?;
+        let area = output.work_area;
+        let width = width.clamp(1, area.width());
+        let height = height.clamp(1, area.height());
+        let spare_x = i64::from(area.width() - width);
+        let spare_y = i64::from(area.height() - height);
+        let x = i64::from(area.x()) + spare_x / 2;
+        let y = i64::from(area.y()) + spare_y / 2;
+        let step = i64::from(CASCADE_STEP);
+        let steps = ((spare_x - spare_x / 2) / step).min((spare_y - spare_y / 2) / step) + 1;
+        // Doubled centres stay integral; half a step in real pixels is one step doubled.
+        let centre = |x: i64, y: i64| (2 * x + i64::from(width), 2 * y + i64::from(height));
+        let taken: Vec<_> = self
+            .windows()
+            .filter(|w| {
+                w.output == id && w.placement == Placement::Floating && self.is_visible(w.id)
+            })
+            .map(|w| {
+                (
+                    2 * i64::from(w.geometry.x()) + i64::from(w.geometry.width()),
+                    2 * i64::from(w.geometry.y()) + i64::from(w.geometry.height()),
+                )
+            })
+            .collect();
+        // Spots are two steps apart in doubled coordinates, so each window blocks at most one
+        // and the search ends within `taken.len() + 1` spots.
+        let free = (0..steps).find(|k| {
+            let (cx, cy) = centre(x + k * step, y + k * step);
+            !taken
+                .iter()
+                .any(|&(tx, ty)| (tx - cx).abs() < step && (ty - cy).abs() < step)
+        });
+        let k = free.unwrap_or_else(|| i64::try_from(taken.len()).unwrap_or(0) % steps);
+        let x = i32::try_from(x + k * step).ok()?;
+        let y = i32::try_from(y + k * step).ok()?;
+        Some((id, Rect::new(x, y, width, height).ok()?))
     }
     /// Admits a window, constrains it to its output and focuses it when visible.
     ///
@@ -1151,5 +1203,88 @@ mod tests {
             assert!(m.focused().is_none_or(|focus| m.is_visible(focus)));
             assert!(m.windows().count() <= 4);
         }
+    }
+    fn open(m: &mut WindowManager, width: u32, height: u32) -> WindowId {
+        let (output, geometry) = m.new_window_geometry(width, height).unwrap();
+        m.create_window(output, WorkspaceId(0), geometry).unwrap()
+    }
+    #[test]
+    fn new_windows_open_centred_on_the_primary_output() {
+        let mut m = WindowManager::new(8);
+        m.add_output(OutputId(1), Rect::new(-1024, 0, 1024, 1280).unwrap())
+            .unwrap();
+        m.add_output_with_work_area(
+            OutputId(2),
+            Rect::new(0, 0, 1920, 1080).unwrap(),
+            Rect::new(0, 0, 1920, 1040).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            m.new_window_geometry(800, 600),
+            Some((OutputId(2), Rect::new(560, 220, 800, 600).unwrap()))
+        );
+        assert_eq!(
+            m.new_window_geometry(4000, 4000),
+            Some((OutputId(2), Rect::new(0, 0, 1920, 1040).unwrap())),
+            "oversized windows shrink to the work area"
+        );
+        m.remove_output(OutputId(2)).unwrap();
+        assert_eq!(
+            m.new_window_geometry(800, 600).map(|(output, _)| output),
+            Some(OutputId(1)),
+            "the first output stands in for a missing primary"
+        );
+        assert_eq!(WindowManager::new(1).new_window_geometry(800, 600), None);
+    }
+    #[test]
+    fn new_windows_cascade_past_windows_on_their_spot() {
+        let mut m = WindowManager::new(64);
+        m.add_output(OutputId(1), Rect::new(0, 0, 1920, 1080).unwrap())
+            .unwrap();
+        let step = i32::try_from(CASCADE_STEP).unwrap();
+        let first = open(&mut m, 800, 600);
+        let second = open(&mut m, 800, 600);
+        let third = open(&mut m, 400, 300);
+        let at = |m: &WindowManager, id| m.window(id).unwrap().geometry();
+        assert_eq!(at(&m, first), Rect::new(560, 240, 800, 600).unwrap());
+        assert_eq!(
+            at(&m, second),
+            Rect::new(560 + step, 240 + step, 800, 600).unwrap()
+        );
+        assert_eq!(
+            at(&m, third),
+            Rect::new(760 + 2 * step, 390 + 2 * step, 400, 300).unwrap(),
+            "a smaller window centred on a bigger one would hide inside it"
+        );
+        m.remove_window(first).unwrap();
+        let reused = open(&mut m, 800, 600);
+        assert_eq!(
+            at(&m, reused),
+            Rect::new(560, 240, 800, 600).unwrap(),
+            "a freed spot is reused"
+        );
+        m.maximize(second).unwrap();
+        let fourth = open(&mut m, 800, 600);
+        assert_eq!(
+            at(&m, fourth),
+            Rect::new(560 + step, 240 + step, 800, 600).unwrap(),
+            "maximized windows don't hold a spot"
+        );
+    }
+    #[test]
+    fn a_full_cascade_wraps_inside_the_work_area() {
+        let mut m = WindowManager::new(64);
+        let area = Rect::new(0, 0, 1000, 800).unwrap();
+        m.add_output(OutputId(1), area).unwrap();
+        // 200 spare pixels a side fit six steps of 32 past the centre.
+        let spots: Vec<_> = (0..10)
+            .map(|_| {
+                let id = open(&mut m, 600, 400);
+                let geometry = m.window(id).unwrap().geometry();
+                assert_eq!(geometry.constrained_to(area), geometry);
+                geometry.x()
+            })
+            .collect();
+        assert_eq!(spots, [200, 232, 264, 296, 328, 360, 392, 200, 232, 264]);
     }
 }

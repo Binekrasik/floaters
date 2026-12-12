@@ -34,4 +34,6 @@ mod geometry;
 mod windows;
 
 pub use geometry::{Rect, ResizeEdge, SizeConstraints};
-pub use windows::{OutputId, Placement, Snap, Window, WindowId, WindowManager, WorkspaceId};
+pub use windows::{
+    CASCADE_STEP, OutputId, Placement, Snap, Window, WindowId, WindowManager, WorkspaceId,
+};

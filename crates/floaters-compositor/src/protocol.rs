@@ -770,35 +770,22 @@ impl State {
         else {
             return;
         };
-        let Some((output, area)) = self.output_areas().into_iter().next() else {
+        let pending = &self.pending_windows[index];
+        let cached = compositor::with_states(pending.wl_surface(), |states| {
+            *states.cached_state.get::<SurfaceCachedState>().current()
+        });
+        let bbox = smithay::desktop::utils::bbox_from_surface_tree(pending.wl_surface(), (0, 0));
+        let size = cached.geometry.unwrap_or(bbox).size;
+        let title = crate::scene::title_height(
+            &WindowSurface::Wayland(pending.clone()),
+            floaters_core::Placement::Floating,
+        );
+        let width = u32::try_from(size.w.max(1)).unwrap_or(800);
+        let height = u32::try_from(size.h.max(1).saturating_add(title)).unwrap_or(600);
+        let Some((output, geometry)) = self.policy.new_window_geometry(width, height) else {
             return;
         };
         let surface = self.pending_windows.remove(index);
-        let cached = compositor::with_states(surface.wl_surface(), |states| {
-            *states.cached_state.get::<SurfaceCachedState>().current()
-        });
-        let bbox = smithay::desktop::utils::bbox_from_surface_tree(surface.wl_surface(), (0, 0));
-        let size = cached.geometry.unwrap_or(bbox).size;
-        let width = u32::try_from(size.w.max(1))
-            .unwrap_or(800)
-            .min(area.width());
-        let height = u32::try_from(size.h.max(1))
-            .unwrap_or(600)
-            .saturating_add(
-                u32::try_from(crate::scene::title_height(
-                    &WindowSurface::Wayland(surface.clone()),
-                    floaters_core::Placement::Floating,
-                ))
-                .expect("nonnegative title height"),
-            )
-            .min(area.height());
-        let geometry = Rect::new(
-            area.x().saturating_add(48),
-            area.y().saturating_add(64),
-            width,
-            height,
-        )
-        .unwrap_or(area);
         match self
             .policy
             .create_window(output, self.policy.workspace(), geometry)
