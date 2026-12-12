@@ -62,6 +62,8 @@ pub(crate) struct PreviewSlot {
     pub(crate) y: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Image opacity, 0 to 255.
+    pub(crate) opacity: u8,
 }
 
 /// Pending requests; only the fields a request touched replace the current state.
@@ -210,6 +212,7 @@ impl Dispatch<FloatersShellSurfaceEffectsV1, Weak<WlSurface>> for State {
                 y,
                 width,
                 height,
+                opacity,
             } => {
                 let slot = PreviewSlot {
                     window: window_id(window_hi, window_lo),
@@ -217,6 +220,7 @@ impl Dispatch<FloatersShellSurfaceEffectsV1, Weak<WlSurface>> for State {
                     y,
                     width,
                     height,
+                    opacity: u8::try_from(opacity).unwrap_or(u8::MAX),
                 };
                 let accepted = with_states(&surface, |states| {
                     let mut cached = states.cached_state.get::<PendingEffects>();

@@ -17,10 +17,11 @@ pub(crate) struct Previews {
     pub(crate) ids: ThumbnailIds,
 }
 
-/// The committed slots of `layer` when it is a picker, with their output-relative rectangles.
+/// The committed slots of `layer` when it is a picker, with their output-relative rectangles and
+/// opacities from 0 to 1.
 ///
 /// Empty and out-of-bounds slots draw nothing; `location` is the surface origin as drawn.
-pub(crate) fn picker_slots(layer: &Layer, location: Point<i32, Logical>) -> Vec<(u64, Rect)> {
+pub(crate) fn picker_slots(layer: &Layer, location: Point<i32, Logical>) -> Vec<(u64, Rect, f32)> {
     if layer.surface.namespace() != PICKER_NAMESPACE {
         return Vec::new();
     }
@@ -36,7 +37,7 @@ pub(crate) fn picker_slots(layer: &Layer, location: Point<i32, Logical>) -> Vec<
                 slot.height,
             )
             .ok()?;
-            Some((slot.window, rect))
+            Some((slot.window, rect, f32::from(slot.opacity) / 255.0))
         })
         .collect()
 }
@@ -67,6 +68,7 @@ mod tests {
             y,
             width,
             height,
+            opacity: u8::MAX,
         }
     }
 

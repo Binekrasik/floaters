@@ -133,6 +133,8 @@ pub(crate) enum TimerAction {
         rect: Rect,
     },
     PickerHide,
+    /// Ends the picker's move to another group's button, for the picker of this session.
+    PickerSettle(u64),
     DismissFallback(SurfaceId),
 }
 
@@ -470,6 +472,9 @@ impl ShellContext<'_> {
     }
 
     /// Moves and resizes a top-left anchored popup to `rect`, in output coordinates.
+    ///
+    /// The new size and margins go out with the next drawn buffer, so the compositor never shows
+    /// the old picture in the new place.
     pub(crate) fn place_layer(&mut self, id: SurfaceId, rect: Rect) {
         if let Some(surface) = self.inner.surfaces.get_mut(&id) {
             surface.layer.set_size(rect.width, rect.height);
@@ -479,7 +484,10 @@ impl ShellContext<'_> {
                 0,
                 i32::try_from(rect.x).unwrap_or(0),
             );
-            surface.layer.commit();
+            if rect.width > 0 && rect.height > 0 {
+                surface.size = Some((rect.width, rect.height));
+            }
+            surface.dirty = true;
         }
     }
 

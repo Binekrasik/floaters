@@ -332,8 +332,8 @@ class Session:
         self.action("activate")
 
     def check_picker_centred(self, slot, bar_y):
-        # The picker's panel, inside equal shadow margins, is centred on its button and its glide
-        # settles there.
+        # The picker's panel, inside equal shadow margins, is centred on its button once a move
+        # between buttons settles.
         def centred():
             x, _, width, _ = self.layer("floaters-picker")["geometry"]
             return abs(x + width / 2 - self.app_x(slot, 2)) <= 1
@@ -367,6 +367,13 @@ class Session:
             raise AssertionError("picker did not move to the next button")
         self.check_picker_centred(1, bar_y)
         self.capture("shell-picker-moved")
+        # Moving back grows the panel to the two-window group again.
+        two = sorted(window["id"] for window in self.snapshot()["windows"] if window["id"] != self.window_id)
+        self.motion(self.app_x(0, 2), bar_y)
+        self.wait_for(lambda: sorted((self.layer("floaters-picker") or {}).get("previews") or []) == two,
+                      "picker growing back to the two-window group", timeout=2)
+        self.check_picker_centred(0, bar_y)
+        self.capture("shell-picker-grown")
         self.motion(600, 200)
         self.wait_for(lambda: not self.layer("floaters-picker"), "hover picker dismissal", timeout=3)
         # Keyboard selection in a clicked picker activates the chosen window.

@@ -23,9 +23,10 @@ use crate::{
     surface_protocols::PreviewRequest,
 };
 use floaters_ipc::{MAX_PREVIEW_CARDS, WindowAction};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thornyui::{
     Bounds, Icon, Rect, Theme,
+    anim::Easing,
     menu::{self, Kind},
     theme::Transparency,
 };
@@ -46,6 +47,10 @@ pub(crate) const HOVER_OPEN: std::time::Duration = std::time::Duration::from_mil
 pub(crate) const PICKER_SWITCH: std::time::Duration = std::time::Duration::from_millis(80);
 /// Travel allowance from a taskbar button into its picker.
 pub(crate) const HOVER_TRAVEL: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long the picker takes to move and resize to another group's button.
+const PICKER_MOVE: Duration = Duration::from_millis(200);
+/// The picker move starts fast and settles slowly.
+const PICKER_MOVE_EASING: Easing = Easing::cubic_bezier(0.2, 0.0, 0.0, 1.0);
 
 /// What a menu row does. Each variant carries only stable identifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,9 +311,88 @@ pub(crate) struct PickerState {
     pub(crate) pointer_inside: bool,
     pub(super) hovered: Option<PickerHit>,
     pressed: Option<PickerHit>,
+    /// The running move to another group's button. Meanwhile `placement` holds a surface large
+    /// enough for the panel's old and new places, and the new panel inside it.
+    motion: Option<PanelMotion>,
+}
+
+/// The picker moving to another group's button. The panel slides and resizes from where it was
+/// drawn while the cards past the earlier count fade in where they will stay.
+#[derive(Clone, Copy, Debug)]
+struct PanelMotion {
+    /// The panel as drawn when the move began, surface-local.
+    from: Rect,
+    started: Instant,
+    /// Cards shown before the move.
+    kept: usize,
+    /// The surface and panel once the move ends.
+    settled: PopupSurface,
+}
+
+/// Where one card is drawn while the panel moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrawnCard {
+    /// Surface-local origin that the card's layout rectangles are relative to.
+    pub(crate) origin: (u32, u32),
+    /// Opacity from 0 to 1.
+    pub(crate) opacity: f32,
 }
 
 impl PickerState {
+    /// Eased progress of the running move at `now`; 1 when none runs.
+    fn motion_progress(&self, now: Instant) -> f32 {
+        self.motion.map_or(1.0, |motion| {
+            let elapsed = now.saturating_duration_since(motion.started);
+            PICKER_MOVE_EASING.apply((elapsed.as_secs_f32() / PICKER_MOVE.as_secs_f32()).min(1.0))
+        })
+    }
+
+    /// Whether the panel is still moving at `now`.
+    pub(crate) fn is_moving(&self, now: Instant) -> bool {
+        self.motion
+            .is_some_and(|motion| now.saturating_duration_since(motion.started) < PICKER_MOVE)
+    }
+
+    /// The panel as drawn at `now`, surface-local.
+    pub(crate) fn panel_at(&self, now: Instant) -> Rect {
+        let target = self.placement.panel;
+        match self.motion {
+            Some(motion) => lerp_rect(motion.from, target, self.motion_progress(now)),
+            None => target,
+        }
+    }
+
+    /// Where the card at `offset` in `cards` is drawn inside `panel`, the panel as drawn.
+    ///
+    /// Cards keep their place against the panel's top and inline-start edges, so the cards that
+    /// were already shown stay put while the panel grows or shrinks at its far end. A card added
+    /// by the move fades in as the panel uncovers it.
+    pub(crate) fn drawn_card(&self, offset: usize, panel: Rect, rtl: bool) -> DrawnCard {
+        let target = self.placement.panel;
+        let x = if rtl {
+            panel.right().saturating_sub(target.width)
+        } else {
+            panel.x
+        };
+        let origin = (x, panel.y);
+        let added = self.motion.is_some_and(|motion| offset >= motion.kept);
+        let opacity = match self.cards.get(offset) {
+            Some(card) if added && card.card.width > 0 => {
+                let left = x + card.card.x;
+                let right = left + card.card.width;
+                let shown = right.min(panel.right()).saturating_sub(left.max(panel.x));
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "card widths are a few hundred pixels"
+                )]
+                let covered = shown as f32 / card.card.width as f32;
+                ((covered - 0.5) * 2.0).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        DrawnCard { origin, opacity }
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<PickerHit> {
         let panel = self.placement.panel;
         if !Bounds::from(panel).contains(x, y) {
@@ -1029,6 +1113,8 @@ impl Shell {
         if group.windows.is_empty() {
             return;
         }
+        let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
+        self.queue_icons([group.icon.clone()], layout::PICKER_ICON, scale, cx);
         let anchor = self
             .panels
             .get(&display)
@@ -1065,8 +1151,9 @@ impl Shell {
 
     /// Shows `key`'s windows in the open picker, moved above the button centred at `anchor`.
     ///
-    /// The surface stays and the compositor glides it to its new place, so moving along the
-    /// taskbar slides one picker from button to button instead of closing and reopening it.
+    /// The surface stays, so moving along the taskbar carries one picker from button to button
+    /// instead of closing and reopening it. For the move the surface grows to hold both the
+    /// panel's old and new places, and [`Self::settle_picker`] fits it to the new panel after.
     fn move_picker(
         &mut self,
         key: GroupKey,
@@ -1079,6 +1166,7 @@ impl Shell {
         }
         let title_row = self.theme.picker_title_height();
         let direction = self.locale.direction;
+        let animate = !self.preferences.reduced_motion;
         let output_size = self
             .picker
             .as_ref()
@@ -1086,14 +1174,34 @@ impl Shell {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        let now = Instant::now();
         let windows: Vec<u64> = windows.into_iter().take(MAX_PREVIEW_CARDS).collect();
         let reflowed =
             layout::picker_layout(picker.work_area, anchor, &windows, 0, title_row, direction);
         let (output_width, output_height) =
             output_size.unwrap_or((picker.work_area.right(), picker.work_area.bottom()));
         let margin = if picker.shaped { SHADOW_MARGIN } else { 0 };
-        picker.placement =
-            layout::popup_surface(reflowed.panel, margin, output_width, output_height);
+        let settled = layout::popup_surface(reflowed.panel, margin, output_width, output_height);
+        let drawn = offset_rect(picker.panel_at(now), picker.placement.surface, true);
+        let kept = picker.cards.len();
+        if animate {
+            let surface = union_rect(picker.placement.surface, settled.surface);
+            let target = offset_rect(settled.panel, settled.surface, true);
+            picker.placement = PopupSurface {
+                surface,
+                panel: offset_rect(target, surface, false),
+            };
+            picker.motion = Some(PanelMotion {
+                from: offset_rect(drawn, surface, false),
+                started: now,
+                kept,
+                settled,
+            });
+            cx.schedule_after(PICKER_MOVE, TimerAction::PickerSettle(picker.session));
+        } else {
+            picker.placement = settled;
+            picker.motion = None;
+        }
         picker.group = key;
         picker.windows = windows;
         picker.selected = 0;
@@ -1187,24 +1295,57 @@ impl Shell {
             pointer_inside: false,
             hovered: None,
             pressed: None,
+            motion: None,
         });
     }
 
-    /// The window images this picker's next commit should declare, in surface coordinates.
-    pub(crate) fn picker_previews(picker: &PickerState) -> Vec<PreviewRequest> {
-        let panel = picker.placement.panel;
+    /// Fits the picker's surface to its panel once its move to another button has ended.
+    pub(crate) fn settle_picker(&mut self, session: u64, cx: &mut ShellContext<'_>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if picker.session != session || picker.is_moving(Instant::now()) {
+            return;
+        }
+        let Some(motion) = picker.motion.take() else {
+            return;
+        };
+        picker.placement = motion.settled;
+        let (surface, rect) = (picker.surface, picker.placement.surface);
+        cx.place_layer(surface, rect);
+    }
+
+    /// The window images this picker's next commit should declare, in surface coordinates, for
+    /// the panel as drawn at `now`.
+    pub(crate) fn picker_previews(
+        picker: &PickerState,
+        now: Instant,
+        rtl: bool,
+    ) -> Vec<PreviewRequest> {
+        let panel = picker.panel_at(now);
         picker
             .cards
             .iter()
-            .filter(|card| !card.preview.is_empty())
-            .map(|card| PreviewRequest {
-                window: card.window,
-                slot: Rect::new(
-                    panel.x + card.preview.x,
-                    panel.y + card.preview.y,
-                    card.preview.width,
-                    card.preview.height,
-                ),
+            .enumerate()
+            .filter(|(_, card)| !card.preview.is_empty())
+            .filter_map(|(offset, card)| {
+                let drawn = picker.drawn_card(offset, panel, rtl);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the opacity is clamped to 0..=1 before scaling"
+                )]
+                let opacity = (drawn.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                (opacity > 0).then(|| PreviewRequest {
+                    window: card.window,
+                    slot: Rect::new(
+                        drawn.origin.0 + card.preview.x,
+                        drawn.origin.1 + card.preview.y,
+                        card.preview.width,
+                        card.preview.height,
+                    ),
+                    opacity,
+                })
             })
             .collect()
     }
@@ -1530,6 +1671,53 @@ impl Shell {
             _ => {}
         }
     }
+}
+
+/// `rect` moved from `surface`-local into output coordinates, or back when `outward` is false.
+fn offset_rect(rect: Rect, surface: Rect, outward: bool) -> Rect {
+    if outward {
+        Rect::new(
+            surface.x + rect.x,
+            surface.y + rect.y,
+            rect.width,
+            rect.height,
+        )
+    } else {
+        Rect::new(
+            rect.x.saturating_sub(surface.x),
+            rect.y.saturating_sub(surface.y),
+            rect.width,
+            rect.height,
+        )
+    }
+}
+
+/// The smallest rectangle holding both `a` and `b`.
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
+}
+
+/// The rectangle a fraction `t` of the way from `from` to `to`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "the result lies between two rectangles of on-screen u32 coordinates"
+)]
+fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
+    let mix = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * t).round().max(0.0) as u32;
+    Rect::new(
+        mix(from.x, to.x),
+        mix(from.y, to.y),
+        mix(from.width, to.width),
+        mix(from.height, to.height),
+    )
 }
 
 /// The desktop entry the taskbar menu's "Display settings" row launches.

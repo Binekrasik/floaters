@@ -85,6 +85,7 @@
       <arg name="y" type="uint" summary="top edge"/>
       <arg name="width" type="uint" summary="width; zero draws nothing"/>
       <arg name="height" type="uint" summary="height; zero draws nothing"/>
+      <arg name="opacity" type="uint" summary="image opacity in 1/255 steps; 255 and above is opaque"/>
     </request>
 
     <request name="set_keyboard_focus">

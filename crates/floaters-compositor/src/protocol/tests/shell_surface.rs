@@ -224,7 +224,7 @@ fn previews_belong_to_the_surface_that_committed_them() -> anyhow::Result<()> {
     let (_event_loop, mut state) = state_with_output(&display)?;
     let mut old = Popup::new(&mut display, &mut state, "floaters-picker")?;
     let mut new = Popup::new(&mut display, &mut state, "floaters-picker")?;
-    let slot = |window: u32, x: u32| [0, window, x, 0, 274, 150];
+    let slot = |window: u32, x: u32| [0, window, x, 0, 274, 150, 255];
     let window_ids = |surface: &WlSurface| -> Vec<u64> {
         shell_surface::previews(surface)
             .iter()
@@ -270,7 +270,7 @@ fn a_surface_cannot_hold_more_previews_than_the_bound() -> anyhow::Result<()> {
     let (_event_loop, mut state) = state_with_output(&display)?;
     let mut picker = Popup::new(&mut display, &mut state, "floaters-picker")?;
     for window in 0..=u32::try_from(MAX_PREVIEW_CARDS)? {
-        picker.request(ADD_PREVIEW, &[0, window, 0, 0, 1, 1])?;
+        picker.request(ADD_PREVIEW, &[0, window, 0, 0, 1, 1, 255])?;
     }
     picker.commit()?;
     display.dispatch_clients(&mut state)?;
@@ -287,11 +287,28 @@ fn a_surface_cannot_hold_more_previews_than_the_bound() -> anyhow::Result<()> {
 }
 
 #[test]
+fn preview_opacity_saturates_at_opaque() -> anyhow::Result<()> {
+    let mut display = Display::<State>::new()?;
+    let (_event_loop, mut state) = state_with_output(&display)?;
+    let mut picker = Popup::new(&mut display, &mut state, "floaters-picker")?;
+    picker.request(ADD_PREVIEW, &[0, 1, 0, 0, 10, 10, 128])?;
+    picker.request(ADD_PREVIEW, &[0, 2, 0, 0, 10, 10, 1000])?;
+    picker.commit()?;
+    display.dispatch_clients(&mut state)?;
+    let opacities: Vec<u8> = shell_surface::previews(&picker.surface)
+        .iter()
+        .map(|slot| slot.opacity)
+        .collect();
+    assert_eq!(opacities, [128, 255]);
+    Ok(())
+}
+
+#[test]
 fn picker_slots_ignore_other_namespaces() -> anyhow::Result<()> {
     let mut display = Display::<State>::new()?;
     let (_event_loop, mut state) = state_with_output(&display)?;
     let mut menu = Popup::new(&mut display, &mut state, "floaters-menu")?;
-    menu.request(ADD_PREVIEW, &[0, 1, 0, 0, 1, 1])?;
+    menu.request(ADD_PREVIEW, &[0, 1, 0, 0, 1, 1, 255])?;
     menu.commit()?;
     display.dispatch_clients(&mut state)?;
     assert_eq!(

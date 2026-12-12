@@ -1126,9 +1126,9 @@ impl Scene<'_> {
                     && !crate::secure::is_prompt_surface(entry.surface.wl_surface())
             }) {
                 let visual = entry.visual(motion, now);
-                let location = entry.location + Point::from((visual.x_offset, visual.y_offset));
+                let location = entry.location + Point::from((0, visual.y_offset));
                 // Previews sit above the picker's own surface; the list is front to back.
-                for (window, slot) in crate::preview::picker_slots(entry, location) {
+                for (window, slot, opacity) in crate::preview::picker_slots(entry, location) {
                     let Some(id) = self
                         .windows
                         .values()
@@ -1144,7 +1144,7 @@ impl Scene<'_> {
                         id,
                         slot,
                         origin,
-                        visual.alpha,
+                        visual.alpha * opacity,
                         &mut previous_preview_ids,
                         &mut self.preview.ids,
                         &mut elements,

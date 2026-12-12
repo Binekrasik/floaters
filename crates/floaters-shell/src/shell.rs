@@ -355,6 +355,7 @@ impl Shell {
                 let width = layout::whole_pixels(width).saturating_add(1);
                 self.show_bar_tooltip(display, text, rect, width, cx);
             }
+            TimerAction::PickerSettle(session) => self.settle_picker(session, cx),
             TimerAction::PickerHide => {
                 self.picker_hide_timer = None;
                 if self

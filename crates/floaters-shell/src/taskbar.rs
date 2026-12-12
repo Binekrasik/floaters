@@ -291,12 +291,20 @@ impl Shell {
         }
         self.sync_taskbar_pointer(display, cx);
 
-        // Update hover-picker timers.
+        // Update hover-picker timers. Only buttons with open windows have a picker, so a pinned
+        // app without any counts as leaving the button the picker belongs to.
         self.cancel_hover_timer(cx);
         if matches!(previous, Some(BarHit::App(_))) {
             self.picker_schedule_hide(cx);
         }
-        if let Some(BarHit::App(key)) = &hit_kind {
+        let previewed = match &hit_kind {
+            Some(BarHit::App(key)) => self
+                .group(display, key)
+                .is_some_and(|group| !group.windows.is_empty())
+                .then_some(key),
+            _ => None,
+        };
+        if let Some(key) = previewed {
             if let Some(timer) = self.picker_hide_timer.take() {
                 cx.cancel_timer(timer);
             }

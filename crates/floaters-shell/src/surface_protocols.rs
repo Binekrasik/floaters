@@ -113,6 +113,8 @@ pub(crate) enum BlurRequest {
 pub(crate) struct PreviewRequest {
     pub(crate) window: u64,
     pub(crate) slot: Rect,
+    /// Image opacity, 0 to 255.
+    pub(crate) opacity: u8,
 }
 
 /// One surface's effect requests, sent only on change.
@@ -173,6 +175,7 @@ impl SurfaceEffects {
                 slot.y,
                 slot.width,
                 slot.height,
+                u32::from(preview.opacity),
             );
         }
     }

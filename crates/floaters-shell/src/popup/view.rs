@@ -210,14 +210,20 @@ impl Shell {
             return PaintOutput::default();
         };
         let theme = self.surface_theme_for_display(picker.display, PICKER_NAMESPACE);
-        let panel = picker.placement.panel;
+        let now = std::time::Instant::now();
+        let rtl = theme.is_rtl();
+        let panel = picker.panel_at(now);
         let radius = if picker.shaped { PANEL_RADIUS } else { 0 };
         let blur = if theme.transparency == Transparency::Opaque {
             BlurRequest::Off
         } else {
             self.popup_blur(panel, radius, picker.shaped)
         };
-        let previews = Self::picker_previews(picker);
+        let previews = Self::picker_previews(picker, now, rtl);
+        let icon_name = self
+            .group(picker.display, &picker.group)
+            .map_or("", |group| group.icon.as_str());
+        let icon = self.app_icon(icon_name, layout::PICKER_ICON, scale);
 
         if picker.shaped {
             glass::shadow(scene, panel, radius);
@@ -229,40 +235,20 @@ impl Shell {
         tree.add_root_child(list_id);
         let mut list_children = Vec::new();
         let set_size = picker.windows.len();
+        scene.push_clip(panel);
 
         for (offset, card) in picker.cards.iter().enumerate() {
             let index = picker.first_visible + offset;
             let selected = picker.selected == index;
-            let card_rect = Rect::new(
-                panel.x + card.card.x,
-                panel.y + card.card.y,
-                card.card.width,
-                card.card.height,
-            );
-            let icon_rect = Rect::new(
-                panel.x + card.icon.x,
-                panel.y + card.icon.y,
-                card.icon.width,
-                card.icon.height,
-            );
-            let title_rect = Rect::new(
-                panel.x + card.title.x,
-                panel.y + card.title.y,
-                card.title.width,
-                card.title.height,
-            );
-            let close_rect = Rect::new(
-                panel.x + card.close.x,
-                panel.y + card.close.y,
-                card.close.width,
-                card.close.height,
-            );
-            let preview_rect = Rect::new(
-                panel.x + card.preview.x,
-                panel.y + card.preview.y,
-                card.preview.width,
-                card.preview.height,
-            );
+            let drawn = picker.drawn_card(offset, panel, rtl);
+            let (x, y) = drawn.origin;
+            let place = |rect: Rect| Rect::new(x + rect.x, y + rect.y, rect.width, rect.height);
+            let card_rect = place(card.card);
+            let icon_rect = place(card.icon);
+            let title_rect = place(card.title);
+            let close_rect = place(card.close);
+            let preview_rect = place(card.preview);
+            scene.push_opacity(drawn.opacity);
 
             if selected {
                 scene.quad(Quad::filled(card_rect, theme.selected).rounded(CARD_RADIUS));
@@ -278,8 +264,6 @@ impl Shell {
                     })
                 },
             );
-            let icon_name = target.map_or("", |target| target.app_id.as_str());
-            let icon = self.app_icon(icon_name, layout::PICKER_ICON, scale);
             app_icon(scene, &icon, icon_rect, card.icon.width);
             label(
                 scene,
@@ -310,6 +294,7 @@ impl Shell {
                 theme.text_primary,
             );
             scene.quad(Quad::filled(preview_rect, theme.tile_fill).rounded(PREVIEW_RADIUS));
+            scene.pop_opacity();
 
             let item_id = tree.alloc();
             let close_id = tree.alloc();
@@ -335,6 +320,7 @@ impl Shell {
             }
             list_children.push(item_id);
         }
+        scene.pop_clip();
 
         let mut list_node = a11y::node(Role::List, self.strings().a11y_picker.clone(), panel);
         list_node.set_children(list_children);
@@ -343,6 +329,7 @@ impl Shell {
         PaintOutput {
             blur: Some(blur),
             reduced_motion: self.preferences.reduced_motion,
+            animating: picker.is_moving(now),
             previews: Some(previews),
             input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
             a11y: Some(tree.finish()),
