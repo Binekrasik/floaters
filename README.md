@@ -83,7 +83,7 @@ Install Xwayland with the `Xwayland` executable on `PATH`. Both backends start a
 
 The startup log reports `Xwayland ready display=:N`. Use that display value when launching X11 applications from a terminal outside the Floaters session. The parent desktop's `DISPLAY` refers to its own X server. A manually started `floaters-shell` also needs Floaters' `DISPLAY` to launch X11 applications. `--no-xwayland` disables the X server. A missing executable logs a warning and leaves Wayland applications available.
 
-X11 windows support desktop focus, taskbar titles and application classes, caption controls, interactive move/resize, size limits, maximize, fullscreen, minimize, workspaces and close. Override-redirect menus retain X11 positioning and receive pointer input. Clipboard data transfers between X11 and Wayland applications in both directions. Primary-selection bridging and cross-protocol drag and drop are unfinished. An Xwayland failure removes its windows and leaves Wayland clients running; restoring X11 support requires restarting Floaters.
+X11 windows support desktop focus, taskbar titles and application classes, caption controls, interactive move/resize, size limits, maximize, fullscreen, minimize, workspaces and close. Override-redirect menus retain X11 positioning and receive pointer input. The root window publishes each output's work area in `_GTK_WORKAREAS_D0` and the primary output's in `_NET_WORKAREA`, so X11 notifications and popups that position themselves, such as Steam's, stay clear of the taskbar. Clipboard data transfers between X11 and Wayland applications in both directions. Primary-selection bridging and cross-protocol drag and drop are unfinished. An Xwayland failure removes its windows and leaves Wayland clients running; restoring X11 support requires restarting Floaters.
 
 DMA-BUF version 4 feedback identifies the Vulkan GPU and supported formats, allowing Xwayland to initialize accelerated Glamor and direct-rendering GLX. X11 buffers use the same synchronization, Vulkan imports, native scanout eligibility and presentation scheduling as Wayland buffers. Floaters adds no X11-specific frame timer or buffer queue. [Xwayland's architecture](https://wayland.freedesktop.org/docs/book/Xwayland.html) describes its use of Glamor for acceleration. Physical X11 input-to-photon latency has not been measured.
 
@@ -350,7 +350,7 @@ The offscreen pixel test checks solid colors and texture sampling against the ac
 cargo test -p floaters-vulkan --test pixels --locked -- --ignored
 ```
 
-The Xwayland smoke test checks X11 desktop-entry launching, keyboard input, menu pixels and clicks, clipboard transfers in both directions, window controls, client fullscreen requests, unmap/remap, accelerated GLX and Xwayland failure cleanup. It requires Xwayland, `glxinfo`, `glxgears`, `gio`, Python Pillow and GTK 3 PyGObject, plus Cage and grim:
+The Xwayland smoke test checks X11 desktop-entry launching, keyboard input, menu pixels and clicks, clipboard transfers in both directions, window controls, client fullscreen requests, unmap/remap, the work areas GDK reads from the root window, accelerated GLX and Xwayland failure cleanup. It requires Xwayland, `glxinfo`, `glxgears`, `gio`, `xprop`, Python Pillow and GTK 3 PyGObject, plus Cage and grim:
 
 ```sh
 python3 scripts/xwayland-smoke.py --release

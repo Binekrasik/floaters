@@ -26,6 +26,7 @@ use smithay::{
 use std::process::Stdio;
 
 mod cursor;
+mod work_area;
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ pub(crate) struct XwaylandState {
     pub(crate) wm: Option<X11Wm>,
     pub(crate) pending: Vec<X11Surface>,
     pub(crate) popups: Vec<X11Popup>,
+    root: Option<work_area::RootProperties>,
     source: Option<RegistrationToken>,
 }
 
@@ -72,6 +74,7 @@ impl XwaylandState {
             wm: None,
             pending: Vec::new(),
             popups: Vec::new(),
+            root: None,
             source: None,
         }
     }
@@ -116,6 +119,11 @@ impl State {
                                 tracing::warn!(?error, "publish X11 cursor defaults");
                             }
                             state.xwayland.wm = Some(wm);
+                            match work_area::RootProperties::connect(display_number) {
+                                Ok(root) => state.xwayland.root = Some(root),
+                                Err(error) => tracing::warn!(?error, "advertise X11 work areas"),
+                            }
+                            state.publish_x11_work_areas();
                             tracing::info!(display = %format_args!(":{display_number}"), "Xwayland ready");
                         }
                         Err(error) => {
@@ -153,6 +161,7 @@ impl State {
         }
         self.xwayland.pending.clear();
         self.xwayland.popups.clear();
+        self.xwayland.root = None;
         let windows: Vec<_> = self
             .windows
             .values()
@@ -175,6 +184,20 @@ impl State {
         }
         self.configure_windows();
         self.request_redraw();
+    }
+
+    /// Keeps the X root window's work areas in step with the outputs and their panels.
+    pub(crate) fn publish_x11_work_areas(&mut self) {
+        let Some(root) = &mut self.xwayland.root else {
+            return;
+        };
+        let Some(areas) = work_area::WorkAreas::new(&self.policy) else {
+            return;
+        };
+        if let Err(error) = root.publish(areas) {
+            tracing::warn!(?error, "publish X11 work areas");
+            self.xwayland.root = None;
+        }
     }
 
     pub(crate) fn x11_id(&self, surface: &X11Surface) -> Option<WindowId> {

@@ -73,6 +73,9 @@ def client_command(window, event):
     return False
 window.connect("key-press-event", client_command)
 window.show_all()
+display = Gdk.Display.get_default()
+areas = [display.get_monitor(i).get_workarea() for i in range(display.get_n_monitors())]
+print("workareas " + json.dumps([[a.x, a.y, a.width, a.height] for a in areas]), flush=True)
 Gtk.main()
 '''
 
@@ -108,7 +111,7 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--chromium", action="store_true", help="Also launch Chromium with its X11 backend and an isolated profile")
     args = parser.parse_args()
-    for tool in ["cage", "grim", "Xwayland", "glxinfo", "glxgears", "gio", "/usr/bin/python3"]:
+    for tool in ["cage", "grim", "Xwayland", "glxinfo", "glxgears", "gio", "xprop", "/usr/bin/python3"]:
         if not shutil.which(tool):
             parser.error(f"{tool} is required")
     repository = Path(__file__).resolve().parent.parent
@@ -154,6 +157,13 @@ def main():
         session.window_id = x11["id"]
         session.wait_for(lambda: "display " + display in log_path.read_text(), "launcher DISPLAY inheritance")
         assert x11["app_id"], "X11 WM_CLASS missing from snapshot"
+        work_areas = [output["work_area"] for output in session.snapshot()["outputs"]]
+        assert work_areas[0][3] < session.snapshot()["outputs"][0]["geometry"][3], "taskbar reserves no space"
+        gdk_match = session.wait_for(lambda: re.search(r"workareas (\[.*\])", log_path.read_text()), "GDK work areas")
+        assert json.loads(gdk_match.group(1)) == work_areas, (gdk_match.group(1), work_areas)
+        root = subprocess.run(["xprop", "-root", "_NET_WORKAREA"], env=os.environ | dict(DISPLAY=display),
+                              capture_output=True, text=True, check=True).stdout
+        assert [int(value) for value in root.split("=")[1].split(",")] == work_areas[0], root
         session.launch("wayland-client", ["/usr/bin/python3", str(client_path), "Floaters Wayland test"])
         wayland = session.wait_for(lambda: window_named("Floaters Wayland test"), "Wayland clipboard peer")
         def activate(window_id):

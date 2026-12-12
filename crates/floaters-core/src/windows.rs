@@ -241,19 +241,22 @@ impl WindowManager {
             !w.minimized && w.workspace == self.workspace && self.outputs.contains_key(&w.output)
         })
     }
-    /// Where a new window of this size opens: centred in the primary output's work area, shrunk
-    /// to fit it. The primary output is the one at the desktop origin, or the first output when
-    /// none is. While a visible floating window on that output already has its centre within
+    /// The output at the desktop origin, or the first output when none is there.
+    pub fn primary_output(&self) -> Option<OutputId> {
+        self.outputs
+            .iter()
+            .find(|(_, output)| output.bounds.x() == 0 && output.bounds.y() == 0)
+            .or_else(|| self.outputs.iter().next())
+            .map(|(&id, _)| id)
+    }
+    /// Where a new window of this size opens: centred in the [primary
+    /// output](Self::primary_output)'s work area, shrunk to fit it. While a visible floating window on that output already has its centre within
     /// half a [`CASCADE_STEP`] of the spot, the new window moves one step down and right. When
     /// every step that stays inside the work area is taken, windows wrap back along the cascade.
     /// `None` without outputs.
     pub fn new_window_geometry(&self, width: u32, height: u32) -> Option<(OutputId, Rect)> {
-        let (&id, output) = self
-            .outputs
-            .iter()
-            .find(|(_, output)| output.bounds.x() == 0 && output.bounds.y() == 0)
-            .or_else(|| self.outputs.iter().next())?;
-        let area = output.work_area;
+        let id = self.primary_output()?;
+        let area = self.outputs[&id].work_area;
         let width = width.clamp(1, area.width());
         let height = height.clamp(1, area.height());
         let spare_x = i64::from(area.width() - width);
@@ -1219,6 +1222,7 @@ mod tests {
             Rect::new(0, 0, 1920, 1040).unwrap(),
         )
         .unwrap();
+        assert_eq!(m.primary_output(), Some(OutputId(2)));
         assert_eq!(
             m.new_window_geometry(800, 600),
             Some((OutputId(2), Rect::new(560, 220, 800, 600).unwrap()))
@@ -1234,6 +1238,7 @@ mod tests {
             Some(OutputId(1)),
             "the first output stands in for a missing primary"
         );
+        assert_eq!(m.primary_output(), Some(OutputId(1)));
         assert_eq!(WindowManager::new(1).new_window_geometry(800, 600), None);
     }
     #[test]
