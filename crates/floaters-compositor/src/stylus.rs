@@ -8,6 +8,11 @@
 //! On the tablet route, a client sets the tool's cursor with `zwp_tablet_tool_v2.set_cursor`:
 //! a surface replaces the dot and a null surface hides it. On the pointer route the dot stands
 //! in for the pointer's cursor, and hides while the client beneath hides that cursor.
+//!
+//! With `stylus.acceleration.enabled`, slow pen motion moves the cursor less than the pen, as
+//! [`acceleration`] describes, on both routes.
+mod acceleration;
+
 use crate::{input::SurfaceTarget, protocol::State, scene::SceneElement};
 use floaters_vulkan::{Error, VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::{
@@ -163,7 +168,10 @@ impl RenderElement<VulkanRenderer> for StylusCursorElement {
 struct ActiveStylus {
     tablet: TabletDescriptor,
     tool: TabletToolDescriptor,
+    /// Where the stylus acts: the pen's position, or with acceleration, where its scaled
+    /// motion has carried the cursor since the stylus came into proximity.
     position: Point<f64, Logical>,
+    accelerator: acceleration::Accelerator,
     tip_down: bool,
     pressure: f64,
     /// Stylus buttons held, as evdev codes.
@@ -221,12 +229,14 @@ impl ActiveStylus {
         tablet: TabletDescriptor,
         tool: TabletToolDescriptor,
         position: Point<f64, Logical>,
+        time: u32,
         now: Instant,
     ) -> Self {
         Self {
             tablet,
             tool,
             position,
+            accelerator: acceleration::Accelerator::new(position, time),
             tip_down: false,
             pressure: 0.0,
             buttons: BTreeSet::new(),
@@ -293,6 +303,8 @@ impl ActiveStylus {
 /// Stylus proximity, tool grab, and cached compressing dot cursor textures.
 pub(crate) struct StylusState {
     active: Option<ActiveStylus>,
+    /// The curve that slows the cursor while the pen moves slowly (`stylus.acceleration`).
+    pub(crate) acceleration: crate::config::schema::StylusAcceleration,
     /// Whether the stylus moved the pointer last, which hides the pointer's cursor until the
     /// mouse moves so the stylus dot stays the only cursor.
     pub(crate) drives_pointer: bool,
@@ -311,6 +323,7 @@ impl Default for StylusState {
     fn default() -> Self {
         Self {
             active: None,
+            acceleration: crate::config::schema::StylusAcceleration::default(),
             drives_pointer: false,
             pointer_cursor_hidden: false,
             damaged_bounds: None,
@@ -571,6 +584,7 @@ impl State {
         tablet: TabletDescriptor,
         tool: TabletToolDescriptor,
         position: Point<f64, Logical>,
+        time: u32,
     ) -> (TabletHandle, TabletToolHandle) {
         let tablet_seat = self.seat.tablet_seat();
         let display = self.display.clone();
@@ -585,9 +599,29 @@ impl State {
             self.cancel_stylus_input();
         }
         if self.stylus.active.is_none() {
-            self.stylus.active = Some(ActiveStylus::new(tablet, tool, position, Instant::now()));
+            self.stylus.active = Some(ActiveStylus::new(
+                tablet,
+                tool,
+                position,
+                time,
+                Instant::now(),
+            ));
         }
         (tablet_handle, tool_handle)
+    }
+
+    /// Moves the stylus pen to `pen` at event time `time` and returns where the stylus acts:
+    /// the pen itself, or with acceleration, the cursor moved by the pen's scaled motion and
+    /// kept on an output.
+    fn move_stylus_pen(&mut self, pen: Point<f64, Logical>, time: u32) -> Point<f64, Logical> {
+        let curve = self.stylus.acceleration;
+        let Some(active) = &mut self.stylus.active else {
+            return pen;
+        };
+        let cursor = active
+            .accelerator
+            .advance(active.position, pen, time, &curve);
+        self.clamp_pointer_position(cursor).unwrap_or(pen)
     }
 
     fn update_stylus_position(&mut self, position: Point<f64, Logical>, axes: StylusAxes) {
@@ -749,7 +783,11 @@ impl State {
             return;
         };
         let old_bounds = self.stylus.bounds();
-        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
+        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position, time);
+        // Entering proximity puts the cursor back under the pen.
+        if let Some(active) = &mut self.stylus.active {
+            active.accelerator = acceleration::Accelerator::new(position, time);
+        }
         self.update_stylus_position(position, axes);
         self.stylus_hover(&tablet_handle, &tool_handle, position, axes, time);
         self.request_stylus_damage(old_bounds, self.stylus.bounds());
@@ -767,7 +805,8 @@ impl State {
             return;
         };
         let old_bounds = self.stylus.bounds();
-        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
+        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position, time);
+        let position = self.move_stylus_pen(position, time);
         self.update_stylus_position(position, axes);
         self.stylus_hover(&tablet_handle, &tool_handle, position, axes, time);
         self.sync_stylus_cursor_timer();
@@ -788,7 +827,8 @@ impl State {
         };
         let old_bounds = self.stylus.bounds();
         self.super_tap = None;
-        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
+        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position, time);
+        let position = self.move_stylus_pen(position, time);
         let now = Instant::now();
         self.update_stylus_position(position, axes);
         if !down
@@ -963,7 +1003,7 @@ impl State {
             .active
             .as_ref()
             .map_or(self.pointer_location, |active| active.position);
-        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position);
+        let (tablet_handle, tool_handle) = self.ensure_stylus_active(tablet, tool, position, time);
         let now = Instant::now();
         let changed = self
             .stylus
@@ -1306,6 +1346,7 @@ mod tests {
             synthetic_tablet(),
             synthetic_tool(),
             (200.0, 150.0).into(),
+            0,
             now,
         );
         assert_eq!(active.target_compression(), 0.0);
@@ -1348,6 +1389,7 @@ mod gpu_tests {
             synthetic_tablet(),
             synthetic_tool(),
             (100.0, 100.0).into(),
+            0,
             now,
         ));
         let hover = stylus

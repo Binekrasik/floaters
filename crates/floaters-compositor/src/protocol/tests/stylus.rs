@@ -199,3 +199,60 @@ fn a_tablet_client_cursor_surface_replaces_the_dot_until_destroyed() -> anyhow::
     );
     Ok(())
 }
+
+#[test]
+fn stylus_acceleration_slows_slow_strokes_until_the_pen_leaves_proximity() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let pen = |state: &mut State, x: f64, time: u32| {
+        state.stylus_motion(
+            synthetic_tablet(),
+            synthetic_tool(),
+            (x, 300.0).into(),
+            StylusAxes::default(),
+            time,
+        );
+    };
+
+    state.stylus.acceleration.enabled = true;
+    pen(&mut state, 200.0, 0);
+    // 20 logical pixels per second, well below the threshold.
+    for step in 1..=250 {
+        pen(&mut state, 200.0 + f64::from(step) * 0.08, step * 4);
+    }
+    let slowed = state.pointer_location.x - 200.0;
+    assert!(
+        slowed > 10.0 && slowed < 18.0,
+        "a 20 px slow stroke moves the cursor {slowed} px"
+    );
+
+    state.stylus_proximity(
+        synthetic_tablet(),
+        synthetic_tool(),
+        (0.0, 0.0).into(),
+        false,
+        StylusAxes::default(),
+        1100,
+    );
+    state.stylus_proximity(
+        synthetic_tablet(),
+        synthetic_tool(),
+        (500.0, 300.0).into(),
+        true,
+        StylusAxes::default(),
+        1200,
+    );
+    pen(&mut state, 500.0, 1204);
+    assert!(
+        (state.pointer_location.x - 500.0).abs() < 1e-9,
+        "entering proximity puts the cursor under the pen"
+    );
+
+    state.stylus.acceleration.enabled = false;
+    pen(&mut state, 200.0, 1300);
+    pen(&mut state, 201.0, 1350);
+    assert!((state.pointer_location.x - 201.0).abs() < 1e-9);
+    Ok(())
+}

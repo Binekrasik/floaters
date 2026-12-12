@@ -540,6 +540,50 @@ fn keyboard_names_must_build_a_keymap_and_fit_four_layouts() {
 }
 
 #[test]
+fn stylus_acceleration_curve_parses_validates_and_applies_live() {
+    let stylus = |fields: &str| {
+        schema::parse(&format!(
+            "schema_version=1\n[stylus.acceleration]\n{fields}"
+        ))
+    };
+    let curve = stylus("enabled=true\nthreshold=300.0\nfloor=20.0\nmin_gain=0.5\nsmoothing_ms=0.0")
+        .unwrap()
+        .stylus
+        .acceleration;
+    assert!(curve.enabled);
+    assert_eq!(
+        (
+            curve.threshold,
+            curve.floor,
+            curve.min_gain,
+            curve.smoothing_ms
+        ),
+        (300.0, 20.0, 0.5, 0.0)
+    );
+    for fields in [
+        "threshold=0.5",
+        "threshold=20000.0",
+        "floor=-1.0",
+        "floor=240.0",
+        "floor=300.0",
+        "min_gain=0.0",
+        "min_gain=1.5",
+        "smoothing_ms=101.0",
+        "smoothing_ms=nan",
+        "speed=1.0",
+    ] {
+        assert!(stylus(fields).is_err(), "accepted {fields}");
+    }
+    let before = Document::default();
+    let after = schema::edit(&before, &patch("stylus.acceleration.min_gain", json!(0.8))).unwrap();
+    assert!((after.stylus.acceleration.min_gain - 0.8).abs() < f64::EPSILON);
+    assert!(policy::prepare_diff(&before, &after).is_ok());
+    let text = schema::render("schema_version=1\n", &before, &after).unwrap();
+    assert!(text.contains("[stylus.acceleration]"), "{text}");
+    assert_eq!(schema::parse(&text).unwrap(), after);
+}
+
+#[test]
 fn unset_keyboard_fields_resolve_to_the_system_and_report_it() {
     let defaults = Defaults {
         keyboard: schema::Keyboard {
