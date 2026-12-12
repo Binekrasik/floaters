@@ -4,7 +4,9 @@
 //! The first frame each output draws after the shortcut renders its desktop without cursors into
 //! an offscreen buffer and reads it back, so the selection is cut from exactly what was frozen.
 //! Until the selection ends, outputs show their frozen picture dimmed outside the selection, and
-//! no client receives pointer or keyboard input. A click without a drag takes the whole output,
+//! no client receives pointer or keyboard input. Keyboard focus stays where it was, so popups that
+//! close when they lose it, such as Start, stay in the picture, and the Alt+Tab switcher stays
+//! open when the shortcut comes while it shows. A click without a drag takes the whole output,
 //! and Escape or the right button cancels. Encoding and saving run on a worker thread; the
 //! clipboard offer starts once the PNG exists.
 use crate::protocol::State;
@@ -304,10 +306,8 @@ impl State {
         {
             return;
         }
-        self.finish_switcher(false);
         self.cancel_pointer_input();
         self.screenshot = Some(Screenshot::default());
-        self.reconcile_focus();
         self.cursor_override = Some(smithay::input::pointer::CursorIcon::Crosshair);
         self.update_cursor();
         self.request_redraw();
@@ -316,7 +316,6 @@ impl State {
     /// Ends the screenshot without taking a picture.
     pub(crate) fn cancel_screenshot(&mut self) {
         if self.screenshot.take().is_some() {
-            self.reconcile_focus();
             self.motion(self.pointer_location, self.clock.now().as_millis());
             self.request_redraw();
         }
@@ -369,7 +368,6 @@ impl State {
         let Some(shot) = self.screenshot.take() else {
             return;
         };
-        self.reconcile_focus();
         self.motion(self.pointer_location, self.clock.now().as_millis());
         self.request_redraw();
         let Some((output, anchor)) = shot.anchor else {

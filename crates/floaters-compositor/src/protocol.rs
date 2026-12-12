@@ -581,10 +581,7 @@ impl State {
     pub(crate) fn reconcile_focus(&mut self) {
         let focused = if self.secure.is_active() {
             self.secure.surface().cloned().map(KeyboardFocus::from)
-        } else if self.recovery_prompt.is_some()
-            || self.switcher.is_open()
-            || self.screenshot.is_some()
-        {
+        } else if self.recovery_prompt.is_some() || self.switcher.is_open() {
             None
         } else {
             self.exclusive_layer_focus()

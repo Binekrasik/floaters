@@ -3,7 +3,8 @@
 
 The screenshot run selects a rectangle over a Vulkan client, then compares the saved PNG with the
 output as presented and with what a Wayland client pastes. It also checks that Escape cancels and
-that a click without a drag takes the whole output. The warning run starts the compositor under a
+that a click without a drag takes the whole output, and that Start and the Alt+Tab switcher stay
+open while a screenshot freezes them. The warning run starts the compositor under a
 small hard open-file limit, connects idle clients until it comes within its reserve, and checks
 that the dialog shows and that Enter dismisses it.
 """
@@ -20,7 +21,7 @@ import time
 from PIL import Image, ImageChops
 
 REPOSITORY = Path(__file__).resolve().parent.parent
-KEY_ESC, KEY_ENTER, KEY_S, KEY_LEFTSHIFT, KEY_LEFTMETA = 1, 28, 31, 42, 125
+KEY_ESC, KEY_TAB, KEY_ENTER, KEY_S, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA = 1, 15, 28, 31, 42, 56, 125
 LEFT, RIGHT = 0x110, 0x111
 WIDTH, HEIGHT = 1280, 720
 
@@ -35,7 +36,7 @@ def output_smoke():
 class Compositor(output_smoke().Compositor):
     """A headless compositor with one output, a scratch HOME and an optional open-file limit."""
 
-    def __init__(self, profile, artifacts, file_limit=None):
+    def __init__(self, profile, artifacts, file_limit=None, shell=False):
         self.artifacts = artifacts
         self.runtime = Path(tempfile.mkdtemp(prefix="fs-", dir=f"/run/user/{os.getuid()}"))
         os.chmod(self.runtime, 0o700)
@@ -54,7 +55,8 @@ class Compositor(output_smoke().Compositor):
         self.log = open(artifacts / "floaters.log", "wb")
         self.process = subprocess.Popen(
             [str(REPOSITORY / "target" / profile / "floaters"), "--backend", "headless", "--socket", "wl-smoke",
-             "--no-xwayland", "--test-input", "--headless-output", f"{WIDTH}x{HEIGHT}@60"],
+             "--no-xwayland", "--test-input", "--headless-output", f"{WIDTH}x{HEIGHT}@60",
+             *(["--shell"] if shell else [])],
             env=self.env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=limit)
         self.socket = self.runtime / "wl-smoke.floaters-ipc"
         self.wait_for(lambda: self.socket.exists(), "IPC socket")
@@ -159,6 +161,45 @@ def check_screenshots(profile, artifacts):
         compositor.close()
 
 
+def check_open_popups(profile, artifacts):
+    """Start and the Alt+Tab switcher stay open while a screenshot freezes them."""
+    compositor = Compositor(profile, artifacts, shell=True)
+    try:
+        for _ in range(2):
+            compositor.launch([str(REPOSITORY / "target" / profile / "examples/window")])
+        compositor.wait_for(lambda: len(compositor.snapshot()["windows"]) == 2, "Vulkan clients")
+        layer = lambda namespace: any(layer["namespace"] == namespace for layer in compositor.snapshot()["layers"])
+        compositor.wait_for(lambda: layer("floaters-taskbar"), "taskbar")
+        time.sleep(0.5)
+        compositor.press(KEY_LEFTMETA)
+        compositor.wait_for(lambda: layer("floaters-launcher"), "Start")
+        time.sleep(0.4)
+        compositor.press(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_S)
+        time.sleep(0.6)
+        assert layer("floaters-launcher"), "Start closed when the screenshot began"
+        compositor.press(KEY_ESC)
+        time.sleep(0.3)
+        assert layer("floaters-launcher"), "the screenshot's Escape reached Start"
+        compositor.press(KEY_LEFTMETA)
+        compositor.wait_for(lambda: not layer("floaters-launcher"), "Start closing")
+        print("Start: ok")
+
+        compositor.test_input({"type": "key", "code": KEY_LEFTALT, "pressed": True})
+        compositor.press(KEY_TAB)
+        compositor.wait_for(lambda: compositor.snapshot().get("switcher"), "Alt+Tab")
+        compositor.press(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_S)
+        time.sleep(0.6)
+        assert compositor.snapshot().get("switcher"), "Alt+Tab closed when the screenshot began"
+        compositor.press(KEY_ESC)
+        time.sleep(0.3)
+        assert compositor.snapshot().get("switcher"), "the screenshot's Escape closed Alt+Tab"
+        compositor.test_input({"type": "key", "code": KEY_LEFTALT, "pressed": False})
+        compositor.wait_for(lambda: not compositor.snapshot().get("switcher"), "Alt+Tab closing")
+        print("Alt+Tab: ok")
+    finally:
+        compositor.close()
+
+
 def check_file_limit(profile, artifacts):
     compositor = Compositor(profile, artifacts, file_limit=384)
     connections = []
@@ -198,11 +239,12 @@ def main():
     args = parser.parse_args()
     profile = "release" if args.release else "debug"
     artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fss-"))
-    for name in ("screenshot", "file-limit"):
+    for name in ("screenshot", "popups", "file-limit"):
         (artifacts / name).mkdir(parents=True, exist_ok=True)
     check_screenshots(profile, artifacts / "screenshot")
+    check_open_popups(profile, artifacts / "popups")
     check_file_limit(profile, artifacts / "file-limit")
-    print(f"PASS screenshots, clipboard and the open-file warning. Artifacts: {artifacts}")
+    print(f"PASS screenshots, clipboard, frozen popups and the open-file warning. Artifacts: {artifacts}")
 
 
 if __name__ == "__main__":

@@ -518,7 +518,12 @@ impl State {
                 if switcher_open {
                     if matches!(
                         action,
-                        Some(Action::Exit | Action::SwitchVt(_) | Action::Workspace(_))
+                        Some(
+                            Action::Exit
+                                | Action::SwitchVt(_)
+                                | Action::Workspace(_)
+                                | Action::Screenshot
+                        )
                     ) {
                         return FilterResult::Intercept(action);
                     }
@@ -1158,13 +1163,10 @@ impl State {
             self.secure_button(button, state, time);
             return;
         }
-        if self.switcher_button(button, state) {
+        if self.screenshot_button(button, state) || self.switcher_button(button, state) {
             return;
         }
-        if self.confirm_button(button, state) {
-            return;
-        }
-        if self.recovery_button(button, state) || self.screenshot_button(button, state) {
+        if self.confirm_button(button, state) || self.recovery_button(button, state) {
             return;
         }
         if self.interaction.is_none() {

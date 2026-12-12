@@ -104,11 +104,8 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
         return Some(Action::Cycle(modifiers.shift));
     }
     if modifiers.logo {
-        if modifiers.shift
-            && !modifiers.ctrl
-            && !modifiers.alt
-            && matches!(symbol, keysyms::KEY_s | keysyms::KEY_S)
-        {
+        // Alt may be down: the shortcut also works while Alt+Tab shows.
+        if modifiers.shift && !modifiers.ctrl && matches!(symbol, keysyms::KEY_s | keysyms::KEY_S) {
             return Some(Action::Screenshot);
         }
         if modifiers.ctrl {

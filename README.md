@@ -218,7 +218,8 @@ Super+Shift+S freezes every output and dims it. Drag a rectangle on one output t
 without dragging to take the whole output under the pointer, or press Escape or another mouse button
 to cancel. Floaters saves the picture as a PNG named after the local time in `~/Pictures/Screenshots`
 and puts it on the clipboard as `image/png` for Wayland and X11 applications. The picture leaves out
-the cursor. Applications receive no input until the screenshot ends.
+the cursor. Applications receive no input until the screenshot ends. Open popups such as Start stay
+in the picture, and the shortcut also works while Alt is held for Alt+Tab, freezing the switcher.
 
 Window moves use the grabbing cursor, including title-bar drags. Super+right-drag uses the
 selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is
@@ -308,7 +309,7 @@ python3 scripts/alt-tab-smoke.py --release --shell
 
 The screenshot test selects a rectangle over a Vulkan client on the headless backend and compares
 the saved PNG with the presented frame and with what `wl-paste` reads from the clipboard. It also
-checks Escape and a click without a drag. It then starts the compositor under a small open-file
+checks Escape, a click without a drag, and that Start and Alt+Tab stay open during a screenshot. It then starts the compositor under a small open-file
 limit, connects idle clients until the warning shows and dismisses it with Enter. It requires
 Python Pillow and wl-clipboard:
 
