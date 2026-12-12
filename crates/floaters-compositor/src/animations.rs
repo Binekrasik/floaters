@@ -30,11 +30,48 @@ const OPEN_SCALE: f64 = 0.9;
 const CLOSE_SCALE: f64 = 0.9;
 const FADE_IN_DURATION: Duration = Duration::from_millis(83);
 
+/// The output edge a minimize target sits against, such as the edge a taskbar is docked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+impl Edge {
+    /// The edge of `area` nearest `target`'s centre.
+    fn nearest(area: Rect, target: VisualRect) -> Self {
+        let (x, y) = (target.x + target.w / 2.0, target.y + target.h / 2.0);
+        [
+            (Self::Top, y - f64::from(area.y())),
+            (
+                Self::Bottom,
+                f64::from(area.y()) + f64::from(area.height()) - y,
+            ),
+            (Self::Left, x - f64::from(area.x())),
+            (
+                Self::Right,
+                f64::from(area.x()) + f64::from(area.width()) - x,
+            ),
+        ]
+        .into_iter()
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or(Self::Bottom, |(edge, _)| edge)
+    }
+}
+
+/// Where a window minimizes to: a taskbar entry and the output edge it sits against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MinimizeTarget {
+    rect: VisualRect,
+    edge: Edge,
+}
+
 #[derive(Clone, Copy)]
 enum TransitionKind {
     Open,
     Close,
-    Minimize,
+    Minimize(Edge),
     Restore,
     Maximize,
     MaximizedResizeRetarget,
@@ -55,7 +92,7 @@ impl TransitionKind {
     }
     fn duration(self) -> Duration {
         match self {
-            Self::Open | Self::Minimize => Duration::from_millis(167),
+            Self::Open | Self::Minimize(_) => Duration::from_millis(167),
             Self::Close => Duration::from_millis(120),
             Self::Placement | Self::MaximizedResizeRetarget => Duration::from_millis(200),
             Self::Restore | Self::RestoreMaximized => Duration::from_millis(250),
@@ -66,7 +103,7 @@ impl TransitionKind {
         match self {
             Self::Open | Self::Placement | Self::MaximizedResizeRetarget => FADE_IN_DURATION,
             Self::Close
-            | Self::Minimize
+            | Self::Minimize(_)
             | Self::Restore
             | Self::Maximize
             | Self::RestoreMaximized => self.duration(),
@@ -167,11 +204,17 @@ impl VisualRect {
         self.opacity = 0.0;
         self
     }
-    fn with_bottom(self, bottom: f64) -> Self {
-        Self {
-            y: bottom - self.h,
-            ..self
-        }
+    /// This rect moved so the middle of its side facing `edge` meets the middle of the side of
+    /// `target` facing away from it, as a window shrinks into its taskbar entry.
+    fn docked(self, edge: Edge, target: Self) -> Self {
+        let (x, y) = (target.x + target.w / 2.0, target.y + target.h / 2.0);
+        let (x, y) = match edge {
+            Edge::Bottom => (x - self.w / 2.0, target.y - self.h),
+            Edge::Top => (x - self.w / 2.0, target.y + target.h),
+            Edge::Left => (target.x + target.w, y - self.h / 2.0),
+            Edge::Right => (target.x - self.w, y - self.h / 2.0),
+        };
+        Self { x, y, ..self }
     }
     fn geometry_toward(self, target: Self, [x, y, w, h]: [f64; 4]) -> Self {
         if x >= 1.0 && y >= 1.0 && w >= 1.0 && h >= 1.0 {
@@ -223,10 +266,10 @@ impl Transition {
             reason = "Opacity uses f32 precision for progress bounded to 0..=1."
         )]
         let fade = cubic_bezier(fade_time, self.settings.curve) as f32;
-        let target = if matches!(self.kind, TransitionKind::Minimize) {
+        let target = if let TransitionKind::Minimize(edge) = self.kind {
             self.from
                 .geometry_toward(self.to, MINIMIZE_END)
-                .with_bottom(self.to.y)
+                .docked(edge, self.to)
         } else {
             self.to
         };
@@ -352,14 +395,23 @@ impl Animations {
                 self.tracked.insert(id, next);
                 continue;
             }
+            let area = policy.output_bounds(next.output);
             let minimized = minimize_targets.get(&id).map_or_else(
                 || {
                     let rect = VisualRect::from(next.rect);
-                    policy
-                        .output_bounds(next.output)
-                        .map_or(rect.inset(OPEN_SCALE).faded(), |area| rect.minimized(area))
+                    MinimizeTarget {
+                        rect: area
+                            .map_or(rect.inset(OPEN_SCALE).faded(), |area| rect.minimized(area)),
+                        edge: Edge::Bottom,
+                    }
                 },
-                |rect| VisualRect::from(*rect).faded(),
+                |rect| {
+                    let rect = VisualRect::from(*rect).faded();
+                    MinimizeTarget {
+                        rect,
+                        edge: area.map_or(Edge::Bottom, |area| Edge::nearest(area, rect)),
+                    }
+                },
             );
             self.sync_window(
                 id,
@@ -385,10 +437,14 @@ impl Animations {
         id: WindowId,
         mut next: Tracked,
         snapshot: &mut Snapshot,
-        minimized: VisualRect,
+        minimized: MinimizeTarget,
         now: Instant,
         interactive: bool,
     ) {
+        let MinimizeTarget {
+            rect: minimized,
+            edge,
+        } = minimized;
         if !self.settings.enabled || self.settings.duration_scale == 0.0 {
             self.tracked.insert(id, next);
             return;
@@ -406,7 +462,7 @@ impl Animations {
                         from: outgoing.transition.sample(now),
                         to: minimized,
                         started: now,
-                        kind: TransitionKind::Minimize,
+                        kind: TransitionKind::Minimize(edge),
                     };
                 }
                 return;
@@ -424,7 +480,7 @@ impl Animations {
                             from: old.sample(now),
                             to: minimized,
                             started: now,
-                            kind: TransitionKind::Minimize,
+                            kind: TransitionKind::Minimize(edge),
                         },
                     });
                 }
@@ -435,7 +491,7 @@ impl Animations {
                     outgoing.map_or_else(
                         || {
                             rect.geometry_toward(minimized, RESTORE_START)
-                                .with_bottom(minimized.y)
+                                .docked(edge, minimized)
                                 .faded()
                         },
                         |outgoing| {
@@ -876,7 +932,10 @@ mod tests {
                     self.policy.is_visible(self.id),
                 ),
                 &mut self.snapshot,
-                self.pill,
+                MinimizeTarget {
+                    rect: self.pill,
+                    edge: Edge::Bottom,
+                },
                 now,
                 interactive,
             );
@@ -914,7 +973,7 @@ mod tests {
         for kind in [
             TransitionKind::Open,
             TransitionKind::Close,
-            TransitionKind::Minimize,
+            TransitionKind::Minimize(Edge::Bottom),
             TransitionKind::Restore,
             TransitionKind::Maximize,
             TransitionKind::MaximizedResizeRetarget,
@@ -929,10 +988,11 @@ mod tests {
                 kind,
             };
             assert_eq!(motion.sample(now), motion.from);
+            let end = motion.sample(now + kind.duration());
             for (quarter, expected) in [(1, 0.684_427_385), (2, 0.902_234_471), (3, 0.981_301_256)]
             {
                 let visual = motion.sample(now + kind.duration() / 4 * quarter);
-                let progress = (visual.x - motion.from.x) / (motion.to.x - motion.from.x);
+                let progress = (visual.x - motion.from.x) / (end.x - motion.from.x);
                 assert!((progress - expected).abs() < 0.000_001);
             }
             let fading = motion.sample(now + kind.fade_duration() / 2);
@@ -978,18 +1038,19 @@ mod tests {
         let now = now + SETTLE_TIME;
         desktop.policy.minimize(desktop.id).unwrap();
         desktop.sync(now, false);
-        let duration = TransitionKind::Minimize.duration();
+        let duration = TransitionKind::Minimize(Edge::Bottom).duration();
         assert_eq!(duration, Duration::from_millis(167));
         let midway = desktop.visual(now + duration / 2);
         assert!(midway.opacity > 0.0 && midway.opacity < 1.0);
-        assert!(midway.x > 100.0 && midway.x < desktop.pill.x);
+        let centre = |visual: VisualRect| visual.x + visual.w / 2.0;
+        assert!(centre(midway) > 300.0 && centre(midway) < centre(desktop.pill));
         for milliseconds in 0..=167 {
             let visual = desktop.visual(now + Duration::from_millis(milliseconds));
             assert!(visual.y + visual.h <= desktop.pill.y + 0.000_001);
         }
         let hidden = desktop.visual(now + duration);
         assert_eq!(hidden.opacity, 0.0);
-        assert_eq!(hidden.x, desktop.pill.x);
+        assert!((centre(hidden) - centre(desktop.pill)).abs() < 0.000_001);
         assert!((hidden.y + hidden.h - desktop.pill.y).abs() < 0.000_001);
         for (actual, expected) in [hidden.w, hidden.h].into_iter().zip([294.4, 174.56]) {
             assert!((actual - expected).abs() < 0.000_001);
@@ -1264,7 +1325,9 @@ mod tests {
             desktop.policy.focus(desktop.id).unwrap();
             desktop.sync(now, false);
             let from = desktop.visual(now);
-            assert_eq!(from.x, desktop.pill.x);
+            assert!(
+                (from.x + from.w / 2.0 - desktop.pill.x - desktop.pill.w / 2.0).abs() < 0.000_001
+            );
             assert!((from.y + from.h - desktop.pill.y).abs() < 0.000_001);
             assert!(from.w < f64::from(w) && from.h < f64::from(h));
             assert_eq!(from.opacity, 0.0);
@@ -1376,7 +1439,7 @@ mod tests {
         assert_eq!(
             desktop.visual(now + SETTLE_TIME * 3),
             rect.geometry_toward(desktop.pill, RESTORE_START)
-                .with_bottom(desktop.pill.y)
+                .docked(Edge::Bottom, desktop.pill)
                 .faded()
         );
 
@@ -1405,6 +1468,42 @@ mod tests {
     }
 
     #[test]
+    fn minimizing_meets_the_target_at_the_middle_of_the_side_facing_its_edge() {
+        let area = Rect::new(0, 0, 1280, 800).unwrap();
+        let window = VisualRect::from(Rect::new(400, 200, 400, 300).unwrap());
+        for (target, edge, meeting) in [
+            (
+                Rect::new(600, 760, 40, 40).unwrap(),
+                Edge::Bottom,
+                (620.0, 760.0),
+            ),
+            (Rect::new(600, 0, 40, 40).unwrap(), Edge::Top, (620.0, 40.0)),
+            (
+                Rect::new(0, 500, 40, 40).unwrap(),
+                Edge::Left,
+                (40.0, 520.0),
+            ),
+            (
+                Rect::new(1240, 500, 40, 40).unwrap(),
+                Edge::Right,
+                (1240.0, 520.0),
+            ),
+        ] {
+            let target = VisualRect::from(target);
+            assert_eq!(Edge::nearest(area, target), edge);
+            let docked = window.docked(edge, target);
+            let middle = match edge {
+                Edge::Bottom => (docked.x + docked.w / 2.0, docked.y + docked.h),
+                Edge::Top => (docked.x + docked.w / 2.0, docked.y),
+                Edge::Left => (docked.x, docked.y + docked.h / 2.0),
+                Edge::Right => (docked.x + docked.w, docked.y + docked.h / 2.0),
+            };
+            assert_eq!(middle, meeting);
+            assert_eq!((docked.w, docked.h), (window.w, window.h));
+        }
+    }
+
+    #[test]
     fn moving_a_pill_retargets_an_active_minimize_without_jumping() {
         let now = Instant::now();
         let mut desktop = Desktop::new(now);
@@ -1416,7 +1515,9 @@ mod tests {
         desktop.sync(now, false);
         assert_eq!(desktop.visual(now), before);
         let hidden = desktop.visual(now + SETTLE_TIME);
-        assert_eq!(hidden.x, desktop.pill.x);
+        assert!(
+            (hidden.x + hidden.w / 2.0 - desktop.pill.x - desktop.pill.w / 2.0).abs() < 0.000_001
+        );
         assert!((hidden.y + hidden.h - desktop.pill.y).abs() < 0.000_001);
         assert!(hidden.w < before.w && hidden.h < before.h);
         assert_eq!(hidden.opacity, 0.0);
