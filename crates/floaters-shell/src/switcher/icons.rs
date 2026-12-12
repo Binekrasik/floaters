@@ -25,19 +25,75 @@ pub(crate) fn load(name: &str, physical_size: u32) -> Arc<Image> {
         .map_or_else(fallback, Arc::new)
 }
 
+/// Icon theme sizes tried, smallest first, when the theme's closest match is smaller than needed.
+const THEME_SIZES: [u16; 9] = [16, 22, 24, 32, 48, 64, 128, 256, 512];
+
 fn icon_path(name: &str, physical_size: u32) -> Option<PathBuf> {
-    let alias = aliases().get(&key(name));
-    let name = alias.map_or(name, String::as_str);
+    let key = key(name);
+    let alias = aliases()
+        .get(&key)
+        .cloned()
+        .or_else(|| steam_game_icon(&key));
+    let name = alias.as_deref().unwrap_or(name);
     if Path::new(name).is_absolute() {
         Some(PathBuf::from(name))
     } else if !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".." {
-        freedesktop_icons::lookup(name)
-            .with_size(u16::try_from(physical_size).unwrap_or(48))
-            .with_theme("Adwaita")
-            .find()
+        theme_icon(name, physical_size)
     } else {
         None
     }
+}
+
+/// The icon Steam installs for a game, for the X11 class Proton gives the game's windows.
+fn steam_game_icon(class: &str) -> Option<String> {
+    class
+        .strip_prefix("steam_app_")
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(|id| format!("steam_icon_{id}"))
+}
+
+/// The theme file for `name` with the fewest pixels that still covers `physical_size`, so the
+/// icon is only ever shrunk, or the largest one when none does.
+fn theme_icon(name: &str, physical_size: u32) -> Option<PathBuf> {
+    let wanted = u16::try_from(physical_size).unwrap_or(u16::MAX);
+    let mut largest: Option<(u32, PathBuf)> = None;
+    for size in std::iter::once(wanted).chain(THEME_SIZES.into_iter().filter(|size| *size > wanted))
+    {
+        // The lookup falls back to the closest size, so a miss means no size exists.
+        let path = freedesktop_icons::lookup(name)
+            .with_size(size)
+            .with_theme("Adwaita")
+            .find()?;
+        let Some(side) = png_side(&path) else {
+            return Some(path);
+        };
+        if side >= physical_size {
+            return Some(path);
+        }
+        if largest.as_ref().is_none_or(|(largest, _)| side > *largest) {
+            largest = Some((side, path));
+        }
+    }
+    largest.map(|(_, path)| path)
+}
+
+/// The longer side of a PNG file from its header, or `None` for other formats such as SVG.
+fn png_side(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    if path.extension().is_none_or(|extension| extension != "png") {
+        return None;
+    }
+    let mut header = [0; 24];
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    Some(width.max(height))
 }
 
 fn aliases() -> &'static HashMap<String, String> {
@@ -141,6 +197,33 @@ fn add_entry(aliases: &mut HashMap<String, String>, id: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proton_game_classes_name_steam_game_icons() {
+        assert_eq!(
+            steam_game_icon("steam_app_730").as_deref(),
+            Some("steam_icon_730")
+        );
+        assert_eq!(steam_game_icon("steam_app_"), None);
+        assert_eq!(steam_game_icon("steam_app_7x"), None);
+        assert_eq!(steam_game_icon("steam"), None);
+    }
+
+    #[test]
+    fn png_headers_give_the_icon_side() {
+        let root = std::env::temp_dir().join(format!("floaters-icon-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create test directory");
+        let png = root.join("wide.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(48_u32.to_be_bytes());
+        bytes.extend(32_u32.to_be_bytes());
+        std::fs::write(&png, bytes).expect("write test header");
+        let svg = root.join("scalable.svg");
+        std::fs::write(&svg, "<svg/>").expect("write test svg");
+        assert_eq!(png_side(&png), Some(48));
+        assert_eq!(png_side(&svg), None);
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
 
     #[test]
     fn icon_aliases_use_desktop_ids_and_x11_classes() {

@@ -40,8 +40,6 @@ use thornyui::{Glyphs, Image, Rect, Scene, TextSystem, Theme, Transparency};
 const MAX_PANELS: usize = 16;
 /// Application icons kept in memory before the oldest are forgotten.
 const MAX_ICONS: usize = 512;
-/// Physical icon sizes cached, chosen so each logical size has a sharp source.
-const ICON_BUCKETS: [u32; 5] = [16, 26, 32, 52, 104];
 /// Retry cadence for taskbar layouts the compositor has not applied.
 const PUBLISH_RETRY: Duration = Duration::from_millis(250);
 /// Shortest time between redraws of the overlay for the next Alt+Tab session.
@@ -425,11 +423,11 @@ impl Shell {
         self.snapshot.windows.iter().find(|window| window.id == id)
     }
 
-    /// The icon named `name` at the size closest above `logical` pixels for `scale`.
+    /// The icon named `name`, `logical` pixels wide at `scale`.
     pub(crate) fn app_icon(&self, name: &str, logical: u32, scale: f32) -> Arc<Image> {
         Arc::clone(
             self.switcher_icons
-                .get(&(icons::key(name), icon_bucket(logical, scale)))
+                .get(&(icons::key(name), physical_icon_size(logical, scale)))
                 .unwrap_or(&self.fallback_icon),
         )
     }
@@ -442,9 +440,9 @@ impl Shell {
         scale: f32,
         cx: &mut ShellContext<'_>,
     ) {
-        let bucket = icon_bucket(logical, scale);
+        let size = physical_icon_size(logical, scale);
         for name in names {
-            let key = (icons::key(&name), bucket);
+            let key = (icons::key(&name), size);
             if !self.switcher_icons.contains_key(&key) {
                 self.icons_to_load.entry(key).or_insert(name);
             }
@@ -505,9 +503,9 @@ impl Shell {
         cx.spawn_background(move || {
             let loaded = batch
                 .into_iter()
-                .map(|((key, bucket), name)| {
-                    let icon = icons::load(&name, bucket);
-                    ((key, bucket), icon)
+                .map(|((key, size), name)| {
+                    let icon = icons::load(&name, size);
+                    ((key, size), icon)
                 })
                 .collect();
             BackgroundResult::Icons(loaded)
@@ -1557,19 +1555,16 @@ fn same_scale(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.001
 }
 
-/// The smallest bucket holding `logical` pixels at `scale`.
-fn icon_bucket(logical: u32, scale: f32) -> u32 {
+/// The physical pixel size of an icon `logical` pixels wide at `scale`, so icons load at the size
+/// they're drawn at and the renderer never resamples them.
+fn physical_icon_size(logical: u32, scale: f32) -> u32 {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "icon sizes are small and positive"
     )]
     let physical = (thornyui::geometry::coordinate(logical) * scale.max(1.0)).ceil() as u32;
-    ICON_BUCKETS
-        .iter()
-        .copied()
-        .find(|bucket| *bucket >= physical)
-        .unwrap_or(ICON_BUCKETS[ICON_BUCKETS.len() - 1])
+    physical.clamp(1, thornyui::images::MAX_ICON_SIZE)
 }
 
 #[cfg(test)]
