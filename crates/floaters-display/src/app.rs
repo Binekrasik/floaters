@@ -38,6 +38,12 @@ pub const TITLE: &str = "Display settings";
 const ICON_SVG: &[u8] = include_bytes!("../assets/icons/floaters-display-settings.svg");
 /// The icon redrawn on the pixel grid of 16 px.
 const ICON_16_SVG: &[u8] = include_bytes!("../assets/icons/floaters-display-settings-16.svg");
+/// Space between the window's edges and its content.
+const PAGE_PADDING: f32 = 18.0;
+/// Space inside a card around its rows.
+const CARD_PADDING: f32 = 16.0;
+/// Space between an option row's label and its control.
+const ROW_GAP: f32 = 12.0;
 /// Width of the label column in option rows.
 const LABEL_WIDTH: f32 = 150.0;
 /// Width of dropdown buttons.
@@ -46,6 +52,11 @@ const FIELD_WIDTH: f32 = 260.0;
 const VALUE_WIDTH: f32 = 72.0;
 /// Height of the arrangement canvas.
 const CANVAS_HEIGHT: f32 = 260.0;
+/// The outline `thornyui` draws around a floating window, which the content sits inside.
+const WINDOW_OUTLINE: f32 = 1.0;
+/// Narrowest the window gets: an option row with a dropdown inside a card, inside the page.
+const MIN_WIDTH: f32 =
+    2.0 * (WINDOW_OUTLINE + PAGE_PADDING + CARD_PADDING) + LABEL_WIDTH + ROW_GAP + FIELD_WIDTH;
 /// Widest the content gets; a maximized window centres it.
 const MAX_CONTENT_WIDTH: f32 = 1000.0;
 /// Space between cards.
@@ -523,16 +534,16 @@ impl App for DisplaySettings {
         // The options scroll; the buttons stay in reach at the bottom.
         let content = vstack![
             scroll_view(container(body).padding(Insets {
-                top: 18.0,
-                left: 18.0,
-                right: 18.0,
+                top: PAGE_PADDING,
+                left: PAGE_PADDING,
+                right: PAGE_PADDING,
                 bottom: 4.0,
             }))
             .name("options"),
             container(self.buttons()).padding(Insets {
                 top: 10.0,
-                left: 18.0,
-                right: 18.0,
+                left: PAGE_PADDING,
+                right: PAGE_PADDING,
                 bottom: 16.0,
             }),
         ];
@@ -891,7 +902,7 @@ fn placeholder(title: Option<&str>, detail: Option<&str>, idle: bool) -> Element
     }
     container(widgets::vstack(rows).spacing(8.0))
         .card()
-        .padding(16.0)
+        .padding(CARD_PADDING)
         .into()
 }
 
@@ -899,20 +910,20 @@ fn placeholder(title: Option<&str>, detail: Option<&str>, idle: bool) -> Element
 fn card(title: &str, rows: Vec<Element<Message>>) -> Element<Message> {
     container(widgets::vstack(std::iter::once(heading(3, title).into()).chain(rows)).spacing(10.0))
         .card()
-        .padding(16.0)
+        .padding(CARD_PADDING)
         .into()
 }
 
 /// A label, its control and, below, the reason the control is off.
 fn row(label: &str, control: Element<Message>, why: Option<&str>) -> Element<Message> {
     let line = hstack![container(text(label)).width(LABEL_WIDTH), control]
-        .spacing(12.0)
+        .spacing(ROW_GAP)
         .align(Align::Center);
     match why {
         Some(why) => vstack![
             line,
             container(muted(why)).padding(Insets {
-                left: LABEL_WIDTH + 12.0,
+                left: LABEL_WIDTH + ROW_GAP,
                 ..Insets::default()
             }),
         ]
@@ -1017,7 +1028,7 @@ fn index_f32(index: usize) -> f32 {
 pub fn window() -> thornyui_app::ToplevelSettings {
     thornyui_app::ToplevelSettings {
         size: thornyui_app::Size::new(580.0, 720.0),
-        min_size: Some(thornyui_app::Size::new(460.0, 420.0)),
+        min_size: Some(thornyui_app::Size::new(MIN_WIDTH, 420.0)),
         app_id: Some(APP_ID.to_owned()),
         ..thornyui_app::ToplevelSettings::default()
     }

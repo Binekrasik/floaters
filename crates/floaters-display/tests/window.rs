@@ -154,6 +154,22 @@ impl Harness {
     }
 
     /// Paints the window and keeps it as `name.png` when shots are on.
+    /// The window painted at the current instant, in RGBA bytes.
+    fn pixels(&mut self) -> Vec<u8> {
+        let mut scene = Scene::new(1.0);
+        self.host.paint(WindowId::MAIN, &mut scene);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "test window sizes are small whole numbers"
+        )]
+        let (width, height) = (self.size.width as u32, self.size.height as u32);
+        software::render(&scene, width, height, rgba(0x0000_0000))
+            .expect("renders")
+            .encode_png()
+            .expect("encodes")
+    }
+
     fn shot(&mut self, name: &str) {
         let mut scene = Scene::new(1.0);
         self.host.paint(WindowId::MAIN, &mut scene);
@@ -316,6 +332,43 @@ fn wide_windows_centre_the_content_at_1000_pixels() {
     let (_, _, _, height) = h.bounds("arrangement");
     assert!((height - 260.0).abs() < 1.0, "{height}");
     h.shot("12-wide");
+}
+
+#[test]
+fn moving_the_canvas_doesnt_move_the_outputs_on_it() {
+    let mut h = Harness::new("three-outputs");
+    h.size = Size::new(1920.0, 1000.0);
+    h.host.resized(WindowId::MAIN, h.size, 1.0);
+    h.settle();
+    // Narrowing a wide window re-centres the content, so the canvas moves without changing size.
+    h.size = Size::new(1600.0, 1000.0);
+    h.host.resized(WindowId::MAIN, h.size, 1.0);
+    let first = h.pixels();
+    h.settle();
+    assert!(
+        first == h.pixels(),
+        "the outputs lagged behind the moving canvas"
+    );
+}
+
+#[test]
+fn the_narrowest_window_fits_the_dropdowns() {
+    let mut h = Harness::new("three-outputs");
+    h.size = window().min_size.expect("a minimum size");
+    h.host.resized(WindowId::MAIN, h.size, 1.0);
+    h.settle();
+    let (x, _, width, _) = h.bounds("options");
+    // The page and card paddings, 18 and 16 pixels, sit between a field and the window's edge.
+    let inner_right = x + width - 18.0 - 16.0;
+    for name in ["resolution", "orientation", "scale", "colour-profile"] {
+        let (fx, _, fw, _) = h.bounds(name);
+        assert!(
+            fx + fw <= inner_right + 0.5,
+            "{name} ends at {} past {inner_right}",
+            fx + fw
+        );
+    }
+    h.shot("13-narrowest");
 }
 
 #[test]

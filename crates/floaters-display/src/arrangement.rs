@@ -270,13 +270,27 @@ impl<M: 'static> Widget<M> for Arrangement<M> {
             ) else {
                 continue;
             };
+            // Animate relative to the canvas, so scrolling or moving the canvas doesn't move
+            // the outputs inside it.
             let target = fit.bounds(rects[index]);
+            let target = Bounds::new(
+                target.x - bounds.x,
+                target.y - bounds.y,
+                target.width,
+                target.height,
+            );
             let motion = if dragged == Some(index) {
                 Transition::Instant
             } else {
                 MOTION
             };
             let shown = cx.animate(place, target, &motion);
+            let shown = Bounds::new(
+                shown.x + bounds.x,
+                shown.y + bounds.y,
+                shown.width,
+                shown.height,
+            );
             let lift = cx.animate(
                 lift_slot,
                 f32::from(u8::from(index == self.selected)),
