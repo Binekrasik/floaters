@@ -148,6 +148,7 @@ fn spawn(
             )
         })?;
     drop(theirs);
+    crate::fd_limit::restore_for(child.id());
     display
         .insert_client(ours, Arc::new(crate::protocol::ClientState::prompter()))
         .context("insert the warden's connection")?;

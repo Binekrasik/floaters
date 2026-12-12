@@ -112,6 +112,7 @@ impl Companion {
                 launch.executable.display()
             )
         })?;
+        crate::fd_limit::restore_for(child.id());
         tracing::info!(pid = child.id(), "shell process started");
         self.child = Some(child);
         Ok(())

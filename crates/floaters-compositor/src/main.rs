@@ -9,6 +9,7 @@ mod config;
 mod confirm;
 mod cursor;
 mod decorations;
+mod fd_limit;
 mod headless;
 mod input;
 mod ipc;
@@ -53,6 +54,7 @@ fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+    fd_limit::raise();
     let Some(options) = cli::Options::parse()? else {
         return Ok(());
     };
