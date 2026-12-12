@@ -142,6 +142,11 @@ impl SecureMode {
             .is_some_and(|drag| drag.mover == Mover::Pointer)
     }
 
+    /// Whether the user is moving the prompt with any input device.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     /// The prompt surface that receives input and is drawn.
     pub(crate) fn surface(&self) -> Option<&WlSurface> {
         self.active.as_ref().map(|active| &active.surface)
@@ -465,6 +470,11 @@ impl State {
             return;
         }
         self.secure.active = None;
+        if let Some(drag) = self.secure.drag.take()
+            && drag.mover == Mover::Pointer
+        {
+            self.finish_interaction_grab(0x110, self.clock.now().as_millis());
+        }
         tracing::info!("secure mode: prompt ended");
         if self.secure.linger.is_some() {
             return;
@@ -550,6 +560,7 @@ impl State {
             offset: self.secure.offset,
         });
         if mover == Mover::Pointer {
+            self.install_interaction_grab(0x110, self.pointer_location);
             self.update_pointer_cursor();
         }
     }
@@ -601,17 +612,19 @@ impl State {
         }
     }
 
-    /// Ends a pointer move of the prompt once no button is held.
-    pub(crate) fn end_prompt_move(&mut self) {
-        if self.pointer_buttons.is_empty() && self.secure.is_moving() {
+    /// Ends a pointer move of the prompt and restores pointer focus at its new position.
+    pub(crate) fn end_prompt_move(&mut self, time: u32) {
+        if self.secure.is_moving() {
             self.secure.drag = None;
+            self.finish_interaction_grab(0x110, time);
+            self.motion(self.pointer_location, time);
             self.update_pointer_cursor();
         }
     }
 
     /// Ends a touch move of the prompt when the finger on `slot` lifts, or every touch move
     /// when `slot` is `None` because touch input was cancelled.
-    pub(crate) fn end_prompt_touch_move(&mut self, slot: Option<TouchSlot>) {
+    pub(crate) fn end_prompt_touch_move(&mut self, slot: Option<TouchSlot>, time: u32) {
         if self
             .secure
             .drag
@@ -622,6 +635,9 @@ impl State {
             })
         {
             self.secure.drag = None;
+            if slot.is_some() && !self.is_window_operation_active() {
+                self.motion(self.pointer_location, time);
+            }
         }
     }
 

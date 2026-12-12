@@ -55,6 +55,15 @@ pub(crate) struct TouchState {
     slots: HashMap<TouchSlot, ActiveTouch>,
 }
 
+impl TouchState {
+    /// Whether any finger is currently dragging or resizing a window.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.slots
+            .values()
+            .any(|active| matches!(active.target, TouchSlotTarget::Drag { .. }))
+    }
+}
+
 impl State {
     pub(crate) fn touch_down(&mut self, slot: TouchSlot, position: Point<f64, Logical>, time: u32) {
         let Some(position) = self.clamp_pointer_position(position) else {
@@ -64,7 +73,12 @@ impl State {
             return;
         }
         self.super_tap = None;
-        if self.recovery_prompt.is_some() || self.switcher.is_open() || self.screenshot.is_some() {
+        if self.recovery_prompt.is_some()
+            || self.switcher.is_open()
+            || self.screenshot.is_some()
+            || self.confirm.is_some()
+            || self.is_window_operation_active()
+        {
             self.touch.slots.insert(
                 slot,
                 ActiveTouch {
@@ -220,8 +234,12 @@ impl State {
                 }
                 self.sync_animations();
                 self.request_redraw();
+                if !self.is_window_operation_active() {
+                    self.release_x11_pointer_grab(true);
+                    self.motion(self.pointer_location, time);
+                }
             }
-            TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot)),
+            TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot), time),
             TouchSlotTarget::Consumed => {}
         }
     }
@@ -246,7 +264,10 @@ impl State {
         for id in drag_ids {
             self.set_resizing(id, false);
         }
-        self.end_prompt_touch_move(None);
+        self.end_prompt_touch_move(None, self.clock.now().as_millis());
+        if !self.is_window_operation_active() {
+            self.release_x11_pointer_grab(false);
+        }
         if let Some(touch) = self.seat.get_touch() {
             touch.cancel(self);
         }
@@ -309,6 +330,9 @@ impl State {
         if let Some(active) = self.touch.slots.get_mut(&slot) {
             active.target = target;
         }
+        self.lift_client_touches();
+        self.clear_pointer_focus_if_ungrabbed();
+        self.clear_stylus_tablet_focus();
         true
     }
 
@@ -332,7 +356,29 @@ impl State {
         if let Some(active) = self.touch.slots.get_mut(&slot) {
             active.target = TouchSlotTarget::Prompt;
         }
+        self.lift_client_touches();
+        self.clear_pointer_focus_if_ungrabbed();
+        self.clear_stylus_tablet_focus();
         Some((slot, position))
+    }
+
+    /// Lifts every touch point still owned by a client surface, as when a compositor drag
+    /// takes over input, so clients receive no touch motion while a window or prompt moves.
+    pub(crate) fn lift_client_touches(&mut self) {
+        let slots: Vec<TouchSlot> = self
+            .touch
+            .slots
+            .iter()
+            .filter_map(|(slot, active)| {
+                matches!(active.target, TouchSlotTarget::Surface { .. }).then_some(*slot)
+            })
+            .collect();
+        for slot in slots {
+            self.lift_client_touch(slot);
+            if let Some(active) = self.touch.slots.get_mut(&slot) {
+                active.target = TouchSlotTarget::Consumed;
+            }
+        }
     }
 
     /// Sends the client holding the finger on `slot` an `up`, as the compositor takes it over.
@@ -359,9 +405,23 @@ impl State {
         match hit {
             crate::decorations::Hit::Caption(action) => TouchSlotTarget::Caption { id, action },
             crate::decorations::Hit::Resize(edge) => {
-                self.begin_touch_drag(id, Some(edge), position)
+                let target = self.begin_touch_drag(id, Some(edge), position);
+                if matches!(target, TouchSlotTarget::Drag { .. }) {
+                    self.lift_client_touches();
+                    self.clear_pointer_focus_if_ungrabbed();
+                    self.clear_stylus_tablet_focus();
+                }
+                target
             }
-            crate::decorations::Hit::TitleBar => self.begin_touch_drag(id, None, position),
+            crate::decorations::Hit::TitleBar => {
+                let target = self.begin_touch_drag(id, None, position);
+                if matches!(target, TouchSlotTarget::Drag { .. }) {
+                    self.lift_client_touches();
+                    self.clear_pointer_focus_if_ungrabbed();
+                    self.clear_stylus_tablet_focus();
+                }
+                target
+            }
         }
     }
 
@@ -371,15 +431,11 @@ impl State {
         edge: Option<floaters_core::ResizeEdge>,
         position: Point<f64, Logical>,
     ) -> TouchSlotTarget {
-        let already_dragging = self.interaction.as_ref().is_some_and(|grab| grab.id == id)
-            || self.touch.slots.values().any(|active| {
-                matches!(active.target, TouchSlotTarget::Drag { id: other, .. } if other == id)
-            });
         let Some(window) = self.policy.window(id) else {
             return TouchSlotTarget::Consumed;
         };
         let placement = window.placement();
-        if already_dragging
+        if self.is_window_operation_active()
             || placement == Placement::Fullscreen
             || (edge.is_some() && placement != Placement::Floating)
         {

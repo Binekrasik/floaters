@@ -670,11 +670,21 @@ fn client_decorations_keep_input_and_cursor_control_outside_window_geometry() ->
             state.interaction.is_some(),
             "authorized client resize must work in shadow margins"
         );
+        assert!(
+            pointer.current_focus().is_none(),
+            "starting a resize leaves the client surface"
+        );
         assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::SeResize));
         state.button(0x110, ButtonState::Released, 3);
         assert!(state.interaction.is_none());
         assert!(!pointer.is_grabbed());
+        assert_eq!(pointer.current_focus(), Some(surface.clone()));
         state.update_pointer_cursor();
+        assert!(state.cursor_override.is_none());
+        state.cursor_image(
+            &state.seat.clone(),
+            CursorImageStatus::Named(CursorIcon::Text),
+        );
         assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::Text));
     }
     Ok(())

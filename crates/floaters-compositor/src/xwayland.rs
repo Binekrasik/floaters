@@ -205,6 +205,53 @@ impl State {
         self.windows.values().find(|managed| matches!(&managed.surface, WindowSurface::X11 { window, .. } if window == surface)).map(|managed| managed.id)
     }
 
+    /// Whether `surface` belongs to an Xwayland window or override-redirect popup.
+    pub(crate) fn is_x11_surface(&self, surface: &WlSurface) -> bool {
+        let root = crate::touch::root_surface(surface);
+        self.windows.values().any(|managed| {
+            matches!(&managed.surface, WindowSurface::X11 { surface: x11, .. } if *x11 == root)
+        }) || self.xwayland.popups.iter().any(|popup| popup.surface == root)
+    }
+
+    /// Grabs the X11 root pointer during a compositor window drag so Xwayland cannot deliver
+    /// `EnterNotify` to covered X11 windows when a dragged window moves off the old cursor.
+    pub(crate) fn grab_x11_pointer(&mut self) {
+        let Some(root) = &mut self.xwayland.root else {
+            return;
+        };
+        if let Err(error) = root.grab_pointer() {
+            tracing::warn!(?error, "grab X11 pointer during window operation");
+            self.xwayland.root = None;
+        }
+    }
+
+    /// Releases any X11 root pointer grab, warping to `pointer_location` when `warp_if_x11`
+    /// is set and an X11 surface lies under the cursor so ungrabbing lands on it rather than
+    /// the pre-drag position.
+    pub(crate) fn release_x11_pointer_grab(&mut self, warp_if_x11: bool) {
+        let warp = if warp_if_x11
+            && self
+                .pointer_focus()
+                .is_some_and(|(surface, _)| self.is_x11_surface(&surface))
+        {
+            crate::input::rounded_i32(self.pointer_location.x)
+                .and_then(|value| i16::try_from(value).ok())
+                .zip(
+                    crate::input::rounded_i32(self.pointer_location.y)
+                        .and_then(|value| i16::try_from(value).ok()),
+                )
+        } else {
+            None
+        };
+        let Some(root) = &mut self.xwayland.root else {
+            return;
+        };
+        if let Err(error) = root.ungrab_pointer(warp) {
+            tracing::warn!(?error, "ungrab X11 pointer after window operation");
+            self.xwayland.root = None;
+        }
+    }
+
     pub(crate) fn map_pending_x11(&mut self) {
         for window in self.xwayland.pending.clone() {
             self.map_x11(window);
@@ -471,6 +518,14 @@ impl XwmHandler for State {
         self.map_x11(window);
     }
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self
+            .xwayland
+            .root
+            .as_ref()
+            .is_some_and(|root| root.is_shield(window.window_id()))
+        {
+            return;
+        }
         if self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
             return;
         }

@@ -92,7 +92,7 @@ impl State {
     }
 
     fn constraint_allowed(&self, surface: &WlSurface) -> bool {
-        if self.interaction.is_some()
+        if self.is_window_operation_active()
             || self.switcher.is_open()
             || self.backend.as_ref().is_some_and(|backend| !backend.active)
             || self

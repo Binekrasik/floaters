@@ -668,6 +668,9 @@ impl State {
                 return StylusRoute::Pointer;
             }
         }
+        if self.is_window_operation_active() {
+            return StylusRoute::Pointer;
+        }
         match self.target_at(position) {
             Some(SurfaceTarget::Surface { focus, .. }) if tool.has_instance_for(&focus.0) => {
                 StylusRoute::Tablet(focus)
@@ -745,14 +748,49 @@ impl State {
         }
     }
 
-    /// Whether the mouse holds a button or drags a window, so the stylus leaves the shared
-    /// pointer alone.
+    /// Whether the mouse or another input holds a button or drags a window, so the stylus
+    /// leaves the shared pointer alone.
     fn mouse_holds_pointer(&self) -> bool {
         self.stylus
             .active
             .as_ref()
             .is_none_or(|active| active.pointer_buttons.is_empty())
-            && (!self.pointer_buttons.is_empty() || self.interaction.is_some())
+            && (!self.pointer_buttons.is_empty() || self.is_window_operation_active())
+    }
+
+    /// Moves the pointer coordinates to `position` for a stylus-owned drag without entering
+    /// whichever surface lies beneath before the compositor grab starts.
+    fn position_stylus_for_interaction(&mut self, position: Point<f64, Logical>) {
+        let old_cursor =
+            crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
+        self.pointer_location = position;
+        if !self.stylus.drives_pointer {
+            self.stylus.drives_pointer = true;
+            self.update_cursor();
+        }
+        self.request_cursor_update(old_cursor);
+    }
+
+    /// Ends any active tablet focus when a compositor drag takes over input.
+    pub(crate) fn clear_stylus_tablet_focus(&mut self) {
+        let old_bounds = self.stylus.bounds();
+        let Some(active) = &mut self.stylus.active else {
+            return;
+        };
+        if active.grab.is_none() && active.focused.is_none() {
+            return;
+        }
+        let time = self.clock.now().as_millis();
+        if let Some(tool_handle) = self.seat.tablet_seat().get_tool(&active.tool) {
+            if active.tip_down && active.grab.is_some() {
+                tool_handle.tip_up(time);
+            }
+            tool_handle.proximity_out(time);
+        }
+        active.grab = None;
+        active.focused = None;
+        active.down_serial = None;
+        self.request_stylus_damage(old_bounds, self.stylus.bounds());
     }
 
     /// Moves the pointer with the stylus and hides the pointer's cursor behind the stylus dot.
@@ -895,13 +933,16 @@ impl State {
             }
             return;
         }
+        if self.is_window_operation_active() {
+            return;
+        }
         match self.coarse_target_at(position) {
             Some(SurfaceTarget::Decoration(id, crate::decorations::Hit::Resize(edge))) => {
                 if self.mouse_holds_pointer() || self.dismiss_popups_outside_at(position) {
                     return;
                 }
                 self.leave_stylus_tablet_focus(tablet_handle, tool_handle, position, time);
-                self.stylus_pointer_motion(position, time);
+                self.position_stylus_for_interaction(position);
                 if self.start_pointer_interaction(id, Some(edge))
                     && let Some(active) = &mut self.stylus.active
                 {
@@ -1134,7 +1175,7 @@ impl State {
             active.focused = None;
             active.down_serial = None;
         }
-        self.stylus_pointer_motion(position, time);
+        self.position_stylus_for_interaction(position);
         if self.start_pointer_interaction(id, edge)
             && let Some(active) = &mut self.stylus.active
         {

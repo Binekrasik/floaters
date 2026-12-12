@@ -120,17 +120,23 @@ def main():
                 during = session.window()
                 time.sleep(0.15)
                 samples = re.findall(r"pointer (\{.*\})", client_log.read_text())
-                pointer = json.loads(samples[-1]) if samples else None
+                pointer_during = json.loads(samples[-1]) if samples else None
                 session.button(False)
+                time.sleep(0.15)
+                samples = re.findall(r"pointer (\{.*\})", client_log.read_text())
+                pointer_after = json.loads(samples[-1]) if samples else None
                 after = session.window()
                 print(json.dumps(dict(backend=backend, placement=placement, before=before,
-                                      during=during["geometry"], after=after["geometry"], pointer=pointer)), flush=True)
+                                      during=during["geometry"], after=after["geometry"],
+                                      pointer_during=pointer_during, pointer_after=pointer_after)), flush=True)
                 if during["geometry"][:2] == before[:2]:
                     failures.append(f"{backend} {placement} title bar did not move")
                 if during["geometry"][2:] != window["geometry"][2:] or after["placement"] != "floating":
                     failures.append(f"{backend} {placement} drag did not retain floating size")
-                if backend == "x11" and pointer != dict(x=x + 60, y=y + 60):
-                    failures.append(f"X11 pointer is {pointer}, expected {dict(x=x + 60, y=y + 60)}")
+                if backend == "x11" and pointer_during == dict(x=x + 60, y=y + 60):
+                    failures.append(f"X11 pointer updated during drag: {pointer_during}")
+                if backend == "x11" and pointer_after != dict(x=x + 60, y=y + 60):
+                    failures.append(f"X11 pointer after release is {pointer_after}, expected {dict(x=x + 60, y=y + 60)}")
                 session.motion(x + 80, y + 80)
                 assert session.window()["geometry"] == after["geometry"], "window follows the pointer after release"
             before = session.window()["geometry"]

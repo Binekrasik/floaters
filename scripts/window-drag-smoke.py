@@ -384,12 +384,14 @@ def main():
                 during = session.window()
                 time.sleep(0.15)
                 samples = re.findall(r"pointer (\[.*\])", client_log.read_text())
-                pointer = json.loads(samples[-1]) if samples else None
+                pointer_during = json.loads(samples[-1]) if samples else None
                 session.button(False)
+                time.sleep(0.15)
+                samples = re.findall(r"pointer (\[.*\])", client_log.read_text())
+                pointer_after = json.loads(samples[-1]) if samples else None
                 after = session.window()
-                expected_pointer = [x + 60, y + 60] if backend == "x11" and decoration == "custom" else None
                 result = dict(backend=name, placement=placement, before=before, during=during["geometry"],
-                              after=after["geometry"], pointer=pointer, expected_pointer=expected_pointer)
+                              after=after["geometry"], pointer_during=pointer_during, pointer_after=pointer_after)
                 print(json.dumps(result), flush=True)
                 if during["geometry"][:2] == before[:2]:
                     failures.append(f"{name} {placement} header did not move")
@@ -401,8 +403,10 @@ def main():
                     failures.append(f"{name} {placement} drag lost its title-bar anchor: {during['geometry']}")
                 if after["geometry"] != during["geometry"] or after["placement"] != "floating":
                     failures.append(f"{name} {placement} drag did not end in floating placement")
-                if expected_pointer is not None and pointer[:2] != expected_pointer:
-                    failures.append(f"X11 pointer is {pointer[:2]}, expected {expected_pointer}")
+                if pointer_during is not None and pointer_during[:2] == [x + 60, y + 60]:
+                    failures.append(f"{name} {placement} pointer updated to drag endpoint while dragging: {pointer_during}")
+                if backend == "x11" and decoration == "custom" and pointer_after[:2] != [x + 60, y + 60]:
+                    failures.append(f"X11 pointer after release is {pointer_after[:2]}, expected {[x + 60, y + 60]}")
             before = session.window()["geometry"]
             x, y = before[0] + 50, before[1] + 100
             session.motion(x, y)

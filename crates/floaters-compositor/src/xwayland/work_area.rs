@@ -3,8 +3,12 @@
 use anyhow::{Context, Result};
 use floaters_core::{Rect, WindowManager};
 use smithay::reexports::x11rb::{
+    self,
     connection::Connection,
-    protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode, Window},
+    protocol::xproto::{
+        Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, PropMode,
+        StackMode, Window, WindowClass,
+    },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
@@ -52,9 +56,14 @@ fn cardinals(rect: Rect) -> [u32; 4] {
 pub(crate) struct RootProperties {
     connection: RustConnection,
     root: Window,
+    /// Full-desktop override-redirect `InputOnly` shield mapped above X11 clients during
+    /// compositor drags so moving a window off Xwayland's resting root pointer cannot
+    /// synthesize `EnterNotify` on covered X11 windows underneath.
+    shield: Window,
     net_workarea: Atom,
     gtk_workareas: Atom,
     published: Option<WorkAreas>,
+    shield_mapped: bool,
 }
 
 impl RootProperties {
@@ -113,14 +122,78 @@ impl RootProperties {
             &[1],
         )?;
         connection.change_property32(PropMode::REPLACE, root, current, AtomEnum::CARDINAL, &[0])?;
+        let shield = connection
+            .generate_id()
+            .context("allocate X11 drag shield window id")?;
+        connection.create_window(
+            0,
+            shield,
+            root,
+            0,
+            0,
+            32_767,
+            32_767,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )?;
         connection.flush().context("flush work area hints")?;
         Ok(Self {
             connection,
             root,
+            shield,
             net_workarea,
             gtk_workareas,
             published: None,
+            shield_mapped: false,
         })
+    }
+
+    pub(super) fn is_shield(&self, window: Window) -> bool {
+        self.shield == window
+    }
+
+    fn drain_incoming(&self) {
+        while self.connection.poll_for_event().ok().flatten().is_some() {}
+    }
+
+    /// Maps the `InputOnly` shield above every X11 window while a compositor drag runs, so
+    /// moving an X11 window off Xwayland's resting root pointer cannot deliver `EnterNotify`
+    /// or `XI_Enter` to covered X11 windows underneath.
+    pub(super) fn grab_pointer(&mut self) -> Result<()> {
+        if self.shield_mapped {
+            return Ok(());
+        }
+        self.drain_incoming();
+        self.connection.configure_window(
+            self.shield,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        )?;
+        self.connection.map_window(self.shield)?;
+        self.connection.flush().context("flush X11 drag shield")?;
+        self.shield_mapped = true;
+        Ok(())
+    }
+
+    /// Unmaps the `InputOnly` shield after a compositor drag ends, optionally warping the X11
+    /// root pointer to the final compositor location first so unmapping enters the current X11
+    /// target directly.
+    pub(super) fn ungrab_pointer(&mut self, warp: Option<(i16, i16)>) -> Result<()> {
+        if !self.shield_mapped {
+            return Ok(());
+        }
+        self.drain_incoming();
+        if let Some((x, y)) = warp {
+            self.connection
+                .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, x, y)?;
+        }
+        self.connection.unmap_window(self.shield)?;
+        self.connection
+            .flush()
+            .context("flush X11 drag shield unmap")?;
+        self.shield_mapped = false;
+        Ok(())
     }
 
     /// Writes the areas unless they are already on the root window.

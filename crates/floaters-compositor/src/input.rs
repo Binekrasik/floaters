@@ -22,7 +22,12 @@ use smithay::{
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
     input::{
         keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorIcon, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+            MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+        },
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -71,6 +76,122 @@ impl InteractionSource {
             Self::Compositor { button } => button,
         }
     }
+}
+
+/// Pointer grab held while the compositor owns a window move, resize, caption hold, or
+/// secure-prompt move. Clears client pointer focus on install and drops all pointer events
+/// until the compositor unsets it.
+struct InteractionGrab {
+    start_data: GrabStartData<State>,
+}
+
+impl PointerGrab<State> for InteractionGrab {
+    fn motion(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+    }
+
+    fn relative_motion(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        _event: &RelativeMotionEvent,
+    ) {
+    }
+
+    fn button(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &ButtonEvent,
+    ) {
+    }
+
+    fn axis(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _details: AxisFrame,
+    ) {
+    }
+
+    fn frame(&mut self, _data: &mut State, _handle: &mut PointerInnerHandle<'_, State>) {}
+
+    fn gesture_swipe_begin(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GestureSwipeBeginEvent,
+    ) {
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GestureSwipeUpdateEvent,
+    ) {
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GestureSwipeEndEvent,
+    ) {
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GesturePinchBeginEvent,
+    ) {
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GesturePinchUpdateEvent,
+    ) {
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GesturePinchEndEvent,
+    ) {
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GestureHoldBeginEvent,
+    ) {
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut PointerInnerHandle<'_, State>,
+        _event: &GestureHoldEndEvent,
+    ) {
+    }
+
+    fn start_data(&self) -> &GrabStartData<State> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut State) {}
 }
 
 pub(crate) enum SurfaceTarget {
@@ -153,7 +274,10 @@ impl State {
             InputEvent::PointerAxis { event } => {
                 self.reveal_pointer();
                 self.super_tap = None;
-                if self.recovery_prompt.is_some() || self.screenshot.is_some() {
+                if self.recovery_prompt.is_some()
+                    || self.screenshot.is_some()
+                    || self.is_window_operation_active()
+                {
                     return;
                 }
                 if let Some(pointer) = self.seat.get_pointer() {
@@ -621,7 +745,7 @@ impl State {
             _ => None,
         }
     }
-    fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+    pub(crate) fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self.pointer_target()? {
             SurfaceTarget::Surface { focus, .. } => Some(focus),
             SurfaceTarget::Decoration(..) => None,
@@ -891,14 +1015,11 @@ impl State {
         let hidden_grab = self
             .pointer_grab_window()
             .is_some_and(|id| !self.policy.is_visible(id));
-        if invalid_interaction || hidden_grab {
-            self.cancel_pointer_input();
-        }
-        if self
+        let hidden_caption = self
             .caption_grab
-            .is_some_and(|(id, _)| !self.policy.is_visible(id))
-        {
-            self.caption_grab = None;
+            .is_some_and(|(id, _)| !self.policy.is_visible(id));
+        if invalid_interaction || hidden_grab || hidden_caption {
+            self.cancel_pointer_input();
         }
         if self
             .title_bar_click
@@ -911,9 +1032,136 @@ impl State {
         self.update_cursor();
     }
 
+    /// Whether the compositor owns an interactive window move, resize, caption hold, or
+    /// secure-prompt drag, so clients must not receive cursor updates.
+    pub(crate) fn is_window_operation_active(&self) -> bool {
+        self.interaction.is_some()
+            || self.caption_grab.is_some()
+            || self.secure.is_dragging()
+            || self.touch.is_dragging()
+    }
+
+    /// Replaces any client pointer grab with a compositor-owned grab that clears pointer
+    /// focus, drops stylus tablet focus, and lifts client touch points.
+    pub(crate) fn install_interaction_grab(&mut self, button: u32, location: Point<f64, Logical>) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            if pointer
+                .current_focus()
+                .is_some_and(|surface| self.is_x11_surface(&surface))
+            {
+                self.grab_x11_pointer();
+            }
+            pointer.set_grab(
+                self,
+                InteractionGrab {
+                    start_data: GrabStartData {
+                        focus: None,
+                        button,
+                        location,
+                    },
+                },
+                SERIAL_COUNTER.next_serial(),
+                Focus::Clear,
+            );
+        }
+        self.clear_stylus_tablet_focus();
+        self.lift_client_touches();
+    }
+
+    /// Drops ungrabbed pointer focus when a non-pointer drag (such as touch) takes over, so
+    /// resting hover does not deliver motion while a window or prompt moves.
+    pub(crate) fn clear_pointer_focus_if_ungrabbed(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer()
+            && !pointer.is_grabbed()
+            && let Some(surface) = pointer.current_focus()
+        {
+            if self.is_x11_surface(&surface) {
+                self.grab_x11_pointer();
+            }
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: self.clock.now().as_millis(),
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    /// Releases the compositor interaction grab without sending synthetic button releases to
+    /// clients that already lost focus, while keeping Smithay's pressed-button list in sync.
+    pub(crate) fn finish_interaction_grab(&mut self, button: u32, time: u32) {
+        let was_tracked = self.pointer_buttons.remove(&button);
+        let lingering: Vec<u32> = std::mem::take(&mut self.pointer_buttons)
+            .into_iter()
+            .collect();
+        if let Some(pointer) = self.seat.get_pointer() {
+            if was_tracked {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            for other in &lingering {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button: *other,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+        self.release_x11_pointer_grab(true);
+        self.consumed_buttons.extend(lingering);
+    }
+
     /// A button in secure mode: it reaches the prompt when the pointer is over it, and nothing
     /// otherwise. No window, decoration or popup reacts.
     fn secure_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if self.secure.is_moving() {
+            match state {
+                ButtonState::Pressed => {
+                    self.consumed_buttons.insert(button);
+                }
+                ButtonState::Released => {
+                    if self.pointer_buttons.remove(&button)
+                        && let Some(pointer) = self.seat.get_pointer()
+                    {
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                serial: SERIAL_COUNTER.next_serial(),
+                                time,
+                                button,
+                                state,
+                            },
+                        );
+                    }
+                    if self.pointer_buttons.is_empty() {
+                        self.end_prompt_move(time);
+                    }
+                }
+            }
+            return;
+        }
+        if self.secure.is_dragging() {
+            if state == ButtonState::Pressed {
+                self.consumed_buttons.insert(button);
+            }
+            return;
+        }
         self.motion(self.pointer_location, time);
         let changed = match state {
             ButtonState::Pressed => self.pointer_buttons.insert(button),
@@ -936,9 +1184,6 @@ impl State {
             },
         );
         pointer.frame(self);
-        if state == ButtonState::Released {
-            self.end_prompt_move();
-        }
     }
 
     pub(crate) fn cancel_pointer_input(&mut self) {
@@ -981,6 +1226,7 @@ impl State {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
             pointer.frame(self);
         }
+        self.release_x11_pointer_grab(false);
         self.cursor_override = Some(CursorIcon::Default);
         self.update_cursor();
     }
@@ -1003,6 +1249,7 @@ impl State {
             self.title_bar_click = None;
         }
         if self.interaction.as_ref().is_some_and(|grab| grab.id == id)
+            || self.caption_grab.is_some_and(|(target, _)| target == id)
             || self.pointer_grab_window() == Some(id)
         {
             self.cancel_pointer_input();
@@ -1102,6 +1349,7 @@ impl State {
             || !event.delta.y.is_finite()
             || !event.delta_unaccel.x.is_finite()
             || !event.delta_unaccel.y.is_finite()
+            || self.is_window_operation_active()
         {
             return;
         }
@@ -1139,24 +1387,84 @@ impl State {
     }
 
     pub(crate) fn pointer_motion_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
-        match &self.interaction {
-            // Client grabs need the current X11 origin to keep Xwayland's root pointer coordinates accurate.
-            Some(interaction) if matches!(interaction.source, InteractionSource::Client) => {
-                self.windows.get(&interaction.id).and_then(|managed| {
-                    let crate::window::WindowSurface::X11 { surface, .. } = &managed.surface else {
-                        return None;
-                    };
-                    let window = self.policy.window(interaction.id)?;
-                    Some((
-                        surface.clone(),
-                        content_origin(managed, window.geometry(), window.placement()).to_f64(),
-                    ))
-                })
-            }
-            // Xwayland can route motion outside client content to windows beneath compositor decorations.
-            Some(_) => None,
-            None => self.pointer_focus(),
+        if self.is_window_operation_active() {
+            None
+        } else {
+            self.pointer_focus()
         }
+    }
+
+    /// Handles a button press or release while a caption hold, window drag/resize, or touch drag
+    /// owns pointer input. Returns `true` when the event was consumed.
+    fn interaction_button(
+        &mut self,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        button: u32,
+        state: ButtonState,
+        serial: Serial,
+        time: u32,
+    ) -> bool {
+        if button == 0x110
+            && state == ButtonState::Released
+            && let Some((id, action)) = self.caption_grab.take()
+        {
+            self.finish_interaction_grab(button, time);
+            if matches!(self.pointer_target(), Some(SurfaceTarget::Decoration(target, crate::decorations::Hit::Caption(hit))) if target == id && hit == action)
+            {
+                self.apply_action(action, Some(id));
+            }
+            self.motion(self.pointer_location, time);
+            return true;
+        }
+        if self.caption_grab.is_some() {
+            if state == ButtonState::Pressed {
+                self.consumed_buttons.insert(button);
+            }
+            return true;
+        }
+        if state == ButtonState::Released
+            && self
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| interaction.source.button() == button)
+            && let Some(interaction) = self.interaction.take()
+        {
+            self.set_resizing(interaction.id, false);
+            if interaction.edge.is_none() && interaction.moved {
+                self.snap_at_pointer(interaction.id);
+            }
+            self.sync_animations();
+            self.request_redraw();
+            self.finish_interaction_grab(button, time);
+            self.motion(self.pointer_location, time);
+            return true;
+        }
+        if self.interaction.is_some() {
+            match state {
+                ButtonState::Pressed => {
+                    self.consumed_buttons.insert(button);
+                }
+                ButtonState::Released => {
+                    if self.pointer_buttons.remove(&button) {
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                serial,
+                                time,
+                                button,
+                                state,
+                            },
+                        );
+                    }
+                }
+            }
+            return true;
+        }
+        if self.touch.is_dragging() && state == ButtonState::Pressed {
+            self.consumed_buttons.insert(button);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
@@ -1174,7 +1482,7 @@ impl State {
         if self.confirm_button(button, state) || self.recovery_button(button, state) {
             return;
         }
-        if self.interaction.is_none() {
+        if !self.is_window_operation_active() {
             self.motion(self.pointer_location, time);
         }
         let Some(pointer) = self.seat.get_pointer() else {
@@ -1186,47 +1494,10 @@ impl State {
         } else {
             None
         };
-        let mut interaction_ended = false;
-        if button == 0x110
-            && state == ButtonState::Released
-            && let Some((id, action)) = self.caption_grab.take()
-        {
-            if matches!(self.pointer_target(), Some(SurfaceTarget::Decoration(target, crate::decorations::Hit::Caption(hit))) if target == id && hit == action)
-            {
-                self.apply_action(action, Some(id));
-            }
-            self.motion(self.pointer_location, time);
+        if self.interaction_button(&pointer, button, state, serial, time) {
             return;
         }
-        if state == ButtonState::Released
-            && self
-                .interaction
-                .as_ref()
-                .is_some_and(|interaction| interaction.source.button() == button)
-            && let Some(interaction) = self.interaction.take()
-        {
-            self.set_resizing(interaction.id, false);
-            if interaction.edge.is_none() && interaction.moved {
-                self.snap_at_pointer(interaction.id);
-            }
-            self.sync_animations();
-            self.request_redraw();
-            if matches!(interaction.source, InteractionSource::Compositor { .. }) {
-                self.motion(self.pointer_location, time);
-                return;
-            }
-            interaction_ended = true;
-        }
-        if self.interaction.as_ref().is_some_and(|interaction| {
-            matches!(interaction.source, InteractionSource::Compositor { .. })
-        }) {
-            return;
-        }
-        if state == ButtonState::Pressed
-            && self.interaction.is_none()
-            && self.caption_grab.is_none()
-            && !pointer.is_grabbed()
-        {
+        if state == ButtonState::Pressed && !pointer.is_grabbed() {
             if self.dismiss_popups_outside() {
                 self.consumed_buttons.insert(button);
                 return;
@@ -1253,9 +1524,6 @@ impl State {
             },
         );
         pointer.frame(self);
-        if interaction_ended {
-            self.motion(self.pointer_location, time);
-        }
         self.update_pointer_cursor();
     }
 
@@ -1277,6 +1545,7 @@ impl State {
                 match hit {
                     crate::decorations::Hit::Caption(action) => {
                         self.caption_grab = Some((id, action));
+                        self.install_interaction_grab(button, self.pointer_location);
                     }
                     crate::decorations::Hit::Resize(edge) => {
                         self.start_interaction(
@@ -1493,7 +1762,7 @@ impl State {
             return;
         };
         let placement = window.placement();
-        if self.interaction.is_some()
+        if self.is_window_operation_active()
             || placement == floaters_core::Placement::Fullscreen
             || (edge.is_some() && placement != floaters_core::Placement::Floating)
         {
@@ -1527,6 +1796,7 @@ impl State {
             source,
             moved: false,
         });
+        self.install_interaction_grab(source.button(), pointer);
         self.set_resizing(id, edge.is_some());
         self.motion(self.pointer_location, self.clock.now().as_millis());
     }
