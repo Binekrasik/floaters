@@ -30,8 +30,18 @@
 //! commit counter and the inputs it saw in the previous frame. Keys absent from a frame are
 //! dropped when the frame finishes. Coordinates are output-local physical pixels at scale 1,
 //! which both render paths use.
+//!
+//! While the output suspends live blur under load ([`Backdrops::begin`]), each backdrop shows
+//! a capture of its blurred region instead of filtering every frame. The first frame captures
+//! at once, and so does a frame whose region or settings changed. When elements behind the
+//! backdrop change, it captures again at most every [`REFRESH`] and blends the new capture in
+//! over [`FADE`]. When live blur returns, the last capture fades out over it.
 use super::SceneElement;
-use floaters_vulkan::{BlurSettings, Error, VulkanFrame, VulkanRenderer};
+use floaters_vulkan::{BackdropCache, BlurSettings, Error, VulkanFrame, VulkanRenderer};
+use smithay::reexports::calloop::{
+    LoopHandle,
+    timer::{TimeoutAction, Timer},
+};
 use smithay::{
     backend::renderer::{
         element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
@@ -41,10 +51,16 @@ use smithay::{
     utils::{Buffer, Physical, Rectangle, Scale, Size, Transform},
 };
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Scoped mode tracks at most this many backdrops per frame, one bit each in a
 /// [`ScopedElement`]'s mask; a frame with more uses full damage.
 const MAX_SCOPED_BACKDROPS: usize = 64;
+/// Shortest time between captures of a backdrop whose content behind changes while live
+/// blur is suspended.
+pub(crate) const REFRESH: Duration = Duration::from_millis(300);
+/// How long a new capture takes to blend in, and the last one to fade out over live blur.
+pub(crate) const FADE: Duration = Duration::from_millis(150);
 
 fn scale() -> Scale<f64> {
     1.0.into()
@@ -100,6 +116,12 @@ pub(crate) struct Backdrops {
     inputs: Vec<Input>,
     /// Scratch: whether each backdrop in `indices` repaints its sample area this frame.
     dirty: Vec<bool>,
+    /// Whether the output suspends live blur; see [`Self::begin`].
+    suspended: bool,
+    /// When the current frame is drawn.
+    now: Option<Instant>,
+    /// When the pending refresh timer fires.
+    timer: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -112,6 +134,9 @@ struct Entry {
     shape: Option<Shape>,
     /// Elements intersecting the sample area in the previous signed frame, front to back.
     inputs: Vec<Input>,
+    /// How many of `inputs` lie in front of the backdrop.
+    front: usize,
+    cache: Cache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +145,165 @@ struct Shape {
     radius: f32,
     settings: BlurSettings,
     sample: Rectangle<i32, Physical>,
+    appearance: u64,
+}
+
+/// Captures of one backdrop, used while live blur is suspended.
+#[derive(Debug, Default)]
+struct Cache {
+    /// Captures alternate between both images; `front` indexes the one shown.
+    images: [BackdropCache; 2],
+    front: usize,
+    /// Region, radius and full-strength settings of the front capture.
+    shown: Option<(Rectangle<i32, Physical>, f32, BlurSettings)>,
+    captured_at: Option<Instant>,
+    /// Whether elements behind the backdrop changed since the last capture.
+    stale: bool,
+    fade: Option<Fade>,
+    /// Changes whenever what the backdrop draws changes while its shape stays.
+    appearance: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fade {
+    /// The back capture blends in over the front one.
+    In(Instant),
+    /// The front capture fades out over live blur.
+    Out(Instant),
+}
+
+impl Fade {
+    /// Progress from 0 to 1 at `now`.
+    fn progress(start: Instant, now: Instant) -> f32 {
+        (now.saturating_duration_since(start).as_secs_f32() / FADE.as_secs_f32()).min(1.0)
+    }
+}
+
+/// What a backdrop element draws, in order.
+#[derive(Debug, Default)]
+struct Plan {
+    /// Blur the region in place with the element's settings.
+    live: bool,
+    /// Capture the region with these settings into the cache.
+    capture: Option<(BackdropCache, BlurSettings)>,
+    /// Caches drawn over the region with their alpha.
+    layers: Vec<(BackdropCache, f32)>,
+}
+
+impl Cache {
+    /// Decides what a backdrop of `region` draws at `now` and advances fades and captures.
+    /// `settings` are at full strength; `strength` scales the cached blur's alpha. `filled`
+    /// tells whether a submitted frame captured into a cache.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the backdrop's request, the output's state and the capture check"
+    )]
+    fn plan(
+        &mut self,
+        suspended: bool,
+        now: Instant,
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+        settings: BlurSettings,
+        strength: f32,
+        filled: &dyn Fn(&BackdropCache) -> bool,
+    ) -> Plan {
+        let front = self.front;
+        let back = 1 - front;
+        if !suspended {
+            if let Some(Fade::Out(start)) = self.fade
+                && filled(&self.images[front])
+            {
+                let progress = Fade::progress(start, now);
+                if progress < 1.0 {
+                    self.appearance = self.appearance.wrapping_add(1);
+                    let image = self.images[front].clone();
+                    return Plan {
+                        live: true,
+                        capture: None,
+                        layers: vec![(image, strength * (1.0 - progress))],
+                    };
+                }
+            }
+            if self.shown.is_some() || self.fade.is_some() {
+                *self = Self {
+                    appearance: self.appearance.wrapping_add(1),
+                    stale: self.stale,
+                    ..Self::default()
+                };
+            }
+            return Plan {
+                live: true,
+                ..Plan::default()
+            };
+        }
+        match self.fade {
+            Some(Fade::In(start)) if Fade::progress(start, now) >= 1.0 => {
+                self.front = back;
+                self.fade = None;
+                self.appearance = self.appearance.wrapping_add(1);
+            }
+            Some(Fade::Out(_)) => self.fade = None,
+            _ => {}
+        }
+        let (front, back) = (self.front, 1 - self.front);
+        let shown = Some((region, radius, settings));
+        if !filled(&self.images[front]) || self.shown != shown {
+            // Nothing to show yet, or a capture of another region: show a new one at once.
+            self.front = back;
+            self.fade = None;
+            self.shown = shown;
+            self.captured_at = Some(now);
+            self.stale = false;
+            self.appearance = self.appearance.wrapping_add(1);
+            let image = self.images[back].clone();
+            return Plan {
+                live: false,
+                capture: Some((image.clone(), settings)),
+                layers: vec![(image, strength)],
+            };
+        }
+        let shown = (self.images[front].clone(), strength);
+        if self.fade.is_none() && self.refresh_due(now) {
+            self.fade = Some(Fade::In(now));
+            self.captured_at = Some(now);
+            self.stale = false;
+            self.appearance = self.appearance.wrapping_add(1);
+            return Plan {
+                live: false,
+                capture: Some((self.images[back].clone(), settings)),
+                layers: vec![shown],
+            };
+        }
+        let mut layers = vec![shown];
+        if let Some(Fade::In(start)) = self.fade {
+            self.appearance = self.appearance.wrapping_add(1);
+            let progress = Fade::progress(start, now);
+            layers.push((self.images[back].clone(), strength * progress));
+        }
+        Plan {
+            live: false,
+            capture: None,
+            layers,
+        }
+    }
+
+    /// Whether a suspended backdrop should capture again at `now`.
+    fn refresh_due(&self, now: Instant) -> bool {
+        self.stale
+            && self
+                .captured_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= REFRESH)
+    }
+
+    /// When the backdrop needs another frame for a fade or a capture, if it does.
+    fn next_frame(&self, suspended: bool, now: Instant) -> Option<Instant> {
+        if self.fade.is_some() {
+            return Some(now);
+        }
+        (suspended && self.stale && self.shown.is_some())
+            .then(|| self.captured_at.map_or(now, |at| at + REFRESH))
+    }
 }
 
 /// Everything about an element that smithay's damage tracker compares between frames, except
@@ -138,6 +322,20 @@ struct Input {
     z: usize,
 }
 
+/// Whether two input lists show the same elements, ignoring z-indices, which shift whenever
+/// an element anywhere in front appears or goes.
+fn same_content(a: &[Input], b: &[Input]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.id == b.id
+                && a.commit == b.commit
+                && a.geometry == b.geometry
+                && a.src == b.src
+                && a.transform == b.transform
+                && a.alpha.to_bits() == b.alpha.to_bits()
+        })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Placement {
     geometry: Rectangle<i32, Physical>,
@@ -150,8 +348,59 @@ struct Placement {
 }
 
 impl Backdrops {
+    /// Starts a frame drawn at `now` on an output that suspends live blur or not. Ending a
+    /// suspension fades each backdrop's last capture out over its live blur.
+    pub(crate) fn begin(&mut self, suspended: bool, now: Instant) {
+        if self.suspended && !suspended {
+            for entry in &mut self.entries {
+                if entry.cache.shown.is_some() {
+                    entry.cache.fade = Some(Fade::Out(now));
+                }
+            }
+        }
+        self.suspended = suspended;
+        self.now = Some(now);
+    }
+
+    /// When the output should draw again for a backdrop's fade or capture, if it should.
+    pub(crate) fn next_frame(&self, now: Instant) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.cache.next_frame(self.suspended, now))
+            .min()
+    }
+
+    /// Asks for the frame [`Self::next_frame`] wants after a rendered frame: through `request`
+    /// when it is due, or from a timer on `handle` that redraws every output.
+    pub(crate) fn schedule(
+        &mut self,
+        handle: &LoopHandle<'static, crate::protocol::State>,
+        request: impl FnOnce(),
+    ) {
+        let now = Instant::now();
+        let Some(at) = self.next_frame(now) else {
+            return;
+        };
+        if at <= now {
+            request();
+            return;
+        }
+        // A pending timer that fires no later already covers this frame.
+        if self.timer.is_some_and(|timer| timer > now && timer <= at) {
+            return;
+        }
+        let timer = Timer::from_deadline(at);
+        match handle.insert_source(timer, |_, (), state| {
+            state.request_redraw();
+            TimeoutAction::Drop
+        }) {
+            Ok(_) => self.timer = Some(at),
+            Err(error) => tracing::warn!(error = ?error.error, "register backdrop refresh timer"),
+        }
+    }
+
     /// A backdrop that blurs `region` with corners of `radius` physical pixels (zero for a
-    /// rectangle), with the stable [`Id`] of `key`.
+    /// rectangle) using `settings` at `strength` from 0 to 1, with the stable [`Id`] of `key`.
     ///
     /// Returns `None`, and logs, when `key` was already requested in this frame.
     pub(crate) fn element(
@@ -160,8 +409,10 @@ impl Backdrops {
         region: Rectangle<i32, Physical>,
         radius: f32,
         settings: BlurSettings,
+        strength: f32,
     ) -> Option<BackdropElement> {
         let frame = self.frame;
+        let (suspended, now) = (self.suspended, self.now.unwrap_or_else(Instant::now));
         let index = if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
             index
         } else {
@@ -172,6 +423,8 @@ impl Backdrops {
                 frame: None,
                 shape: None,
                 inputs: Vec::new(),
+                front: 0,
+                cache: Cache::default(),
             });
             self.entries.len() - 1
         };
@@ -184,13 +437,25 @@ impl Backdrops {
             return None;
         }
         entry.frame = Some(frame);
+        let strength = strength.clamp(0.0, 1.0);
+        let plan = entry.cache.plan(
+            suspended,
+            now,
+            region,
+            radius,
+            settings,
+            strength,
+            &BackdropCache::is_filled,
+        );
         Some(BackdropElement {
             key,
             id: entry.id.clone(),
             commit: entry.commit,
             region,
             radius,
-            settings,
+            settings: settings.at_strength(strength),
+            appearance: entry.cache.appearance,
+            plan,
             geometry: region,
             scoped: false,
         })
@@ -268,6 +533,15 @@ impl Backdrops {
         self.entries.len()
     }
 
+    /// Whether content behind `key` changed since the last call.
+    #[cfg(test)]
+    pub(super) fn take_stale(&mut self, key: &BackdropKey) -> bool {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.key == *key)
+            .is_some_and(|entry| std::mem::take(&mut entry.cache.stale))
+    }
+
     /// Increments the commit of every backdrop whose region, radius, settings or inputs
     /// changed since its previous frame, and of every backdrop whose sample area overlaps one
     /// of those.
@@ -284,6 +558,8 @@ impl Backdrops {
             };
             self.inputs.clear();
             let mut self_damaged = false;
+            let mut behind_damaged = false;
+            let mut front = 0;
             for (other, (element, placement)) in elements.iter().zip(&self.layout).enumerate() {
                 let Some(z) = placement.z else {
                     continue;
@@ -293,7 +569,13 @@ impl Backdrops {
                 }
                 let commit = element.current_commit();
                 // Elements such as resizing motion snapshots report damage without a commit.
-                self_damaged |= !element.damage_since(scale(), Some(commit)).is_empty();
+                let damaged = !element.damage_since(scale(), Some(commit)).is_empty();
+                self_damaged |= damaged;
+                if other < index {
+                    front += 1;
+                } else {
+                    behind_damaged |= damaged;
+                }
                 self.inputs.push(Input {
                     id: element.id().clone(),
                     // Overlapping backdrops become dirty together below; signing each other's
@@ -325,10 +607,20 @@ impl Backdrops {
                 radius: backdrop.radius,
                 settings: backdrop.settings,
                 sample,
+                appearance: backdrop.appearance,
             });
             if self_damaged || entry.shape != shape || entry.inputs != self.inputs {
+                let before = entry.inputs.get(entry.front..).unwrap_or(&[]);
+                let after = self.inputs.get(front..).unwrap_or(&[]);
+                // A capture in this frame already shows the new content behind.
+                if backdrop.plan.capture.is_none()
+                    && (behind_damaged || !same_content(before, after))
+                {
+                    entry.cache.stale = true;
+                }
                 self.dirty[slot] = true;
                 entry.shape = shape;
+                entry.front = front;
                 std::mem::swap(&mut entry.inputs, &mut self.inputs);
             }
         }
@@ -465,7 +757,7 @@ impl Backdrops {
     }
 }
 
-/// Blurs the pixels already drawn beneath its region.
+/// Blurs the pixels already drawn beneath its region, or draws captures of them.
 ///
 /// Its geometry is the sample area in scoped mode and the region otherwise. Only
 /// [`Backdrops::element`] creates one.
@@ -477,7 +769,10 @@ pub(crate) struct BackdropElement {
     region: Rectangle<i32, Physical>,
     /// Corner radius in physical pixels; zero blurs the whole rectangle.
     radius: f32,
+    /// The settings at the backdrop's strength.
     settings: BlurSettings,
+    appearance: u64,
+    plan: Plan,
     geometry: Rectangle<i32, Physical>,
     /// Scoped mode: reject draws whose damage misses part of the sample area.
     scoped: bool,
@@ -526,17 +821,33 @@ impl RenderElement<VulkanRenderer> for BackdropElement {
         damage: &[Rectangle<i32, Physical>],
         _opaque: &[Rectangle<i32, Physical>],
     ) -> Result<(), Error> {
-        if self.scoped && !covers(dst.size, damage) {
+        let filters = self.plan.live || self.plan.capture.is_some();
+        if filters && self.scoped && !covers(dst.size, damage) {
             // Pixels outside the damage already hold this backdrop's previous output and the
             // elements in front of it, so blurring them would smear both into the result.
             // Abort before submission so the caller retries cleanly with full damage.
             return Err(Error::PartialBackdrop);
         }
-        if self.radius > 0.0 {
-            frame.blur_rounded_backdrop(self.region, self.radius, self.settings)
-        } else {
-            frame.blur_backdrop(self.region, self.settings)
+        if self.plan.live {
+            if self.radius > 0.0 {
+                frame.blur_rounded_backdrop(self.region, self.radius, self.settings)?;
+            } else {
+                frame.blur_backdrop(self.region, self.settings)?;
+            }
         }
+        if let Some((cache, settings)) = &self.plan.capture {
+            frame.capture_backdrop(self.region, self.radius, *settings, cache)?;
+        }
+        if !self.plan.layers.is_empty() {
+            let damage: Vec<_> = damage
+                .iter()
+                .map(|rect| Rectangle::new(rect.loc + dst.loc, rect.size))
+                .collect();
+            for (cache, alpha) in &self.plan.layers {
+                frame.draw_backdrop_cache(cache, self.region, *alpha, &damage)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -729,4 +1040,114 @@ fn preserve_backdrop(
         .chain([full_damage])
         .map(|element| UnoccludedElement(Rc::new(element)).into())
         .collect()
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn settings() -> BlurSettings {
+        BlurSettings::new(4.0, 2, 1.0, 1.0, [0.0; 3]).unwrap()
+    }
+
+    fn region(x: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, 10).into(), (40, 20).into())
+    }
+
+    /// Plans a frame at `now` and marks its capture filled, as a submitted frame would.
+    fn frame(
+        cache: &mut Cache,
+        filled: &mut Vec<BackdropCache>,
+        suspended: bool,
+        now: Instant,
+        x: i32,
+    ) -> Plan {
+        let check = filled.clone();
+        let plan = cache.plan(suspended, now, region(x), 4.0, settings(), 1.0, &|image| {
+            check.iter().any(|other| other.ptr_eq(image))
+        });
+        if let Some((image, _)) = &plan.capture {
+            filled.push(image.clone());
+        }
+        plan
+    }
+
+    fn alphas(plan: &Plan) -> Vec<f32> {
+        plan.layers.iter().map(|(_, alpha)| *alpha).collect()
+    }
+
+    #[test]
+    fn suspended_backdrops_capture_once_and_refresh_with_a_blend() {
+        let (mut cache, mut filled) = (Cache::default(), Vec::new());
+        let start = Instant::now();
+        let live = frame(&mut cache, &mut filled, false, start, 0);
+        assert!(live.live && live.capture.is_none() && live.layers.is_empty());
+
+        // The first suspended frame captures and shows the capture at once.
+        let first = frame(&mut cache, &mut filled, true, start, 0);
+        assert!(!first.live);
+        let (captured, _) = first.capture.as_ref().unwrap();
+        assert!(first.layers[0].0.ptr_eq(captured));
+        // Later frames show it without filtering.
+        let steady = frame(&mut cache, &mut filled, true, start + FADE, 0);
+        assert!(steady.capture.is_none());
+        assert_eq!(alphas(&steady), [1.0]);
+        assert_eq!(cache.next_frame(true, start + FADE), None);
+
+        // Content behind changed: wait out the refresh interval, then blend a capture in.
+        cache.stale = true;
+        let early = start + REFRESH / 2;
+        assert!(
+            frame(&mut cache, &mut filled, true, early, 0)
+                .capture
+                .is_none()
+        );
+        assert_eq!(cache.next_frame(true, early), Some(start + REFRESH));
+        let refresh = start + REFRESH;
+        let refreshed = frame(&mut cache, &mut filled, true, refresh, 0);
+        let (back, _) = refreshed.capture.as_ref().unwrap();
+        assert!(
+            !back.ptr_eq(captured),
+            "captures alternate between both images"
+        );
+        assert_eq!(
+            alphas(&refreshed),
+            [1.0],
+            "the old capture stays until the blend"
+        );
+        assert_eq!(cache.next_frame(true, refresh), Some(refresh));
+        let blending = frame(&mut cache, &mut filled, true, refresh + FADE / 2, 0);
+        assert!(blending.capture.is_none());
+        assert!(blending.layers[1].0.ptr_eq(back));
+        assert!((blending.layers[1].1 - 0.5).abs() < 0.01);
+        let done = frame(&mut cache, &mut filled, true, refresh + FADE, 0);
+        assert_eq!(done.layers.len(), 1);
+        assert!(done.layers[0].0.ptr_eq(back));
+        assert_eq!(cache.next_frame(true, refresh + FADE), None);
+    }
+
+    #[test]
+    fn moved_backdrops_capture_at_once() {
+        let (mut cache, mut filled) = (Cache::default(), Vec::new());
+        let start = Instant::now();
+        let _ = frame(&mut cache, &mut filled, true, start, 0);
+        let moved = frame(&mut cache, &mut filled, true, start, 5);
+        let (image, _) = moved.capture.as_ref().unwrap();
+        assert_eq!(moved.layers.len(), 1);
+        assert!(moved.layers[0].0.ptr_eq(image));
+    }
+
+    #[test]
+    fn returning_live_blur_fades_the_last_capture_out() {
+        let (mut cache, mut filled) = (Cache::default(), Vec::new());
+        let start = Instant::now();
+        let _ = frame(&mut cache, &mut filled, true, start, 0);
+        cache.fade = Some(Fade::Out(start));
+        let fading = frame(&mut cache, &mut filled, false, start + FADE / 2, 0);
+        assert!(fading.live && fading.capture.is_none());
+        assert!((alphas(&fading)[0] - 0.5).abs() < 0.01);
+        let live = frame(&mut cache, &mut filled, false, start + FADE, 0);
+        assert!(live.live && live.layers.is_empty());
+        assert!(cache.shown.is_none(), "live blur drops the captures");
+    }
 }

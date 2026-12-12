@@ -1399,13 +1399,8 @@ impl Shell {
                 .blur_namespaces
                 .iter()
                 .any(|selected| selected == namespace)
-            && output_id.is_some_and(|id| {
-                self.snapshot
-                    .outputs
-                    .iter()
-                    .find(|output| output.id == id)
-                    .is_some_and(|output| !output.blur_suspended)
-            });
+            && output_id
+                .is_some_and(|id| self.snapshot.outputs.iter().any(|output| output.id == id));
         crate::glass::material(&self.theme.with_blur_available(available))
     }
 

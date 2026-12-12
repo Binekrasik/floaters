@@ -554,6 +554,7 @@ impl BlurScene {
                     rect(60, 10, 40, 20),
                     0.0,
                     blur_settings(),
+                    1.0,
                 )
                 .map(SceneElement::from),
         );
@@ -830,6 +831,7 @@ fn nested_frame(
                 rect(60, 10, 40, 20),
                 0.0,
                 blur_settings(),
+                1.0,
             )
             .map(SceneElement::from),
     );
@@ -840,6 +842,7 @@ fn nested_frame(
                 rect(40, 30, 80, 20),
                 0.0,
                 blur_settings(),
+                1.0,
             )
             .map(SceneElement::from),
     );
@@ -865,6 +868,52 @@ fn a_backdrop_in_front_reblurs_when_the_one_beneath_changes() {
 }
 
 #[test]
+fn only_changes_behind_a_backdrop_make_its_capture_stale() {
+    fn frame(
+        backdrops: &mut Backdrops,
+        popup: Option<&SolidColorBuffer>,
+        panel: &SolidColorBuffer,
+        window: &SolidColorBuffer,
+    ) {
+        let mut elements = Vec::new();
+        elements.extend(popup.map(|popup| solid(popup, (30, 20), Kind::Unspecified)));
+        elements.push(solid(panel, (10, 10), Kind::Unspecified));
+        elements.extend(
+            backdrops
+                .element(
+                    BackdropKey::TilingPreview,
+                    rect(5, 5, 50, 30),
+                    0.0,
+                    blur_settings(),
+                    1.0,
+                )
+                .map(SceneElement::from),
+        );
+        elements.push(solid(window, (0, 0), Kind::Unspecified));
+        let _ = backdrops.finish(elements, BackdropMode::Scoped, Some(rect(0, 0, 100, 100)));
+    }
+    let mut backdrops = Backdrops::default();
+    let mut panel = SolidColorBuffer::new((20, 10), [0.2, 0.2, 0.2, 0.5]);
+    let popup = SolidColorBuffer::new((10, 10), [0.4, 0.4, 0.4, 1.0]);
+    let mut window = SolidColorBuffer::new((80, 60), [0.6, 0.1, 0.1, 1.0]);
+    let key = BackdropKey::TilingPreview;
+    frame(&mut backdrops, None, &panel, &window);
+    assert!(
+        backdrops.take_stale(&key),
+        "a new backdrop has nothing captured"
+    );
+    frame(&mut backdrops, None, &panel, &window);
+    assert!(!backdrops.take_stale(&key));
+    // Content in front, including a popup that shifts every z-index behind it, keeps the capture.
+    panel.update((20, 10), [0.3, 0.3, 0.3, 0.5]);
+    frame(&mut backdrops, Some(&popup), &panel, &window);
+    assert!(!backdrops.take_stale(&key));
+    window.update((80, 60), [0.1, 0.6, 0.1, 1.0]);
+    frame(&mut backdrops, Some(&popup), &panel, &window);
+    assert!(backdrops.take_stale(&key));
+}
+
+#[test]
 fn backdrop_keys_are_dropped_with_the_frames_that_stop_drawing_them() {
     let mut backdrops = Backdrops::default();
     let request = |backdrops: &mut Backdrops| {
@@ -873,6 +922,7 @@ fn backdrop_keys_are_dropped_with_the_frames_that_stop_drawing_them() {
             rect(60, 10, 40, 20),
             0.0,
             blur_settings(),
+            1.0,
         )
     };
     let output = Some(rect(0, 0, 200, 100));
@@ -932,6 +982,7 @@ fn backdrop_damage_retains_background_and_repaints_when_covered_content_changes(
                         rect(8, 4, 16, 16),
                         0.0,
                         settings,
+                        1.0,
                     )
                     .map(SceneElement::from),
             );
@@ -995,6 +1046,7 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
                         rect(9, 4, 16, 16),
                         0.0,
                         settings,
+                        1.0,
                     )
                     .map(SceneElement::from),
             );
@@ -1032,7 +1084,13 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
             let mut elements = vec![cursor];
             elements.extend(
                 backdrops
-                    .element(BackdropKey::TilingPreview, rect(8, 8, 8, 8), 0.0, settings)
+                    .element(
+                        BackdropKey::TilingPreview,
+                        rect(8, 8, 8, 8),
+                        0.0,
+                        settings,
+                        1.0,
+                    )
                     .map(SceneElement::from),
             );
             let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 32, 24)));
@@ -1088,6 +1146,7 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
                         rect(20, 4, 24, 12),
                         0.0,
                         blur_settings(),
+                        1.0,
                     )
                     .map(SceneElement::from),
             );
@@ -1136,6 +1195,155 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
     }
 }
 
+/// While live blur is suspended, a backdrop shows its first capture like the live blur,
+/// keeps it while content behind changes until a refresh, and matches the live blur again
+/// once the refresh has blended in.
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn suspended_backdrops_show_captures_that_catch_up_with_live_blur() {
+    use std::time::Instant;
+    /// The panel, the window behind it and the two halves of the background.
+    type Content = [SolidColorBuffer; 4];
+    fn render(
+        renderer: &mut VulkanRenderer,
+        backdrops: &mut Backdrops,
+        tracker: &mut OutputDamageTracker,
+        target: &mut OffscreenBuffer,
+        age: usize,
+        [panel, window, left, right]: &Content,
+    ) -> (bool, Vec<u8>) {
+        let mode = BackdropMode::of(renderer);
+        let mut elements = vec![solid(panel, (20, 4), Kind::Unspecified)];
+        elements.extend(
+            backdrops
+                .element(
+                    BackdropKey::TilingPreview,
+                    rect(20, 4, 24, 12),
+                    4.0,
+                    blur_settings(),
+                    1.0,
+                )
+                .map(SceneElement::from),
+        );
+        elements.extend([
+            solid(window, (30, 8), Kind::Unspecified),
+            solid(left, (0, 0), Kind::Unspecified),
+            solid(right, (32, 0), Kind::Unspecified),
+        ]);
+        let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 64, 48)));
+        let mut framebuffer = renderer.bind(target).unwrap();
+        let damaged = tracker
+            .render_output(
+                renderer,
+                &mut framebuffer,
+                age,
+                &elements,
+                [0.0, 0.0, 0.0, 1.0],
+            )
+            .unwrap()
+            .damage
+            .is_some();
+        drop(framebuffer);
+        (damaged, renderer.readback(target).unwrap())
+    }
+    /// The bytes of the backdrop's region (20, 4, 24, 12) in a 64-pixel-wide image, without
+    /// the 4-pixel corners, which show the live backdrop outside the rounded shape.
+    fn region(pixels: &[u8]) -> Vec<u8> {
+        let corner = |x: usize, y: usize| (x < 24 || x >= 40) && (y < 8 || y >= 12);
+        (4..16)
+            .flat_map(|y| (20..44).map(move |x| (x, y)))
+            .filter(|&(x, y)| !corner(x, y))
+            .flat_map(|(x, y)| {
+                pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4]
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    }
+    fn close(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2)
+    }
+    for composition in [
+        floaters_vulkan::Composition::Compute,
+        floaters_vulkan::Composition::Graphics,
+    ] {
+        let mut renderer = VulkanRenderer::new_offscreen_with(composition).unwrap();
+        let size = (64, 48);
+        let mut target: OffscreenBuffer = renderer
+            .create_buffer(Fourcc::Argb8888, size.into())
+            .unwrap();
+        let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+        let mut backdrops = Backdrops::default();
+        let mut content = [
+            SolidColorBuffer::new((24, 12), [0.0, 0.0, 0.0, 0.25]),
+            SolidColorBuffer::new((16, 16), [0.0, 0.0, 1.0, 1.0]),
+            SolidColorBuffer::new((32, 48), [1.0, 0.0, 0.0, 1.0]),
+            SolidColorBuffer::new((32, 48), [1.0, 1.0, 1.0, 1.0]),
+        ];
+        let live = |renderer: &mut VulkanRenderer, content: &Content| {
+            let mut reference: OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, size.into())
+                .unwrap();
+            let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+            let mut backdrops = Backdrops::default();
+            backdrops.begin(false, Instant::now());
+            render(
+                renderer,
+                &mut backdrops,
+                &mut tracker,
+                &mut reference,
+                0,
+                content,
+            )
+            .1
+        };
+        let start = Instant::now();
+        let mut frame = |renderer: &mut VulkanRenderer, content: &Content, at| {
+            backdrops.begin(true, at);
+            render(
+                renderer,
+                &mut backdrops,
+                &mut tracker,
+                &mut target,
+                1,
+                content,
+            )
+        };
+        let (_, first) = frame(&mut renderer, &content, start);
+        assert!(
+            close(&first, &live(&mut renderer, &content)),
+            "{composition:?}: the first capture looks like the live blur"
+        );
+        let (damaged, idle) = frame(&mut renderer, &content, start);
+        assert!(!damaged, "{composition:?}: an unchanged scene stays idle");
+        assert_eq!(region(&idle), region(&first), "{composition:?}: idle");
+
+        content[1].update((16, 16), [0.0, 1.0, 0.0, 1.0]);
+        let (_, changed) = frame(&mut renderer, &content, start + blur::REFRESH / 2);
+        assert_eq!(
+            region(&changed),
+            region(&first),
+            "{composition:?}: the capture waits for its refresh"
+        );
+        let (_, refreshed) = frame(&mut renderer, &content, start + blur::REFRESH);
+        assert_eq!(
+            region(&refreshed),
+            region(&first),
+            "{composition:?}: the refresh starts from the old capture"
+        );
+        let (_, blended) = frame(&mut renderer, &content, start + blur::REFRESH + blur::FADE);
+        let expected = live(&mut renderer, &content);
+        assert!(
+            !close(&region(&blended), &region(&first)),
+            "{composition:?}: the new content shows"
+        );
+        assert!(
+            close(&blended, &expected),
+            "{composition:?}: the blended capture looks like the live blur"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
 fn scoped_backdrop_aborts_before_submission_on_partial_damage() {
@@ -1147,6 +1355,7 @@ fn scoped_backdrop_aborts_before_submission_on_partial_damage() {
             rect(8, 4, 16, 16),
             0.0,
             blur_settings(),
+            1.0,
         )
         .into_iter()
         .map(SceneElement::from)
@@ -1287,7 +1496,13 @@ impl ToggleScene {
             elements.push(solid(&self.menu, (90, 110), Kind::Unspecified));
             elements.extend(
                 backdrops
-                    .element(BackdropKey::Switcher, rect(90, 110, 90, 50), 8.0, self.blur)
+                    .element(
+                        BackdropKey::Switcher,
+                        rect(90, 110, 90, 50),
+                        8.0,
+                        self.blur,
+                        1.0,
+                    )
                     .map(SceneElement::from),
             );
         }
@@ -1302,7 +1517,8 @@ impl ToggleScene {
                             ),
                             rect(10, step.popup_y, 120, 80),
                             10.0,
-                            self.blur.at_strength(step.popup_blur),
+                            self.blur,
+                            step.popup_blur,
                         )
                         .map(SceneElement::from),
                 );
@@ -1317,6 +1533,7 @@ impl ToggleScene {
                         rect(0, 176, 320, 24),
                         0.0,
                         self.blur,
+                        1.0,
                     )
                     .map(SceneElement::from),
             );
@@ -1325,7 +1542,7 @@ impl ToggleScene {
         if let Some(tiling) = step.tiling {
             elements.extend(
                 backdrops
-                    .element(BackdropKey::Switcher, tiling, 0.0, self.blur)
+                    .element(BackdropKey::Switcher, tiling, 0.0, self.blur, 1.0)
                     .map(SceneElement::from),
             );
         }
@@ -1518,7 +1735,13 @@ fn uncovering_occluded_elements_does_not_corrupt_or_re_submit_backdrops() {
             elements.push(solid(&taskbar, (0, 176), Kind::Unspecified));
             elements.extend(
                 backdrops
-                    .element(BackdropKey::TilingPreview, rect(0, 176, 320, 24), 0.0, blur)
+                    .element(
+                        BackdropKey::TilingPreview,
+                        rect(0, 176, 320, 24),
+                        0.0,
+                        blur,
+                        1.0,
+                    )
                     .map(SceneElement::from),
             );
             elements.push(solid(

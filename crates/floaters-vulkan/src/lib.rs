@@ -115,6 +115,28 @@ impl Texture for VulkanTexture {
     }
 }
 
+/// A blurred backdrop kept in an image of its own, so later frames can show it without
+/// filtering again. [`VulkanFrame::capture_backdrop`] fills it and
+/// [`VulkanFrame::draw_backdrop_cache`] draws it. Clones share the image.
+#[derive(Clone, Debug, Default)]
+pub struct BackdropCache(Rc<CacheSlot>);
+#[derive(Debug, Default)]
+struct CacheSlot {
+    image: std::cell::RefCell<Option<Rc<ffi::Image>>>,
+    /// Whether a submitted frame captured into `image`.
+    filled: std::cell::Cell<bool>,
+}
+impl BackdropCache {
+    /// Whether a submitted frame has captured a backdrop into this cache.
+    pub fn is_filled(&self) -> bool {
+        self.0.filled.get()
+    }
+    /// Whether both handles share one cache.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// An owned offscreen image suitable for rendering and diagnostic readback.
 #[derive(Debug)]
 pub struct OffscreenBuffer {
@@ -422,6 +444,7 @@ impl Renderer for VulkanRenderer {
             command_count: 0,
             blur_count: 0,
             waits: Vec::new(),
+            captured: Vec::new(),
         })
     }
     fn wait(&mut self, sync: &SyncPoint) -> Result<(), Error> {
@@ -570,6 +593,8 @@ pub struct VulkanFrame<'a, 'b> {
     command_count: usize,
     blur_count: usize,
     waits: Vec<SyncPoint>,
+    /// Caches this frame captures into, filled once it submits.
+    captured: Vec<BackdropCache>,
 }
 impl Frame for VulkanFrame<'_, '_> {
     type Error = Error;
@@ -645,9 +670,14 @@ impl Frame for VulkanFrame<'_, '_> {
         Ok(())
     }
     fn finish(self) -> Result<SyncPoint, Error> {
-        self.renderer
-            .engine
-            .draw(&self.framebuffer.image, &self.commands, &self.waits)
+        let sync =
+            self.renderer
+                .engine
+                .draw(&self.framebuffer.image, &self.commands, &self.waits)?;
+        for cache in &self.captured {
+            cache.0.filled.set(true);
+        }
+        Ok(sync)
     }
 }
 impl VulkanFrame<'_, '_> {
@@ -720,7 +750,7 @@ impl VulkanFrame<'_, '_> {
         region: Rectangle<i32, Physical>,
         settings: BlurSettings,
     ) -> Result<(), Error> {
-        self.push_blur(region, settings, None)
+        self.push_blur(region, settings, None, None)
     }
     /// Blurs the already drawn backdrop inside `region` like [`Self::blur_backdrop`], and
     /// limits the filtered result to `region` with circular corners of `radius` pixels.
@@ -740,6 +770,105 @@ impl VulkanFrame<'_, '_> {
         radius: f32,
         settings: BlurSettings,
     ) -> Result<(), Error> {
+        let mask = self.rounded_mask(region, radius)?;
+        self.push_blur(region, settings, Some(mask), None)
+    }
+    /// Filters the backdrop inside `region` like [`Self::blur_rounded_backdrop`] with
+    /// `radius` (zero for a rectangle), but writes the result into `cache` instead of the
+    /// frame. Pixels outside the rounded shape become transparent and edge pixels keep
+    /// their coverage as alpha, so drawing the cache over the unfiltered backdrop matches
+    /// the in-place blur. The frame contract of [`Self::blur_backdrop`] applies, and the
+    /// blur counts toward the same limit.
+    ///
+    /// The cache holds the part of `region` inside the frame. Quads recorded after this
+    /// call in the same frame, and frames after it, see the new contents; earlier quads see
+    /// the previous ones. A frame that cannot filter leaves the cache transparent.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a negative or nonfinite radius, and
+    /// [`Error::CommandCapacity`] like [`Self::blur_backdrop`].
+    pub fn capture_backdrop(
+        &mut self,
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+        settings: BlurSettings,
+        cache: &BackdropCache,
+    ) -> Result<(), Error> {
+        let mask = if radius > 0.0 {
+            Some(self.rounded_mask(region, radius)?)
+        } else if radius == 0.0 {
+            None
+        } else {
+            return Err(Error::Invalid("backdrop corner radius"));
+        };
+        let Some([_, _, width, height]) = self.scissor(region) else {
+            return Ok(());
+        };
+        let reuse = cache
+            .0
+            .image
+            .borrow()
+            .as_ref()
+            .filter(|image| image.width() == width && image.height() == height)
+            .map(Rc::clone);
+        let image = if let Some(image) = reuse {
+            image
+        } else {
+            let image = self.renderer.engine.create_backdrop_image(width, height)?;
+            cache.0.image.replace(Some(Rc::clone(&image)));
+            cache.0.filled.set(false);
+            image
+        };
+        self.push_blur(region, settings, mask, Some(image))?;
+        if !self.captured.iter().any(|other| other.ptr_eq(cache)) {
+            self.captured.push(cache.clone());
+        }
+        Ok(())
+    }
+    /// Draws `cache` stretched over the part of `region` inside the frame, with `alpha`,
+    /// clipped to `damage` in frame coordinates. A cache that no submitted frame and no
+    /// earlier capture in this frame filled draws nothing.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for alpha outside `0..=1`, and [`Error::CommandCapacity`]
+    /// when the frame's command budget is exhausted.
+    pub fn draw_backdrop_cache(
+        &mut self,
+        cache: &BackdropCache,
+        region: Rectangle<i32, Physical>,
+        alpha: f32,
+        damage: &[Rectangle<i32, Physical>],
+    ) -> Result<(), Error> {
+        if !cache.is_filled() && !self.captured.iter().any(|other| other.ptr_eq(cache)) {
+            return Ok(());
+        }
+        let Some(image) = cache.0.image.borrow().clone() else {
+            return Ok(());
+        };
+        let Some(dst) = region.intersection(Rectangle::from_size(self.size)) else {
+            return Ok(());
+        };
+        let damage: Vec<_> = damage
+            .iter()
+            .map(|rect| Rectangle::new(rect.loc - dst.loc, rect.size))
+            .collect();
+        let texture = VulkanTexture {
+            image,
+            flipped: false,
+        };
+        let src =
+            Rectangle::from_size((f64::from(texture.width()), f64::from(texture.height())).into());
+        // The cache holds target pixels, so sampling it through the inverse of the frame's
+        // transform puts every texel back where it was captured.
+        let transform = self.transform.invert();
+        self.render_texture_from_to(&texture, src, dst, &damage, &[], transform, alpha)
+    }
+    /// The rounded shape of `region` with `radius`, in target pixels.
+    fn rounded_mask(
+        &self,
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+    ) -> Result<ffi::RoundedMask, Error> {
         if !radius.is_finite() || radius < 0.0 {
             return Err(Error::Invalid("backdrop corner radius"));
         }
@@ -754,13 +883,14 @@ impl VulkanFrame<'_, '_> {
             shape.loc.x.saturating_add(shape.size.w) as f32,
             shape.loc.y.saturating_add(shape.size.h) as f32,
         ];
-        self.push_blur(region, settings, Some(ffi::RoundedMask { bounds, radius }))
+        Ok(ffi::RoundedMask { bounds, radius })
     }
     fn push_blur(
         &mut self,
         region: Rectangle<i32, Physical>,
         settings: BlurSettings,
         mask: Option<ffi::RoundedMask>,
+        capture: Option<Rc<ffi::Image>>,
     ) -> Result<(), Error> {
         let Some(scissor) = self.scissor(region) else {
             return Ok(());
@@ -774,6 +904,7 @@ impl VulkanFrame<'_, '_> {
             scissor,
             settings,
             mask,
+            capture,
         });
         Ok(())
     }

@@ -463,6 +463,8 @@ impl HeadlessOutput {
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
+        self.backdrops
+            .begin(self.effects.suspended(), Instant::now());
         let (elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.render_origin(), &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
@@ -580,6 +582,9 @@ impl HeadlessOutput {
                 surface_primary_scanout_output,
             );
         }
+        let schedule = &mut self.schedule;
+        self.backdrops
+            .schedule(handle, || schedule.request_damage());
         Ok(())
     }
 }
@@ -1326,15 +1331,12 @@ impl State {
                     caption_hover,
                     layers: &self.layers,
                     effects_suspended: output.effects.suspended(),
-                    layer_blur: if output.effects.suspended() {
-                        &crate::config::schema::SUSPENDED_LAYER_BLUR
-                    } else {
-                        self.config
-                            .as_ref()
-                            .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
-                                &config.active().layer_blur
-                            })
-                    },
+                    layer_blur: self
+                        .config
+                        .as_ref()
+                        .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+                            &config.active().layer_blur
+                        }),
                     preview: &mut self.preview,
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,

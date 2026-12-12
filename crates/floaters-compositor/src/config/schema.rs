@@ -168,12 +168,6 @@ impl Default for LayerBlur {
 /// The layer blur of a compositor running without a configuration.
 pub(crate) static DEFAULT_LAYER_BLUR: std::sync::LazyLock<LayerBlur> =
     std::sync::LazyLock::new(LayerBlur::default);
-/// The layer blur of an output whose optional effects are suspended under load.
-pub(crate) static SUSPENDED_LAYER_BLUR: std::sync::LazyLock<LayerBlur> =
-    std::sync::LazyLock::new(|| LayerBlur {
-        enabled: false,
-        ..LayerBlur::default()
-    });
 impl LayerBlur {
     pub(crate) fn settings(&self) -> Option<floaters_vulkan::BlurSettings> {
         self.enabled.then(|| {

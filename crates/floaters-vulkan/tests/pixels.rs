@@ -1023,3 +1023,73 @@ fn inline_pixel_probe_reads_rendered_color_without_extra_submit() -> TestResult 
         Ok(())
     })
 }
+
+/// Renders a checkerboard, then the backdrop of `region` with `blur`, into a target of `size`
+/// under `transform`, and reads it back.
+fn backdrop_frame(
+    renderer: &mut VulkanRenderer,
+    size: (i32, i32),
+    transform: Transform,
+    blur: impl FnOnce(&mut floaters_vulkan::VulkanFrame<'_, '_>) -> Result<(), floaters_vulkan::Error>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let frame_size = transform.transform_size(smithay::utils::Size::from(size));
+    let scene = (frame_size.w, frame_size.h);
+    let input = checker(scene, 2, 0);
+    let texture = renderer.import_memory(&input, Fourcc::Argb8888, scene.into(), false)?;
+    let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+    let mut framebuffer = renderer.bind(&mut target)?;
+    let mut frame = renderer.render(&mut framebuffer, size.into(), transform)?;
+    let full = Rectangle::from_size(frame_size);
+    frame.clear([0.0, 0.0, 0.0, 1.0].into(), &[full])?;
+    draw_full(&mut frame, &texture, scene, &[full])?;
+    blur(&mut frame)?;
+    let _sync = frame.finish()?;
+    Ok(renderer.readback(&target)?)
+}
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn captured_backdrops_draw_like_the_in_place_blur() -> TestResult {
+    each_composition(|renderer| {
+        let settings = Filter::new(4.0, 2).settings()?;
+        for transform in [Transform::Normal, Transform::_90] {
+            let size = (40, 28);
+            let frame_size = transform.transform_size(smithay::utils::Size::from(size));
+            let region =
+                Rectangle::new((5, 3).into(), (frame_size.w - 12, frame_size.h - 9).into());
+            let radius = 6.0;
+            let full = [Rectangle::from_size(frame_size)];
+            let expected = backdrop_frame(renderer, size, transform, |frame| {
+                frame.blur_rounded_backdrop(region, radius, settings)
+            })?;
+            let cache = floaters_vulkan::BackdropCache::default();
+            assert!(!cache.is_filled());
+            // Drawn in the frame that captures it.
+            let same_frame = backdrop_frame(renderer, size, transform, |frame| {
+                frame.capture_backdrop(region, radius, settings, &cache)?;
+                frame.draw_backdrop_cache(&cache, region, 1.0, &full)
+            })?;
+            assert!(cache.is_filled());
+            // Drawn by a later frame without filtering.
+            let later = backdrop_frame(renderer, size, transform, |frame| {
+                frame.draw_backdrop_cache(&cache, region, 1.0, &full)
+            })?;
+            for (name, actual) in [("same frame", &same_frame), ("later frame", &later)] {
+                for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        got.abs_diff(*want) <= 2,
+                        "{transform:?} {name}: byte {index} is {got}, expected {want}"
+                    );
+                }
+            }
+            // A transparent cache draw leaves the scene alone.
+            let scene = backdrop_frame(renderer, size, transform, |_| Ok(()))?;
+            let hidden = backdrop_frame(renderer, size, transform, |frame| {
+                frame.draw_backdrop_cache(&cache, region, 0.0, &full)
+            })?;
+            assert_eq!(hidden, scene, "{transform:?}");
+            assert_ne!(expected, scene, "{transform:?}: the blur changes the scene");
+        }
+        Ok(())
+    })
+}

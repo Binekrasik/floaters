@@ -29,9 +29,6 @@ pub(crate) const NAMESPACE: &str = "floaters-switcher";
 
 const PANEL_RADIUS: f32 = 10.0;
 const PANEL_FILL: u32 = 0x2020_2040;
-/// The panel's fill while the compositor suspended blur: dense enough that windows behind it
-/// don't show through sharp.
-const UNBLURRED_PANEL_FILL: u32 = 0x2020_20e6;
 const PANEL_BORDER: u32 = 0x6060_6080;
 const SELECTED_FILL: u32 = 0xffff_ff26;
 const CARD_RADIUS: f32 = 6.0;
@@ -77,9 +74,6 @@ pub(crate) struct Model {
     cards: Vec<Card>,
     /// Increases whenever a loaded icon can change a card's image.
     pub(crate) icon_generation: u64,
-    /// Whether the compositor suspended backdrop blur on the output, so the panel has no
-    /// blurred backdrop to tint.
-    pub(crate) blur_suspended: bool,
 }
 
 /// Resolves the published `switcher` against the snapshot's window titles and icons.
@@ -96,10 +90,6 @@ pub(crate) fn model(snapshot: &Snapshot, switcher: &Switcher) -> Model {
             .map(|card| card_model(snapshot, switcher, card))
             .collect(),
         icon_generation: 0,
-        blur_suspended: snapshot
-            .outputs
-            .iter()
-            .any(|output| output.id == switcher.output && output.blur_suspended),
     }
 }
 
@@ -195,13 +185,8 @@ pub(crate) fn paint(
         drop_shadow(scene, panel_bounds, PANEL_SHADOW_RADIUS, PANEL_SHADOW_BLUR);
         // The overlay is dark in every scheme, over the compositor's own blurred backdrop, and
         // matches the compositor's tiling indicator.
-        let fill = if model.blur_suspended {
-            UNBLURRED_PANEL_FILL
-        } else {
-            PANEL_FILL
-        };
         scene.quad(
-            Quad::filled(panel_bounds, rgba(fill))
+            Quad::filled(panel_bounds, rgba(PANEL_FILL))
                 .border(1.0, rgba(PANEL_BORDER))
                 .rounded(PANEL_RADIUS),
         );

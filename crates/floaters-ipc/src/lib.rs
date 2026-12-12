@@ -392,9 +392,6 @@ pub struct Output {
     /// Connector name such as `DP-1`, empty when unknown. Stable across sessions.
     #[serde(default)]
     pub name: String,
-    /// Whether backdrop blur is suspended here because composition is slow.
-    #[serde(default)]
-    pub blur_suspended: bool,
 }
 
 /// The current Alt+Tab session: enough for the shell to draw the panel, cards and controls.

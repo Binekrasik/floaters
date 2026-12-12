@@ -131,7 +131,7 @@ impl TilingPreview {
         if let Some(settings) = blur {
             elements.extend(
                 backdrops
-                    .element(BackdropKey::TilingPreview, bounds, 0.0, settings)
+                    .element(BackdropKey::TilingPreview, bounds, 0.0, settings, 1.0)
                     .map(SceneElement::from),
             );
         }

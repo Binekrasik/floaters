@@ -1,10 +1,11 @@
 //! Optional effects that an output suspends while its composition is slow.
 //!
-//! Backdrop blur is optional: without it a translucent surface still shows its own tint over
-//! the unfiltered backdrop. Each native frame reports its render wait, the time from Vulkan
+//! Live backdrop blur and window shadows are optional: while they are suspended, blurred
+//! surfaces show recent captures of their backdrop (see [`super::blur`]) and windows draw
+//! without shadows. Each native frame reports its render wait, the time from Vulkan
 //! submission until the compositor observed the frame's fence; it includes time spent queued
 //! behind other applications' GPU work. [`SLOW_FRAMES`] consecutive waits of at least three
-//! quarters of the refresh interval suspend blur on that output.
+//! quarters of the refresh interval suspend the effects on that output.
 //!
 //! Blur returns once no frame waited half the interval or more for the output's recovery time.
 //! The time counts whether or not frames are drawn, so an idle desktop gets its blur back too:

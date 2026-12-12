@@ -621,15 +621,12 @@ fn snapshot(state: &State) -> Snapshot {
         .output_areas()
         .into_iter()
         .map(|(id, rect)| {
-            let (name, blur_suspended) = output_details
+            let name = output_details
                 .iter()
-                .find(|(output, _, _)| *output == id)
-                .map_or_else(Default::default, |(_, name, suspended)| {
-                    (name.clone(), *suspended)
-                });
+                .find(|(output, _)| *output == id)
+                .map_or_else(String::new, |(_, name)| name.clone());
             floaters_ipc::Output {
                 name,
-                blur_suspended,
                 id: id.0,
                 geometry: [
                     i64::from(rect.x()),
@@ -694,14 +691,14 @@ fn shell_integration(state: &State) -> floaters_ipc::ShellIntegration {
 }
 
 /// Connector name and blur suspension of each output, for the snapshot.
-fn output_details(state: &State) -> Vec<(floaters_core::OutputId, String, bool)> {
+fn output_details(state: &State) -> Vec<(floaters_core::OutputId, String)> {
     let mut details = Vec::new();
     if let Some(backend) = &state.backend {
         details.extend(
             backend
                 .outputs
                 .iter()
-                .map(|output| (output.id, output.output.name(), output.effects.suspended())),
+                .map(|output| (output.id, output.output.name())),
         );
     }
     if let Some(headless) = &state.headless {
@@ -709,11 +706,11 @@ fn output_details(state: &State) -> Vec<(floaters_core::OutputId, String, bool)>
             headless
                 .outputs
                 .iter()
-                .map(|output| (output.id, output.output.name(), output.effects.suspended())),
+                .map(|output| (output.id, output.output.name())),
         );
     }
     if let Some(nested) = &state.nested {
-        details.push((nested.id, nested.output.name(), false));
+        details.push((nested.id, nested.output.name()));
     }
     details
 }

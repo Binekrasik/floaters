@@ -65,6 +65,9 @@ pub(super) enum Draw {
         settings: crate::BlurSettings,
         /// Clips the filtered contribution inside `scissor` to a rounded shape.
         mask: Option<RoundedMask>,
+        /// Receives the filtered region, premultiplied by the mask's coverage, instead of
+        /// the canvas. The image has the size of `scissor`.
+        capture: Option<Rc<Image>>,
     },
     Clear {
         color: [f32; 4],
@@ -1009,6 +1012,15 @@ impl Engine {
     ) -> Result<Rc<Image>, Error> {
         create_image(&self.device, format, size, None, Role::Target)
     }
+    /// An image that [`Draw::Blur`] can capture a `width` by `height` region into and that
+    /// quads can sample, on every lane.
+    pub(super) fn create_backdrop_image(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<Rc<Image>, Error> {
+        blur::create_capture(&self.device, width, height)
+    }
     pub(super) fn import_dma(&mut self, dma: &Dmabuf, target: bool) -> Result<Rc<Image>, Error> {
         let role = match self
             .formats
@@ -1292,6 +1304,7 @@ impl Engine {
         {
             self.record_blurred_scene(flight, target, draws)?;
         } else {
+            blur::clear_captures(flight, draws);
             self.record_scene(flight, target, &[], draws)?;
         }
         for image in &flight.images {

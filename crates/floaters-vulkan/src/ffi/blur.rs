@@ -17,6 +17,10 @@
 //! graphics target that cannot be a transfer source is drawn through a full-size scene
 //! image instead, which the frame then copies over the whole target.
 //!
+//! A blur with a capture image writes its result there instead of the canvas, premultiplied
+//! by the mask's coverage like the graphics result, so quads in this frame or later ones can
+//! draw it. A lane without blur pipelines clears its captures to transparent.
+//!
 //! Each flight owns its scratch images, grows them on demand and keeps them for reuse.
 use super::{
     Composition, Device, Draw, Engine, Error, Flight, Image, Role, RoundedMask, barrier,
@@ -54,10 +58,13 @@ pub(super) struct Pipelines {
     down_low: vk::Pipeline,
     gauss: vk::Pipeline,
     up: vk::Pipeline,
+    /// Compute devices: the graphics upsample, which writes captures. Null on graphics
+    /// devices, whose `up` already does.
+    capture: vk::Pipeline,
 }
 impl Drop for Pipelines {
     fn drop(&mut self) {
-        for pipeline in [self.down, self.down_low, self.gauss, self.up] {
+        for pipeline in [self.down, self.down_low, self.gauss, self.up, self.capture] {
             // SAFETY: Engine drops flights before pipelines; null handles are permitted.
             unsafe { self.device.raw.destroy_pipeline(pipeline, None) };
         }
@@ -82,6 +89,7 @@ impl Pipelines {
             down_low: vk::Pipeline::null(),
             gauss: vk::Pipeline::null(),
             up: vk::Pipeline::null(),
+            capture: vk::Pipeline::null(),
         };
         let stage = vk::ShaderStageFlags::COMPUTE;
         let bindings = [0, 1].map(|index| {
@@ -133,7 +141,23 @@ impl Pipelines {
             include_bytes!("../../shaders/blur_gauss.comp.spv"),
         )?;
         pipelines.up = compute_pipeline(device, pipelines.layout, up)?;
+        if composition == Composition::Compute {
+            pipelines.capture = compute_pipeline(
+                device,
+                pipelines.layout,
+                include_bytes!("../../shaders/blur_up_copy.comp.spv"),
+            )?;
+        }
         Ok(pipelines)
+    }
+
+    /// The upsample that writes a premultiplied RGBA8 capture.
+    fn capture(&self) -> vk::Pipeline {
+        if self.capture == vk::Pipeline::null() {
+            self.up
+        } else {
+            self.capture
+        }
     }
 }
 
@@ -224,7 +248,7 @@ struct Level {
 
 /// One `Draw::Blur` resolved against its canvas.
 #[derive(Clone, Copy)]
-struct Backdrop {
+struct Backdrop<'a> {
     /// The region as `[x, y, w, h]`, clipped to the canvas.
     scissor: [u32; 4],
     region: Bounds,
@@ -237,6 +261,8 @@ struct Backdrop {
     low_size: [u32; 2],
     settings: crate::BlurSettings,
     mask: Option<RoundedMask>,
+    /// Receives the result instead of the canvas.
+    capture: Option<&'a Rc<Image>>,
 }
 
 impl Engine {
@@ -299,14 +325,28 @@ impl Engine {
                 scissor,
                 settings,
                 mask,
+                capture,
             } = draw
             else {
                 continue;
             };
             self.record_scene(flight, &canvas, &prefix, &draws[start..index])?;
             prefix.clear();
-            prefix
-                .extend(self.record_blur(flight, pipelines, &canvas, *scissor, *settings, *mask)?);
+            let area = bounds(*scissor, settings.reach(), &canvas);
+            let plan = settings.plan();
+            let (low_origin, low_size) = level(area, plan.factor);
+            let backdrop = Backdrop {
+                scissor: *scissor,
+                region: bounds(*scissor, 0, &canvas),
+                area,
+                plan,
+                low_origin,
+                low_size,
+                settings: *settings,
+                mask: *mask,
+                capture: capture.as_ref(),
+            };
+            prefix.extend(self.record_blur(flight, pipelines, &canvas, &backdrop)?);
             start = index + 1;
         }
         self.record_scene(flight, &canvas, &prefix, &draws[start..])?;
@@ -317,30 +357,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Filters the sample area of `scissor` `[x, y, w, h]` in `canvas` and writes the
-    /// region. Under graphics composition, returns the quad that draws the result.
+    /// Filters the sample area of `backdrop` in `canvas` and writes the region, or the
+    /// capture. Under graphics composition without a capture, returns the quad that draws
+    /// the result.
     fn record_blur(
         &self,
         flight: &mut Flight,
         pipelines: &Pipelines,
         canvas: &Rc<Image>,
-        scissor: [u32; 4],
-        settings: crate::BlurSettings,
-        mask: Option<RoundedMask>,
+        backdrop: &Backdrop<'_>,
     ) -> Result<Option<Draw>, Error> {
-        let area = bounds(scissor, settings.reach(), canvas);
-        let plan = settings.plan();
-        let (low_origin, low_size) = level(area, plan.factor);
-        let backdrop = Backdrop {
-            scissor,
-            region: bounds(scissor, 0, canvas),
-            area,
-            plan,
-            low_origin,
-            low_size,
-            settings,
-            mask,
-        };
         // Orders the segments' writes to the canvas, and the previous backdrop's use of
         // the scratch images, before this backdrop.
         memory_barrier(
@@ -350,8 +376,8 @@ impl Engine {
             vk::AccessFlags::MEMORY_WRITE,
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         );
-        let low = self.record_filter(flight, pipelines, canvas, &backdrop)?;
-        self.record_upsample(flight, pipelines, canvas, &backdrop, &low)
+        let low = self.record_filter(flight, pipelines, canvas, backdrop)?;
+        self.record_upsample(flight, pipelines, canvas, backdrop, &low)
     }
 
     /// Downsamples the sample area and runs both Gaussian axes; returns the low image
@@ -361,7 +387,7 @@ impl Engine {
         flight: &mut Flight,
         pipelines: &Pipelines,
         canvas: &Image,
-        backdrop: &Backdrop,
+        backdrop: &Backdrop<'_>,
     ) -> Result<Rc<Image>, Error> {
         let Backdrop { plan, low_size, .. } = *backdrop;
         let [filtered, spare] = self.record_downsample(flight, pipelines, canvas, backdrop)?;
@@ -402,7 +428,7 @@ impl Engine {
         flight: &mut Flight,
         pipelines: &Pipelines,
         canvas: &Image,
-        backdrop: &Backdrop,
+        backdrop: &Backdrop<'_>,
     ) -> Result<[Rc<Image>; 2], Error> {
         let Backdrop { area, plan, .. } = *backdrop;
         let mut source = match flight.composition {
@@ -499,15 +525,16 @@ impl Engine {
         Ok(images)
     }
 
-    /// Upsamples `low` over the region, adjusting color and applying the mask. Writes
-    /// the canvas directly under compute composition; under graphics composition, writes
-    /// the result image and returns the quad that draws it.
+    /// Upsamples `low` over the region, adjusting color and applying the mask. Writes a
+    /// capture when the backdrop has one. Otherwise writes the canvas directly under compute
+    /// composition; under graphics composition, writes the result image and returns the
+    /// quad that draws it.
     fn record_upsample(
         &self,
         flight: &mut Flight,
         pipelines: &Pipelines,
         canvas: &Image,
-        backdrop: &Backdrop,
+        backdrop: &Backdrop<'_>,
         low: &Image,
     ) -> Result<Option<Draw>, Error> {
         let Backdrop {
@@ -518,12 +545,26 @@ impl Engine {
             low_size,
             settings,
             mask,
+            capture,
             ..
         } = *backdrop;
         let size = [region[2] - region[0], region[3] - region[1]];
-        let (output, offset, result) = match flight.composition {
-            Composition::Compute => (canvas.attachment, [0, 0], None),
-            Composition::Graphics | Composition::Adaptive => {
+        let (output, offset, result, up) = match (capture, flight.composition) {
+            (Some(capture), _) => {
+                if capture.width < size[0] || capture.height < size[1] {
+                    return Err(Error::Invalid(
+                        "backdrop capture is smaller than its region",
+                    ));
+                }
+                if !flight.images.iter().any(|image| Rc::ptr_eq(image, capture)) {
+                    flight.images.push(Rc::clone(capture));
+                }
+                transition(flight, capture, vk::ImageLayout::GENERAL);
+                let offset = [region[0], region[1]];
+                (capture.view, offset, None, pipelines.capture())
+            }
+            (None, Composition::Compute) => (canvas.attachment, [0, 0], None, pipelines.up),
+            (None, Composition::Graphics | Composition::Adaptive) => {
                 let result = ensure(
                     &mut flight.blur.result,
                     &mut flight.images,
@@ -533,7 +574,12 @@ impl Engine {
                     vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
                 )?;
                 transition(flight, &result, vk::ImageLayout::GENERAL);
-                (result.view, [region[0], region[1]], Some(result))
+                (
+                    result.view,
+                    [region[0], region[1]],
+                    Some(result),
+                    pipelines.up,
+                )
             }
         };
         let bias = settings.color_bias;
@@ -552,9 +598,11 @@ impl Engine {
             .ints(&[plan.factor])
             .floats(&[settings.saturation, settings.contrast])
             .finish()?;
-        let up = pipelines.up;
         let groups = size.map(|pixels| pixels.div_ceil(GROUP));
         self.dispatch(flight, pipelines, up, low.view, output, &push, groups)?;
+        if let Some(capture) = capture {
+            transition(flight, capture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
         Ok(result.map(|result| {
             transition(flight, &result, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             quad(&result, scissor, canvas, false)
@@ -843,7 +891,7 @@ fn ensure(
     let (width, height) = slot.as_ref().map_or((size[0], size[1]), |image| {
         (image.width.max(size[0]), image.height.max(size[1]))
     });
-    let image = create_scratch(device, format, width.max(1), height.max(1), usage)?;
+    let image = create_scratch(device, format, width.max(1), height.max(1), usage, false)?;
     retained.extend(slot.replace(Rc::clone(&image)));
     Ok(image)
 }
@@ -876,12 +924,65 @@ fn ensure_scene(flight: &mut Flight, target: &Image) -> Result<Rc<Image>, Error>
 
 /// Allocates a device-local scratch image with one view. It reports the nominal fourcc
 /// `Abgr8888`; nothing outside this module reads the format of a scratch image.
+/// A premultiplied RGBA8 capture image, shared by every lane of the device.
+pub(super) fn create_capture(
+    device: &Rc<Device>,
+    width: u32,
+    height: u32,
+) -> Result<Rc<Image>, Error> {
+    let usage = vk::ImageUsageFlags::STORAGE
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    create_scratch(
+        device,
+        COPY_FORMAT,
+        width.max(1),
+        height.max(1),
+        usage,
+        true,
+    )
+}
+
+/// Clears the captures of `draws` to transparent, for a lane that cannot filter them.
+pub(super) fn clear_captures(flight: &mut Flight, draws: &[Draw]) {
+    for draw in draws {
+        let Draw::Blur {
+            capture: Some(capture),
+            ..
+        } = draw
+        else {
+            continue;
+        };
+        if !flight.images.iter().any(|image| Rc::ptr_eq(image, capture)) {
+            flight.images.push(Rc::clone(capture));
+        }
+        let destination = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        transition(flight, capture, destination);
+        let clear = vk::ClearColorValue { float32: [0.0; 4] };
+        // SAFETY: The capture is retained by this flight, in TRANSFER_DST_OPTIMAL layout,
+        // and was created with transfer-destination usage.
+        unsafe {
+            flight.device.raw.cmd_clear_color_image(
+                flight.command,
+                capture.raw,
+                destination,
+                &clear,
+                &[super::color_range()],
+            );
+        };
+        transition(flight, capture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
+}
+
+/// An image in `format` that is `shared` across the families of the device's lanes, or
+/// owned by the one lane recording it.
 fn create_scratch(
     device: &Rc<Device>,
     format: vk::Format,
     width: u32,
     height: u32,
     usage: vk::ImageUsageFlags,
+    shared: bool,
 ) -> Result<Rc<Image>, Error> {
     if width > device.max_dimension || height > device.max_dimension {
         return Err(Error::Invalid("blur scratch exceeds device limits"));
@@ -906,7 +1007,11 @@ fn create_scratch(
         swapchain: None,
         uses: Cell::new([0; 2]),
     };
-    let info = vk::ImageCreateInfo::default()
+    let mut families: Vec<u32> = device.lanes.iter().map(|lane| lane.family).collect();
+    families.sort_unstable();
+    families.dedup();
+    let concurrent = shared && families.len() > 1;
+    let mut info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
         .extent(vk::Extent3D {
@@ -919,8 +1024,15 @@ fn create_scratch(
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .sharing_mode(if concurrent {
+            vk::SharingMode::CONCURRENT
+        } else {
+            vk::SharingMode::EXCLUSIVE
+        })
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    if concurrent {
+        info = info.queue_family_indices(&families);
+    }
     // SAFETY: Dimensions are within device limits; these formats support storage and
     // sampling with optimal tiling on every Vulkan device.
     image.raw = unsafe { device.raw.create_image(&info, None) }?;
@@ -983,6 +1095,7 @@ mod tests {
                 scissor: [4, 30, 10, 10],
                 settings,
                 mask: None,
+                capture: None,
             },
             // Larger than the first sample area, so the frame grows its scratch images.
             Draw::Blur {
@@ -992,6 +1105,7 @@ mod tests {
                     bounds: [10.0, 6.0, 40.0, 26.0],
                     radius: 6.0,
                 }),
+                capture: None,
             },
         ];
         let _sync = engine.draw(&target, &draws, &[]).expect("draw");

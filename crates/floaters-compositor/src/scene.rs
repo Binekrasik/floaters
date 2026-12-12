@@ -682,7 +682,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::actions::Action)>,
     pub(crate) layers: &'a [crate::layers::Layer],
     pub(crate) layer_blur: &'a crate::config::schema::LayerBlur,
-    /// Whether the output suspends optional effects: backdrop blur and window shadows.
+    /// Whether the output suspends window shadows. Its backdrops learn about suspended live
+    /// blur from [`blur::Backdrops::begin`].
     pub(crate) effects_suspended: bool,
     pub(crate) preview: &'a mut crate::preview::Previews,
     pub(crate) windows: &'a mut std::collections::HashMap<floaters_core::WindowId, ManagedWindow>,
@@ -852,7 +853,13 @@ impl Scene<'_> {
             ];
             elements.extend(
                 backdrops
-                    .element(blur::BackdropKey::SecureSnapshot, output, 0.0, settings)
+                    .element(
+                        blur::BackdropKey::SecureSnapshot,
+                        output,
+                        0.0,
+                        settings,
+                        1.0,
+                    )
                     .map(SceneElement::from),
             );
             elements.extend(desktop);
@@ -1084,7 +1091,7 @@ impl Scene<'_> {
         {
             elements.extend(
                 backdrops
-                    .element(blur::BackdropKey::Switcher, bounds, radius, settings)
+                    .element(blur::BackdropKey::Switcher, bounds, radius, settings, 1.0)
                     .map(SceneElement::from),
             );
         }
@@ -1263,7 +1270,7 @@ impl Scene<'_> {
                         );
                         elements.extend(
                             backdrops
-                                .element(key, region, radius, settings.at_strength(visual.blur))
+                                .element(key, region, radius, settings, visual.blur)
                                 .map(SceneElement::from),
                         );
                     }
@@ -1386,15 +1393,12 @@ impl State {
                     caption_hover,
                     layers: &self.layers,
                     effects_suspended: output.effects.suspended(),
-                    layer_blur: if output.effects.suspended() {
-                        &crate::config::schema::SUSPENDED_LAYER_BLUR
-                    } else {
-                        self.config
-                            .as_ref()
-                            .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
-                                &config.active().layer_blur
-                            })
-                    },
+                    layer_blur: self
+                        .config
+                        .as_ref()
+                        .map_or(&crate::config::schema::DEFAULT_LAYER_BLUR, |config| {
+                            &config.active().layer_blur
+                        }),
                     preview: &mut self.preview,
                     windows: &mut self.windows,
                     x11_popups: &self.xwayland.popups,
@@ -1882,6 +1886,8 @@ impl NativeOutput {
     ) -> Result<()> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
+        self.backdrops
+            .begin(self.effects.suspended(), std::time::Instant::now());
         let (elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.render_origin(), &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
@@ -2078,6 +2084,9 @@ impl NativeOutput {
                 surface_primary_scanout_output,
             );
         }
+        let schedule = &mut self.schedule;
+        self.backdrops
+            .schedule(handle, || schedule.request_damage());
         Ok(())
     }
 }
