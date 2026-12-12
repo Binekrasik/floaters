@@ -1308,6 +1308,7 @@ impl crate::protocol::State {
             .expect("configuration initialized")
             .active();
         let (animations, keyboard) = (active.animations.clone(), active.keyboard.clone());
+        self.stylus.acceleration = active.stylus.acceleration;
         self.animations.configure(animations);
         self.apply_keyboard(&keyboard);
         self.handle
@@ -1358,6 +1359,7 @@ impl crate::protocol::State {
         };
         if previous != config.generation() {
             let settings = config.active().clone();
+            self.stylus.acceleration = settings.stylus.acceleration;
             self.animations.configure(settings.animations.clone());
             self.apply_keyboard(&settings.keyboard);
             for managed in self.windows.values_mut() {

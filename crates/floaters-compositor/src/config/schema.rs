@@ -20,6 +20,7 @@ const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 256;
 pub(crate) struct Document {
     pub(crate) schema_version: u32,
     pub(crate) pointer: Pointer,
+    pub(crate) stylus: Stylus,
     pub(crate) cursor: Cursor,
     pub(crate) keyboard: Keyboard,
     pub(crate) decorations: Decorations,
@@ -33,6 +34,7 @@ impl Default for Document {
         Self {
             schema_version: 1,
             pointer: Pointer::default(),
+            stylus: Stylus::default(),
             cursor: Cursor::default(),
             keyboard: Keyboard::default(),
             decorations: Decorations::default(),
@@ -48,6 +50,38 @@ impl Default for Document {
 pub(crate) struct Pointer {
     pub(crate) profile: Option<Profile>,
     pub(crate) speed: Option<f64>,
+}
+/// Artist-mode stylus preferences.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Stylus {
+    pub(crate) acceleration: StylusAcceleration,
+}
+/// The gain curve that slows the stylus cursor while the pen moves slowly.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct StylusAcceleration {
+    /// Whether slow pen motion moves the cursor less than the pen.
+    pub(crate) enabled: bool,
+    /// Pen speed, in logical pixels per second, from which the cursor follows the pen one to one.
+    pub(crate) threshold: f64,
+    /// Pen speed, in logical pixels per second, at and below which the gain is `min_gain`.
+    pub(crate) floor: f64,
+    /// The share of the pen's motion the cursor covers at `floor` and slower.
+    pub(crate) min_gain: f64,
+    /// Time constant, in milliseconds, of the exponential smoothing on the pen's speed.
+    pub(crate) smoothing_ms: f64,
+}
+impl Default for StylusAcceleration {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: 240.0,
+            floor: 30.0,
+            min_gain: 0.7,
+            smoothing_ms: 10.0,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -516,6 +550,7 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
         ));
     }
     validate_keyboard(&document.keyboard)?;
+    validate_stylus_acceleration(&document.stylus.acceleration)?;
     validate_visuals(document)?;
     validate_layer_blur(&document.layer_blur)?;
     validate_bindings(document)?;
@@ -708,6 +743,31 @@ fn validate_layer_blur(blur: &LayerBlur) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+fn validate_stylus_acceleration(curve: &StylusAcceleration) -> Result<(), Diagnostic> {
+    for (field, value, min, max) in [
+        ("threshold", curve.threshold, 1.0, 10_000.0),
+        ("floor", curve.floor, 0.0, 10_000.0),
+        ("min_gain", curve.min_gain, 0.1, 1.0),
+        ("smoothing_ms", curve.smoothing_ms, 0.0, 100.0),
+    ] {
+        if !value.is_finite() || !(min..=max).contains(&value) {
+            return Err(error(
+                "out_of_range",
+                &format!("stylus.acceleration.{field}"),
+                format!("Value must be finite and between {min} and {max}"),
+            ));
+        }
+    }
+    if curve.floor >= curve.threshold {
+        return Err(error(
+            "out_of_range",
+            "stylus.acceleration.floor",
+            "Floor must be below threshold",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_visuals(document: &Document) -> Result<(), Diagnostic> {
     let d = &document.decorations;
     for (field, color) in [
@@ -866,6 +926,11 @@ fn normalized_chord(chord: &str) -> Result<Vec<String>, Diagnostic> {
 pub(super) const FIELDS: &[&str] = &[
     "pointer.profile",
     "pointer.speed",
+    "stylus.acceleration.enabled",
+    "stylus.acceleration.threshold",
+    "stylus.acceleration.floor",
+    "stylus.acceleration.min_gain",
+    "stylus.acceleration.smoothing_ms",
     "cursor.theme",
     "cursor.size",
     "keyboard.layouts",

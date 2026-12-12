@@ -175,6 +175,11 @@ pub(super) fn live_field(path: &str) -> bool {
             | "animations.enabled"
             | "animations.duration_scale"
             | "animations.curve"
+            | "stylus.acceleration.enabled"
+            | "stylus.acceleration.threshold"
+            | "stylus.acceleration.floor"
+            | "stylus.acceleration.min_gain"
+            | "stylus.acceleration.smoothing_ms"
     )
 }
 fn application(path: &str) -> &'static str {
@@ -190,7 +195,7 @@ pub(super) fn capabilities() -> Value {
     json!({
         "schema_version": 1, "configuration_version": 2,
         "fields": FIELDS.iter().map(|path| json!({"path":path,"application":application(path)})).collect::<Vec<_>>(),
-        "ranges": {"layer_blur.size":[1,32],"layer_blur.passes":[1,8],"layer_blur.saturation":[0,2],"layer_blur.contrast":[0,2],"layer_blur.color_bias":[-1,1],"pointer.speed":[-1,1],"cursor.size":[16,96],"animations.duration_scale":[0,2],"animations.curve":[0,1],"decorations.border_width":[0,16],"decorations.title_height":[16,64],"decorations.shadow_radius":[0,64],"outputs.rules.position":[-32_768,32_767],"outputs.rules.overscan":[0,10],"outputs.rules.scale":[1,3]},
+        "ranges": {"layer_blur.size":[1,32],"layer_blur.passes":[1,8],"layer_blur.saturation":[0,2],"layer_blur.contrast":[0,2],"layer_blur.color_bias":[-1,1],"pointer.speed":[-1,1],"stylus.acceleration.threshold":[1,10_000],"stylus.acceleration.floor":[0,10_000],"stylus.acceleration.min_gain":[0.1,1],"stylus.acceleration.smoothing_ms":[0,100],"cursor.size":[16,96],"animations.duration_scale":[0,2],"animations.curve":[0,1],"decorations.border_width":[0,16],"decorations.title_height":[16,64],"decorations.shadow_radius":[0,64],"outputs.rules.position":[-32_768,32_767],"outputs.rules.overscan":[0,10],"outputs.rules.scale":[1,3]},
         "limits":{"file_bytes":65_536,"expanded_bytes":262_144,"nesting":16,"bindings":256,"keyboard_layouts":4,"output_rules":32,"layer_blur_namespaces":64,"subscriptions":8,"subscription_queue_bytes":65_536,"request_records":256,"client_epochs":32},
         "preview_lease_ms":5000,"preview_max_hz":60,"epoch_lifetime_ms":600_000,
         "risky_live_changes":true,"native_output_changes":"per_output","nested_outputs":"parent_controlled",

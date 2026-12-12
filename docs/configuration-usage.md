@@ -113,6 +113,21 @@ options = "ctrl:nocaps,compose:ralt"
 
 Names contain letters, digits, `_` and `-`, and options also `:` and `+`. Validation compiles the keymap against the installed XKB data, so an unknown layout or variant rejects the document. All three fields apply live: the keymap is rebuilt, sent to clients, starts on the first listed layout and resets the switching order. XKB options that switch groups on their own, such as `grp:alt_shift_toggle`, keep working alongside Super+Space.
 
+## Stylus
+
+```toml
+[stylus.acceleration]
+enabled = false
+threshold = 240.0
+floor = 30.0
+min_gain = 0.7
+smoothing_ms = 10.0
+```
+
+`enabled = true` slows the artist-mode stylus cursor while the pen moves slowly. At and above `threshold` logical pixels per second the cursor follows the pen one to one. Below it the cursor covers less ground than the pen, easing along a smoothstep down to `min_gain` of the pen's motion at `floor` logical pixels per second and slower. The pen's speed is smoothed exponentially with a time constant of `smoothing_ms`; 0 uses each event's speed as is. `threshold` and `floor` range from 0 to 10000 (`threshold` from 1) and `floor` must be below `threshold`; `min_gain` ranges from 0.1 to 1 and `smoothing_ms` from 0 to 100.
+
+The cursor moves by the pen's scaled motion, so after slow strokes it sits off the pen's absolute position; it returns under the pen each time the pen enters proximity. Tablet-aware clients receive the cursor's position, so their strokes are scaled the same way. All five fields apply live, from the next stylus event.
+
 ## Command-line client
 
 Version-1 desktop commands retain their contract. Configuration requests use version 2 on the same owner-only Unix socket, with same-user peer credential checks.
