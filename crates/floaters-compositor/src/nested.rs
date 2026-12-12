@@ -231,6 +231,7 @@ impl ApplicationHandler for Application {
 pub(crate) fn run(options: &Options) -> Result<()> {
     let mut compositor_loop =
         CompositorLoop::<State>::try_new().context("create nested compositor event loop")?;
+    crate::lifecycle::stop_on_termination(&compositor_loop.handle())?;
     let mut host_loop = EventLoop::builder()
         .with_wayland()
         .build()

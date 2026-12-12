@@ -136,7 +136,7 @@ impl State {
     pub(crate) fn apply_action(&mut self, action: Action, target: Option<WindowId>) {
         match action {
             Action::Exit => {
-                self.running = false;
+                self.exit_session();
                 return;
             }
             Action::SwitchVt(vt) => {

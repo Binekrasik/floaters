@@ -1122,6 +1122,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     let mut event_loop =
         EventLoop::<State>::try_new().context("create headless compositor event loop")?;
     let handle = event_loop.handle();
+    crate::lifecycle::stop_on_termination(&handle)?;
     let mut display = Display::<State>::new().context("create headless Wayland display")?;
     let mut state = State::new_with_safe_mode(
         display.handle(),

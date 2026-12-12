@@ -81,6 +81,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     let _console = crate::kmscon::ConsoleHandoff::release();
     let mut event_loop = EventLoop::<State>::try_new().context("create event loop")?;
     let handle = event_loop.handle();
+    crate::lifecycle::stop_on_termination(&handle)?;
     let mut display = Display::<State>::new().context("create Wayland display")?;
     let (session, notifier) = LibSeatSession::new().context("open local seat")?;
     if !session.is_active() {

@@ -18,6 +18,7 @@ mod kmscon;
 mod latency;
 mod layer_motion;
 mod layers;
+mod lifecycle;
 mod nested;
 mod output_modes;
 mod outputs;

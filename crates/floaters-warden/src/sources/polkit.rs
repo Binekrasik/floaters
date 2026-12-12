@@ -669,8 +669,32 @@ async fn display_session(connection: &zbus::Connection) -> Result<Option<String>
     Ok(Some(id).filter(|id| !id.is_empty()))
 }
 
-/// The ID of the logind session the warden runs in.
+/// The ID of the logind session the warden runs in, or the one `XDG_SESSION_ID` names when the
+/// warden runs outside any session, as under uwsm, which starts the compositor as a user service
+/// and passes it the login session's ID.
 async fn session_id(connection: &zbus::Connection) -> Result<String> {
+    match session_of_process(connection).await {
+        Ok(id) => Ok(id),
+        Err(error) => {
+            let Some(id) = std::env::var("XDG_SESSION_ID")
+                .ok()
+                .filter(|id| valid_session_id(id))
+            else {
+                return Err(error);
+            };
+            tracing::info!(session = id, "not in a login session; using XDG_SESSION_ID");
+            Ok(id)
+        }
+    }
+}
+
+/// Whether `id` looks like a logind session ID, which is short and alphanumeric.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The ID of the logind session that contains the warden's process.
+async fn session_of_process(connection: &zbus::Connection) -> Result<String> {
     let reply = connection
         .call_method(
             Some("org.freedesktop.login1"),
@@ -699,6 +723,15 @@ async fn session_id(connection: &zbus::Connection) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_ids_from_the_environment_are_short_and_alphanumeric() {
+        assert!(valid_session_id("3"));
+        assert!(valid_session_id("c2"));
+        assert!(!valid_session_id(""));
+        assert!(!valid_session_id("../3"));
+        assert!(!valid_session_id(&"9".repeat(65)));
+    }
 
     #[test]
     fn helper_lines_parse_and_unescape() {
