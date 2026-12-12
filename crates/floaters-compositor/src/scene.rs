@@ -1591,7 +1591,10 @@ impl NativeOutput {
     /// Feeds one frame's render wait to the overlap policy and to effect suspension.
     fn observe_render_wait(&mut self, wait: Duration) {
         self.schedule.observe_render_wait(wait);
-        if let Some(suspended) = self.effects.observe(wait, self.schedule.interval()) {
+        if let Some(suspended) =
+            self.effects
+                .observe(wait, self.schedule.interval(), std::time::Instant::now())
+        {
             tracing::info!(
                 output = %self.output.name(),
                 suspended,

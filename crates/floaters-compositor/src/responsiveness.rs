@@ -257,6 +257,25 @@ impl State {
         }
         self.refresh_recovery_prompt(now);
         self.check_file_limit();
+        self.wake_suspended_effects(now);
+    }
+    /// Draws a frame on outputs whose suspended blur may return, which an idle output would
+    /// otherwise never draw.
+    fn wake_suspended_effects(&mut self, now: Instant) {
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                if output.effects.recovery_due(now) {
+                    output.schedule.request_damage();
+                }
+            }
+        }
+        if let Some(headless) = &mut self.headless {
+            for output in &mut headless.outputs {
+                if output.effects.recovery_due(now) {
+                    output.schedule.request_damage();
+                }
+            }
+        }
     }
     /// Warns once the compositor nears its open-file limit, and again only after the use fell
     /// back below nine tenths of it.
