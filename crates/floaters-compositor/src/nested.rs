@@ -473,6 +473,7 @@ impl State {
             nested.output.set_preferred(mode);
             self.policy.add_output(nested.id, area)?;
         }
+        self.update_xdg_outputs();
         self.refresh_layers()?;
         self.configure_windows();
         Ok(())

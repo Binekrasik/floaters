@@ -433,7 +433,6 @@ The following protocol extensions are planned:
 | Protocol | Planned functionality |
 | --- | --- |
 | `wp_fractional_scale_manager_v1` | Per-surface fractional scale preferences for sharp UI on scaled and mixed-DPI displays. |
-| `zxdg_output_manager_v1` | Logical monitor positions and sizes for multi-monitor and mixed-DPI layouts. |
 | `zwp_text_input_manager_v3` | Desktop input methods, text composition and candidate-window placement. |
 | `ext_data_control_manager_v1`, `zwlr_data_control_manager_v1` | Clipboard management and background clipboard synchronization. |
 | `xdg_toplevel_icon_manager_v1` | Application-provided per-window icons for shell UI. |

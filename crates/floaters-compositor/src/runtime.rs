@@ -453,6 +453,7 @@ impl State {
         for (id, area) in areas {
             self.policy.add_output(id, area)?;
         }
+        self.update_xdg_outputs();
         self.remap_pending_windows();
         self.refresh_layers()?;
         if let Some(backend) = &mut self.backend {

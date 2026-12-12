@@ -25,6 +25,7 @@ mod switcher_content;
 mod toplevel_drag;
 mod viewporter;
 mod window_actions;
+mod xdg_output;
 
 fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_ne_bytes()).collect()

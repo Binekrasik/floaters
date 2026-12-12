@@ -208,7 +208,7 @@ impl HeadlessOutput {
         )
     }
 
-    fn area(&self) -> Option<Rect> {
+    pub(crate) fn area(&self) -> Option<Rect> {
         if !self.enabled {
             return None;
         }

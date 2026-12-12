@@ -145,6 +145,7 @@ pub(crate) struct State {
     pub(crate) cursor_theme: crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
     pub(crate) toplevel_drags: crate::toplevel_drag::ToplevelDrags,
+    pub(crate) xdg_outputs: crate::xdg_output::XdgOutputs,
     drag_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
     cursor_animation: Option<RegistrationToken>,
     pub(crate) pointer_sample: Option<Duration>,
@@ -256,6 +257,7 @@ impl State {
         PointerConstraintsState::new::<Self>(&display);
         CursorShapeManagerState::new::<Self>(&display);
         crate::toplevel_drag::init(&display);
+        crate::xdg_output::init(&display);
         crate::switcher::content::init(&display);
         crate::shell_surface::init(&display);
         crate::secure::init(&display);
@@ -291,6 +293,7 @@ impl State {
             cursor_theme,
             drag_icon: None,
             toplevel_drags: crate::toplevel_drag::ToplevelDrags::default(),
+            xdg_outputs: crate::xdg_output::XdgOutputs::default(),
             drag_bounds: None,
             cursor_animation: None,
             pointer_sample: None,

@@ -80,6 +80,7 @@ impl State {
                 self.policy.remove_output(id)?;
             }
         }
+        self.update_xdg_outputs();
         self.cancel_pointer_input();
         self.refresh_layers()?;
         self.configure_windows();

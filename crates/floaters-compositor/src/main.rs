@@ -40,6 +40,7 @@ mod toplevel_drag;
 mod touch;
 mod warden;
 mod window;
+mod xdg_output;
 mod xwayland;
 
 fn main() -> anyhow::Result<()> {
