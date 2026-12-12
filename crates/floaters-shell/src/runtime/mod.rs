@@ -584,10 +584,19 @@ impl RuntimeState {
             .position(|seat| seat.keyboard.as_ref() == Some(keyboard))
     }
 
-    fn sync_outputs(&mut self) {
+    /// Rebuilds the display list from the bound outputs, leaving out `gone`.
+    ///
+    /// sctk reports a removed output before it drops it from [`OutputState::outputs`], so the
+    /// removal handler passes it as `gone`. Counting it as connected would keep its display
+    /// served, and compositors reuse global names: the same output enabled again comes back
+    /// under the same [`DisplayId`] and would never get its taskbar and wallpaper.
+    fn sync_outputs(&mut self, gone: Option<&WlOutput>) {
         let mut displays = Vec::new();
         let mut wl_outputs = HashMap::new();
         for output in self.inner.globals.outputs.outputs() {
+            if gone == Some(&output) {
+                continue;
+            }
             if let Some(info) = self.inner.globals.outputs.info(&output)
                 && let Some(desc) = describe_output(&info)
             {
@@ -1146,7 +1155,7 @@ pub(crate) fn run(
         .map_err(|error| anyhow!("register Wayland source: {error}"))?;
 
     // Start the shell now that outputs are populated.
-    state.sync_outputs();
+    state.sync_outputs(None);
     {
         let mut cx = ShellContext {
             inner: &mut state.inner,
@@ -1252,15 +1261,15 @@ impl OutputHandler for RuntimeState {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
-        self.sync_outputs();
+        self.sync_outputs(None);
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
-        self.sync_outputs();
+        self.sync_outputs(None);
     }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
-        self.sync_outputs();
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        self.sync_outputs(Some(&output));
     }
 }
 

@@ -4,7 +4,8 @@
 Starts an isolated headless compositor with two simulated outputs and `--test-input`, then checks
 `config.outputs`, moves an output with a window on it, confirms a mode change on the card with a
 synthetic click, lets a disable trial time out, snaps on a rotated output, drags a window across
-two outputs, and captures every output to PNG. It never
+two outputs, and captures every output to PNG. A second compositor runs the shell and checks that
+an output turned off and on again gets its taskbar and wallpaper back. It never
 touches the running desktop: the compositor gets its own runtime directory, XDG directories and
 configuration file, and runs in its own process group.
 """
@@ -34,7 +35,7 @@ CLEAR = (9, 11, 17)
 
 
 class Compositor:
-    def __init__(self, profile, artifacts):
+    def __init__(self, profile, artifacts, extra_arguments=()):
         self.artifacts = artifacts
         self.runtime = Path(tempfile.mkdtemp(prefix="fo-", dir=f"/run/user/{os.getuid()}"))
         os.chmod(self.runtime, 0o700)
@@ -60,6 +61,7 @@ class Compositor:
                 "--test-input", "--config", str(self.config),
                 "--headless-output", "1920x1080@60,1280x720@60;edid=MSI:G2712:SN-1",
                 "--headless-output", "1280x1024@75;vrr",
+                *extra_arguments,
             ],
             env=self.env,
             stdout=self.log,
@@ -448,6 +450,46 @@ def run(profile, artifacts):
     print(f"output configuration smoke passed; artifacts in {artifacts}")
 
 
+def shell_layers(compositor):
+    return sorted(
+        (layer["namespace"], layer["output"])
+        for layer in compositor.snapshot()["layers"]
+        if layer["namespace"] in ("floaters-taskbar", "floaters-wallpaper")
+    )
+
+
+def run_shell(profile, artifacts):
+    """The shell reopens its layers on an output that is turned off and on again.
+
+    The output comes back under its old wl_output global name, so a shell that still counted the
+    removed output as served would leave it bare.
+    """
+    artifacts.mkdir(parents=True, exist_ok=True)
+    compositor = Compositor(profile, artifacts, ("--shell",))
+    try:
+        full = [
+            ("floaters-taskbar", 1), ("floaters-taskbar", 2), ("floaters-wallpaper", 1), ("floaters-wallpaper", 2)
+        ]
+        compositor.wait_for(lambda: shell_layers(compositor) == full, "shell layers on both outputs", 20)
+        first, second = (output["identity"] for output in compositor.outputs()["outputs"])
+        settings = Settings(compositor)
+        for enabled, expected in ((False, full[::2]), (True, full)):
+            request = settings.apply([rule(first), rule(second, enabled=enabled, position=(1920, 0))])
+            result = settings.wait(request, {"trial", "rejected"})
+            assert result["state"] == "trial", result
+            compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
+            compositor.key(KEY_ENTER)
+            result = settings.wait(request, {"committed", "reverted"})
+            assert result["state"] == "committed", result
+            compositor.wait_for(lambda: shell_layers(compositor) == expected, f"shell layers {expected}")
+        print("shell follows an output turned off and on again: ok")
+    finally:
+        compositor.close()
+    log = (artifacts / "floaters.log").read_text(errors="replace")
+    for marker in ("panicked", "Validation Error", "VUID-"):
+        assert marker not in log, f"{marker} in compositor log"
+
+
 def try_capture(compositor, output):
     response = compositor.request(
         {"type": "capture", "output": output, "path": str(compositor.artifacts / f"{output}.png")}
@@ -468,6 +510,7 @@ def main():
     artifacts = arguments.artifacts or Path(tempfile.mkdtemp(prefix="floaters-outputs-"))
     artifacts.mkdir(parents=True, exist_ok=True)
     run(profile, artifacts)
+    run_shell(profile, artifacts / "shell")
 
 
 if __name__ == "__main__":
