@@ -42,6 +42,8 @@ const TOOLTIP_PADDING: u32 = 8;
 pub(crate) const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 /// Delay before a hover opens a group's preview panel.
 pub(crate) const HOVER_OPEN: std::time::Duration = std::time::Duration::from_millis(350);
+/// Hover time on another taskbar button before an open picker moves to it.
+pub(crate) const PICKER_SWITCH: std::time::Duration = std::time::Duration::from_millis(80);
 /// Travel allowance from a taskbar button into its picker.
 pub(crate) const HOVER_TRAVEL: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -294,7 +296,8 @@ pub(crate) struct PickerState {
     /// Whether this surface carries a shadow margin and shaped blur; fixed for its lifetime.
     pub(crate) shaped: bool,
     work_area: Rect,
-    anchor_x: u32,
+    /// The centre of the taskbar button the picker opened above.
+    anchor_centre: u32,
     pub(crate) placement: PopupSurface,
     pub(crate) cards: Vec<CardLayout>,
     /// Identifies this picker across replacement churn; never reused.
@@ -1036,20 +1039,20 @@ impl Shell {
                     .position(|candidate| candidate.key == key)?;
                 panel.bar.target_of(index)
             })
-            .map_or(8, |rect| rect.x);
-        let anchor = if self.theme.is_rtl() {
-            let panel_width = self
-                .work_area(display, cx)
-                .map_or(0, |area| self.picker_panel_width(area, group.windows.len()));
-            anchor.saturating_add(48).saturating_sub(panel_width)
-        } else {
-            anchor
-        };
-        if let Some(picker) = &mut self.picker
-            && picker.display == display
-            && picker.group == key
-        {
-            if pinned && !picker.pinned {
+            .map_or(8, |rect| rect.x + rect.width / 2);
+        let shown_here = self
+            .picker
+            .as_ref()
+            .filter(|picker| picker.display == display)
+            .map(|picker| picker.group == key);
+        if let Some(same_group) = shown_here {
+            if !same_group {
+                self.move_picker(key, group.windows, anchor, cx);
+            }
+            if let Some(picker) = &mut self.picker
+                && pinned
+                && !picker.pinned
+            {
                 picker.pinned = true;
                 cx.set_keyboard_focus(picker.surface, true);
             }
@@ -1058,6 +1061,52 @@ impl Shell {
         self.close_all_menus(cx);
         self.close_picker(cx);
         self.build_picker(display, key, group.windows, 0, 0, pinned, anchor, cx);
+    }
+
+    /// Shows `key`'s windows in the open picker, moved above the button centred at `anchor`.
+    ///
+    /// The surface stays and the compositor glides it to its new place, so moving along the
+    /// taskbar slides one picker from button to button instead of closing and reopening it.
+    fn move_picker(
+        &mut self,
+        key: GroupKey,
+        windows: Vec<u64>,
+        anchor: u32,
+        cx: &mut ShellContext<'_>,
+    ) {
+        if let Some(timer) = self.picker_hide_timer.take() {
+            cx.cancel_timer(timer);
+        }
+        let title_row = self.theme.picker_title_height();
+        let direction = self.locale.direction;
+        let output_size = self
+            .picker
+            .as_ref()
+            .and_then(|picker| self.output_size(picker.display, cx));
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let windows: Vec<u64> = windows.into_iter().take(MAX_PREVIEW_CARDS).collect();
+        let reflowed =
+            layout::picker_layout(picker.work_area, anchor, &windows, 0, title_row, direction);
+        let (output_width, output_height) =
+            output_size.unwrap_or((picker.work_area.right(), picker.work_area.bottom()));
+        let margin = if picker.shaped { SHADOW_MARGIN } else { 0 };
+        picker.placement =
+            layout::popup_surface(reflowed.panel, margin, output_width, output_height);
+        picker.group = key;
+        picker.windows = windows;
+        picker.selected = 0;
+        picker.first_visible = 0;
+        picker.columns = reflowed.columns;
+        picker.capacity = reflowed.capacity;
+        picker.cards = reflowed.cards;
+        picker.anchor_centre = anchor;
+        picker.hovered = None;
+        picker.pressed = None;
+        let (surface, rect) = (picker.surface, picker.placement.surface);
+        cx.place_layer(surface, rect);
+        cx.mark_dirty(surface);
     }
 
     #[expect(
@@ -1072,7 +1121,7 @@ impl Shell {
         selected: usize,
         first_visible: usize,
         pinned: bool,
-        anchor_x: u32,
+        anchor_centre: u32,
         cx: &mut ShellContext<'_>,
     ) {
         let Some(work_area) = self.work_area(display, cx) else {
@@ -1086,7 +1135,7 @@ impl Shell {
         let direction = self.locale.direction;
         let picker_layout = layout::picker_layout(
             work_area,
-            anchor_x,
+            anchor_centre,
             &windows,
             first_visible,
             title_row,
@@ -1130,7 +1179,7 @@ impl Shell {
             capacity: picker_layout.capacity,
             shaped,
             work_area,
-            anchor_x,
+            anchor_centre,
             placement,
             cards: picker_layout.cards,
             session,
@@ -1139,21 +1188,6 @@ impl Shell {
             hovered: None,
             pressed: None,
         });
-    }
-
-    /// Width of a picker panel showing `windows` cards in `work_area`.
-    fn picker_panel_width(&self, work_area: Rect, windows: usize) -> u32 {
-        let ids: Vec<u64> = (0..windows.min(MAX_PREVIEW_CARDS) as u64).collect();
-        layout::picker_layout(
-            work_area,
-            0,
-            &ids,
-            0,
-            self.theme.picker_title_height(),
-            self.locale.direction,
-        )
-        .panel
-        .width
     }
 
     /// The window images this picker's next commit should declare, in surface coordinates.
@@ -1198,7 +1232,7 @@ impl Shell {
         let selected_index = picker.selected;
         let first_visible = picker.first_visible;
         let pinned = picker.pinned;
-        let anchor_x = picker.anchor_x;
+        let anchor_centre = picker.anchor_centre;
         let Some(group) = self.group(display, &key).cloned() else {
             self.close_picker(cx);
             return;
@@ -1239,7 +1273,7 @@ impl Shell {
                 selected,
                 first_visible,
                 pinned,
-                anchor_x,
+                anchor_centre,
                 cx,
             );
         }
@@ -1260,7 +1294,7 @@ impl Shell {
         };
         let reflowed = layout::picker_layout(
             picker.work_area,
-            picker.anchor_x,
+            picker.anchor_centre,
             &windows,
             first_visible,
             title_row,
@@ -1295,7 +1329,7 @@ impl Shell {
         };
         let reflowed = layout::picker_layout(
             picker.work_area,
-            picker.anchor_x,
+            picker.anchor_centre,
             &picker.windows,
             first,
             title_row,
@@ -1431,7 +1465,7 @@ impl Shell {
         }
         let reflowed = layout::picker_layout(
             picker.work_area,
-            picker.anchor_x,
+            picker.anchor_centre,
             &picker.windows,
             first,
             title_row,

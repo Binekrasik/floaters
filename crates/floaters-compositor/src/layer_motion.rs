@@ -1,8 +1,9 @@
 //! Opening and closing transitions of the shell's popup surfaces.
 //!
 //! Opacity, the upward lift and the backdrop strength all follow one eased progress, so the blur
-//! cannot appear as a bare rectangle before the tint. Nothing runs while no transition is active:
-//! the timer starts when one begins and drops itself once none remain.
+//! cannot appear as a bare rectangle before the tint. A [`Glide`] moves a shown surface from where
+//! it was drawn to a new place. Nothing runs while no transition is active: the timer starts when
+//! one begins and drops itself once none remain.
 use crate::{animations, config::schema::Animations};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,9 @@ const MENU_OPEN: Duration = Duration::from_millis(140);
 const MENU_CLOSE: Duration = Duration::from_millis(90);
 const TOOLTIP_OPEN: Duration = Duration::from_millis(110);
 const TOOLTIP_CLOSE: Duration = Duration::from_millis(70);
-const POPUP_FADE: Duration = Duration::from_millis(80);
+const PREVIEW_OPEN: Duration = Duration::from_millis(160);
+const PREVIEW_CLOSE: Duration = Duration::from_millis(110);
+const GLIDE: Duration = Duration::from_millis(180);
 
 /// How a namespace moves on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,8 +26,9 @@ pub(crate) enum Style {
     Rise,
     /// Opacity plus a 3 px upward movement, for taskbar tooltips.
     Float,
-    /// Opacity only, for previews.
-    Fade,
+    /// Opacity plus a 12 px upward movement out of the taskbar, for window previews, which
+    /// also glide from button to button.
+    Slide,
 }
 
 impl Style {
@@ -34,7 +38,7 @@ impl Style {
             "floaters-launcher" => Some(Self::Lift),
             "floaters-menu" => Some(Self::Rise),
             "floaters-tooltip" => Some(Self::Float),
-            "floaters-picker" => Some(Self::Fade),
+            "floaters-picker" => Some(Self::Slide),
             _ => None,
         }
     }
@@ -47,7 +51,8 @@ impl Style {
             (Self::Rise, Phase::Closing) => MENU_CLOSE,
             (Self::Float, Phase::Opening) => TOOLTIP_OPEN,
             (Self::Float, Phase::Closing) => TOOLTIP_CLOSE,
-            (Self::Fade, _) => POPUP_FADE,
+            (Self::Slide, Phase::Opening) => PREVIEW_OPEN,
+            (Self::Slide, Phase::Closing) => PREVIEW_CLOSE,
         }
     }
 
@@ -57,8 +62,13 @@ impl Style {
             Self::Lift => 8.0,
             Self::Rise => 6.0,
             Self::Float => 3.0,
-            Self::Fade => 0.0,
+            Self::Slide => 12.0,
         }
+    }
+
+    /// Whether the surface glides to a new place instead of jumping there.
+    pub(crate) const fn glides(self) -> bool {
+        matches!(self, Self::Slide)
     }
 }
 
@@ -84,6 +94,8 @@ pub(crate) struct Transition {
 pub(crate) struct Visual {
     /// Surface and preview opacity, 0 to 1.
     pub(crate) alpha: f32,
+    /// Rightward offset in logical pixels.
+    pub(crate) x_offset: i32,
     /// Downward offset in logical pixels.
     pub(crate) y_offset: i32,
     /// Strength of the backdrop filter, 0 to 1.
@@ -93,6 +105,7 @@ pub(crate) struct Visual {
 /// A surface at rest.
 pub(crate) const AT_REST: Visual = Visual {
     alpha: 1.0,
+    x_offset: 0,
     y_offset: 0,
     blur: 1.0,
 };
@@ -169,9 +182,57 @@ impl Transition {
         };
         Visual {
             alpha: visible,
+            x_offset: 0,
             y_offset: ((1.0 - visible) * self.style.lift()).round() as i32,
             blur: visible,
         }
+    }
+}
+
+/// A shown surface moving from where it was drawn to its new place.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Glide {
+    /// Offset from the new place at `started`, in logical pixels.
+    from: (f64, f64),
+    started: Instant,
+    duration: Duration,
+}
+
+impl Glide {
+    /// Starts a glide from `offset` away from the surface's new place, or `None` when the
+    /// configuration turns transitions off.
+    pub(crate) fn start(offset: (i32, i32), settings: &Animations, now: Instant) -> Option<Self> {
+        if !settings.enabled || settings.duration_scale <= 0.0 || offset == (0, 0) {
+            return None;
+        }
+        Some(Self {
+            from: (f64::from(offset.0), f64::from(offset.1)),
+            started: now,
+            duration: GLIDE.mul_f64(settings.duration_scale),
+        })
+    }
+
+    pub(crate) fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= self.duration
+    }
+
+    /// The offset from the new place at `now`, using the configured easing.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the offset shrinks from its start, which fits i32"
+    )]
+    pub(crate) fn offset(&self, settings: &Animations, now: Instant) -> (i32, i32) {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f64();
+        let time = if self.duration.is_zero() {
+            1.0
+        } else {
+            (elapsed / self.duration.as_secs_f64()).clamp(0.0, 1.0)
+        };
+        let remaining = 1.0 - animations::ease(time, settings.curve);
+        (
+            (self.from.0 * remaining).round() as i32,
+            (self.from.1 * remaining).round() as i32,
+        )
     }
 }
 
@@ -192,7 +253,7 @@ mod tests {
         assert_eq!(Style::of("floaters-launcher"), Some(Style::Lift));
         assert_eq!(Style::of("floaters-menu"), Some(Style::Rise));
         assert_eq!(Style::of("floaters-tooltip"), Some(Style::Float));
-        assert_eq!(Style::of("floaters-picker"), Some(Style::Fade));
+        assert_eq!(Style::of("floaters-picker"), Some(Style::Slide));
         assert_eq!(Style::of("floaters-taskbar"), None);
         assert_eq!(Style::of("floaters-switcher"), None);
     }
@@ -255,17 +316,34 @@ mod tests {
     }
 
     #[test]
+    fn a_glide_eases_from_the_old_place_to_the_new_one() {
+        let start = Instant::now();
+        let glide = Glide::start((-120, 8), &settings(), start).unwrap();
+        assert_eq!(glide.offset(&settings(), start), (-120, 8));
+        assert_eq!(
+            glide.offset(&settings(), start + Duration::from_millis(90)),
+            (-60, 4)
+        );
+        let end = start + Duration::from_millis(180);
+        assert!(!glide.finished(start + Duration::from_millis(179)));
+        assert!(glide.finished(end));
+        assert_eq!(glide.offset(&settings(), end), (0, 0));
+        assert!(Glide::start((0, 0), &settings(), start).is_none());
+    }
+
+    #[test]
     fn closing_a_surface_that_has_not_appeared_needs_no_transition() {
-        assert!(Transition::close_from(Style::Fade, 0.0, &settings(), Instant::now()).is_none());
+        assert!(Transition::close_from(Style::Slide, 0.0, &settings(), Instant::now()).is_none());
     }
 
     #[test]
     fn disabled_animations_give_no_transition() {
         let mut off = settings();
         off.enabled = false;
-        assert!(Transition::start(Style::Fade, Phase::Opening, &off, Instant::now()).is_none());
+        assert!(Transition::start(Style::Slide, Phase::Opening, &off, Instant::now()).is_none());
+        assert!(Glide::start((40, 0), &off, Instant::now()).is_none());
         let mut still = settings();
         still.duration_scale = 0.0;
-        assert!(Transition::start(Style::Fade, Phase::Opening, &still, Instant::now()).is_none());
+        assert!(Transition::start(Style::Slide, Phase::Opening, &still, Instant::now()).is_none());
     }
 }

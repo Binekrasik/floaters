@@ -12,7 +12,7 @@ use crate::{
     groups::{GroupKey, TaskGroup},
     layout::{self, AppSlot, BarDensity, BarLayout},
     locale::Strings,
-    popup::{HOVER_OPEN, TOOLTIP_DELAY},
+    popup::{HOVER_OPEN, PICKER_SWITCH, TOOLTIP_DELAY},
     runtime::{
         DisplayId, PaintOutput, ShellContext, TimerAction,
         input::{KeyEvent, PointerButton, PointerEvent},
@@ -300,8 +300,18 @@ impl Shell {
             if let Some(timer) = self.picker_hide_timer.take() {
                 cx.cancel_timer(timer);
             }
+            // With a picker already up the pointer is browsing, so the picker follows it quickly.
+            let delay = if self
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.display == display)
+            {
+                PICKER_SWITCH
+            } else {
+                HOVER_OPEN
+            };
             self.hover_timer = Some(cx.schedule_after(
-                HOVER_OPEN,
+                delay,
                 TimerAction::HoverOpen {
                     display,
                     key: key.clone(),

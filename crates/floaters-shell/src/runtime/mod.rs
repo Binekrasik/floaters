@@ -469,6 +469,20 @@ impl ShellContext<'_> {
         }
     }
 
+    /// Moves and resizes a top-left anchored popup to `rect`, in output coordinates.
+    pub(crate) fn place_layer(&mut self, id: SurfaceId, rect: Rect) {
+        if let Some(surface) = self.inner.surfaces.get_mut(&id) {
+            surface.layer.set_size(rect.width, rect.height);
+            surface.layer.set_margin(
+                i32::try_from(rect.y).unwrap_or(0),
+                0,
+                0,
+                i32::try_from(rect.x).unwrap_or(0),
+            );
+            surface.layer.commit();
+        }
+    }
+
     pub(crate) fn set_keyboard_focus(&mut self, id: SurfaceId, focused: bool) {
         if let Some(surface) = self.inner.surfaces.get(&id)
             && let Some(effects) = &surface.effects

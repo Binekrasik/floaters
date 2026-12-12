@@ -1,6 +1,6 @@
 //! Layer surfaces stay outside window policy. Mapped exclusive zones reserve normal work areas.
 //! The event-loop thread owns layout and focus; rendering retains each surface's buffer guards.
-use crate::layer_motion::{AT_REST, Phase, Style, Transition, Visual};
+use crate::layer_motion::{AT_REST, Glide, Phase, Style, Transition, Visual};
 use crate::protocol::State;
 use crate::shell_surface::{self, Motion};
 use crate::switcher::{chrome::CommittedContent, content};
@@ -35,6 +35,8 @@ pub(crate) struct Layer {
     closing: bool,
     /// The running open or close transition; a close ends by sending `closed`.
     transition: Option<Transition>,
+    /// The move to `location` from where the surface was drawn before.
+    glide: Option<Glide>,
     taskbar: Option<TaskbarLayout>,
 }
 
@@ -57,7 +59,13 @@ impl Layer {
         settings: &crate::config::schema::Animations,
         now: Instant,
     ) -> Point<i32, Logical> {
-        self.location + Point::from((0, self.visual(settings, now).y_offset))
+        let visual = self.visual(settings, now);
+        self.location + Point::from((visual.x_offset, visual.y_offset))
+    }
+
+    /// Whether a transition or glide is running, which needs frames.
+    fn is_moving(&self) -> bool {
+        self.transition.is_some() || self.glide.is_some()
     }
 
     fn is_popup(&self) -> bool {
@@ -79,8 +87,40 @@ impl Layer {
         settings: &crate::config::schema::Animations,
         now: Instant,
     ) -> Visual {
-        self.transition
-            .map_or(AT_REST, |transition| transition.sample(settings, now))
+        let mut visual = self
+            .transition
+            .map_or(AT_REST, |transition| transition.sample(settings, now));
+        if let Some(glide) = self.glide {
+            let (x, y) = glide.offset(settings, now);
+            visual.x_offset += x;
+            visual.y_offset += y;
+        }
+        visual
+    }
+
+    /// Moves the surface to `location`, gliding there when it is shown and its namespace glides.
+    fn place(
+        &mut self,
+        location: Point<i32, Logical>,
+        settings: &crate::config::schema::Animations,
+        now: Instant,
+    ) {
+        if location == self.location {
+            return;
+        }
+        let glides = self.mapped
+            && !self.closing
+            && Style::of(self.surface.namespace()).is_some_and(Style::glides)
+            && shell_surface::effects(self.surface.wl_surface()).motion != Motion::None;
+        // A glide in progress continues from where it has got to.
+        let drawn = self
+            .glide
+            .map_or((0, 0), |glide| glide.offset(settings, now));
+        let offset = self.location - location;
+        self.glide = glides
+            .then(|| Glide::start((offset.x + drawn.0, offset.y + drawn.1), settings, now))
+            .flatten();
+        self.location = location;
     }
 
     /// Starts this surface's close, or closes it at once when it has no transition.
@@ -218,14 +258,20 @@ impl State {
 
     pub(crate) fn arrange_layers(&mut self) -> anyhow::Result<()> {
         let mut changed = false;
+        let settings = self.animations.settings().clone();
+        let now = Instant::now();
         for (id, bounds, output) in self.layer_outputs() {
             let zone = {
                 let mut map = layer_map_for_output(&output);
                 map.arrange();
                 for entry in self.layers.iter_mut().filter(|entry| entry.output == id) {
                     if let Some(geometry) = map.layer_geometry(&entry.surface) {
-                        entry.location = geometry.loc - entry.surface.bbox().loc
-                            + Point::from((bounds.x(), bounds.y()));
+                        entry.place(
+                            geometry.loc - entry.surface.bbox().loc
+                                + Point::from((bounds.x(), bounds.y())),
+                            &settings,
+                            now,
+                        );
                     }
                 }
                 map.non_exclusive_zone()
@@ -248,6 +294,7 @@ impl State {
             self.configure_windows();
         }
         self.reconcile_focus();
+        self.sync_layer_transitions();
         Ok(())
     }
 
@@ -470,9 +517,7 @@ impl State {
 
     /// Starts or stops the frame timer that advances popup transitions.
     fn sync_layer_transitions(&mut self) {
-        if self.layer_transition_timer.is_some()
-            || !self.layers.iter().any(|entry| entry.transition.is_some())
-        {
+        if self.layer_transition_timer.is_some() || !self.layers.iter().any(Layer::is_moving) {
             return;
         }
         match self
@@ -489,6 +534,7 @@ impl State {
             Err(error) => {
                 tracing::warn!(error = ?error.error, "register popup transition timer");
                 for entry in &mut self.layers {
+                    entry.glide = None;
                     if let Some(transition) = entry.transition.take()
                         && transition.phase() == Phase::Closing
                     {
@@ -504,6 +550,9 @@ impl State {
         let now = Instant::now();
         let mut focus_changed = false;
         for entry in &mut self.layers {
+            if entry.glide.is_some_and(|glide| glide.finished(now)) {
+                entry.glide = None;
+            }
             let Some(transition) = entry.transition else {
                 continue;
             };
@@ -520,7 +569,7 @@ impl State {
             self.reconcile_focus();
         }
         self.request_redraw();
-        self.layers.iter().any(|entry| entry.transition.is_some())
+        self.layers.iter().any(Layer::is_moving)
     }
 
     pub(crate) fn layer_focus_at(
@@ -700,6 +749,7 @@ impl WlrLayerShellHandler for State {
             configured: false,
             closing: false,
             transition: None,
+            glide: None,
             taskbar: None,
         });
     }

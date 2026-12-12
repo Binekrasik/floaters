@@ -331,6 +331,15 @@ class Session:
         self.wait_for(lambda: not self.window()["minimized"], "taskbar restore")
         self.action("activate")
 
+    def check_picker_centred(self, slot, bar_y):
+        # The picker's panel, inside equal shadow margins, is centred on its button and its glide
+        # settles there.
+        def centred():
+            x, _, width, _ = self.layer("floaters-picker")["geometry"]
+            return abs(x + width / 2 - self.app_x(slot, 2)) <= 1
+
+        self.wait_for(centred, f"picker centred over button {slot}", timeout=2)
+
     def check_popups(self, bar_y):
         # A multi-window group opens its picker on click and is never minimized as a whole.
         self.click(self.app_x(0, 2), bar_y)
@@ -344,6 +353,20 @@ class Session:
         time.sleep(0.1)
         self.motion(self.app_x(0, 2), bar_y)
         self.wait_for(lambda: self.layer("floaters-picker"), "hover picker", timeout=3)
+        self.check_picker_centred(0, bar_y)
+        # Moving to the next button moves the open picker there instead of closing it.
+        self.motion(self.app_x(1, 2), bar_y)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            picker = self.layer("floaters-picker")
+            assert picker, "picker closed while moving between buttons"
+            if picker["previews"] == [self.window_id]:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("picker did not move to the next button")
+        self.check_picker_centred(1, bar_y)
+        self.capture("shell-picker-moved")
         self.motion(600, 200)
         self.wait_for(lambda: not self.layer("floaters-picker"), "hover picker dismissal", timeout=3)
         # Keyboard selection in a clicked picker activates the chosen window.
@@ -519,8 +542,10 @@ class Session:
         assert [window["id"] for window in before["windows"]] == [window["id"] for window in after["windows"]]
         assert after["outputs"][0]["work_area"] == after["outputs"][0]["geometry"]
         assert self.window()["geometry"] == after["outputs"][0]["geometry"]
+        # The restarted shell reads the test's pins and settings, never the user's.
         self.launch("restarted-shell", [str(self.repository / "target" / profile / "floaters-shell")],
-                    dict(XDG_CURRENT_DESKTOP="Floaters"))
+                    dict(XDG_CURRENT_DESKTOP="Floaters", XDG_DATA_HOME=str(self.artifacts / "data"),
+                         XDG_CONFIG_HOME=str(self.artifacts / "config")))
         self.wait_for(lambda: self.layer("floaters-taskbar"), "shell restart")
         self.wait_for(lambda: self.window()["geometry"] == self.snapshot()["outputs"][0]["work_area"],
                       "restored taskbar reservation")

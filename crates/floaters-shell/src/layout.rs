@@ -672,17 +672,21 @@ pub(crate) fn popup_surface(
     }
 }
 
-const CARD_WIDTH: u32 = 294;
-const CARD_HEIGHT: u32 = 207;
-const CARD_PADDING: u32 = 10;
-const PREVIEW_WIDTH: u32 = 274;
-const PREVIEW_HEIGHT: u32 = 150;
+/// Space between a card's edges and its preview; the title row sits half of it from the top.
+const CARD_PADDING: u32 = 6;
+const PREVIEW_WIDTH: u32 = 216;
+const PREVIEW_HEIGHT: u32 = 122;
 /// Vertical gap between a card's title row and its preview.
-const PREVIEW_GAP: u32 = 7;
-const CLOSE_SIZE: u32 = 28;
-const PICKER_PADDING: u32 = 10;
-const PICKER_GAP: u32 = 10;
-pub(crate) const PICKER_ICON: u32 = 26;
+const PREVIEW_GAP: u32 = 2;
+const CARD_WIDTH: u32 = PREVIEW_WIDTH + CARD_PADDING * 2;
+/// A card with a title row of [`TITLE_ROW`] fits its preview exactly.
+const CARD_HEIGHT: u32 = CARD_PADDING / 2 + TITLE_ROW + PREVIEW_GAP + PREVIEW_HEIGHT + CARD_PADDING;
+/// The title row height cards are sized for; larger text shrinks the preview instead.
+const TITLE_ROW: u32 = 28;
+const CLOSE_SIZE: u32 = 24;
+const PICKER_PADDING: u32 = 6;
+const PICKER_GAP: u32 = 6;
+pub(crate) const PICKER_ICON: u32 = 20;
 
 /// One picker card, panel-local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,7 +713,7 @@ impl CardLayout {
     }
 }
 
-/// The picker's geometry above a taskbar `anchor_x`.
+/// The picker's geometry, centred above a taskbar button whose centre is at `centre_x`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PickerLayout {
     pub(crate) panel: Rect,
@@ -722,7 +726,7 @@ pub(crate) struct PickerLayout {
 /// Lays out cards for `windows`, shrinking them and limiting rows to the work area.
 pub(crate) fn picker_layout(
     work_area: Rect,
-    anchor_x: u32,
+    centre_x: u32,
     windows: &[u64],
     first_visible: usize,
     title_row: u32,
@@ -750,12 +754,11 @@ pub(crate) fn picker_layout(
     let card_height = ((inner_height + PICKER_GAP) / rows_u32 - PICKER_GAP).clamp(1, CARD_HEIGHT);
     let content_width = columns_u32 * card_width + (columns_u32 - 1) * PICKER_GAP;
     let content_height = rows_u32 * card_height + (rows_u32 - 1) * PICKER_GAP;
-    let panel = menu_above(
-        work_area,
-        anchor_x,
+    let (width, height) = (
         content_width + padding_x * 2,
         content_height + padding_y * 2,
     );
+    let panel = menu_above(work_area, centre_x.saturating_sub(width / 2), width, height);
     let first = first_visible.min(windows.len().saturating_sub(1));
     let visible = windows.get(first..).unwrap_or(&[]);
     let cards = visible
@@ -806,7 +809,7 @@ fn card_layout(window: u64, card: Rect, title_row: u32) -> CardLayout {
         icon_size,
     )
     .clamped_to(card);
-    let title_x = (icon.right() + 8).min(close.x);
+    let title_x = (icon.right() + 6).min(close.x);
     let title = Rect::new(
         title_x,
         card.y + inset,
@@ -1334,11 +1337,16 @@ mod tests {
         let layout = picker_layout(work_area, 400, &windows, 0, 28, Direction::LeftToRight);
         assert_eq!(layout.columns, 3);
         assert_eq!(layout.cards.len(), 3);
-        assert_eq!(layout.cards[0].card.width, 294);
-        assert_eq!(layout.cards[0].card.height, 207);
-        assert_eq!(layout.cards[0].preview.width, 274);
-        assert_eq!(layout.cards[0].preview.height, 150);
+        assert_eq!(layout.cards[0].card.width, 228);
+        assert_eq!(layout.cards[0].card.height, 161);
+        assert_eq!(layout.cards[0].preview.width, 216);
+        assert_eq!(layout.cards[0].preview.height, 122);
+        // The preview sits as far from the card's sides as from its bottom.
+        let card = layout.cards[0].card;
+        let preview = layout.cards[0].preview;
+        assert_eq!(preview.x - card.x, card.bottom() - preview.bottom());
         assert!(layout.panel.bottom() <= 1036 - 8);
+        assert_eq!(layout.panel.x + layout.panel.width / 2, 400);
         for (width, height) in [
             (1, 1),
             (8, 8),
@@ -1380,7 +1388,7 @@ mod tests {
         let ltr = picker_layout(area, 400, &windows, 0, 28, Direction::LeftToRight);
         let rtl = picker_layout(area, 400, &windows, 0, 28, Direction::RightToLeft);
         assert!(rtl.cards[0].card.x > rtl.cards[1].card.x);
-        assert_eq!(rtl.cards[0].card.right(), rtl.panel.width - 10);
+        assert_eq!(rtl.cards[0].card.right(), rtl.panel.width - PICKER_PADDING);
         assert_eq!(
             rtl.cards[0].preview,
             ltr.cards[0].preview.mirrored(ltr.panel.width)
