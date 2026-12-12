@@ -64,7 +64,7 @@ impl State {
             return;
         }
         self.super_tap = None;
-        if self.recovery_prompt.is_some() || self.switcher.is_open() {
+        if self.recovery_prompt.is_some() || self.switcher.is_open() || self.screenshot.is_some() {
             self.touch.slots.insert(
                 slot,
                 ActiveTouch {

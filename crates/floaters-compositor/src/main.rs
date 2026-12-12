@@ -29,6 +29,7 @@ mod responsiveness;
 mod runtime;
 mod scene;
 mod scheduling;
+mod screenshot;
 mod secure;
 mod shell_surface;
 mod stylus;

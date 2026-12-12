@@ -1340,6 +1340,7 @@ impl State {
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
                     secure: self.secure.scene(),
+                    screenshot: self.screenshot.as_mut(),
                     overlay,
                 },
                 self.pointer_sample,

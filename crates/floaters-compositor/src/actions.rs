@@ -18,6 +18,8 @@ pub(crate) enum Action {
     ShowDesktop,
     /// A shortcut handed to the shell; not taken while no taskbar is mapped.
     Shell(floaters_ipc::ShellShortcut),
+    /// Starts a rectangle screenshot.
+    Screenshot,
 }
 /// The shell's Super+digit shortcut for an evdev key, which stays layout-independent.
 pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Option<Action> {
@@ -102,6 +104,13 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
         return Some(Action::Cycle(modifiers.shift));
     }
     if modifiers.logo {
+        if modifiers.shift
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && matches!(symbol, keysyms::KEY_s | keysyms::KEY_S)
+        {
+            return Some(Action::Screenshot);
+        }
         if modifiers.ctrl {
             return match symbol {
                 keysyms::KEY_Left => Some(Action::Workspace(-1)),
@@ -141,6 +150,10 @@ impl State {
             }
             Action::Shell(shortcut) => {
                 publish_shell_shortcut(self, shortcut);
+                return;
+            }
+            Action::Screenshot => {
+                self.start_screenshot();
                 return;
             }
             Action::Cycle(backwards) => {
@@ -244,7 +257,8 @@ impl State {
             | Action::Cycle(_)
             | Action::Workspace(_)
             | Action::ShowDesktop
-            | Action::Shell(_) => return,
+            | Action::Shell(_)
+            | Action::Screenshot => return,
         };
         if let Err(error) = result {
             tracing::debug!(?error, "window action rejected");

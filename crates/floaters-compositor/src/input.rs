@@ -153,7 +153,7 @@ impl State {
             InputEvent::PointerAxis { event } => {
                 self.reveal_pointer();
                 self.super_tap = None;
-                if self.recovery_prompt.is_some() {
+                if self.recovery_prompt.is_some() || self.screenshot.is_some() {
                     return;
                 }
                 if let Some(pointer) = self.seat.get_pointer() {
@@ -393,6 +393,8 @@ impl State {
             self.super_tap = None;
         }
         let modal = self.recovery_prompt.is_some() || self.confirm.is_some();
+        let shooting = self.screenshot.is_some();
+        let mut screenshot_cancel = false;
         let card = self.confirm.is_some();
         let secure = self.secure.is_active();
         let mut wait = false;
@@ -505,6 +507,14 @@ impl State {
                     }
                     return FilterResult::Intercept(None);
                 }
+                if shooting {
+                    if matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
+                        return FilterResult::Intercept(action);
+                    }
+                    screenshot_cancel =
+                        key.modified_sym().raw() == smithay::input::keyboard::keysyms::KEY_Escape;
+                    return FilterResult::Intercept(None);
+                }
                 if switcher_open {
                     if matches!(
                         action,
@@ -543,8 +553,11 @@ impl State {
                 config.request_emergency_reset();
             }
         }
-        if modal && state == KeyState::Pressed {
+        if (modal || shooting) && state == KeyState::Pressed {
             self.shortcut_keys.insert(keycode);
+        }
+        if screenshot_cancel && state == KeyState::Pressed {
+            self.cancel_screenshot();
         }
         if let Some((symbol, shift)) = switcher_key {
             self.shortcut_keys.insert(keycode);
@@ -613,7 +626,11 @@ impl State {
         if self.secure.is_active() {
             return self.secure_target_at(position);
         }
-        if self.recovery_prompt.is_some() || self.confirm.is_some() || self.switcher.is_open() {
+        if self.recovery_prompt.is_some()
+            || self.confirm.is_some()
+            || self.switcher.is_open()
+            || self.screenshot.is_some()
+        {
             return None;
         }
         if let Some(focus) = self.layer_focus_at(position, true) {
@@ -734,6 +751,7 @@ impl State {
         }
         if self.recovery_prompt.is_some()
             || self.switcher.is_open()
+            || self.screenshot.is_some()
             || self.layer_focus_at(position, true).is_some()
             || self.x11_popup_focus_at(position).is_some()
         {
@@ -982,6 +1000,9 @@ impl State {
     }
 
     fn compositor_cursor(&self) -> Option<CursorIcon> {
+        if self.screenshot.is_some() {
+            return Some(CursorIcon::Crosshair);
+        }
         if self.secure.is_moving() {
             return Some(CursorIcon::Grabbing);
         }
@@ -1034,6 +1055,7 @@ impl State {
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = position;
         self.switcher_motion();
+        self.screenshot_motion();
         if self
             .title_bar_click
             .as_ref()
@@ -1142,7 +1164,7 @@ impl State {
         if self.confirm_button(button, state) {
             return;
         }
-        if self.recovery_button(button, state) {
+        if self.recovery_button(button, state) || self.screenshot_button(button, state) {
             return;
         }
         if self.interaction.is_none() {

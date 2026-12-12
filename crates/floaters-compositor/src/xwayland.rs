@@ -1,5 +1,6 @@
 //! Rootless Xwayland and its XWM share the compositor event loop and Vulkan buffer path.
 //! Only buffered windows enter desktop policy. Menus retain their X11 coordinates and stacking.
+use crate::screenshot::SelectionOwner;
 use crate::{
     protocol::{ClientState, ManagedWindow, State},
     scene::Decoration,
@@ -150,10 +151,8 @@ impl State {
                 &self.seat,
             )
             .is_some_and(|owner| {
-                self.xwayland
-                    .wm
-                    .as_ref()
-                    .is_some_and(|wm| wm.id() == *owner)
+                matches!(*owner, SelectionOwner::X11(xwm)
+                    if self.xwayland.wm.as_ref().is_some_and(|wm| wm.id() == xwm))
             });
         if owns_clipboard {
             smithay::wayland::selection::data_device::clear_data_device_selection(
@@ -656,6 +655,16 @@ impl XwmHandler for State {
         mime_type: String,
         fd: std::os::fd::OwnedFd,
     ) {
+        // The compositor serves its own clipboard; smithay only forwards clients' offers.
+        let owner =
+            smithay::wayland::selection::data_device::current_data_device_selection_userdata(
+                &self.seat,
+            )
+            .map(|owner| owner.clone());
+        if let Some(SelectionOwner::Image(png)) = owner {
+            crate::screenshot::send_image(&png, &mime_type, fd);
+            return;
+        }
         if let Err(error) =
             smithay::wayland::selection::data_device::request_data_device_client_selection(
                 &self.seat, mime_type, fd,
@@ -675,7 +684,7 @@ impl XwmHandler for State {
                 &self.display,
                 &self.seat,
                 mime_types,
-                xwm,
+                SelectionOwner::X11(xwm),
             );
         }
     }
@@ -688,7 +697,7 @@ impl XwmHandler for State {
             smithay::wayland::selection::data_device::current_data_device_selection_userdata(
                 &self.seat,
             )
-            .is_some_and(|owner| *owner == xwm);
+            .is_some_and(|owner| matches!(*owner, SelectionOwner::X11(owner) if owner == xwm));
         if target == smithay::wayland::selection::SelectionTarget::Clipboard && owned {
             smithay::wayland::selection::data_device::clear_data_device_selection(
                 &self.display,

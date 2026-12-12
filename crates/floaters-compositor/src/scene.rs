@@ -638,6 +638,39 @@ fn blur_region(
     Some((region, radius))
 }
 
+/// Renders front-to-back `elements` into a new `size` buffer and waits for the GPU, so the
+/// clients' buffers they read are free again afterwards.
+fn render_offscreen(
+    renderer: &mut VulkanRenderer,
+    size: smithay::utils::Size<i32, smithay::utils::Physical>,
+    elements: &[SceneElement],
+) -> Result<floaters_vulkan::OffscreenBuffer> {
+    use smithay::backend::renderer::{
+        Bind as _, Offscreen as _, Renderer as _, damage::OutputDamageTracker,
+    };
+    let mut target: floaters_vulkan::OffscreenBuffer = renderer.create_buffer(
+        smithay::backend::allocator::Fourcc::Argb8888,
+        (size.w, size.h).into(),
+    )?;
+    let sync = {
+        let mut framebuffer = renderer.bind(&mut target)?;
+        let mut tracker =
+            OutputDamageTracker::new((size.w, size.h), 1.0, smithay::utils::Transform::Normal);
+        tracker
+            .render_output(
+                renderer,
+                &mut framebuffer,
+                0,
+                elements,
+                Color32F::new(0.035, 0.045, 0.065, 1.0),
+            )
+            .map_err(|error| anyhow::anyhow!("render offscreen: {error:?}"))?
+            .sync
+    };
+    renderer.wait(&sync)?;
+    Ok(target)
+}
+
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) animations: &'a crate::animations::Animations,
@@ -663,6 +696,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) overlay: Option<SceneElement>,
     /// Secure mode, which replaces everything above with the prompt alone.
     pub(crate) secure: Option<crate::secure::SecureScene<'a>>,
+    /// A screenshot selection, which replaces the desktop with its frozen picture.
+    pub(crate) screenshot: Option<&'a mut crate::screenshot::Screenshot>,
 }
 impl Scene<'_> {
     /// Front-to-back elements of `output_id`, with backdrop damage and occlusion applied
@@ -680,6 +715,9 @@ impl Scene<'_> {
                 secure.set_snapshot(output_id, snapshot);
             }
             return self.secure_elements(renderer, output_id, origin, backdrops, secure);
+        }
+        if let Some(shot) = self.screenshot.take() {
+            return self.screenshot_elements(renderer, output_id, origin, backdrops, shot);
         }
         let (elements, surfaces, guards) =
             self.desktop_elements(renderer, output_id, origin, backdrops, true)?;
@@ -704,6 +742,79 @@ impl Scene<'_> {
         })
     }
 
+    /// The screenshot overlay of `output_id` above its frozen picture, freezing it first when this
+    /// is the output's first frame since the shortcut.
+    fn screenshot_elements(
+        mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+        backdrops: &mut blur::Backdrops,
+        shot: &mut crate::screenshot::Screenshot,
+    ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        if shot.needs_frame(output_id) {
+            let frozen = self.screenshot_freeze(renderer, output_id, origin);
+            shot.freeze(output_id, frozen);
+        }
+        let bounds = self
+            .policy
+            .output_bounds(output_id)
+            .context("the output has no bounds")?;
+        let (mut elements, mut surfaces, mut guards) = self.cursors(renderer, origin)?;
+        let (overlay, frozen) = shot.elements(output_id, bounds, self.pointer_location, origin);
+        elements.extend(overlay);
+        if !frozen {
+            let (desktop, desktop_surfaces, desktop_guards) =
+                self.desktop_elements(renderer, output_id, origin, backdrops, false)?;
+            elements.extend(desktop);
+            surfaces.extend(desktop_surfaces);
+            guards.extend(desktop_guards);
+        }
+        let output = self.output_rect(output_id);
+        let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
+        Ok((elements, surfaces, guards))
+    }
+
+    /// The desktop of `output_id` without cursors, rendered into a texture and read back for a
+    /// screenshot. Rendering failures leave the picture empty, and the log reports them.
+    fn screenshot_freeze(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        origin: (i32, i32),
+    ) -> crate::screenshot::Frozen {
+        let result = (|| -> Result<crate::screenshot::Frozen> {
+            let output = self
+                .output_rect(output_id)
+                .context("the output has no bounds")?;
+            let mut backdrops = blur::Backdrops::default();
+            let (desktop, _surfaces, guards) =
+                self.desktop_elements(renderer, output_id, origin, &mut backdrops, false)?;
+            let elements = backdrops.finish(desktop, blur::BackdropMode::FullDamage, Some(output));
+            let target = render_offscreen(renderer, output.size, &elements)?;
+            drop(guards);
+            let pixels = renderer.readback(&target)?;
+            Ok(crate::screenshot::Frozen::new(
+                Some(TextureBuffer::from_texture(
+                    renderer,
+                    target.texture(),
+                    1,
+                    smithay::utils::Transform::Normal,
+                    Some(vec![Rectangle::from_size(
+                        (output.size.w, output.size.h).into(),
+                    )]),
+                )),
+                pixels,
+                u32::try_from(output.size.w)?,
+                u32::try_from(output.size.h)?,
+            ))
+        })();
+        result.unwrap_or_else(|error| {
+            tracing::warn!(%error, "screenshot: freeze the output");
+            crate::screenshot::Frozen::new(None, Vec::new(), 0, 0)
+        })
+    }
+
     /// The desktop of `output_id` without cursors, blurred and darkened, rendered once into a
     /// texture for secure mode's backdrop. `None` when rendering fails, which the log reports.
     ///
@@ -716,9 +827,6 @@ impl Scene<'_> {
         origin: (i32, i32),
     ) -> Option<TextureBuffer<floaters_vulkan::VulkanTexture>> {
         let result = (|| -> Result<TextureBuffer<floaters_vulkan::VulkanTexture>> {
-            use smithay::backend::renderer::{
-                Bind as _, Offscreen as _, Renderer as _, damage::OutputDamageTracker,
-            };
             let output = self
                 .output_rect(output_id)
                 .context("the output has no bounds")?;
@@ -749,29 +857,7 @@ impl Scene<'_> {
             );
             elements.extend(desktop);
             let elements = backdrops.finish(elements, blur::BackdropMode::FullDamage, Some(output));
-            let mut target = renderer.create_buffer(
-                smithay::backend::allocator::Fourcc::Argb8888,
-                (size.w, size.h).into(),
-            )?;
-            let sync = {
-                let mut framebuffer = renderer.bind(&mut target)?;
-                let mut tracker = OutputDamageTracker::new(
-                    (size.w, size.h),
-                    1.0,
-                    smithay::utils::Transform::Normal,
-                );
-                tracker
-                    .render_output(
-                        renderer,
-                        &mut framebuffer,
-                        0,
-                        &elements,
-                        Color32F::new(0.035, 0.045, 0.065, 1.0),
-                    )
-                    .map_err(|error| anyhow::anyhow!("render the snapshot: {error:?}"))?
-                    .sync
-            };
-            renderer.wait(&sync)?;
+            let target = render_offscreen(renderer, size, &elements)?;
             drop(guards);
             Ok(TextureBuffer::from_texture(
                 renderer,
@@ -1318,6 +1404,7 @@ impl State {
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
                     secure: self.secure.scene(),
+                    screenshot: self.screenshot.as_mut(),
                     overlay,
                 },
                 self.pointer_sample,

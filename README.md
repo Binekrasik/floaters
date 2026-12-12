@@ -203,6 +203,7 @@ The prototype activates every prompt immediately, and it has no `[prompts]` conf
 | Super+Down | Restore, or minimize a floating window |
 | Ctrl+Super+Left or Ctrl+Super+Right | Switch workspace |
 | Super+D | Toggle show desktop |
+| Super+Shift+S | Take a screenshot of a rectangle |
 | Tap Super, with `--shell` | Open or close Start |
 | Super+T, with `--shell` | Focus the taskbar for keyboard navigation |
 | Super+1 through Super+9, with `--shell` | Act like clicking that application button |
@@ -210,6 +211,12 @@ The prototype activates every prompt immediately, and it has no `[prompts]` conf
 | Super+right mouse drag anywhere on a floating window | Resize from the starting quadrant's corner, fixed until release |
 | Double-click a title bar | Toggle maximize |
 | Drag a title bar to an edge or corner | Snap or maximize; on a portrait output a side edge snaps to the pointer's half |
+
+Super+Shift+S freezes every output and dims it. Drag a rectangle on one output to take it, click
+without dragging to take the whole output under the pointer, or press Escape or another mouse button
+to cancel. Floaters saves the picture as a PNG named after the local time in `~/Pictures/Screenshots`
+and puts it on the clipboard as `image/png` for Wayland and X11 applications. The picture leaves out
+the cursor. Applications receive no input until the screenshot ends.
 
 Window moves use the grabbing cursor, including title-bar drags. Super+right-drag uses the
 selected corner's diagonal resize cursor. Each drag ends when its initiating mouse button is
@@ -295,6 +302,16 @@ It requires Cage, grim, Xwayland, Python Pillow and GTK 3 PyGObject:
 
 ```sh
 python3 scripts/alt-tab-smoke.py --release --shell
+```
+
+The screenshot test selects a rectangle over a Vulkan client on the headless backend and compares
+the saved PNG with the presented frame and with what `wl-paste` reads from the clipboard. It also
+checks Escape and a click without a drag. It then starts the compositor under a small open-file
+limit, connects idle clients until the warning shows and dismisses it with Enter. It requires
+Python Pillow and wl-clipboard:
+
+```sh
+python3 scripts/screenshot-smoke.py --release
 ```
 
 The keyboard layout test types into a GTK client through Super+Space switches, checks the popup's

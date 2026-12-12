@@ -163,6 +163,8 @@ pub(crate) struct State {
     pub(crate) recovery_prompt: Option<crate::responsiveness::Prompt>,
     /// The highest open-file pressure reported since the use was last low.
     pub(crate) file_limit_reported: crate::fd_limit::Pressure,
+    /// The rectangle screenshot being selected.
+    pub(crate) screenshot: Option<crate::screenshot::Screenshot>,
     surface_count: usize,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
@@ -306,6 +308,7 @@ impl State {
             animation_timer: None,
             recovery_prompt: None,
             file_limit_reported: crate::fd_limit::Pressure::Low,
+            screenshot: None,
             surface_count: 0,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
@@ -578,7 +581,10 @@ impl State {
     pub(crate) fn reconcile_focus(&mut self) {
         let focused = if self.secure.is_active() {
             self.secure.surface().cloned().map(KeyboardFocus::from)
-        } else if self.recovery_prompt.is_some() || self.switcher.is_open() {
+        } else if self.recovery_prompt.is_some()
+            || self.switcher.is_open()
+            || self.screenshot.is_some()
+        {
             None
         } else {
             self.exclusive_layer_focus()
@@ -1239,7 +1245,7 @@ impl SeatHandler for State {
     }
 }
 impl SelectionHandler for State {
-    type SelectionUserData = smithay::xwayland::xwm::XwmId;
+    type SelectionUserData = crate::screenshot::SelectionOwner;
 
     fn new_selection(
         &mut self,
@@ -1263,11 +1269,19 @@ impl SelectionHandler for State {
         _seat: Seat<Self>,
         owner: &Self::SelectionUserData,
     ) {
-        if let Some(wm) = &mut self.xwayland.wm
-            && wm.id() == *owner
-            && let Err(error) = wm.send_selection(target, mime_type, fd, self.handle.clone())
-        {
-            tracing::debug!(?error, "transfer X11 clipboard to Wayland");
+        match owner {
+            crate::screenshot::SelectionOwner::Image(png) => {
+                crate::screenshot::send_image(png, &mime_type, fd);
+            }
+            crate::screenshot::SelectionOwner::X11(xwm) => {
+                if let Some(wm) = &mut self.xwayland.wm
+                    && wm.id() == *xwm
+                    && let Err(error) =
+                        wm.send_selection(target, mime_type, fd, self.handle.clone())
+                {
+                    tracing::debug!(?error, "transfer X11 clipboard to Wayland");
+                }
+            }
         }
     }
 }
