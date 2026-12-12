@@ -250,9 +250,12 @@ impl WindowManager {
             .map(|(&id, _)| id)
     }
     /// Where a new window of this size opens: centred in the [primary
-    /// output](Self::primary_output)'s work area, shrunk to fit it. While a visible floating window on that output already has its centre within
-    /// half a [`CASCADE_STEP`] of the spot, the new window moves one step down and right. When
-    /// every step that stays inside the work area is taken, windows wrap back along the cascade.
+    /// output](Self::primary_output)'s work area, shrunk to fit it. While a visible floating window
+    /// on that output already has its centre or its top-left corner within half a
+    /// [`CASCADE_STEP`] of the spot's, the new window moves one step down and right. Corners
+    /// matter because many clients resize right after they open, which moves their centre off
+    /// the spot they took. When every step that stays inside the work area is taken, windows
+    /// wrap back along the cascade.
     /// `None` without outputs.
     pub fn new_window_geometry(&self, width: u32, height: u32) -> Option<(OutputId, Rect)> {
         let id = self.primary_output()?;
@@ -272,22 +275,27 @@ impl WindowManager {
             .filter(|w| {
                 w.output == id && w.placement == Placement::Floating && self.is_visible(w.id)
             })
-            .map(|w| {
-                (
-                    2 * i64::from(w.geometry.x()) + i64::from(w.geometry.width()),
-                    2 * i64::from(w.geometry.y()) + i64::from(w.geometry.height()),
-                )
+            .flat_map(|w| {
+                let (x, y) = (i64::from(w.geometry.x()), i64::from(w.geometry.y()));
+                [
+                    (
+                        2 * x + i64::from(w.geometry.width()),
+                        2 * y + i64::from(w.geometry.height()),
+                    ),
+                    (2 * x + i64::from(width), 2 * y + i64::from(height)),
+                ]
             })
             .collect();
-        // Spots are two steps apart in doubled coordinates, so each window blocks at most one
-        // and the search ends within `taken.len() + 1` spots.
+        // A window's corner counts as the centre a new window would have with its corner there.
+        // Spots are two steps apart in doubled coordinates, so each window blocks at most two and
+        // the search ends within `2 * windows + 1` spots.
         let free = (0..steps).find(|k| {
             let (cx, cy) = centre(x + k * step, y + k * step);
             !taken
                 .iter()
                 .any(|&(tx, ty)| (tx - cx).abs() < step && (ty - cy).abs() < step)
         });
-        let k = free.unwrap_or_else(|| i64::try_from(taken.len()).unwrap_or(0) % steps);
+        let k = free.unwrap_or_else(|| i64::try_from(taken.len() / 2).unwrap_or(0) % steps);
         let x = i32::try_from(x + k * step).ok()?;
         let y = i32::try_from(y + k * step).ok()?;
         Some((id, Rect::new(x, y, width, height).ok()?))
@@ -1274,6 +1282,21 @@ mod tests {
             at(&m, fourth),
             Rect::new(560 + step, 240 + step, 800, 600).unwrap(),
             "maximized windows don't hold a spot"
+        );
+    }
+    #[test]
+    fn a_window_that_resized_after_opening_still_holds_its_spot() {
+        let mut m = WindowManager::new(64);
+        m.add_output(OutputId(1), Rect::new(0, 0, 1920, 1080).unwrap())
+            .unwrap();
+        let step = i32::try_from(CASCADE_STEP).unwrap();
+        let first = open(&mut m, 800, 600);
+        m.move_resize(first, OutputId(1), Rect::new(560, 240, 1000, 700).unwrap())
+            .unwrap();
+        let second = open(&mut m, 800, 600);
+        assert_eq!(
+            m.window(second).unwrap().geometry(),
+            Rect::new(560 + step, 240 + step, 800, 600).unwrap()
         );
     }
     #[test]
