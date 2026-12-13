@@ -337,15 +337,23 @@ color_bias = {bias!r}
                 assert all(matches(image.getpixel(point), card_pixel(point, index == 1), GRAIN)
                            for point in gutter), "preview gutter should have no pattern"
                 if index < 2:
-                    shadow_point = (preview_x - 1, y + 42 + container_height // 2)
-                    assert image.getpixel(shadow_point)[0] < card_pixel(shadow_point, index == 1)[0] - 2, "missing preview shadow"
+                    # Grain hides the faint shadow in single pixels, so compare column means beside
+                    # the preview and in the gutter, out of the shadow's reach. Over a dark desktop
+                    # the shadow takes only ~2 levels off, about 12% of the panel.
+                    rows = range(y + 42 + 10, y + 42 + container_height - 10)
+
+                    def column_mean(column):
+                        return sum(sum(image.getpixel((column, row))) for row in rows) / len(rows) / 3
+
+                    assert column_mean(preview_x - 1) < column_mean(x + 7) * 0.94, "missing preview shadow"
         later = capture(session, "switcher-stable")
         for x, y in positions:
             assert ImageChops.difference(image.crop((x, y, x + 284, y + 37)),
                                          later.crop((x, y, x + 284, y + 37))).getbbox() is None
 
         configure_blur(True, [0.5, 0.0, 0.0])
-        point = (positions[2][0] + 240, positions[2][1] + 5)
+        # Right of the last preview, over the dark desktop, where the red bias has room to show.
+        point = (positions[2][0] + 281, positions[2][1] + 60)
 
         def presented_blur():
             blurred = capture(session, "switcher-blurred")
@@ -433,7 +441,18 @@ color_bias = {bias!r}
 
         # A stopped shell loses the chrome after the stall limit while Tab and Escape keep working.
         session.motion(5, 5)
-        backdrop[0] = capture(session, "before-shell-stall")
+        # GTK fades the hovered button out after the pointer leaves; use the desktop once it holds
+        # still for half a second.
+        settling = []
+
+        def settled_desktop():
+            image = capture(session, "before-shell-stall")
+            if settling and ImageChops.difference(image, settling[0][1]).getbbox() is None:
+                return image if time.monotonic() - settling[0][0] >= 0.5 else None
+            settling[:] = [(time.monotonic(), image)]
+            return None
+
+        backdrop[0] = session.wait_for(settled_desktop, "desktop before the shell stalls")
         key(session, 56, True)
         tab(session)
         positions = cards(session, 2)
