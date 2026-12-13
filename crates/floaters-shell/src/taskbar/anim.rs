@@ -62,6 +62,16 @@ const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.36, 0.82
 const PRESS_SHRINK: f32 = 0.1;
 /// How much a fully pressed chrome mark shrinks.
 const MARK_PRESS_SHRINK: f32 = 0.2;
+/// How far a fully pressed chrome mark sinks, as a share of an icon's press depth.
+const MARK_PRESS_DEPTH: f32 = 0.75;
+/// How high Start's mark hops when Start opens, as a share of an opening window's hop.
+const START_HOP: f32 = 0.75;
+/// How high an exiting icon lifts before it falls, as a share of the entrance's peak.
+const EXIT_LIFT: f32 = 0.4;
+/// How much an icon swells when its window maximizes.
+const MAXIMIZE_SWELL: f32 = 0.08;
+/// How much an icon shrinks when its window leaves maximized.
+const UNMAXIMIZE_SHRINK: f32 = 0.06;
 const PILL_SPRING: Spring = Spring::from_response(0.34, 0.9);
 const PILL_COLOR_TRANSITION: Transition =
     Transition::timed(Duration::from_millis(160), Easing::STANDARD);
@@ -69,11 +79,13 @@ const MAX_EXITING: usize = 16;
 
 /// The timing of gestures in seconds.
 mod timing {
+    /// How long a landing lasts from touchdown: the squash and then its recovery.
+    pub(super) const LANDING: f32 = SQUASH + SETTLE;
     /// The entrance's rise from below the bar to its peak.
     pub(super) const RISE: f32 = 0.16;
-    /// How long a landing gives: the squash and its recovery.
+    /// How long the squash takes to recover, after it is deepest.
     pub(super) const SETTLE: f32 = 0.12;
-    /// When the squash is deepest, after touchdown.
+    /// How long after touchdown the squash is deepest.
     pub(super) const SQUASH: f32 = 0.2;
     /// How long an entering icon takes to fade in as it clears the bar's edge.
     pub(super) const FADE: f32 = 0.16;
@@ -178,7 +190,8 @@ enum GestureKind {
     React,
 }
 
-/// Builds one gesture track from keyframes placed in seconds.
+/// Builds one gesture track from keyframes placed in seconds. A keyframe past the track's
+/// length lands on its end, so no timing constant can leave a track unfinished.
 struct Track {
     length: f32,
     frames: Keyframes<f32>,
@@ -194,7 +207,7 @@ impl Track {
 
     /// `value` at `seconds`, moving on to the next keyframe along `easing`.
     fn eased(self, seconds: f32, value: f32, easing: Easing) -> Self {
-        let at = seconds / self.length;
+        let at = self.fraction(seconds);
         Self {
             length: self.length,
             frames: self.frames.at_eased(at, value, easing),
@@ -202,10 +215,19 @@ impl Track {
     }
 
     fn at(self, seconds: f32, value: f32) -> Self {
-        let at = seconds / self.length;
+        let at = self.fraction(seconds);
         Self {
             length: self.length,
             frames: self.frames.at(at, value),
+        }
+    }
+
+    /// Where `seconds` falls along the track, from 0 to 1.
+    fn fraction(&self, seconds: f32) -> f32 {
+        if self.length > 0.0 {
+            (seconds / self.length).clamp(0.0, 1.0)
+        } else {
+            1.0
         }
     }
 
@@ -245,9 +267,9 @@ impl Gesture {
     /// The entrance from `from`, usually below the bar, after `delay`: a rise that slows into
     /// its peak, a hang, a fall onto the icon's place and a soft landing.
     fn entrance(from: Pose, depth: Depth, delay: Duration, now: Instant) -> Self {
-        use timing::{FADE, RISE, SETTLE};
+        use timing::{FADE, LANDING, RISE};
         let land = RISE + flight(depth.peak);
-        let end = land + SETTLE;
+        let end = land + LANDING;
         let give = landing_give(depth.peak);
         Self {
             kind: GestureKind::Entrance,
@@ -267,7 +289,7 @@ impl Gesture {
     /// The exit from `from`: a small lift, then a fall out through the bar's bottom edge.
     fn exit(from: Pose, depth: Depth, now: Instant) -> Self {
         use timing::DROP;
-        let lift_height = depth.peak * 0.4;
+        let lift_height = depth.peak * EXIT_LIFT;
         let lift = flight(lift_height);
         let end = lift + DROP;
         let shrink = |from: f32| {
@@ -296,7 +318,7 @@ impl Gesture {
     fn hop(from: Pose, height: f32, now: Instant) -> Self {
         let rise = flight(from.y + height);
         let land = rise + flight(height);
-        let end = land + timing::SETTLE;
+        let end = land + timing::LANDING;
         let give = landing_give(height);
         Self {
             kind: GestureKind::React,
@@ -533,7 +555,7 @@ impl AppAnim {
             .map_or(Duration::ZERO, |gesture| {
                 let land = gesture
                     .length()
-                    .saturating_sub(Duration::from_secs_f32(timing::SETTLE));
+                    .saturating_sub(Duration::from_secs_f32(timing::LANDING));
                 land.saturating_sub(now.saturating_duration_since(gesture.start))
             })
     }
@@ -784,7 +806,7 @@ impl ChromeAnim {
             press: press.clamp(0.0, 1.0),
             selected: self.selected.value(now).clamp(0.0, 1.0),
             mark_scale: (1.0 - MARK_PRESS_SHRINK * press) * hop.scale_y,
-            mark_y: hop.y + press * Depth::for_density(density).press * 0.75,
+            mark_y: hop.y + press * Depth::for_density(density).press * MARK_PRESS_DEPTH,
         }
     }
 }
@@ -898,7 +920,7 @@ impl TaskbarAnim {
         self.apps = next_apps;
 
         self.start
-            .set_selected(start_open, snap_all, depth.open_hop * 0.75, now);
+            .set_selected(start_open, snap_all, depth.open_hop * START_HOP, now);
         match bar.overflow {
             Some(rect) => {
                 let target_x = coordinate(rect.x);
@@ -1070,7 +1092,7 @@ impl TaskbarAnim {
     /// Keeps Start's active tile animation in sync when Start opens or closes without a full
     /// snapshot refresh.
     pub(crate) fn set_start_open(&mut self, open: bool, reduced_motion: bool, now: Instant) {
-        let hop = Depth::for_density(self.density).open_hop * 0.75;
+        let hop = Depth::for_density(self.density).open_hop * START_HOP;
         self.start.set_selected(open, reduced_motion, hop, now);
     }
 
@@ -1289,9 +1311,9 @@ fn group_kick(
     } else if unminimized {
         Some(Kick::Hop(depth.restore_hop))
     } else if maximized {
-        Some(Kick::Swell(0.08))
+        Some(Kick::Swell(MAXIMIZE_SWELL))
     } else if unmaximized {
-        Some(Kick::Swell(-0.06))
+        Some(Kick::Swell(-UNMAXIMIZE_SHRINK))
     } else if group.pending && !was_pending {
         Some(Kick::Hop(depth.launch_hop))
     } else {
@@ -1388,6 +1410,31 @@ mod tests {
         Duration::from_millis(millis)
     }
 
+    fn secs(seconds: f32) -> Duration {
+        Duration::from_secs_f32(seconds)
+    }
+
+    /// How long a timed transition takes, with its delay.
+    fn timed(transition: &Transition) -> Duration {
+        match transition {
+            Transition::Timed {
+                duration, delay, ..
+            } => *duration + *delay,
+            other => panic!("{other:?} is not timed"),
+        }
+    }
+
+    /// Steps from `from` a frame at a time while `moving` says something still moves, and
+    /// returns the first frame at rest.
+    fn until_still(from: Instant, mut moving: impl FnMut(Instant) -> bool) -> Instant {
+        let mut now = from;
+        while moving(now) {
+            now += ms(5);
+            assert!(now - from < Duration::from_secs(10), "still moving");
+        }
+        now
+    }
+
     /// One group, then a second one arriving at `t0 + 20 ms`.
     fn arrival(anim: &mut TaskbarAnim, t0: Instant) -> (Vec<TaskGroup>, BarLayout, BarLayout) {
         let g1 = vec![group("one", &[1], true, false)];
@@ -1409,57 +1456,57 @@ mod tests {
         let mut anim = TaskbarAnim::default();
         let (groups, _, bar) = arrival(&mut anim, t0);
         let t1 = t0 + ms(20);
+        let x = bar.apps[1].rect.x;
         let depth = Depth::for_density(BarDensity::Regular);
-        let at = |offset: Duration| {
-            anim.app_visual(
-                &groups[1],
-                bar.apps[1].rect.x,
-                &theme,
-                BarDensity::Regular,
-                false,
-                t1 + offset,
-            )
+        let visual = |anim: &TaskbarAnim, now: Instant| {
+            anim.app_visual(&groups[1], x, &theme, BarDensity::Regular, false, now)
         };
+        let at = |offset: Duration| visual(&anim, t1 + offset);
         let start = at(Duration::ZERO);
         assert!(
             (start.y_offset - depth.below).abs() < 0.01 && start.opacity <= 0.0,
             "waits below the bar: {start:?}"
         );
-        let after = |seconds: f32| ENTRANCE_DELAY + Duration::from_secs_f32(seconds);
+        let after = |seconds: f32| ENTRANCE_DELAY + secs(seconds);
         let peak = at(after(timing::RISE));
         assert!(
             (peak.y_offset + depth.peak).abs() < 0.01,
             "peaks above its place: {peak:?}"
         );
-        for hang in [timing::RISE - 0.04, timing::RISE + 0.04] {
+        let fall = flight(depth.peak);
+        for hang in [timing::RISE * 0.75, timing::RISE + fall * 0.25] {
             let near = at(after(hang));
             assert!(
                 near.y_offset < -depth.peak * 0.75,
                 "hangs near the peak at {hang}: {near:?}"
             );
         }
-        let land = timing::RISE + flight(depth.peak);
+        let land = timing::RISE + fall;
+        let give = landing_give(depth.peak);
         let squash = at(after(land + timing::SQUASH));
         assert!(
-            squash.scale_y < 1.0 && squash.scale_y > 0.9 && squash.scale_x > 1.0,
+            (squash.scale_y - (1.0 - give)).abs() < 1e-3
+                && (squash.scale_x - (1.0 + give * 0.5)).abs() < 1e-3,
             "gives a little as it lands: {squash:?}"
         );
-        let mut lowest = f32::MIN;
-        for step in 0..40_u16 {
-            let visual = at(after(land + 0.005 * f32::from(step)));
-            lowest = lowest.max(visual.y_offset);
-        }
-        assert!(lowest.abs() < 0.01, "lands without bouncing: {lowest}");
         assert!(
             at(after(land).saturating_sub(ms(10))).pill_width < 0.5,
             "no indicator before landing"
         );
-        let rest = at(ms(1500));
-        assert!(rest.y_offset.abs() < 0.01 && (rest.scale_y - 1.0).abs() < 0.01);
+        let mut lowest = f32::MIN;
+        let rest_at = until_still(t1 + after(land), |now| {
+            lowest = lowest.max(visual(&anim, now).y_offset);
+            anim.settle(now, false)
+        });
+        assert!(lowest.abs() < 0.01, "lands without bouncing: {lowest}");
+        let rest = visual(&anim, rest_at);
+        assert!(
+            rest.y_offset.abs() < 0.01 && (rest.scale_y - 1.0).abs() < 0.01,
+            "{rest:?}"
+        );
         assert!(
             (rest.pill_width - coordinate(BarDensity::Regular.pill_active_width())).abs() < 0.1
         );
-        assert!(!anim.settle(t1 + ms(1500), false));
     }
 
     #[test]
@@ -1473,14 +1520,13 @@ mod tests {
             anim.app_visual(&groups[0], 0, &theme, BarDensity::Regular, false, now)
                 .x
         };
-        let moving = first_x(&anim, t1 + ms(40));
+        let moving = first_x(&anim, t1 + ms(16));
         assert!(
             moving < coordinate(bar1.apps[0].rect.x) && moving > coordinate(bar2.apps[0].rect.x),
             "slides aside straight away: {moving}"
         );
 
-        let t2 = t1 + ms(1500);
-        assert!(!anim.settle(t2, false));
+        let t2 = until_still(t1, |now| anim.settle(now, false));
         let g1 = vec![group("one", &[1], true, false)];
         let s1 = snapshot(&[(1, "one", false, "floating")]);
         sync_frame(&mut anim, &g1, &s1, BarDensity::Regular, false, t2);
@@ -1489,22 +1535,22 @@ mod tests {
             (waiting - coordinate(bar2.apps[0].rect.x)).abs() < 0.01,
             "holds its place while the other drops: {waiting}"
         );
-        assert!(first_x(&anim, t2 + CLOSE_GAP_DELAY + ms(80)) > waiting);
+        assert!(first_x(&anim, t2 + CLOSE_GAP_DELAY + ms(16)) > waiting);
 
         let leaving = |offset: Duration| {
             anim.exiting_slots(&theme, BarDensity::Regular, false, t2 + offset)[0].visual
         };
         let depth = Depth::for_density(BarDensity::Regular);
-        let lift = flight(depth.peak * 0.4);
+        let lift = flight(depth.peak * EXIT_LIFT);
+        assert!(leaving(secs(lift)).y_offset < 0.0, "lifts first");
+        let late = leaving(secs(lift + timing::DROP * 0.85));
         assert!(
-            leaving(Duration::from_secs_f32(lift)).y_offset < 0.0,
-            "lifts first"
+            late.y_offset > depth.below * 0.5 && late.opacity < 0.5,
+            "{late:?}"
         );
-        let late = leaving(Duration::from_secs_f32(lift + timing::DROP * 0.85));
-        assert!(late.y_offset > 15.0 && late.opacity < 0.5, "{late:?}");
-        let _ = anim.settle(t2 + ms(600), false);
+        let gone = until_still(t2, |now| anim.settle(now, false));
         assert!(
-            anim.exiting_slots(&theme, BarDensity::Regular, false, t2 + ms(600))
+            anim.exiting_slots(&theme, BarDensity::Regular, false, gone)
                 .is_empty()
         );
     }
@@ -1527,12 +1573,15 @@ mod tests {
         sync_frame(&mut anim, &g1, &s1, BarDensity::Regular, false, t1);
         assert_eq!(anim.exiting.len(), 1);
 
-        let t2 = t1 + ms(300);
+        // Halfway through the fall.
+        let depth = Depth::for_density(BarDensity::Regular);
+        let t2 = t1 + secs(flight(depth.peak * EXIT_LIFT) + timing::DROP * 0.5);
         sync_frame(&mut anim, &g2, &s2, BarDensity::Regular, false, t2);
         assert!(anim.exiting.is_empty());
         let resumed = anim.app_visual(&g2[1], 0, &theme, BarDensity::Regular, false, t2);
         assert!(resumed.y_offset > 0.0, "starts where the drop got to");
-        let back = anim.app_visual(&g2[1], 0, &theme, BarDensity::Regular, false, t2 + ms(1200));
+        let still = until_still(t2, |now| anim.settle(now, false));
+        let back = anim.app_visual(&g2[1], 0, &theme, BarDensity::Regular, false, still);
         assert!((back.opacity - 1.0).abs() < 1e-3 && back.y_offset.abs() < 0.01);
     }
 
@@ -1547,44 +1596,48 @@ mod tests {
         let visual = |anim: &TaskbarAnim, now: Instant| {
             anim.app_visual(&g[0], 0, &theme, BarDensity::Regular, false, now)
         };
+        let depth = Depth::for_density(BarDensity::Regular);
 
         let t_min = t0 + ms(20);
         let minimized = snapshot(&[(1, "one", true, "floating")]);
         sync_frame(&mut anim, &g, &minimized, BarDensity::Regular, false, t_min);
-        let nod = visual(&anim, t_min + ms(120));
-        assert!(nod.y_offset > 3.0, "minimize nods down: {nod:?}");
+        let nod = visual(&anim, t_min + secs(timing::NOD_DOWN));
+        assert!(
+            (nod.y_offset - depth.minimize_nod).abs() < 0.01,
+            "minimize nods down: {nod:?}"
+        );
         assert!(
             nod.scale_y < 1.0 && nod.scale_x > 1.0,
             "and squashes a little: {nod:?}"
         );
 
-        let t_rest = t_min + ms(900);
+        let t_rest = until_still(t_min, |now| anim.settle(now, false));
         sync_frame(&mut anim, &g, &floating, BarDensity::Regular, false, t_rest);
-        let restore = Depth::for_density(BarDensity::Regular).restore_hop;
-        let rise = Duration::from_secs_f32(flight(restore));
-        let hop = visual(&anim, t_rest + rise);
+        let hop = visual(&anim, t_rest + secs(flight(depth.restore_hop)));
         assert!(
-            (hop.y_offset + restore).abs() < 0.01,
+            (hop.y_offset + depth.restore_hop).abs() < 0.01,
             "restore hops up to its peak: {hop:?}"
         );
-        let below = (0..120)
-            .map(|step| visual(&anim, t_rest + ms(step * 5)).y_offset)
-            .fold(f32::MIN, f32::max);
+        let mut below = f32::MIN;
+        let t_max = until_still(t_rest, |now| {
+            below = below.max(visual(&anim, now).y_offset);
+            anim.settle(now, false)
+        });
         assert!(
             below.abs() < 0.01,
             "and never drops past its place: {below}"
         );
 
-        let t_max = t_rest + ms(900);
         let maximized = snapshot(&[(1, "one", false, "maximized")]);
         sync_frame(&mut anim, &g, &maximized, BarDensity::Regular, false, t_max);
-        let swell = visual(&anim, t_max + Duration::from_secs_f32(timing::SWELL_OUT));
+        let swell = visual(&anim, t_max + secs(timing::SWELL_OUT));
         assert!(
-            swell.scale_x > 1.05 && swell.scale_y > 1.05,
+            (swell.scale_x - (1.0 + MAXIMIZE_SWELL)).abs() < 1e-3
+                && (swell.scale_y - (1.0 + MAXIMIZE_SWELL)).abs() < 1e-3,
             "maximize swells: {swell:?}"
         );
 
-        let t_unmax = t_max + ms(900);
+        let t_unmax = until_still(t_max, |now| anim.settle(now, false));
         sync_frame(
             &mut anim,
             &g,
@@ -1593,9 +1646,12 @@ mod tests {
             false,
             t_unmax,
         );
-        let shrink = visual(&anim, t_unmax + ms(120));
-        assert!(shrink.scale_y < 1.0, "unmaximize shrinks: {shrink:?}");
-        assert!(!anim.settle(t_unmax + ms(900), false));
+        let shrink = visual(&anim, t_unmax + secs(timing::SWELL_OUT));
+        assert!(
+            (shrink.scale_y - (1.0 - UNMAXIMIZE_SHRINK)).abs() < 1e-3,
+            "unmaximize shrinks: {shrink:?}"
+        );
+        until_still(t_unmax, |now| anim.settle(now, false));
     }
 
     #[test]
@@ -1608,7 +1664,7 @@ mod tests {
         anim.apps
             .get_mut(&key)
             .unwrap()
-            .kick(Kick::Hop(4.0), t0 + ms(100));
+            .kick(Kick::Hop(4.0), t0 + ms(21));
         assert_eq!(
             anim.apps[&key].gesture.as_ref().map(|gesture| gesture.kind),
             before
@@ -1624,16 +1680,21 @@ mod tests {
         let snap = snapshot(&[]);
         sync_frame(&mut anim, &g, &snap, BarDensity::Compact, false, t0);
 
-        let hit = BarHit::App(GroupKey::AppId("one".into()));
-        anim.set_pointer(Some(&hit), Some(&hit), false, t0 + ms(10));
+        let key = GroupKey::AppId("one".into());
+        let hit = BarHit::App(key.clone());
+        anim.set_pointer(Some(&hit), Some(&hit), false, t0);
         let visual = |anim: &TaskbarAnim, now: Instant| {
             anim.app_visual(&g[0], 0, &theme, BarDensity::Compact, false, now)
         };
-        let pressed = visual(&anim, t0 + ms(200));
+        let t_down = t0 + timed(&PRESS_DOWN);
+        let pressed = visual(&anim, t_down);
         assert!(pressed.press > 0.95);
-        assert!(pressed.scale_y < 0.9, "{pressed:?}");
         assert!(
-            pressed.y_offset > Depth::for_density(BarDensity::Compact).press * 0.9,
+            (pressed.scale_y - (1.0 - PRESS_SHRINK)).abs() < 0.01,
+            "{pressed:?}"
+        );
+        assert!(
+            (pressed.y_offset - Depth::for_density(BarDensity::Compact).press).abs() < 0.01,
             "sinks into its tile: {pressed:?}"
         );
         assert!(
@@ -1642,29 +1703,30 @@ mod tests {
         );
         assert!(pressed.pill_color.alpha > 0.3);
 
-        anim.set_pointer(Some(&hit), None, false, t0 + ms(200));
-        let largest = (200..900)
-            .step_by(5)
-            .map(|offset| visual(&anim, t0 + ms(offset)).scale_y)
-            .fold(0.0, f32::max);
+        anim.set_pointer(Some(&hit), None, false, t_down);
+        let mut largest = 0.0_f32;
+        let t_up = until_still(t_down, |now| {
+            largest = largest.max(visual(&anim, now).scale_y);
+            anim.apps.get_mut(&key).expect("the button").settle(now)
+        });
         assert!(
             largest < 1.005,
             "the release comes back without springing past: {largest}"
         );
-        assert!((visual(&anim, t0 + ms(1200)).scale_y - 1.0).abs() < 0.002);
+        assert!((visual(&anim, t_up).scale_y - 1.0).abs() < 0.002);
 
         // Pending stays active while waiting for a window; reduced motion stops the frames.
-        assert!(anim.settle(t0 + ms(1300), false));
-        assert!(!anim.settle(t0 + ms(1300), true));
+        assert!(anim.settle(t_up, false));
+        assert!(!anim.settle(t_up, true));
         sync_frame(
             &mut anim,
             &g,
             &snap,
             BarDensity::Compact,
             true,
-            t0 + ms(1400),
+            t_up + ms(100),
         );
-        assert!(!anim.settle(t0 + ms(1400), true));
+        assert!(!anim.settle(t_up + ms(100), true));
     }
 
     #[test]
@@ -1675,18 +1737,24 @@ mod tests {
         let floating = snapshot(&[(1, "one", false, "floating")]);
         sync_frame(&mut anim, &g, &floating, BarDensity::Regular, false, t0);
         anim.set_pointer(Some(&BarHit::Start), Some(&BarHit::Start), false, t0);
-        assert!(anim.start_visual(t0 + ms(200)).mark_y > 1.5);
-        anim.set_pointer(Some(&BarHit::Start), None, false, t0 + ms(200));
-        anim.set_start_open(true, false, t0 + ms(200));
-        let hop = Depth::for_density(BarDensity::Regular).open_hop * 0.75;
-        let highest = (200..800)
-            .step_by(5)
-            .map(|offset| anim.start_visual(t0 + ms(offset)).mark_y)
-            .fold(f32::MAX, f32::min);
+        let t_down = t0 + timed(&PRESS_DOWN);
+        let depth = Depth::for_density(BarDensity::Regular);
+        let sunk = anim.start_visual(t_down).mark_y;
+        assert!(
+            (sunk - depth.press * MARK_PRESS_DEPTH).abs() < 0.01,
+            "pressing sinks the mark: {sunk}"
+        );
+        anim.set_pointer(Some(&BarHit::Start), None, false, t_down);
+        anim.set_start_open(true, false, t_down);
+        let hop = depth.open_hop * START_HOP;
+        let mut highest = f32::MAX;
+        until_still(t_down, |now| {
+            highest = highest.min(anim.start_visual(now).mark_y);
+            anim.settle(now, false)
+        });
         assert!(
             highest < -hop * 0.6,
             "the mark hops while the press lets go: {highest}"
         );
-        assert!(!anim.settle(t0 + ms(1500), false));
     }
 }

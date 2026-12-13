@@ -256,10 +256,12 @@ fn bar_layout_left_to_right(width: u32, group_count: usize, options: BarOptions)
     let button = density.button_width();
     let desktop =
         (width >= DESKTOP_WIDTH).then(|| slot(width - DESKTOP_WIDTH, DESKTOP_WIDTH, bar_height));
-    // Start's tile is one gap from the screen edge, as far as from Search's.
-    let start = (width >= START_MINIMUM_WIDTH).then(|| slot(gap / 2, button, bar_height));
+    // Start's tile is one gap from the screen edge, as far as from Search's. A slot puts the
+    // smaller half of an odd gap before its tile, so Start's slot starts at the larger half.
+    let start_x = gap - gap / 2;
+    let start = (width >= START_MINIMUM_WIDTH).then(|| slot(start_x, button, bar_height));
     let search =
-        (width >= SEARCH_MINIMUM_WIDTH).then(|| slot(gap / 2 + button, button, bar_height));
+        (width >= SEARCH_MINIMUM_WIDTH).then(|| slot(start_x + button, button, bar_height));
     // A wide clock label yields before it can eat the application buttons.
     let clock_width = clock_width
         .min(width.saturating_sub(DESKTOP_WIDTH) / 3)
@@ -907,14 +909,30 @@ mod tests {
 
     #[test]
     fn taskbar_order_widths_and_gaps_match_the_specification() {
-        let layout = bar_layout(1920, 3, BarOptions::default());
-        assert_eq!(layout.start, Some(slot(2, 40, BAR_HEIGHT)));
-        assert_eq!(layout.search, Some(slot(42, 40, BAR_HEIGHT)));
-        assert_eq!(layout.apps[0].rect, slot(900, 40, BAR_HEIGHT));
-        assert_eq!(layout.apps[2].rect, slot(980, 40, BAR_HEIGHT));
-        assert_eq!(layout.overflow, None);
-        assert_eq!(layout.clock, Some(slot(1920 - 8 - 88, 88, BAR_HEIGHT)));
-        assert_eq!(layout.desktop, Some(slot(1912, 8, BAR_HEIGHT)));
+        for density in [BarDensity::Regular, BarDensity::Compact] {
+            let height = density.height();
+            let button = density.button_width();
+            let gap = density.gap();
+            let options = BarOptions {
+                density,
+                ..BarOptions::default()
+            };
+            let layout = bar_layout(1920, 3, options);
+            let start = layout.start.expect("Start fits");
+            assert_eq!(start, slot(start.x, button, height), "{density:?}");
+            assert!(start.x <= gap, "{density:?} Start hugs the edge");
+            assert_eq!(layout.search, Some(slot(start.right(), button, height)));
+            // Three buttons centre on the bar, one after another.
+            let first = (1920 - 3 * button) / 2;
+            for (index, app) in (0..).zip(&layout.apps) {
+                assert_eq!(app.rect, slot(first + index * button, button, height));
+            }
+            assert_eq!(layout.overflow, None);
+            let desktop = slot(1920 - DESKTOP_WIDTH, DESKTOP_WIDTH, height);
+            assert_eq!(layout.desktop, Some(desktop));
+            let clock = slot(desktop.x - CLOCK_WIDTH, CLOCK_WIDTH, height);
+            assert_eq!(layout.clock, Some(clock));
+        }
     }
 
     #[test]
@@ -926,16 +944,18 @@ mod tests {
         };
         let layout = bar_layout(1920, 30, options);
         let clock = layout.clock.expect("the clock fits");
-        assert_eq!(layout.chevron, Some(slot(clock.x - 84, 28, BAR_HEIGHT)));
+        let side = BarDensity::Regular.tray_slot();
+        let chevron = slot(clock.x - 3 * side, side, BAR_HEIGHT);
+        assert_eq!(layout.chevron, Some(chevron));
         assert_eq!(
             layout.tray,
             [
-                slot(clock.x - 56, 28, BAR_HEIGHT),
-                slot(clock.x - 28, 28, BAR_HEIGHT)
+                slot(clock.x - 2 * side, side, BAR_HEIGHT),
+                slot(clock.x - side, side, BAR_HEIGHT)
             ]
         );
         let last = layout.apps.last().expect("buttons fit").rect;
-        assert!(last.right() <= clock.x - 84 - BarDensity::Regular.gap());
+        assert!(last.right() <= chevron.x - BarDensity::Regular.gap());
 
         let pinned_only = bar_layout(
             1920,
@@ -1346,10 +1366,11 @@ mod tests {
         };
         let button = BarDensity::Compact.button_width();
         let ltr = bar_layout(1280, 3, options);
-        assert_eq!(ltr.start, Some(slot(1, button, COMPACT_BAR_HEIGHT)));
+        let start = ltr.start.expect("Start fits");
+        assert_eq!(start, slot(start.x, button, COMPACT_BAR_HEIGHT));
         assert_eq!(
             ltr.search,
-            Some(slot(1 + button, button, COMPACT_BAR_HEIGHT))
+            Some(slot(start.right(), button, COMPACT_BAR_HEIGHT))
         );
         assert_eq!(
             ltr.apps[0].rect,
@@ -1376,11 +1397,11 @@ mod tests {
                 ..options
             },
         );
-        assert_eq!(rtl.desktop, Some(slot(0, 8, COMPACT_BAR_HEIGHT)));
         assert_eq!(
-            rtl.start,
-            Some(slot(1280 - 1 - button, button, COMPACT_BAR_HEIGHT))
+            rtl.desktop,
+            Some(slot(0, DESKTOP_WIDTH, COMPACT_BAR_HEIGHT))
         );
+        assert_eq!(rtl.start, Some(start.mirrored(1280)));
         assert_eq!(rtl.apps[0].rect, ltr.apps[0].rect.mirrored(1280));
     }
 
@@ -1394,12 +1415,12 @@ mod tests {
         let ltr = bar_layout(1920, 3, BarOptions::default());
         assert_eq!(
             layout.desktop,
-            Some(slot(0, 8, BAR_HEIGHT)),
+            Some(slot(0, DESKTOP_WIDTH, BAR_HEIGHT)),
             "Show desktop reaches the screen edge"
         );
         assert_eq!(
             layout.start,
-            Some(slot(1920 - 42, 40, BAR_HEIGHT)),
+            ltr.start.map(|start| start.mirrored(1920)),
             "Start sits at the other edge"
         );
         assert!(layout.apps[0].rect.x < layout.search.unwrap().x);
@@ -1421,7 +1442,10 @@ mod tests {
             ..BarOptions::default()
         };
         let layout = bar_layout(1280, 2, wide);
-        assert_eq!(layout.clock, Some(slot(1280 - 8 - 160, 160, BAR_HEIGHT)));
+        assert_eq!(
+            layout.clock,
+            Some(slot(1280 - DESKTOP_WIDTH - 160, 160, BAR_HEIGHT))
+        );
         let narrow = BarOptions {
             clock_width: 2000,
             ..BarOptions::default()

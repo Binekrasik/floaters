@@ -957,7 +957,8 @@ fn mark_slot(rect: Rect, visual: ChromeVisual) -> Bounds {
 }
 
 /// The highlight tile of a slot `slot_width` wide at `x`: a square tile centred in a button's
-/// slot, or a narrow one in Show desktop's sliver.
+/// slot, or a narrow one in Show desktop's sliver. An odd margin leaves the extra pixel after
+/// the tile, so the tile stays on whole pixels.
 fn tile_bounds(x: f32, slot_width: u32, density: BarDensity) -> Bounds {
     let side = density.tile();
     let width = if slot_width < side {
@@ -966,7 +967,7 @@ fn tile_bounds(x: f32, slot_width: u32, density: BarDensity) -> Bounds {
         side
     };
     Bounds::new(
-        x + (coordinate(slot_width) - coordinate(width)) / 2.0,
+        x + coordinate(slot_width.saturating_sub(width) / 2),
         coordinate(density.gap()),
         coordinate(width),
         coordinate(side),
