@@ -46,7 +46,7 @@ use smithay_client_toolkit::{
             KeyEvent as SctkKeyEvent, KeyboardHandler, Keysym, Modifiers as SctkModifiers,
             RawModifiers, RepeatInfo,
         },
-        pointer::{PointerEvent as SctkPointerEvent, PointerEventKind, PointerHandler},
+        pointer::{AxisScroll, PointerEvent as SctkPointerEvent, PointerEventKind, PointerHandler},
         touch::TouchHandler,
     },
     shell::{
@@ -74,8 +74,12 @@ use wayland_client::{
     delegate_noop,
     globals::registry_queue_init,
     protocol::{
-        wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_seat::WlSeat,
-        wl_surface::WlSurface, wl_touch::WlTouch,
+        wl_keyboard::WlKeyboard,
+        wl_output::WlOutput,
+        wl_pointer::{self, WlPointer},
+        wl_seat::WlSeat,
+        wl_surface::WlSurface,
+        wl_touch::WlTouch,
     },
 };
 use wayland_protocols::wp::{
@@ -192,6 +196,9 @@ pub(crate) struct PaintOutput {
     pub(crate) blur: Option<BlurRequest>,
     pub(crate) reduced_motion: bool,
     pub(crate) animating: bool,
+    /// When the surface next needs a frame although nothing animates, such as for a text
+    /// caret's blink.
+    pub(crate) repaint_at: Option<Instant>,
     pub(crate) previews: Option<Vec<PreviewRequest>>,
     pub(crate) session_name: SessionNameUpdate,
     pub(crate) input_region: InputRegionUpdate,
@@ -205,6 +212,7 @@ impl Default for PaintOutput {
             blur: None,
             reduced_motion: false,
             animating: false,
+            repaint_at: None,
             previews: None,
             session_name: SessionNameUpdate::Keep,
             input_region: InputRegionUpdate::Keep,
@@ -829,7 +837,7 @@ impl RuntimeState {
             a11y.update(a11y_tree);
         }
         surface.animating = output.animating;
-        surface.anim_retry = None;
+        surface.anim_retry = output.repaint_at.filter(|_| !output.animating);
 
         let unchanged = !surface.respond
             && output.session_name == SessionNameUpdate::Keep
@@ -1622,18 +1630,12 @@ impl PointerHandler for RuntimeState {
                     .map(|button| PointerEvent::Press { button, x, y }),
                 PointerEventKind::Release { button, .. } => PointerButton::from_linux(button)
                     .map(|button| PointerEvent::Release { button, x, y }),
-                PointerEventKind::Axis { vertical, .. } => {
-                    let delta = if vertical.discrete != 0 {
-                        f64::from(vertical.discrete)
-                    } else {
-                        vertical.absolute
-                    };
-                    (delta.abs() > f64::EPSILON).then_some(PointerEvent::Scroll {
-                        x,
-                        // Wayland positive vertical axis scrolls down (toward later items).
-                        down: delta > 0.0,
-                    })
-                }
+                PointerEventKind::Axis {
+                    time,
+                    horizontal,
+                    vertical,
+                    source,
+                } => scroll_event(x, y, time, &horizontal, &vertical, source),
             };
             if let Some(translated) = translated {
                 let mut cx = ShellContext {
@@ -1643,6 +1645,55 @@ impl PointerHandler for RuntimeState {
             }
         }
     }
+}
+
+/// A Wayland axis frame as a [`PointerEvent::Scroll`], or `None` when it moves nothing.
+///
+/// Wheels scroll in lines, from high-resolution steps when the compositor sends them; fingers
+/// and continuous devices scroll in pixels. Wayland's positive vertical axis scrolls down.
+fn scroll_event(
+    x: f32,
+    y: f32,
+    time_ms: u32,
+    horizontal: &AxisScroll,
+    vertical: &AxisScroll,
+    source: Option<wl_pointer::AxisSource>,
+) -> Option<PointerEvent> {
+    use thornyui_widgets::{ScrollSource, ScrollUnit};
+    #[expect(clippy::cast_precision_loss, reason = "step counts are small")]
+    let steps = |axis: &AxisScroll| {
+        if axis.value120 != 0 {
+            axis.value120 as f32 / 120.0
+        } else {
+            axis.discrete as f32
+        }
+    };
+    #[expect(clippy::cast_possible_truncation, reason = "axis deltas are small")]
+    let pixels = |axis: &AxisScroll| axis.absolute as f32;
+    let source = match source {
+        Some(wl_pointer::AxisSource::Finger) => ScrollSource::Finger,
+        Some(wl_pointer::AxisSource::Continuous) => ScrollSource::Continuous,
+        _ => ScrollSource::Wheel,
+    };
+    let stepped =
+        source == ScrollSource::Wheel && (steps(horizontal) != 0.0 || steps(vertical) != 0.0);
+    let (unit, delta_x, delta_y) = if stepped {
+        (ScrollUnit::Lines, steps(horizontal), steps(vertical))
+    } else {
+        (ScrollUnit::Pixels, pixels(horizontal), pixels(vertical))
+    };
+    let moves = delta_x.abs() > f32::EPSILON || delta_y.abs() > f32::EPSILON;
+    (moves || horizontal.stop || vertical.stop).then_some(PointerEvent::Scroll(input::Scroll {
+        x,
+        y,
+        delta_x,
+        delta_y,
+        unit,
+        source,
+        stop_x: horizontal.stop,
+        stop_y: vertical.stop,
+        time_ms,
+    }))
 }
 
 impl TouchHandler for RuntimeState {

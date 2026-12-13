@@ -488,7 +488,12 @@ class Session:
         self.wait_for(lambda: self.layers_named("floaters-menu"), "the taskbar menu")
         self.combination(KEY_DOWN)
         self.combination(KEY_ENTER)
-        self.wait_for(lambda: not self.layers_named("floaters-menu"), "the taskbar menu closing")
+        # A toggle flips in place and leaves the menu open until something else is clicked.
+        time.sleep(0.3)
+        assert self.layers_named("floaters-menu"), "toggling the setting closed the taskbar menu"
+        # The clock does nothing on a left click, so the click only closes the menu.
+        self.click(width - 60, bar_y)
+        self.wait_for(lambda: not self.layers_named("floaters-menu"), "a taskbar click closing the menu")
 
     def check_compact_taskbar(self, width, height):
         self.toggle_compact_from_menu(width, height - 22)

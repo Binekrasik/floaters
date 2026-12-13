@@ -2,6 +2,7 @@
 //!
 //! The shell holds at most one menu chain or one picker. Actions resolve against the current
 //! snapshot when they run, so a stale row can only reach a window that still exists.
+mod rows;
 mod view;
 
 pub(crate) use view::rounded_rect_region;
@@ -21,6 +22,7 @@ use crate::{
     shell::{Shell, SurfaceRole},
     start,
     surface_protocols::PreviewRequest,
+    widget_host::WidgetHost,
 };
 use floaters_ipc::{MAX_PREVIEW_CARDS, WindowAction};
 use std::time::{Duration, Instant};
@@ -247,7 +249,8 @@ pub(crate) struct MenuState {
     pub(crate) surface: SurfaceId,
     pub(crate) hovered: Option<usize>,
     pub(crate) pressed: Option<(PointerButton, usize)>,
-    pub(crate) motion: menu::Motion,
+    /// The rows' widgets, which keep each row's highlight and switch moving between frames.
+    pub(crate) host: WidgetHost<()>,
 }
 
 impl MenuState {
@@ -440,7 +443,7 @@ impl Shell {
         self.close_picker(cx);
     }
 
-    fn close_all_menus(&mut self, cx: &mut ShellContext<'_>) {
+    pub(crate) fn close_all_menus(&mut self, cx: &mut ShellContext<'_>) {
         for menu in std::mem::take(&mut self.menus) {
             self.dismiss_surface(menu.surface, cx);
         }
@@ -576,7 +579,18 @@ impl Shell {
                 destructive: row.destructive,
             })
             .collect();
-        let width = menu::width(&self.theme, cx.text_mut(), &items);
+        // The library's switch is wider than the mark `menu::width` leaves room for.
+        let switch_room = if rows.iter().any(|row| row.toggled.is_some()) {
+            rows::SWITCH_WIDTH - 28.0
+        } else {
+            0.0
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few logical pixels"
+        )]
+        let width = menu::width(&self.theme, cx.text_mut(), &items) + switch_room.ceil() as u32;
         let natural = menu::Layout::new(
             &self.theme,
             rows.iter().map(MenuEntry::kind),
@@ -646,7 +660,7 @@ impl Shell {
             surface,
             hovered: None,
             pressed: None,
-            motion: menu::Motion::new(Instant::now(), self.preferences.reduced_motion),
+            host: WidgetHost::new(self.theme.clone(), self.preferences.reduced_motion),
         });
     }
 
@@ -948,8 +962,43 @@ impl Shell {
             self.menu_open_submenu(level, index, cx);
             return;
         };
+        if let MenuAction::Toggle(setting) = action {
+            // A setting flips in place: the menu stays open, its switch slides over, and a
+            // click anywhere else closes it.
+            self.close_menu_level(level + 1, cx);
+            self.run_menu_action(display, action, cx);
+            self.refresh_setting_rows(setting, cx);
+            return;
+        }
         self.close_all_menus(cx);
         self.run_menu_action(display, action, cx);
+    }
+
+    /// Shows `setting`'s current state in every open menu row that toggles it.
+    fn refresh_setting_rows(&mut self, setting: Setting, cx: &mut ShellContext<'_>) {
+        let on = setting.is_on(&self.preferences);
+        for menu in &mut self.menus {
+            for row in &mut menu.rows {
+                if row.action == Some(MenuAction::Toggle(setting)) {
+                    row.toggled = Some(on);
+                }
+            }
+            cx.mark_dirty(menu.surface);
+        }
+    }
+
+    /// Moves the menus open on `display` down by `dy` logical pixels, or up for a negative
+    /// one, so they stay beside a taskbar that changed height under them.
+    pub(crate) fn shift_menus(&mut self, display: DisplayId, dy: i64, cx: &mut ShellContext<'_>) {
+        let output = self.output_size(display, cx);
+        for menu in self.menus.iter_mut().filter(|menu| menu.display == display) {
+            let y = (i64::from(menu.panel.y) + dy).max(0);
+            menu.panel.y = u32::try_from(y).unwrap_or(menu.panel.y);
+            let margin = if menu.shaped { SHADOW_MARGIN } else { 0 };
+            let (width, height) = output.unwrap_or((menu.panel.right(), menu.panel.bottom()));
+            menu.placement = layout::popup_surface(menu.panel, margin, width, height);
+            cx.place_layer(menu.surface, menu.placement.surface);
+        }
     }
 
     fn run_menu_action(
@@ -1093,7 +1142,11 @@ impl Shell {
                     }
                 }
             }
-            PointerEvent::Scroll { down, .. } => self.menu_scroll(level, down, cx),
+            PointerEvent::Scroll(scroll) => {
+                if let Some(down) = scroll.down() {
+                    self.menu_scroll(level, down, cx);
+                }
+            }
         }
     }
 
@@ -1565,7 +1618,11 @@ impl Shell {
                     None => {}
                 }
             }
-            PointerEvent::Scroll { down, .. } => self.picker_scroll(down, cx),
+            PointerEvent::Scroll(scroll) => {
+                if let Some(down) = scroll.down() {
+                    self.picker_scroll(down, cx);
+                }
+            }
             _ => {}
         }
     }

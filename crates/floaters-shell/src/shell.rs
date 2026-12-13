@@ -711,21 +711,30 @@ impl Shell {
             }
         }
         let desired_height = self.bar_density().height();
-        let to_resize: Vec<(SurfaceId, u32)> = self
+        let to_resize: Vec<(DisplayId, SurfaceId, u32)> = self
             .panels
-            .values_mut()
-            .filter_map(|panel| {
+            .iter_mut()
+            .filter_map(|(&display, panel)| {
                 (panel.requested_height != desired_height).then(|| {
+                    let previous = panel.requested_height;
                     panel.requested_height = desired_height;
-                    (panel.surface, desired_height)
+                    (display, panel.surface, previous)
                 })
             })
             .collect();
         if !to_resize.is_empty() {
             self.close_start(cx);
-            self.dismiss_all_popups(cx);
-            for (surface, height) in to_resize {
-                cx.resize_layer(surface, (0, height), i32::try_from(height).unwrap_or(44));
+            // The menu that changed the height stays open, moved along with the bar's edge.
+            self.hide_bar_tooltip(cx);
+            self.close_picker(cx);
+            for (display, surface, previous) in to_resize {
+                let dy = i64::from(previous) - i64::from(desired_height);
+                self.shift_menus(display, dy, cx);
+                cx.resize_layer(
+                    surface,
+                    (0, desired_height),
+                    i32::try_from(desired_height).unwrap_or(44),
+                );
             }
         }
         self.refresh_clock(cx);

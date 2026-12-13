@@ -1,47 +1,108 @@
-//! Painting and accessibility tree for the Start panel surface.
+//! Start's view: the widget tree built from [`StartState`], its frame and its accessibility tree.
+//!
+//! The panel's material is the shell's glass, drawn under the widgets. Everything on it is a
+//! `thornyui-widgets` element: the search field, buttons, scroll views and spinner from the
+//! library, and Start's own rows, tiles and tile board. As the panel lifts out of the taskbar,
+//! its sections rise into place after it one after another, and new tiles follow in a short
+//! stagger, as buttons rise onto the taskbar.
 use super::{
-    APP_ICON, AppRow, Application, Arc, LaunchId, Region, Shell, StartHit, StartState, StartTab,
-    TILE_ICON_LARGE, TILE_ICON_SMALL, TileRef, TileSize, app_rows, layout, rounded_rect_region,
-    tile_group_layouts, visible_groups,
+    APP_ICON, AppRow, RENAME_FIELD, Region, SEARCH_FIELD, Shell, StartMessage, StartState,
+    StartTab, TILE_BOARD, TILE_ICON_LARGE, TileRef, app_name, app_rows, rounded_rect_region,
+    tile_name, visible_groups,
+    widgets::{AppRow as AppRowWidget, GroupTitle, LetterHeading, Slot, Tile, place, tile_board},
 };
 use crate::{
-    a11y::{self, A11yTarget, TreeBuilder},
+    a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
     glass,
     runtime::{InputRegionUpdate, PaintOutput},
     surface_protocols::BlurRequest,
 };
 use accesskit::{Action, NodeId, Role};
+use std::time::Duration;
 use thornyui::{
-    Bounds, FontWeight, Glyphs, Image, Quad, Rect, Scene, TextSystem, Theme,
-    controls::{
-        ControlState, Levels, Tone, app_icon, button_surface, flat_control, focus_ring, heading,
-        highlight, label, search_field,
-    },
+    Bounds, Glyph, Glyphs, Rect, Scene, TextAlign, TextSystem, Theme,
+    anim::{Curve, Easing, Spring, Transition},
     geometry::coordinate,
     text::single_line,
-    theme::{
-        CONTROL_RADIUS, LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, TEXT_GROUP,
-        Transparency,
+    theme::{PANEL_RADIUS, Transparency},
+};
+use thornyui_widgets::{
+    Element, WidgetExt, vstack,
+    widgets::{
+        Align, Enter, Pose, button, container, icon_button, motion, scroll_view, spinner, text,
+        text_input,
     },
 };
 
-/// Corner radius of a Start tile.
-const TILE_RADIUS: f32 = 8.0;
+/// How far a section rises as it arrives, and how long it takes.
+const RISE: f32 = 14.0;
+const ARRIVE: Duration = Duration::from_millis(340);
+/// How much later each section arrives than the one before it.
+const SECTION_STAGGER: Duration = Duration::from_millis(45);
+/// How much later each tile arrives than the one before it, and the tiles past which they
+/// arrive together.
+const TILE_STAGGER: Duration = Duration::from_millis(18);
+const STAGGERED_TILES: u32 = 10;
+/// Tiles glide to new places when the board reflows: nearly critically damped, so they settle
+/// without wobbling.
+const TILE_GLIDE: Transition = Transition::spring(Spring::from_response(0.34, 0.9));
+/// Space inside the status card and between it and the panel's edge.
+const STATUS_PADDING: f32 = 10.0;
+const STATUS_MARGIN: f32 = 12.0;
 
-/// Panel-local rectangle of the "Clear search" button shown when no results match.
-pub(super) fn clear_query_button_rect(apps_rect: Rect) -> Rect {
-    let width = 128u32.min(apps_rect.width);
-    let height = 32u32;
-    let x = apps_rect.x + apps_rect.width.saturating_sub(width) / 2;
-    let y = apps_rect.y + apps_rect.height / 2 + 12;
-    Rect::new(x, y, width, height)
+/// An entrance that rises `RISE` pixels into place, `order` sections after the first.
+fn arrival(order: u32) -> Enter {
+    Enter::new(
+        Pose {
+            x: 0.0,
+            y: RISE,
+            opacity: 0.0,
+        },
+        Transition::timed(ARRIVE, Easing::Out(Curve::Cubic)).delay(SECTION_STAGGER * order),
+    )
+}
+
+/// Something the accessibility tree describes, found again by its element's name after layout.
+struct Accessible {
+    name: String,
+    role: Role,
+    label: String,
+    target: Option<A11yTarget>,
+    selected: Option<bool>,
+    focused: bool,
+    /// Whether it opens a context menu.
+    menu: bool,
+    description: Option<String>,
+}
+
+impl Accessible {
+    fn new(name: impl Into<String>, role: Role, label: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            role,
+            label: label.into(),
+            target: None,
+            selected: None,
+            focused: false,
+            menu: false,
+            description: None,
+        }
+    }
+}
+
+/// The accessible parts of one frame, in the order the tree lists them.
+#[derive(Default)]
+pub(super) struct Plan {
+    search: Vec<Accessible>,
+    apps: Vec<Accessible>,
+    tiles: Vec<Accessible>,
+    status: Option<String>,
 }
 
 impl Shell {
-    #[expect(clippy::too_many_lines, reason = "one frame of Start, top to bottom")]
     pub(crate) fn paint_start(
-        &self,
-        session: LaunchId,
+        &mut self,
+        session: crate::service::LaunchId,
         logical_size: (u32, u32),
         scale: f32,
         scene: &mut Scene,
@@ -51,158 +112,151 @@ impl Shell {
         let Some(start) = self.start.as_ref().filter(|start| start.id == session) else {
             return PaintOutput::default();
         };
-        let layout = start.layout();
         let theme = self.surface_theme_for_display(start.display, "floaters-launcher");
         let radius = if start.shaped { PANEL_RADIUS } else { 0 };
         let panel = start.placement.panel;
-        let rtl = theme.is_rtl();
         let blur = if theme.transparency == Transparency::Opaque {
             BlurRequest::Off
         } else {
             self.popup_blur(panel, radius, start.shaped)
         };
-
         if start.shaped {
             glass::shadow(scene, panel, radius);
         }
         glass::panel(scene, panel, &theme, theme.panel_fill, radius);
 
-        let mut tree = TreeBuilder::new(self.strings().a11y_start.clone(), logical_size);
-        let dialog_id = tree.alloc();
-        tree.add_root_child(dialog_id);
-        let mut dialog_children = Vec::new();
-
-        // Search box
-        let search_rect = offset_rect(panel, layout.search);
-        let search_focused = start.region == Region::Search;
-        search_field(
-            scene,
-            text,
-            &theme,
-            search_rect,
-            &start.query,
-            &self.strings().search_placeholder,
-            search_focused,
-        );
-        let search_id = tree.alloc();
-        let mut search_node = a11y::node(
-            Role::SearchInput,
-            self.strings().search_placeholder.clone(),
-            search_rect,
-        );
-        search_node.set_placeholder(self.strings().search_placeholder.clone());
-        search_node.set_value(start.query.clone());
-        a11y::clickable(&mut search_node);
-        tree.push(search_id, search_node);
-        tree.bind_target(search_id, A11yTarget::StartSearch);
-        if search_focused {
-            tree.set_focus(search_id);
+        let reduced_motion = self.preferences.reduced_motion;
+        if let Some(start) = self.start.as_mut() {
+            start.size = logical_size;
+            start.scale = scale;
         }
-        dialog_children.push(search_id);
+        self.start_rebuild(text);
+        let Some(start) = self.start.as_mut() else {
+            return PaintOutput::default();
+        };
+        let frame = start.host.paint(scene, text);
+        let tree = self.start_tree(logical_size, panel);
 
-        if !start.query.is_empty() {
-            let clear_x = if rtl {
-                search_rect.x + 4
-            } else {
-                search_rect.x + search_rect.width.saturating_sub(36)
-            };
-            let clear_rect = Rect::new(clear_x, search_rect.y + 4, 32, 32);
-            let clear_state = ControlState {
-                hovered: start.hovered == Some(StartHit::SearchClear),
-                selected: false,
-                focused: false,
-            };
-            flat_control(scene, clear_rect, &theme, clear_state);
-            paint_centered_label(
-                scene,
-                text,
-                &theme,
-                clear_rect,
-                "×",
-                TEXT_GROUP,
-                theme.text_primary,
-            );
-            let clear_id = tree.alloc();
-            let mut clear_node = a11y::node(
-                Role::Button,
-                self.strings().clear_search.clone(),
-                clear_rect,
-            );
-            a11y::clickable(&mut clear_node);
-            tree.push(clear_id, clear_node);
-            tree.bind_target(clear_id, A11yTarget::StartClearQuery);
-            dialog_children.push(clear_id);
+        PaintOutput {
+            blur: Some(blur),
+            reduced_motion,
+            animating: frame.animating,
+            repaint_at: frame.repaint_at,
+            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
+            a11y: Some(tree),
+            ..PaintOutput::default()
         }
+    }
 
-        // Narrow-mode tabs
+    /// Rebuilds Start's widgets from its state, so input that arrives before the next frame
+    /// meets what the state now says, such as the search field's new text.
+    pub(super) fn start_rebuild(&mut self, text: &mut TextSystem) {
+        let Some(start) = self.start.as_ref() else {
+            return;
+        };
+        let theme = self.surface_theme_for_display(start.display, "floaters-launcher");
+        let mut plan = Plan::default();
+        let root = self.start_view(start, &theme, start.scale, &mut plan);
+        let reduced_motion = self.preferences.reduced_motion;
+        let Some(start) = self.start.as_mut() else {
+            return;
+        };
+        start
+            .host
+            .view(root, &theme, start.size, start.scale, reduced_motion);
+        start.plan = plan;
+        if let Some(field) = start.focus.take() {
+            start.host.focus_named(field, text);
+        }
+        if let Some(name) = start.reveal.take() {
+            start.host.reveal_named(&name, text);
+        }
+    }
+
+    /// Start's widget tree for this frame, noting what the accessibility tree describes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "places every section of the panel, top to bottom"
+    )]
+    fn start_view(
+        &self,
+        start: &StartState,
+        theme: &Theme,
+        scale: f32,
+        plan: &mut Plan,
+    ) -> Element<StartMessage> {
+        let layout = start.layout();
+        let panel = start.placement.panel;
+        let at = |rect: Rect| {
+            Bounds::new(
+                coordinate(panel.x + rect.x),
+                coordinate(panel.y + rect.y),
+                coordinate(rect.width),
+                coordinate(rect.height),
+            )
+        };
+        let mut items = Vec::new();
+
+        items.push((
+            motion(self.start_search(start, plan))
+                .enter(arrival(0))
+                .key("search"),
+            at(layout.search),
+        ));
         if let Some((apps_tab, pinned_tab)) = layout.tabs {
-            for (rect, name, tab) in [
+            for (rect, tab, label, name) in [
                 (
-                    offset_rect(panel, apps_tab),
-                    self.strings().tab_apps.clone(),
+                    apps_tab,
                     StartTab::Apps,
+                    &self.strings().tab_apps,
+                    "start-tab-apps",
                 ),
                 (
-                    offset_rect(panel, pinned_tab),
-                    self.strings().tab_pinned.clone(),
+                    pinned_tab,
                     StartTab::Pinned,
+                    &self.strings().tab_pinned,
+                    "start-tab-pinned",
                 ),
             ] {
                 let active = start.tab == tab;
-                let focused = active && start.region == Region::Tabs;
-                let state = ControlState {
-                    hovered: start.hovered == Some(StartHit::Tab(tab)),
-                    selected: active,
-                    focused,
-                };
-                flat_control(scene, rect, &theme, state);
-                paint_centered_label(
-                    scene,
-                    text,
-                    &theme,
-                    rect,
-                    &name,
-                    TEXT_CONTROL,
-                    theme.text_primary,
-                );
-                if focused {
-                    focus_ring(scene, rect, &theme);
+                let mut tab_button = button(label.clone()).on_press(StartMessage::Tab(tab));
+                if active {
+                    tab_button = tab_button.primary();
                 }
-                let tab_id = tree.alloc();
-                let mut tab_node = a11y::node(Role::Tab, name, rect);
-                tab_node.set_selected(active);
-                a11y::clickable(&mut tab_node);
-                tree.push(tab_id, tab_node);
-                tree.bind_target(tab_id, A11yTarget::StartTab(tab));
-                if focused {
-                    tree.set_focus(tab_id);
-                }
-                dialog_children.push(tab_id);
+                items.push((
+                    motion(tab_button.name(name)).enter(arrival(1)).key(name),
+                    at(rect),
+                ));
+                let mut node = Accessible::new(name, Role::Tab, label.clone());
+                node.target = Some(A11yTarget::StartTab(tab));
+                node.selected = Some(active);
+                node.focused = active && start.region == Region::Tabs;
+                plan.search.push(node);
             }
         }
-
-        // Apps region
-        let mut error_shown = false;
         if !layout.apps.is_empty() {
-            let apps_rect = offset_rect(panel, layout.apps);
-            let (id, shown) =
-                self.paint_start_apps(start, &theme, apps_rect, scale, scene, text, &mut tree);
-            error_shown |= shown;
-            dialog_children.push(id);
+            items.push((
+                motion(self.start_apps_column(start, scale, plan))
+                    .enter(arrival(2))
+                    .key("apps"),
+                at(layout.apps),
+            ));
         }
-
-        // Tiles region
         if !layout.tiles.is_empty() {
-            let tiles_rect = offset_rect(panel, layout.tiles);
-            let (id, shown) = self.paint_start_tiles(
-                start, &theme, tiles_rect, scale, rtl, scene, text, &mut tree,
-            );
-            error_shown |= shown;
-            dialog_children.push(id);
+            items.push((
+                motion(self.start_tiles_column(start, scale, plan))
+                    .enter(arrival(3))
+                    .key("tiles"),
+                at(layout.tiles),
+            ));
         }
 
-        // Status banner
-        let launch_notice = (!error_shown)
+        let notice_shown = plan
+            .apps
+            .iter()
+            .chain(&plan.tiles)
+            .any(|node| node.description.is_some() && node.role != Role::Heading);
+        let launch_notice = (!notice_shown)
             .then(|| {
                 start
                     .launch_error
@@ -211,679 +265,424 @@ impl Shell {
             })
             .flatten();
         if let Some(status) = start.status.clone().or(launch_notice) {
-            let height = theme.notice_height().max(24);
-            let rect = Rect::new(
-                panel.x + layout.search.x,
-                panel.y + panel.height.saturating_sub(height + 4),
-                layout.search.width,
-                height,
-            );
-            scene.fill(rect, theme.menu_fill);
-            label(
-                scene,
-                text,
-                &theme,
-                Bounds::from(rect).inset(8.0, 0.0),
-                &status,
-                TEXT_CAPTION,
-                theme.text_primary,
-            );
-            let status_id = tree.alloc();
-            let mut status_node = a11y::node(Role::Status, status, rect);
-            a11y::set_live_polite(&mut status_node);
-            tree.push(status_id, status_node);
-            dialog_children.push(status_id);
-        }
-
-        let mut dialog_node = a11y::node(Role::Dialog, self.strings().a11y_start.clone(), panel);
-        dialog_node.set_children(dialog_children);
-        tree.push(dialog_id, dialog_node);
-
-        PaintOutput {
-            blur: Some(blur),
-            reduced_motion: self.preferences.reduced_motion,
-            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
-            a11y: Some(tree.finish()),
-            ..PaintOutput::default()
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "paints the Start application list and builds its AT-SPI list nodes"
-    )]
-    fn paint_start_apps(
-        &self,
-        start: &StartState,
-        theme: &Theme,
-        apps_rect: Rect,
-        scale: f32,
-        scene: &mut Scene,
-        text: &mut TextSystem,
-        tree: &mut TreeBuilder,
-    ) -> (NodeId, bool) {
-        let list_id = tree.alloc();
-        let mut children = Vec::new();
-        let mut error_shown = false;
-
-        scene.push_clip(apps_rect);
-
-        let matches = self.start_apps(&start.query);
-        let empty_results = start.search_mode() && matches.is_empty();
-        let catalog_loading = self.catalog.applications().is_empty();
-
-        if empty_results {
-            let msg_rect = Rect::new(
-                apps_rect.x,
-                apps_rect.y + apps_rect.height / 2 - 28,
-                apps_rect.width,
-                28,
-            );
-            paint_centered_label(
-                scene,
-                text,
-                theme,
-                msg_rect,
-                &self.strings().no_matches,
-                TEXT_GROUP,
-                theme.text_primary,
-            );
-            let btn_rect = offset_rect(
-                start.placement.panel,
-                clear_query_button_rect(start.layout().apps),
-            );
-            let hovered = start.hovered == Some(StartHit::ClearEmptyQuery);
-            button_surface(
-                scene,
-                btn_rect,
-                theme,
-                Tone::Neutral,
-                coordinate(CONTROL_RADIUS),
-                Levels {
-                    hover: if hovered { 1.0 } else { 0.0 },
-                    press: 0.0,
-                },
-                true,
-            );
-            paint_centered_label(
-                scene,
-                text,
-                theme,
-                btn_rect,
-                &self.strings().clear_search,
-                TEXT_CONTROL,
-                theme.text_primary,
-            );
-            let btn_id = tree.alloc();
-            let mut btn = a11y::node(Role::Button, self.strings().clear_search.clone(), btn_rect);
-            a11y::clickable(&mut btn);
-            tree.push(btn_id, btn);
-            tree.bind_target(btn_id, A11yTarget::StartClearQuery);
-            children.push(btn_id);
-        } else if catalog_loading {
-            paint_centered_label(
-                scene,
-                text,
-                theme,
-                apps_rect,
-                &self.strings().loading_apps,
-                TEXT_CONTROL,
-                theme.text_secondary,
-            );
-        } else {
-            let row_height = theme.app_row_height();
-            let heading_height = theme.heading_height();
-            let (apps_content, _) = self.start_content_heights().unwrap_or((0, 0));
-            let scroll = start
-                .apps_scroll
-                .min(apps_content.saturating_sub(apps_rect.height));
-            let visible_top = scroll;
-            let visible_bottom = scroll + apps_rect.height;
-            let region_focused = start.region == Region::Apps;
-
-            if start.search_mode() {
-                for (position, &index) in matches.iter().enumerate() {
-                    let top = u32::try_from(position).unwrap_or(0) * row_height;
-                    if top + row_height < visible_top || top >= visible_bottom {
-                        continue;
-                    }
-                    let Some(application) = self.catalog.application(index) else {
-                        continue;
-                    };
-                    let row_bounds = scrolled_bounds(apps_rect, top, row_height, scroll);
-                    let (id, has_error) = self.paint_app_row(
-                        start,
-                        theme,
-                        row_bounds,
-                        index,
-                        position,
-                        application,
-                        region_focused,
-                        scale,
-                        scene,
-                        text,
-                        tree,
-                    );
-                    error_shown |= has_error;
-                    children.push(id);
-                }
-            } else {
-                let mut cur_y = 0u32;
-                for row in app_rows(&self.catalog) {
-                    let h = match row {
-                        AppRow::Heading(_) => heading_height,
-                        AppRow::App(_) => row_height,
-                    };
-                    let top = cur_y;
-                    cur_y += h;
-                    if top + h < visible_top || top >= visible_bottom {
-                        continue;
-                    }
-                    let row_bounds = scrolled_bounds(apps_rect, top, h, scroll);
-                    match row {
-                        AppRow::Heading(letter) => {
-                            let s = letter.to_string();
-                            heading(
-                                scene,
-                                text,
-                                theme,
-                                row_bounds.inset(8.0, 0.0),
-                                &s,
-                                TEXT_GROUP,
-                            );
-                            let h_id = tree.alloc();
-                            let mut node = a11y::node(Role::Heading, s, bounds_to_rect(row_bounds));
-                            node.set_level(2);
-                            tree.push(h_id, node);
-                            children.push(h_id);
-                        }
-                        AppRow::App(index) => {
-                            if let Some(application) = self.catalog.application(index) {
-                                let (id, has_error) = self.paint_app_row(
-                                    start,
-                                    theme,
-                                    row_bounds,
-                                    index,
-                                    index,
-                                    application,
-                                    region_focused,
-                                    scale,
-                                    scene,
-                                    text,
-                                    tree,
-                                );
-                                error_shown |= has_error;
-                                children.push(id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        scene.pop_clip();
-
-        let mut list_node = a11y::node(
-            Role::List,
-            self.strings().a11y_applications.clone(),
-            apps_rect,
-        );
-        list_node.set_children(children);
-        tree.push(list_id, list_node);
-        (list_id, error_shown)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "one application row of already-resolved inputs"
-    )]
-    fn paint_app_row(
-        &self,
-        start: &StartState,
-        theme: &Theme,
-        bounds: Bounds,
-        index: usize,
-        selection: usize,
-        application: &Application,
-        region_focused: bool,
-        scale: f32,
-        scene: &mut Scene,
-        text: &mut TextSystem,
-        tree: &mut TreeBuilder,
-    ) -> (NodeId, bool) {
-        let selected = selection == start.selected_app;
-        let hovered = start.hovered == Some(StartHit::App { index, selection });
-        let focused = selected && region_focused;
-        flat_control(
-            scene,
-            bounds,
-            theme,
-            ControlState {
-                hovered,
-                selected,
-                focused,
-            },
-        );
-
-        let icon_name = application
-            .icon
-            .as_deref()
-            .unwrap_or(application.id.as_str());
-        let icon = self.app_icon(icon_name, APP_ICON, scale);
-        let inset = 8.0_f32;
-        let gap = 8.0_f32;
-        let icon_s = coordinate(APP_ICON);
-        let (icon_bounds, text_bounds) = if theme.is_rtl() {
-            (
-                Bounds::new(
-                    bounds.right() - inset - icon_s,
-                    bounds.y,
-                    icon_s,
-                    bounds.height,
-                ),
-                Bounds::new(
-                    bounds.x + inset,
-                    bounds.y,
-                    (bounds.width - inset * 2.0 - icon_s - gap).max(0.0),
-                    bounds.height,
-                ),
-            )
-        } else {
-            (
-                Bounds::new(bounds.x + inset, bounds.y, icon_s, bounds.height),
-                Bounds::new(
-                    bounds.x + inset + icon_s + gap,
-                    bounds.y,
-                    (bounds.width - inset * 2.0 - icon_s - gap).max(0.0),
-                    bounds.height,
-                ),
-            )
-        };
-        app_icon(scene, &icon, icon_bounds, APP_ICON);
-
-        let name = single_line(&application.name);
-        let error = start
-            .launch_error
-            .as_ref()
-            .filter(|(desktop_id, _)| *desktop_id == application.id)
-            .map(|(_, message)| message.as_str());
-        if let Some(message) = error {
-            let err_w = text
-                .measure(message, theme.text(TEXT_CAPTION), FontWeight::NORMAL)
-                .ceil()
-                .min(text_bounds.width * 0.5);
-            let name_w = (text_bounds.width - err_w - gap).max(0.0);
-            let (name_b, err_b) = if theme.is_rtl() {
-                (
-                    Bounds::new(
-                        text_bounds.x + err_w + gap,
-                        text_bounds.y,
-                        name_w,
-                        text_bounds.height,
-                    ),
-                    Bounds::new(text_bounds.x, text_bounds.y, err_w, text_bounds.height),
-                )
-            } else {
-                (
-                    Bounds::new(text_bounds.x, text_bounds.y, name_w, text_bounds.height),
-                    Bounds::new(
-                        text_bounds.right() - err_w,
-                        text_bounds.y,
-                        err_w,
-                        text_bounds.height,
-                    ),
-                )
-            };
-            label(
-                scene,
-                text,
-                theme,
-                name_b,
-                &name,
-                TEXT_CONTROL,
-                theme.text_primary,
-            );
-            label(
-                scene,
-                text,
-                theme,
-                err_b,
-                message,
-                TEXT_CAPTION,
-                theme.text_secondary,
-            );
-        } else {
-            label(
-                scene,
-                text,
-                theme,
-                text_bounds,
-                &name,
-                TEXT_CONTROL,
-                theme.text_primary,
-            );
-        }
-        if focused {
-            focus_ring(scene, bounds, theme);
-        }
-
-        let item_id = tree.alloc();
-        let mut node = a11y::node(Role::ListItem, name, bounds_to_rect(bounds));
-        node.set_selected(selected);
-        a11y::clickable(&mut node);
-        node.add_action(Action::ShowContextMenu);
-        tree.push(item_id, node);
-        tree.bind_target(item_id, A11yTarget::StartApp { index, selection });
-        if selected && (region_focused || start.region == Region::Search) {
-            tree.set_focus(item_id);
-        }
-        (item_id, error.is_some())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "paints the Start tile groups and builds their AT-SPI nodes"
-    )]
-    fn paint_start_tiles(
-        &self,
-        start: &StartState,
-        theme: &Theme,
-        tiles_rect: Rect,
-        scale: f32,
-        rtl: bool,
-        scene: &mut Scene,
-        text: &mut TextSystem,
-        tree: &mut TreeBuilder,
-    ) -> (NodeId, bool) {
-        let group_node_id = tree.alloc();
-        let mut children = Vec::new();
-        let mut error_shown = false;
-
-        scene.push_clip(tiles_rect);
-
-        let groups = visible_groups(start, &self.preferences.tile_groups);
-        let empty_pins = groups.iter().all(|group| group.tiles.is_empty());
-        if empty_pins {
-            let mid = tiles_rect.y + tiles_rect.height / 2;
-            paint_centered_label(
-                scene,
-                text,
-                theme,
-                Rect::new(
-                    tiles_rect.x + 16,
-                    mid.saturating_sub(28),
-                    tiles_rect.width.saturating_sub(32),
-                    28,
-                ),
-                &self.strings().no_pins,
-                TEXT_GROUP,
-                theme.text_primary,
-            );
-            paint_centered_label(
-                scene,
-                text,
-                theme,
-                Rect::new(
-                    tiles_rect.x + 16,
-                    mid + 4,
-                    tiles_rect.width.saturating_sub(32),
-                    24,
-                ),
-                &self.strings().pin_hint,
-                TEXT_CONTROL,
-                theme.text_secondary,
-            );
-        } else {
-            let (_, tiles_content) = self.start_content_heights().unwrap_or((0, 0));
-            let scroll = start
-                .tiles_scroll
-                .min(tiles_content.saturating_sub(tiles_rect.height));
-            let columns = layout::tile_columns(tiles_rect.width);
-            let group_layouts = tile_group_layouts(groups, columns, start.group_title_height);
-            let region_focused = start.region == Region::Tiles;
-            let moving = start.rearrangement.is_some();
-
-            for (group_index, (group, positions)) in groups.iter().zip(&group_layouts).enumerate() {
-                let title_bounds = scrolled_bounds(
-                    tiles_rect,
-                    positions.title_y,
-                    start.group_title_height,
-                    scroll,
-                );
-                let editing = start.rename.as_ref().filter(|(idx, _)| *idx == group_index);
-                let title_text =
-                    editing.map_or_else(|| single_line(&group.name), |(_, name)| name.clone());
-                flat_control(
-                    scene,
-                    title_bounds,
-                    theme,
-                    ControlState {
-                        hovered: start.hovered == Some(StartHit::GroupTitle(group_index)),
-                        selected: false,
-                        focused: editing.is_some(),
-                    },
-                );
-                heading(
-                    scene,
-                    text,
-                    theme,
-                    title_bounds.inset(4.0, 0.0),
-                    &title_text,
-                    TEXT_GROUP,
-                );
-                let title_id = tree.alloc();
-                let mut h_node =
-                    a11y::node(Role::Heading, title_text, bounds_to_rect(title_bounds));
-                h_node.set_level(2);
-                tree.push(title_id, h_node);
-                children.push(title_id);
-
-                let content_y = i32::try_from(positions.content_y).unwrap_or(0);
-                for (tile_index, (tile, placement)) in
-                    group.tiles.iter().zip(&positions.placements).enumerate()
-                {
-                    let mut rect = placement.rect().offset(0, content_y);
-                    if rtl {
-                        rect = rect.mirrored(tiles_rect.width);
-                    }
-                    let card_bounds = Bounds::new(
-                        coordinate(tiles_rect.x + rect.x),
-                        coordinate(tiles_rect.y + rect.y) - coordinate(scroll),
-                        coordinate(rect.width),
-                        coordinate(rect.height),
-                    );
-                    let id = TileRef {
-                        group: group_index,
-                        tile: tile_index,
-                    };
-                    let application = self.catalog.find(&tile.desktop_id);
-                    let icon_name = application
-                        .and_then(|app| app.icon.as_deref())
-                        .unwrap_or(tile.desktop_id.as_str());
-                    let icon: Arc<Image> = self.app_icon(icon_name, TILE_ICON_LARGE, scale);
-                    let small = tile.size == TileSize::Small || rect.width == layout::TILE_UNIT;
-                    let missing = application.is_none() && !self.catalog.applications().is_empty();
-                    let selected = start.selected_tile == Some(id);
-                    let hovered = matches!(
-                        &start.hovered,
-                        Some(StartHit::Tile { id: hit_id, .. }) if *hit_id == id
-                    );
-                    let focused = selected && region_focused;
-                    let name = single_line(
-                        application.map_or(tile.desktop_id.as_str(), |app| app.name.as_str()),
-                    );
-                    let error = start
-                        .launch_error
-                        .as_ref()
-                        .filter(|(desktop_id, _)| *desktop_id == tile.desktop_id)
-                        .map(|(_, message)| message.as_str());
-                    if error.is_some() && !small {
-                        error_shown = true;
-                    }
-
-                    let fill = if selected && moving {
-                        theme.selected
-                    } else {
-                        theme.tile_fill
-                    };
-                    scene.quad(
-                        Quad::filled(card_bounds, fill)
-                            .border(1.0, theme.control_border)
-                            .rounded(TILE_RADIUS),
-                    );
-                    if hovered || focused {
-                        highlight(
-                            scene,
-                            card_bounds,
-                            theme,
-                            TILE_RADIUS,
-                            Levels {
-                                hover: 1.0,
-                                press: 0.0,
-                            },
-                        );
-                    }
-
-                    let icon_size = if small {
-                        TILE_ICON_SMALL
-                    } else {
-                        TILE_ICON_LARGE
-                    };
-                    let label_room = theme.line_height(TEXT_CONTROL) + 4;
-                    let icon_y = if small {
-                        (rect.height.saturating_sub(icon_size)) / 2
-                    } else {
-                        (rect.height.saturating_sub(icon_size + label_room)) / 2
-                    };
-                    let icon_bounds = Bounds::new(
-                        card_bounds.x,
-                        card_bounds.y + coordinate(icon_y),
-                        card_bounds.width,
-                        coordinate(icon_size),
-                    );
-                    app_icon(scene, &icon, icon_bounds, icon_size);
-
-                    if !small {
-                        let lh = coordinate(theme.line_height(TEXT_CONTROL));
-                        let label_bounds = Bounds::new(
-                            card_bounds.x + 8.0,
-                            card_bounds.bottom() - lh - 4.0,
-                            (card_bounds.width - 16.0).max(0.0),
-                            lh,
-                        );
-                        label(
-                            scene,
-                            text,
-                            theme,
-                            label_bounds,
-                            &name,
-                            TEXT_CONTROL,
-                            theme.text_primary,
-                        );
-                    }
-
-                    let notice =
-                        error.or_else(|| missing.then_some(self.strings().missing.as_str()));
-                    if let Some(notice) = notice.filter(|_| !small || missing) {
-                        let nh = coordinate(theme.notice_height().min(rect.height));
-                        let notice_bounds = Bounds::new(
-                            card_bounds.x + 4.0,
-                            card_bounds.y + 4.0,
-                            (card_bounds.width - 8.0).max(0.0),
-                            nh,
-                        );
-                        paint_centered_label(
-                            scene,
-                            text,
-                            theme,
-                            bounds_to_rect(notice_bounds),
-                            notice,
-                            TEXT_CAPTION,
-                            theme.text_secondary,
-                        );
-                    }
-
-                    let tile_node_id = tree.alloc();
-                    let mut tile_node = a11y::node(Role::Button, name, bounds_to_rect(card_bounds));
-                    tile_node.set_selected(selected);
-                    if missing {
-                        tile_node.set_description(self.strings().missing.clone());
-                    }
-                    a11y::clickable(&mut tile_node);
-                    tile_node.add_action(Action::ShowContextMenu);
-                    tree.push(tile_node_id, tile_node);
-                    tree.bind_target(
-                        tile_node_id,
-                        A11yTarget::StartTile {
-                            tile: id,
-                            desktop_id: tile.desktop_id.clone(),
+            let height = coordinate(theme.notice_height().max(24)) + STATUS_PADDING;
+            let search = at(layout.search);
+            let card = container(text(status.clone()).max_lines(2))
+                .card()
+                .padding(STATUS_PADDING / 2.0)
+                .align_y(Align::Center);
+            items.push((
+                motion(card.name("start-status"))
+                    .enter(Enter::new(
+                        Pose {
+                            x: 0.0,
+                            y: 6.0,
+                            opacity: 0.0,
                         },
-                    );
-                    if focused {
-                        tree.set_focus(tile_node_id);
+                        Transition::timed(Duration::from_millis(220), Easing::Out(Curve::Cubic)),
+                    ))
+                    .key(("status", &status)),
+                Bounds::new(
+                    search.x,
+                    coordinate(panel.bottom()) - height - STATUS_MARGIN,
+                    search.width,
+                    height,
+                ),
+            ));
+            plan.status = Some(status);
+        }
+        place(items)
+    }
+
+    /// The search field, with a button that clears it once it holds something.
+    fn start_search(&self, start: &StartState, plan: &mut Plan) -> Element<StartMessage> {
+        let strings = self.strings();
+        let field = text_input(strings.search_placeholder.clone(), start.query.clone())
+            .on_input(StartMessage::Query)
+            .name(SEARCH_FIELD);
+        let mut node = Accessible::new(
+            SEARCH_FIELD,
+            Role::SearchInput,
+            strings.search_placeholder.clone(),
+        );
+        node.target = Some(A11yTarget::StartSearch);
+        node.focused = start.region == Region::Search && start.rename.is_none();
+        plan.search.push(node);
+        // The field stays the stack's first child either way, so it keeps its identity, caret
+        // and the keyboard when the clear button comes and goes.
+        let mut row = thornyui_widgets::widgets::hstack([field])
+            .spacing(8.0)
+            .align(Align::Center);
+        if !start.query.is_empty() {
+            let mut clear =
+                Accessible::new("start-clear", Role::Button, strings.clear_search.clone());
+            clear.target = Some(A11yTarget::StartClearQuery);
+            plan.search.push(clear);
+            row = row.push(
+                icon_button(Glyph::Close)
+                    .on_press(StartMessage::ClearQuery)
+                    .name("start-clear"),
+            );
+        }
+        row.into()
+    }
+
+    /// The application list, the search results, or what stands in for them.
+    fn start_apps_column(
+        &self,
+        start: &StartState,
+        scale: f32,
+        plan: &mut Plan,
+    ) -> Element<StartMessage> {
+        let strings = self.strings();
+        let matches = self.start_apps(&start.query);
+        if start.search_mode() && matches.is_empty() {
+            let mut clear = Accessible::new(
+                "start-empty-clear",
+                Role::Button,
+                strings.clear_search.clone(),
+            );
+            clear.target = Some(A11yTarget::StartClearQuery);
+            plan.apps.push(clear);
+            return container(
+                vstack![
+                    text(strings.no_matches.clone()).align(TextAlign::Center),
+                    button(strings.clear_search.clone())
+                        .on_press(StartMessage::ClearQuery)
+                        .name("start-empty-clear"),
+                ]
+                .spacing(12.0)
+                .align(Align::Center),
+            )
+            .center()
+            .into();
+        }
+        if self.catalog.applications().is_empty() {
+            return container(
+                vstack![
+                    spinner(24.0),
+                    text(strings.loading_apps.clone())
+                        .muted()
+                        .align(TextAlign::Center),
+                ]
+                .spacing(12.0)
+                .align(Align::Center),
+            )
+            .center()
+            .into();
+        }
+
+        let region_focused = matches!(start.region, Region::Apps | Region::Search);
+        let mut rows: Vec<Element<StartMessage>> = Vec::new();
+        let row = |index: usize,
+                   selection: usize,
+                   rows: &mut Vec<Element<StartMessage>>,
+                   accessible: &mut Vec<Accessible>| {
+            let Some(application) = self.catalog.application(index) else {
+                return;
+            };
+            let icon_name = application
+                .icon
+                .as_deref()
+                .unwrap_or(application.id.as_str());
+            let notice = start
+                .launch_error
+                .as_ref()
+                .filter(|(desktop_id, _)| *desktop_id == application.id)
+                .map(|(_, message)| message.clone());
+            let selected = selection == start.selected_app;
+            let name = single_line(&application.name);
+            let element_name = app_name(selection);
+            let mut node = Accessible::new(element_name.clone(), Role::ListItem, name.clone());
+            node.target = Some(A11yTarget::StartApp { index, selection });
+            node.selected = Some(selected);
+            node.focused = selected && region_focused && start.rename.is_none();
+            node.menu = true;
+            node.description.clone_from(&notice);
+            accessible.push(node);
+            rows.push(
+                Element::new(AppRowWidget {
+                    icon: self.app_icon(icon_name, APP_ICON, scale),
+                    name,
+                    notice,
+                    index,
+                    selection,
+                    selected,
+                    focused: start.region == Region::Apps,
+                })
+                .name(element_name)
+                .key(&application.id),
+            );
+        };
+        if start.search_mode() {
+            for (selection, &index) in matches.iter().enumerate() {
+                row(index, selection, &mut rows, &mut plan.apps);
+            }
+        } else {
+            for entry in app_rows(&self.catalog) {
+                match entry {
+                    AppRow::Heading(letter) => {
+                        let letter = letter.to_string();
+                        let name = format!("start-letter-{letter}");
+                        let mut node = Accessible::new(name.clone(), Role::Heading, letter.clone());
+                        node.selected = None;
+                        plan.apps.push(node);
+                        rows.push(Element::new(LetterHeading { letter }).name(name));
                     }
-                    children.push(tile_node_id);
+                    AppRow::App(index) => row(index, index, &mut rows, &mut plan.apps),
                 }
             }
         }
+        scroll_view(thornyui_widgets::widgets::vstack(rows).spacing(0.0)).name("start-apps")
+    }
 
-        scene.pop_clip();
+    /// The tile board, or a hint while nothing is pinned.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each group's title and tiles with their accessible parts"
+    )]
+    fn start_tiles_column(
+        &self,
+        start: &StartState,
+        scale: f32,
+        plan: &mut Plan,
+    ) -> Element<StartMessage> {
+        let strings = self.strings();
+        let groups = visible_groups(start, &self.preferences.tile_groups);
+        if groups.iter().all(|group| group.tiles.is_empty()) {
+            return container(
+                vstack![
+                    text(strings.no_pins.clone()).align(TextAlign::Center),
+                    text(strings.pin_hint.clone())
+                        .muted()
+                        .multiline()
+                        .align(TextAlign::Center),
+                ]
+                .spacing(6.0)
+                .align(Align::Center),
+            )
+            .padding(16.0)
+            .center()
+            .into();
+        }
+        let region_focused = start.region == Region::Tiles;
+        let moving = start
+            .rearrangement
+            .as_ref()
+            .map(|arrangement| arrangement.tile);
+        let mut children = Vec::new();
+        let mut order = 0_u32;
+        for (group_index, group) in groups.iter().enumerate() {
+            let renaming = start
+                .rename
+                .as_ref()
+                .filter(|(index, _)| *index == group_index);
+            let title = renaming.map_or_else(|| single_line(&group.name), |(_, name)| name.clone());
+            let title_name = format!("start-group-{group_index}");
+            plan.tiles.push(Accessible::new(
+                title_name.clone(),
+                Role::Heading,
+                title.clone(),
+            ));
+            let title_element = if renaming.is_some() {
+                container(
+                    text_input(group.name.clone(), title.clone())
+                        .on_input(StartMessage::RenameText)
+                        .name(RENAME_FIELD),
+                )
+                .align_y(Align::Center)
+                .name(title_name)
+            } else {
+                Element::new(GroupTitle {
+                    group: group_index,
+                    name: title,
+                })
+                .name(title_name)
+            };
+            children.push((
+                Slot::Title(group_index),
+                title_element.key(("title", group_index)),
+            ));
 
-        let mut group_node = a11y::node(Role::Group, self.strings().a11y_tiles.clone(), tiles_rect);
-        group_node.set_children(children);
-        tree.push(group_node_id, group_node);
-        (group_node_id, error_shown)
+            for (tile_index, tile) in group.tiles.iter().enumerate() {
+                let id = TileRef {
+                    group: group_index,
+                    tile: tile_index,
+                };
+                let application = self.catalog.find(&tile.desktop_id);
+                let icon_name = application
+                    .and_then(|app| app.icon.as_deref())
+                    .unwrap_or(tile.desktop_id.as_str());
+                let missing = application.is_none() && !self.catalog.applications().is_empty();
+                let error = start
+                    .launch_error
+                    .as_ref()
+                    .filter(|(desktop_id, _)| *desktop_id == tile.desktop_id)
+                    .map(|(_, message)| message.clone());
+                let notice = error.or_else(|| missing.then(|| strings.missing.clone()));
+                let name = single_line(
+                    application.map_or(tile.desktop_id.as_str(), |app| app.name.as_str()),
+                );
+                let selected = start.selected_tile == Some(id);
+                let element_name = tile_name(id);
+                let mut node = Accessible::new(element_name.clone(), Role::Button, name.clone());
+                node.target = Some(A11yTarget::StartTile {
+                    tile: id,
+                    desktop_id: tile.desktop_id.clone(),
+                });
+                node.selected = Some(selected);
+                node.focused = selected && region_focused;
+                node.menu = true;
+                node.description.clone_from(&notice);
+                plan.tiles.push(node);
+                let stagger = TILE_STAGGER * order.min(STAGGERED_TILES);
+                order += 1;
+                let tile_widget = Tile {
+                    id,
+                    icon: self.app_icon(icon_name, TILE_ICON_LARGE, scale),
+                    name,
+                    size: tile.size,
+                    notice,
+                    selected,
+                    focused: region_focused,
+                    moving: moving == Some(id),
+                };
+                children.push((
+                    Slot::Tile(id),
+                    motion(Element::new(tile_widget))
+                        .layout(TILE_GLIDE)
+                        .enter(Enter::new(
+                            Pose {
+                                x: 0.0,
+                                y: 8.0,
+                                opacity: 0.0,
+                            },
+                            Transition::timed(
+                                Duration::from_millis(260),
+                                Easing::Out(Curve::Cubic),
+                            )
+                            .delay(SECTION_STAGGER * 3 + stagger),
+                        ))
+                        .name(element_name)
+                        .key(&tile.desktop_id),
+                ));
+            }
+        }
+        scroll_view(
+            tile_board(children, groups.to_vec(), start.group_title_height, moving)
+                .name(TILE_BOARD),
+        )
+        .name("start-tiles")
+    }
+
+    /// The accessibility tree of the frame just painted, from where layout put each part.
+    fn start_tree(&self, logical_size: (u32, u32), panel: Rect) -> BuiltTree {
+        let Some(start) = &self.start else {
+            return TreeBuilder::new(self.strings().a11y_start.clone(), logical_size).finish();
+        };
+        let plan = &start.plan;
+        let host = &start.host;
+        let mut tree = TreeBuilder::new(self.strings().a11y_start.clone(), logical_size);
+        let dialog_id = tree.alloc();
+        tree.add_root_child(dialog_id);
+        let mut dialog_children = Vec::new();
+        let push = |tree: &mut TreeBuilder, item: &Accessible| -> Option<NodeId> {
+            let bounds = host.visible_bounds_of(&item.name)?;
+            if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                return None;
+            }
+            let id = tree.alloc();
+            let mut node = a11y::node(item.role, item.label.clone(), rect_of(bounds));
+            if let Some(selected) = item.selected {
+                node.set_selected(selected);
+            }
+            if item.role == Role::Heading {
+                node.set_level(2);
+            }
+            if item.role == Role::SearchInput {
+                node.set_placeholder(item.label.clone());
+                node.set_value(start.query.clone());
+            }
+            if let Some(description) = &item.description {
+                node.set_description(description.clone());
+            }
+            if item.target.is_some() {
+                a11y::clickable(&mut node);
+            }
+            if item.menu {
+                node.add_action(Action::ShowContextMenu);
+            }
+            tree.push(id, node);
+            if let Some(target) = item.target.clone() {
+                tree.bind_target(id, target);
+            }
+            if item.focused {
+                tree.set_focus(id);
+            }
+            Some(id)
+        };
+        for item in &plan.search {
+            if let Some(id) = push(&mut tree, item) {
+                dialog_children.push(id);
+            }
+        }
+        let layout = start.layout();
+        for (items, role, label, rect) in [
+            (
+                &plan.apps,
+                Role::List,
+                self.strings().a11y_applications.clone(),
+                layout.apps,
+            ),
+            (
+                &plan.tiles,
+                Role::Group,
+                self.strings().a11y_tiles.clone(),
+                layout.tiles,
+            ),
+        ] {
+            if rect.is_empty() {
+                continue;
+            }
+            let children: Vec<NodeId> = items
+                .iter()
+                .filter_map(|item| push(&mut tree, item))
+                .collect();
+            let id = tree.alloc();
+            let mut node = a11y::node(
+                role,
+                label,
+                Rect::new(panel.x + rect.x, panel.y + rect.y, rect.width, rect.height),
+            );
+            node.set_children(children);
+            tree.push(id, node);
+            dialog_children.push(id);
+        }
+        if let Some(status) = &plan.status {
+            let bounds = host
+                .visible_bounds_of("start-status")
+                .map_or(panel, rect_of);
+            let id = tree.alloc();
+            let mut node = a11y::node(Role::Status, status.clone(), bounds);
+            a11y::set_live_polite(&mut node);
+            tree.push(id, node);
+            dialog_children.push(id);
+        }
+        let mut dialog = a11y::node(Role::Dialog, self.strings().a11y_start.clone(), panel);
+        dialog.set_children(dialog_children);
+        tree.push(dialog_id, dialog);
+        tree.finish()
     }
 }
 
-fn offset_rect(panel: Rect, rect: Rect) -> Rect {
-    Rect::new(panel.x + rect.x, panel.y + rect.y, rect.width, rect.height)
-}
-
-fn scrolled_bounds(region: Rect, y: u32, height: u32, scroll: u32) -> Bounds {
-    Bounds::new(
-        coordinate(region.x),
-        coordinate(region.y) + coordinate(y) - coordinate(scroll),
-        coordinate(region.width),
-        coordinate(height),
-    )
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "accessibility bounds are small non-negative coordinates"
-)]
-fn bounds_to_rect(bounds: Bounds) -> Rect {
+/// The whole pixels `bounds` covers.
+fn rect_of(bounds: Bounds) -> Rect {
+    let x = bounds.x.max(0.0).floor();
+    let y = bounds.y.max(0.0).floor();
     Rect::new(
-        bounds.x.max(0.0).round() as u32,
-        bounds.y.max(0.0).round() as u32,
-        bounds.width.max(0.0).round() as u32,
-        bounds.height.max(0.0).round() as u32,
+        crate::layout::whole_pixels(x),
+        crate::layout::whole_pixels(y),
+        crate::layout::whole_pixels((bounds.right() - x).max(0.0).ceil()),
+        crate::layout::whole_pixels((bounds.bottom() - y).max(0.0).ceil()),
     )
-}
-
-fn paint_centered_label(
-    scene: &mut Scene,
-    text: &mut TextSystem,
-    theme: &Theme,
-    rect: Rect,
-    content: &str,
-    size: f32,
-    color: thornyui::Rgba,
-) {
-    if content.is_empty() {
-        return;
-    }
-    let scaled = theme.text(size);
-    let shaped = text.shape(content, scaled, FontWeight::NORMAL, scene.scale());
-    let bounds = Bounds::from(rect);
-    let x = bounds.x + (bounds.width - shaped.width()) / 2.0;
-    let y = bounds.y + (bounds.height - scaled * LINE_HEIGHT) / 2.0;
-    scene.push_clip(bounds);
-    scene.text(&shaped, x, y, color);
-    scene.pop_clip();
 }

@@ -1269,6 +1269,7 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit 0.20.0",
  "thornyui",
+ "thornyui-widgets",
  "toml_edit",
  "wayland-backend",
  "wayland-client",

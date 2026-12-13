@@ -1,6 +1,7 @@
 //! Painting and accessibility trees for context menus, window pickers and taskbar tooltips.
 use super::{
     MENU_APP_ICON, MENU_NAMESPACE, MenuEntry, PICKER_NAMESPACE, PickerHit, RowIcon, Shell, layout,
+    rows::{self, Leading, RowSpec},
 };
 use crate::{
     a11y::{self, A11yTarget, TreeBuilder},
@@ -9,12 +10,11 @@ use crate::{
     surface_protocols::BlurRequest,
 };
 use accesskit::{Action, Role};
-use std::time::Instant;
 use thornyui::{
     Bounds, FontWeight, Glyph, Glyphs, Quad, Rect, Scene, TextSystem,
     controls::{ControlState, app_icon, destructive_control, glyph, label},
     geometry::coordinate,
-    menu::{self, Kind},
+    menu::Kind,
     text::single_line,
     theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, Transparency},
 };
@@ -36,9 +36,8 @@ impl Shell {
         scale: f32,
         scene: &mut Scene,
         text: &mut TextSystem,
-        glyphs: &mut Glyphs,
+        _glyphs: &mut Glyphs,
     ) -> PaintOutput {
-        let now = Instant::now();
         let Some(display) = self
             .menus
             .iter()
@@ -48,26 +47,6 @@ impl Shell {
             return PaintOutput::default();
         };
         let theme = self.surface_theme_for_display(display, MENU_NAMESPACE);
-        let animating = {
-            let Some(menu) = self.menus.iter_mut().find(|menu| menu.id == id) else {
-                return PaintOutput::default();
-            };
-            let layout = menu.layout(&theme);
-            let target = menu.hovered.or(menu.selected);
-            let row = target.and_then(|index| menu.rows.get(index));
-            menu.motion.track(
-                &layout,
-                target,
-                row.is_some_and(|row| row.destructive),
-                row.is_some_and(|row| row.kind() == Kind::Submenu),
-                now,
-            );
-            let pressed = menu
-                .pressed
-                .is_some_and(|(_, index)| Some(index) == target && menu.hovered == target);
-            menu.motion.set_pressed(pressed, now);
-            menu.motion.settle(now)
-        };
         let Some(menu) = self.menus.iter().find(|menu| menu.id == id) else {
             return PaintOutput::default();
         };
@@ -84,26 +63,52 @@ impl Shell {
             self.popup_blur(panel, radius, menu.shaped)
         };
 
-        let items: Vec<menu::Item<'_>> = menu
-            .rows
-            .iter()
-            .map(|row| self.menu_item(row, scale))
+        let (ox, oy) = (coordinate(panel.x), coordinate(panel.y));
+        let leading_column = menu.rows.iter().any(|row| row.icon != RowIcon::None);
+        let target = menu.hovered.or(menu.selected);
+        let specs = layout
+            .visible()
+            .enumerate()
+            .filter_map(|(order, (index, local))| {
+                let row = menu.rows.get(index)?;
+                let spec = RowSpec {
+                    kind: row.kind(),
+                    label: row.label.clone(),
+                    leading: self.row_leading(row, scale),
+                    destructive: row.destructive,
+                    lit: target == Some(index),
+                    pressed: menu.pressed.is_some_and(|(_, pressed)| {
+                        pressed == index && menu.hovered == Some(index)
+                    }),
+                    keyboard: menu.keyboard,
+                    leading_column,
+                    order: u32::try_from(order).unwrap_or(u32::MAX),
+                };
+                let place = Bounds::new(ox + local.x, oy + local.y, local.width, local.height);
+                Some((index, spec, place))
+            })
             .collect();
-        let origin = (coordinate(panel.x), coordinate(panel.y));
-        menu::paint(
-            scene,
-            text,
-            glyphs,
-            &theme,
-            &items,
-            menu::Frame {
-                origin,
-                layout: &layout,
-                motion: &menu.motion,
-                keyboard: menu.keyboard,
-                now,
-            },
+        let viewport = Bounds::new(
+            ox + thornyui::menu::PADDING,
+            oy + thornyui::menu::PADDING,
+            (coordinate(panel.width) - thornyui::menu::PADDING * 2.0).max(0.0),
+            (coordinate(panel.height) - thornyui::menu::PADDING * 2.0).max(0.0),
         );
+        let reduced_motion = self.preferences.reduced_motion;
+        let Some(menu) = self.menus.iter_mut().find(|menu| menu.id == id) else {
+            return PaintOutput::default();
+        };
+        menu.host.view(
+            rows::rows(specs, viewport),
+            &theme,
+            logical_size,
+            scale,
+            reduced_motion,
+        );
+        let frame = menu.host.paint(scene, text);
+        let Some(menu) = self.menus.iter().find(|menu| menu.id == id) else {
+            return PaintOutput::default();
+        };
 
         let mut tree = TreeBuilder::new(self.strings().a11y_menu.clone(), logical_size);
         let menu_node_id = tree.alloc();
@@ -165,27 +170,20 @@ impl Shell {
         PaintOutput {
             blur: Some(blur),
             reduced_motion: self.preferences.reduced_motion,
-            animating,
+            animating: frame.animating,
+            repaint_at: frame.repaint_at,
             input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
             a11y: Some(tree.finish()),
             ..PaintOutput::default()
         }
     }
 
-    /// `row` as the menu draws it, with an application icon at `scale` where it shows one.
-    fn menu_item<'a>(&self, row: &'a MenuEntry, scale: f32) -> menu::Item<'a> {
-        menu::Item {
-            kind: row.kind(),
-            label: &row.label,
-            leading: match &row.icon {
-                RowIcon::None => menu::Leading::None,
-                RowIcon::Icon(icon) => menu::Leading::Icon(*icon),
-                RowIcon::App(name) => {
-                    menu::Leading::Image(self.app_icon(name, MENU_APP_ICON, scale))
-                }
-            },
-            detail: "",
-            destructive: row.destructive,
+    /// What `row` shows before its label, with an application icon at `scale` where it shows one.
+    fn row_leading(&self, row: &MenuEntry, scale: f32) -> Leading {
+        match &row.icon {
+            RowIcon::None => Leading::None,
+            RowIcon::Icon(icon) => Leading::Icon(*icon),
+            RowIcon::App(name) => Leading::Image(self.app_icon(name, MENU_APP_ICON, scale)),
         }
     }
 

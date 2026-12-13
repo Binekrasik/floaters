@@ -233,7 +233,7 @@ impl Shell {
             PointerEvent::Release { button, x, y } => {
                 self.taskbar_pointer_release(display, button, x, y, cx);
             }
-            PointerEvent::Scroll { .. } => {}
+            PointerEvent::Scroll(_) => {}
         }
     }
 
@@ -368,6 +368,11 @@ impl Shell {
     ) {
         self.cancel_tooltip_timer(cx);
         self.hide_bar_tooltip(cx);
+        // A menu takes the keyboard but not the pointer, so a click on the taskbar beside it
+        // is a click elsewhere: it closes the menu and goes on to whatever it landed on.
+        if !self.menus.is_empty() {
+            self.close_all_menus(cx);
+        }
         let hit = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
         if let Some(panel) = self.panels.get_mut(&display) {
             panel.ui.pressed = hit.clone().map(|h| (button, h));

@@ -26,6 +26,7 @@ mod surface_protocols;
 mod switcher;
 mod taskbar;
 mod wallpaper;
+mod widget_host;
 
 use anyhow::{Context as _, Result};
 use floaters_ipc::Snapshot;
