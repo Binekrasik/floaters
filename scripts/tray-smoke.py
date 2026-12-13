@@ -3,7 +3,7 @@
 
 Three StatusNotifierItems in solid colours register with the shell's watcher. The test finds
 them by colour in screenshots and checks pinning from settings, the chevron's drawer, clicks,
-the items' own menus, unpinning from a menu and dragging an icon from the drawer onto the
+the items' own menus, a check row that leaves its menu open, unpinning from a menu and dragging an icon from the drawer onto the
 taskbar.
 """
 import argparse
@@ -22,6 +22,7 @@ from PIL import Image
 
 KEY_HOME = 102
 KEY_END = 107
+KEY_UP = 103
 KEY_ENTER = 28
 
 
@@ -62,12 +63,17 @@ properties = {
     "Menu": GLib.Variant("o", "/Menu"),
     "ItemIsMenu": GLib.Variant("b", False),
 }
-def row(id, label):
-    return GLib.Variant("(ia{sv}av)", (id, {"label": GLib.Variant("s", label)}, []))
+def row(id, label, **extra):
+    properties = {"label": GLib.Variant("s", label), **extra}
+    return GLib.Variant("(ia{sv}av)", (id, properties, []))
 def call(connection, sender, path, interface, method, args, invocation):
     print(f"{key} {method} {args.unpack()}", flush=True)
     if method == "GetLayout":
-        layout = (0, {"children-display": GLib.Variant("s", "submenu")}, [row(1, "_First " + key), row(2, "Second")])
+        layout = (0, {"children-display": GLib.Variant("s", "submenu")}, [
+            row(1, "_First " + key),
+            row(2, "Second"),
+            row(3, "Check", **{"toggle-type": GLib.Variant("s", "checkmark"), "toggle-state": GLib.Variant("i", 0)}),
+        ])
         invocation.return_value(GLib.Variant("(u(ia{sv}av))", (1, layout)))
     elif method == "AboutToShow":
         invocation.return_value(GLib.Variant("(b)", (False,)))
@@ -198,6 +204,14 @@ def main():
         session.click(*alpha, code=273)
         session.wait_for(lambda: session.layers_named("floaters-menu"), "alpha's menu again")
         time.sleep(0.4)
+        # A check row flips in place and leaves the menu open.
+        session.combination(KEY_END)
+        session.combination(KEY_UP)
+        session.combination(KEY_ENTER)
+        session.wait_for(lambda: "alpha Event (3, 'clicked'" in (artifacts / "item-alpha.log").read_text(),
+                         "the check row reaching the item")
+        time.sleep(0.4)
+        assert session.layers_named("floaters-menu"), "flipping a check row closed the menu"
         session.combination(KEY_END)
         session.combination(KEY_ENTER)
         session.wait_for(lambda: tray_settings().get("pins") == [], "unpinning alpha")

@@ -839,6 +839,7 @@ fn menu_node(value: &Value<'_>, depth: usize, budget: &mut usize) -> Option<Menu
         label: bounded(&label),
         enabled,
         toggle: matches!(toggle_type.as_str(), "checkmark" | "radio").then_some(toggle_state == 1),
+        radio: toggle_type == "radio",
         separator,
         children,
     })

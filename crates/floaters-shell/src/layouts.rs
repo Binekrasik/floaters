@@ -229,7 +229,7 @@ pub(crate) fn paint(
         panel.height,
         scroll,
     );
-    popup.motion.track(&layout, selected, false, false, now);
+    popup.motion.track(&layout, selected, false, now);
     let animating = popup.motion.settle(now);
     let shaped = popup.placement.surface != popup.panel;
     let blur = if theme.transparency == Transparency::Opaque {
@@ -261,7 +261,6 @@ pub(crate) fn paint(
             origin: (coordinate(panel.x), coordinate(panel.y)),
             layout: &layout,
             motion: &popup.motion,
-            keyboard: false,
             now,
         },
     );
@@ -347,8 +346,8 @@ mod tests {
         let work_area = Rect::new(0, 0, 1920, 1036);
         let centered = panel(work_area, &theme, 2);
         assert_eq!(centered.x * 2 + centered.width, 1920);
-        let padding = layout::whole_pixels(menu::PADDING * 2.0);
-        assert_eq!(centered.height, 2 * theme.control_height() + padding);
+        let rows = menu::Layout::new(&theme, [Kind::Action; 2], centered.width, u32::MAX, 0);
+        assert_eq!(centered.height, rows.size().1, "the panel fits its rows");
         let tiny = panel(Rect::new(10, 20, 100, 30), &theme, 4);
         assert_eq!((tiny.x, tiny.y, tiny.width, tiny.height), (10, 20, 100, 30));
     }

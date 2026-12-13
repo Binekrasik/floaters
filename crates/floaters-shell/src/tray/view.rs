@@ -1125,14 +1125,19 @@ impl Shell {
                     y: point.1,
                 });
             }
-            MenuAction::TrayMenuItem { address, id } => {
+            MenuAction::TrayMenuItem { address, id, .. } => {
                 self.close_tray_drawer(cx);
-                self.requests.tray(TrayRequest::MenuClicked { address, id });
+                self.click_tray_menu_item(address, id);
             }
             MenuAction::TrayPin(key) => self.pin_tray(&key, cx),
             MenuAction::TrayUnpin(key) => self.unpin_tray(&key, cx),
             _ => {}
         }
+    }
+
+    /// Tells the application that its menu row `id` at `address` was clicked.
+    pub(crate) fn click_tray_menu_item(&mut self, address: String, id: i32) {
+        self.requests.tray(TrayRequest::MenuClicked { address, id });
     }
 
     /// Runs an accessibility click or context-menu request on a tray icon.
@@ -1183,6 +1188,7 @@ fn menu_rows(address: &str, nodes: &[MenuNode]) -> Vec<MenuEntry> {
                 (node.enabled && node.children.is_empty()).then(|| MenuAction::TrayMenuItem {
                     address: address.to_owned(),
                     id: node.id,
+                    radio: node.radio,
                 });
             MenuEntry {
                 label: node.label.clone(),
@@ -1236,6 +1242,7 @@ mod tests {
                 label: "Quit".into(),
                 enabled: true,
                 toggle: None,
+                radio: false,
                 separator: false,
                 children: Vec::new(),
             },
@@ -1244,6 +1251,7 @@ mod tests {
                 label: "Status".into(),
                 enabled: false,
                 toggle: Some(true),
+                radio: false,
                 separator: false,
                 children: Vec::new(),
             },
@@ -1252,12 +1260,14 @@ mod tests {
                 label: "More".into(),
                 enabled: true,
                 toggle: None,
+                radio: false,
                 separator: false,
                 children: vec![MenuNode {
                     id: 4,
                     label: "Inner".into(),
                     enabled: true,
                     toggle: None,
+                    radio: false,
                     separator: false,
                     children: Vec::new(),
                 }],
@@ -1268,7 +1278,8 @@ mod tests {
             rows[0].action,
             Some(MenuAction::TrayMenuItem {
                 address: ":1.2/item".into(),
-                id: 1
+                id: 1,
+                radio: false,
             })
         );
         assert_eq!(rows[1].action, None);

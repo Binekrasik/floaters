@@ -1079,7 +1079,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3247,7 +3247,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3711,7 +3711,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3757,7 +3757,7 @@ dependencies = [
 [[package]]
 name = "thornyui"
 version = "0.1.0"
-source = "git+https://github.com/Binekrasik/thornyui.git?rev=27a704e#27a704ead8a5f6ba37859e6f0e77c91a520fc28f"
+source = "git+https://github.com/Binekrasik/thornyui.git?rev=e04aea9#e04aea9823dec1afa4ec5721ca833966778e4679"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -3774,7 +3774,7 @@ dependencies = [
 [[package]]
 name = "thornyui-app"
 version = "0.1.0"
-source = "git+https://github.com/Binekrasik/thornyui.git?rev=27a704e#27a704ead8a5f6ba37859e6f0e77c91a520fc28f"
+source = "git+https://github.com/Binekrasik/thornyui.git?rev=e04aea9#e04aea9823dec1afa4ec5721ca833966778e4679"
 dependencies = [
  "log",
  "pollster",
@@ -3791,7 +3791,7 @@ dependencies = [
 [[package]]
 name = "thornyui-widgets"
 version = "0.1.0"
-source = "git+https://github.com/Binekrasik/thornyui.git?rev=27a704e#27a704ead8a5f6ba37859e6f0e77c91a520fc28f"
+source = "git+https://github.com/Binekrasik/thornyui.git?rev=e04aea9#e04aea9823dec1afa4ec5721ca833966778e4679"
 dependencies = [
  "log",
  "thornyui",

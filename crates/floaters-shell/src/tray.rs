@@ -76,6 +76,8 @@ pub(crate) struct MenuNode {
     pub(crate) enabled: bool,
     /// Whether a check or radio row is on; `None` for other rows.
     pub(crate) toggle: Option<bool>,
+    /// Whether the row is one choice of a group, which a click turns on rather than flips.
+    pub(crate) radio: bool,
     pub(crate) separator: bool,
     pub(crate) children: Vec<MenuNode>,
 }

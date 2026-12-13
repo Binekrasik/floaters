@@ -2,7 +2,6 @@
 //!
 //! The shell holds at most one menu chain or one picker. Actions resolve against the current
 //! snapshot when they run, so a stale row can only reach a window that still exists.
-mod rows;
 mod view;
 
 pub(crate) use view::rounded_rect_region;
@@ -22,11 +21,15 @@ use crate::{
     shell::{Shell, SurfaceRole},
     start,
     surface_protocols::PreviewRequest,
-    widget_host::WidgetHost,
 };
 use floaters_ipc::{MAX_PREVIEW_CARDS, WindowAction};
 use std::time::{Duration, Instant};
-use thornyui::{Bounds, Icon, Rect, Theme, anim::Easing, menu::Kind, theme::Transparency};
+use thornyui::{
+    Bounds, Icon, Rect, Theme,
+    anim::Easing,
+    menu::{self, Kind},
+    theme::Transparency,
+};
 
 const MENU_NAMESPACE: &str = "floaters-menu";
 pub(crate) const PICKER_NAMESPACE: &str = "floaters-picker";
@@ -79,6 +82,8 @@ pub(crate) enum MenuAction {
     TrayMenuItem {
         address: String,
         id: i32,
+        /// Whether the row is one choice of a group, which a click turns on rather than flips.
+        radio: bool,
     },
     /// Pins the tray icon with this key to the taskbar.
     TrayPin(String),
@@ -210,7 +215,7 @@ impl MenuEntry {
         }
     }
 
-    /// The kind of row [`rows`] draws.
+    /// The kind of row the menu draws.
     pub(crate) fn kind(&self) -> Kind {
         if self.separator {
             Kind::Separator
@@ -220,6 +225,31 @@ impl MenuEntry {
             Kind::Submenu
         } else {
             Kind::Action
+        }
+    }
+}
+
+/// Turns on the radio row at `index` of `rows` and turns off the other radio rows of its group,
+/// the rows between the separators around it.
+fn choose_radio(rows: &mut [MenuEntry], index: usize) {
+    let is_radio = |row: &MenuEntry| {
+        matches!(
+            row.action,
+            Some(MenuAction::TrayMenuItem { radio: true, .. })
+        )
+    };
+    let start = rows[..index.min(rows.len())]
+        .iter()
+        .rposition(|row| row.separator)
+        .map_or(0, |separator| separator + 1);
+    let end = rows
+        .iter()
+        .skip(index)
+        .position(|row| row.separator)
+        .map_or(rows.len(), |offset| index + offset);
+    for (offset, row) in rows[start..end].iter_mut().enumerate() {
+        if is_radio(row) && row.toggled.is_some() {
+            row.toggled = Some(start + offset == index);
         }
     }
 }
@@ -257,14 +287,14 @@ pub(crate) struct MenuState {
     pub(crate) surface: SurfaceId,
     pub(crate) hovered: Option<usize>,
     pub(crate) pressed: Option<(PointerButton, usize)>,
-    /// The rows' widgets, which keep each row's highlight and switch moving between frames.
-    pub(crate) host: WidgetHost<()>,
+    /// Each row's highlight and switch, moving between frames.
+    pub(crate) motion: menu::Motion,
 }
 
 impl MenuState {
     /// Where the rows sit in the panel under `theme`.
-    fn layout(&self, theme: &Theme) -> rows::MenuLayout {
-        rows::MenuLayout::new(
+    fn layout(&self, theme: &Theme) -> menu::Layout {
+        menu::Layout::new(
             theme,
             self.rows.iter().map(MenuEntry::kind),
             self.panel.width,
@@ -594,8 +624,9 @@ impl Shell {
 
     /// The panel size that fits `rows` at the current text size, before the work area limits it.
     fn menu_size(&self, rows: &[MenuEntry], cx: &mut ShellContext<'_>) -> (u32, u32) {
-        let width = rows::menu_width(&self.theme, cx.text_mut(), rows);
-        let natural = rows::MenuLayout::new(
+        let items = self.menu_items(rows, 1.0);
+        let width = menu::width(&self.theme, cx.text_mut(), &items);
+        let natural = menu::Layout::new(
             &self.theme,
             rows.iter().map(MenuEntry::kind),
             width,
@@ -664,7 +695,7 @@ impl Shell {
             surface,
             hovered: None,
             pressed: None,
-            host: WidgetHost::new(self.theme.clone(), self.preferences.reduced_motion),
+            motion: menu::Motion::new(Instant::now(), self.preferences.reduced_motion),
         });
     }
 
@@ -995,7 +1026,7 @@ impl Shell {
         let rows: Vec<MenuEntry> = submenu.into_iter().take(MAX_MENU_ROWS).collect();
         let size = self.menu_size(&rows, cx);
         // The submenu's first row lines up with the row that opened it.
-        let row_top = layout::whole_pixels(row.y - rows::MENU_PADDING);
+        let row_top = layout::whole_pixels(row.y - menu::PADDING);
         let submenu = layout::submenu_beside(
             work_area,
             panel,
@@ -1007,43 +1038,53 @@ impl Shell {
     }
 
     /// Runs the row at `index` in menu `level`, or opens its submenu.
+    ///
+    /// A toggle row flips in place: the menu stays open, its switch slides over, and a click
+    /// anywhere else closes it. Every other action closes the menus first.
     pub(crate) fn menu_activate(&mut self, level: usize, index: usize, cx: &mut ShellContext<'_>) {
-        let Some((display, action)) = self
-            .menus
-            .get(level)
-            .and_then(|menu| Some((menu.display, menu.rows.get(index)?.action.clone())))
-        else {
+        let Some((display, action, toggled)) = self.menus.get(level).and_then(|menu| {
+            let row = menu.rows.get(index)?;
+            Some((menu.display, row.action.clone(), row.toggled))
+        }) else {
             return;
         };
         let Some(action) = action else {
             self.menu_open_submenu(level, index, cx);
             return;
         };
-        if let MenuAction::ToggleAlwaysOnTop(window) = action {
-            // Like a setting, the switch flips in place and the menu stays open.
-            self.close_menu_level(level + 1, cx);
-            self.run_menu_action(display, action.clone(), cx);
-            if let Some(menu) = self.menus.get_mut(level)
-                && let Some(row) = menu
-                    .rows
-                    .iter_mut()
-                    .find(|row| row.action == Some(MenuAction::ToggleAlwaysOnTop(window)))
-            {
-                row.toggled = row.toggled.map(|on| !on);
-                cx.mark_dirty(menu.surface);
-            }
-            return;
-        }
-        if let MenuAction::Toggle(setting) = action {
-            // A setting flips in place: the menu stays open, its switch slides over, and a
-            // click anywhere else closes it.
-            self.close_menu_level(level + 1, cx);
+        let Some(on) = toggled else {
+            self.close_all_menus(cx);
             self.run_menu_action(display, action, cx);
-            self.refresh_setting_rows(setting, cx);
             return;
+        };
+        self.close_menu_level(level + 1, cx);
+        match action {
+            MenuAction::Toggle(setting) => {
+                self.run_menu_action(display, action, cx);
+                self.refresh_setting_rows(setting, cx);
+            }
+            MenuAction::TrayMenuItem { address, id, radio } => {
+                // The application flips its own state; the row shows the change right away.
+                self.click_tray_menu_item(address, id);
+                if let Some(menu) = self.menus.get_mut(level) {
+                    if radio {
+                        choose_radio(&mut menu.rows, index);
+                    } else if let Some(row) = menu.rows.get_mut(index) {
+                        row.toggled = Some(!on);
+                    }
+                    cx.mark_dirty(menu.surface);
+                }
+            }
+            action => {
+                self.run_menu_action(display, action, cx);
+                if let Some(menu) = self.menus.get_mut(level)
+                    && let Some(row) = menu.rows.get_mut(index)
+                {
+                    row.toggled = Some(!on);
+                    cx.mark_dirty(menu.surface);
+                }
+            }
         }
-        self.close_all_menus(cx);
-        self.run_menu_action(display, action, cx);
     }
 
     /// Shows `setting`'s current state in every open menu row that toggles it.
@@ -2061,6 +2102,55 @@ mod tests {
         assert!(preferences.compact_taskbar);
         let row = MenuEntry::setting(Setting::CompactTaskbar, &strings, &preferences);
         assert_eq!(row.kind(), Kind::Toggle(true));
+    }
+
+    #[test]
+    fn choosing_a_radio_row_turns_off_only_its_own_group() {
+        let radio = |id: i32, on: bool| MenuEntry {
+            toggled: Some(on),
+            ..MenuEntry::plain(
+                format!("Choice {id}"),
+                MenuAction::TrayMenuItem {
+                    address: ":1.2/item".into(),
+                    id,
+                    radio: true,
+                },
+            )
+        };
+        let check = MenuEntry {
+            toggled: Some(true),
+            ..MenuEntry::plain(
+                "Check",
+                MenuAction::TrayMenuItem {
+                    address: ":1.2/item".into(),
+                    id: 9,
+                    radio: false,
+                },
+            )
+        };
+        let mut rows = vec![
+            radio(1, true),
+            MenuEntry::separator(),
+            radio(2, true),
+            radio(3, false),
+            check,
+            MenuEntry::separator(),
+            radio(4, true),
+        ];
+        choose_radio(&mut rows, 3);
+        let toggled: Vec<_> = rows.iter().map(|row| row.toggled).collect();
+        assert_eq!(
+            toggled,
+            [
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+                Some(true),
+                None,
+                Some(true)
+            ]
+        );
     }
 
     #[test]

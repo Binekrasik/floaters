@@ -4,8 +4,7 @@
 //! The application owns whether the list is open, as with any layer: the button's message opens
 //! it, the list's message picks a choice, and the layer's dismissal (Escape, or a click outside)
 //! closes it. [`list_layer`] builds that layer. The list draws with [`thornyui::menu`]: the same
-//! panel, rows and gliding highlight as the shell's context menus, with a tick on the current
-//! choice. Up and Down, Home and End move the highlight; Enter or Space picks the highlighted
+//! panel, rows and highlights as the shell's context menus, with a tick on the current choice. Up and Down, Home and End move the highlight; Enter or Space picks the highlighted
 //! row. A long list scrolls by whole rows with the wheel.
 //!
 //! [`thornyui::menu`]: thornyui_app::thornyui::menu
@@ -258,7 +257,7 @@ impl<M> DropdownList<M> {
         }
         state.target = target;
         if let Some(motion) = &mut state.motion {
-            motion.track(&layout, target, false, false, now);
+            motion.track(&layout, target, state.keyboard, now);
         }
     }
 }
@@ -303,7 +302,6 @@ impl<M: 'static> Widget<M> for DropdownList<M> {
             origin: (bounds.x, bounds.y),
             layout: &layout,
             motion,
-            keyboard: state.keyboard,
             now,
         };
         menu::surface(cx.scene(), theme, bounds);

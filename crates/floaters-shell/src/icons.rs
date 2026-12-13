@@ -48,10 +48,6 @@ pub(crate) const RENAME: Icon = icon!("rename");
 pub(crate) const PLUS: Icon = icon!("plus");
 /// The taskbar's own settings.
 pub(crate) const TASKBAR: Icon = icon!("taskbar");
-/// Points to a submenu that opens to the right.
-pub(crate) const CHEVRON_RIGHT: Icon = icon!("chevron-right");
-/// Points to a submenu that opens to the left.
-pub(crate) const CHEVRON_LEFT: Icon = icon!("chevron-left");
 
 #[cfg(test)]
 mod tests {
@@ -62,24 +58,8 @@ mod tests {
     fn every_icon_rasterizes_with_visible_coverage() {
         let mut glyphs = Glyphs::new();
         for icon in [
-            LAUNCH,
-            NEW_WINDOW,
-            PIN,
-            UNPIN,
-            MINIMIZE,
-            MAXIMIZE,
-            RESTORE,
-            CLOSE,
-            ON_TOP,
-            WINDOWS,
-            REPLACE,
-            TRASH,
-            MOVE,
-            RENAME,
-            PLUS,
-            TASKBAR,
-            CHEVRON_RIGHT,
-            CHEVRON_LEFT,
+            LAUNCH, NEW_WINDOW, PIN, UNPIN, MINIMIZE, MAXIMIZE, RESTORE, CLOSE, ON_TOP, WINDOWS,
+            REPLACE, TRASH, MOVE, RENAME, PLUS, TASKBAR,
         ] {
             let mask = glyphs.icon(icon, 16).expect("a bundled icon parses");
             let covered = (0..16)
