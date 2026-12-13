@@ -51,7 +51,7 @@ def main():
         "[Desktop Entry]\nType=Application\nName=fdecprobe\n"
         f'Exec=/usr/bin/python3 "{client}"\n')
     profile = "release" if args.release else "debug"
-    session = smoke.Session(repository, artifacts)
+    session = smoke.Session(repository, artifacts, private_bus=False)
     session.env.update(XDG_SESSION_TYPE="tty", XDG_DATA_HOME=str(artifacts / "data"),
                        XDG_CONFIG_HOME=str(artifacts / "config"), XDG_CACHE_HOME=str(artifacts / "cache"),
                        GSETTINGS_BACKEND="keyfile", DBUS_SESSION_BUS_ADDRESS=f"unix:path={artifacts / 'no-bus'}")

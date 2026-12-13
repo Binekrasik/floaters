@@ -218,7 +218,7 @@ def main():
     data = artifacts / "data" / "applications"
     data.mkdir(parents=True)
     (data / "zenity.desktop").write_text("[Desktop Entry]\nType=Application\nName=Smoke app\nExec=true\n")
-    session = smoke.Session(repository, artifacts)
+    session = smoke.Session(repository, artifacts, private_bus=False)
     session.env.update(DBUS_SESSION_BUS_ADDRESS=buses.address, NO_COLOR="1")
     profile = "release" if args.release else "debug"
     environment = dict(

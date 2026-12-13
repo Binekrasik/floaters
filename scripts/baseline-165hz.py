@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -310,6 +311,15 @@ class SystemTelemetry:
         return record
 
 
+def start_private_bus(artifacts, runtime, env):
+    """visual-smoke.py's private session bus, so the compositor's warden and activation environment
+    never reach the real one."""
+    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).with_name("visual-smoke.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.start_private_bus(artifacts, runtime, env)
+
+
 class Session:
     def __init__(self, artifacts, args):
         self.artifacts = artifacts
@@ -334,6 +344,8 @@ class Session:
         self.env.pop("VK_INSTANCE_LAYERS", None)
         if args.validation:
             self.env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
+        # Stopped last, as close stops processes in reverse order.
+        self.processes["bus"] = start_private_bus(artifacts, self.runtime, self.env)
         self.telemetry_reader = SystemTelemetry()
         self.telemetry = []
         self.next_telemetry_ns = 0

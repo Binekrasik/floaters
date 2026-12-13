@@ -52,6 +52,7 @@ class Compositor(output_smoke().Compositor):
             if file_limit is not None:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (file_limit, file_limit))
 
+        self.services = [output_smoke().start_private_bus(artifacts, self.runtime, self.env)]
         self.log = open(artifacts / "floaters.log", "wb")
         self.process = subprocess.Popen(
             [str(REPOSITORY / "target" / profile / "floaters"), "--backend", "headless", "--socket", "wl-smoke",

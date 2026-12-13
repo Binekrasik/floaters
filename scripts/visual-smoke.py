@@ -65,8 +65,30 @@ os.execve("/usr/bin/dbus-broker-launch",
 """
 
 
+def start_private_bus(artifacts, runtime, env, timeout=10):
+    """Start a session bus of the test's own and point `env` at it; returns the bus process.
+
+    The shell serves org.kde.StatusNotifierWatcher and other names, which must never reach the real
+    session bus. Start it before launching the compositor."""
+    (artifacts / "bus.conf").write_text(BUS_CONFIG)
+    (artifacts / "bus.py").write_text(BUS_LAUNCHER)
+    path = runtime / "bus"
+    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={path}"
+    with (artifacts / "bus.log").open("wb") as log:
+        process = subprocess.Popen(["/usr/bin/python3", "-I", str(artifacts / "bus.py"), str(path),
+                                    str(artifacts / "bus.conf")],
+                                   env=env, stdout=log, stderr=log, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise AssertionError("the private session bus did not start; see bus.log")
+        time.sleep(0.02)
+    return process
+
+
 class Session:
-    def __init__(self, repository, artifacts):
+    def __init__(self, repository, artifacts, private_bus=True):
+        """`private_bus=False` is for tests that bring their own bus or none at all."""
         self.repository = repository
         self.artifacts = artifacts
         self.runtime = artifacts / "runtime"
@@ -82,6 +104,8 @@ class Session:
         self.env.pop("WAYLAND_DEBUG", None)
         self.env.pop("XDG_ACTIVATION_TOKEN", None)
         self.window_id = None
+        if private_bus:
+            self.services.append(start_private_bus(artifacts, self.runtime, self.env))
 
     def launch(self, name, command, extra_env=None):
         log = (self.artifacts / f"{name}.log").open("wb")
@@ -89,20 +113,6 @@ class Session:
         process = subprocess.Popen(command, env=self.env | (extra_env or {}), stdout=log, stderr=log, start_new_session=True)
         self.processes.append(process)
         return process
-
-    def private_bus(self):
-        """Start a session bus of the test's own and point later launches at it.
-
-        The shell serves org.kde.StatusNotifierWatcher, which must never reach the real session bus.
-        Call it before launching the compositor."""
-        (self.artifacts / "bus.conf").write_text(BUS_CONFIG)
-        (self.artifacts / "bus.py").write_text(BUS_LAUNCHER)
-        path = self.runtime / "bus"
-        self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={path}"
-        self.launch("bus", ["/usr/bin/python3", "-I", str(self.artifacts / "bus.py"), str(path),
-                            str(self.artifacts / "bus.conf")])
-        self.services.append(self.processes.pop())
-        self.wait_for(lambda: path.exists(), "private session bus")
 
     def request(self, command, version=1, socket_name="wayland-floaters-test"):
         with socket.socket(socket.AF_UNIX) as connection:

@@ -231,7 +231,6 @@ color_bias = {bias!r}
         (applications / f"{identity}.desktop").write_text(
             f"[Desktop Entry]\nType=Application\nName={identity}\nIcon={icon}\nStartupWMClass={identity}\n")
     try:
-        session.private_bus()
         native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1",
                           XDG_DATA_HOME=str(artifacts / "data"))
         render_nodes = sorted(Path("/dev/dri").glob("renderD*"))

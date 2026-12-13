@@ -279,7 +279,7 @@ The versioned JSON contract lives in `floaters-ipc`. Window IDs are opaque and s
 
 ## Visual verification
 
-The smoke test creates an isolated headless Cage display, starts real Vulkan and GTK shared-memory clients, injects input through the compositor's shared seat handlers and saves screenshots. It checks caption controls, snapping, fullscreen, workspace switching, show desktop, Alt-Tab, resizing, application clicks, close and Ctrl+Alt+Delete shutdown. With `--shell`, it also pauses the test compositor beyond the IPC timeout and checks that the same shell process recovers and opens its launcher.
+The smoke test creates an isolated headless Cage display, starts real Vulkan and GTK shared-memory clients, injects input through the compositor's shared seat handlers and saves screenshots. It checks caption controls, snapping, fullscreen, workspace switching, show desktop, Alt-Tab, resizing, application clicks, close and Ctrl+Alt+Delete shutdown. With `--shell`, it also pauses the test compositor beyond the IPC timeout and checks that the same shell process recovers and opens its launcher. Every smoke test and benchmark that starts a compositor gives it a private D-Bus session bus (`dbus-broker-launch`), so test shells, the warden and the activation environment never reach the desktop's own session bus.
 
 It requires host GPU access, `cage`, `grim` and `zenity`:
 
@@ -380,7 +380,7 @@ The Xwayland smoke test checks X11 desktop-entry launching, keyboard input, menu
 python3 scripts/xwayland-smoke.py --release
 ```
 
-The tray smoke test runs a private D-Bus session bus beside isolated Cage and registers three single-colour tray icons. It checks a pin from `shell.toml`, the chevron's drawer, activation, an application's menu row, unpinning from the menu and dragging an icon from the drawer onto the taskbar. It requires `dbus-broker-launch`, Python Pillow and GObject introspection, plus Cage and grim:
+The tray smoke test registers three single-colour tray icons on its private session bus beside isolated Cage. It checks a pin from `shell.toml`, the chevron's drawer, activation, an application's menu row, unpinning from the menu and dragging an icon from the drawer onto the taskbar. It requires `dbus-broker-launch`, Python Pillow and GObject introspection, plus Cage and grim:
 
 ```sh
 python3 scripts/tray-smoke.py --release

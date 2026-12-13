@@ -120,7 +120,6 @@ def main():
     session.env["XDG_CONFIG_HOME"] = str(artifacts / "config")
     session.env["XDG_DATA_HOME"] = str(artifacts / "data")
     try:
-        session.private_bus()
         native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
         nodes = sorted(Path("/dev/dri").glob("renderD*"))
         if nodes:

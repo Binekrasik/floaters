@@ -10,6 +10,7 @@ touches the running desktop: the compositor gets its own runtime directory, XDG 
 configuration file, and runs in its own process group.
 """
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,14 @@ KEY_DOWN = 108
 CLEAR = (9, 11, 17)
 
 
+def start_private_bus(artifacts, runtime, env):
+    """visual-smoke.py's private session bus, so the shell never reaches the real one."""
+    spec = importlib.util.spec_from_file_location("visual_smoke", REPOSITORY / "scripts/visual-smoke.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.start_private_bus(artifacts, runtime, env)
+
+
 class Compositor:
     def __init__(self, profile, artifacts, extra_arguments=()):
         self.artifacts = artifacts
@@ -53,6 +62,7 @@ class Compositor:
             XDG_STATE_HOME=str(home / "state"),
             XDG_DATA_HOME=str(home / "data"),
         )
+        self.services = [start_private_bus(artifacts, self.runtime, self.env)]
         self.log = open(artifacts / "floaters.log", "wb")
         binary = REPOSITORY / "target" / profile / "floaters"
         self.process = subprocess.Popen(
@@ -151,18 +161,20 @@ class Compositor:
         return client
 
     def close(self):
-        for process in self.clients + [self.process]:
-            if process.poll() is None:
+        # The bus goes last, after everything that might still talk to it.
+        for group in [self.clients + [self.process], self.services]:
+            for process in group:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+            for process in group:
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-        for process in self.clients + [self.process]:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
         self.log.close()
         shutil.rmtree(self.runtime, ignore_errors=True)
 

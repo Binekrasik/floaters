@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -83,6 +84,15 @@ class JsonTail:
         self.file.close()
 
 
+def start_private_bus(artifacts, runtime, env):
+    """visual-smoke.py's private session bus, so the compositor's warden and activation environment
+    never reach the real one."""
+    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).with_name("visual-smoke.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.start_private_bus(artifacts, runtime, env)
+
+
 class Session:
     def __init__(self, repository, artifacts, args):
         self.repository = repository
@@ -101,6 +111,10 @@ class Session:
         self.env.pop("VK_INSTANCE_LAYERS", None)
         if args.validation:
             self.env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
+        if self.owns_runtime:
+            # Stopped last, as close stops processes in reverse order. A live run joins the user's
+            # own session and its bus.
+            self.processes["bus"] = start_private_bus(artifacts, self.runtime, self.env)
         self.gpu_files = list(Path("/sys/class/drm").glob("card[0-9]*/device/gpu_busy_percent"))
         self.telemetry = []
         self.next_telemetry_ns = 0

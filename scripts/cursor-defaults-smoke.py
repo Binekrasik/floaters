@@ -168,7 +168,7 @@ def check_session(smoke, repository, artifacts, profile, override):
     (applications / "cursor-defaults.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=Cursor defaults probe\nKeywords=cursorprobe;\n"
         f'Exec=/usr/bin/python3 "{client}" report "{report}"\n')
-    session = smoke.Session(repository, artifacts)
+    session = smoke.Session(repository, artifacts, private_bus=False)
     for variable in ["XCURSOR_THEME", "XCURSOR_SIZE", "XCURSOR_PATH", "XDG_DATA_HOME", "GTK_THEME"]:
         session.env.pop(variable, None)
     session.env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), GSETTINGS_BACKEND="keyfile",

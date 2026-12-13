@@ -18,6 +18,7 @@ title bar, 18 px of padding, a 260 px arrangement canvas and the button row at t
 Every log is checked for panics, "Validation Error" and "VUID-".
 """
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,15 @@ class Failure(Exception):
     pass
 
 
+def start_private_bus(artifacts, runtime, env):
+    """visual-smoke.py's private session bus, so the compositor's warden and activation environment
+    never reach the real one."""
+    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).with_name("visual-smoke.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.start_private_bus(artifacts, runtime, env)
+
+
 class Session:
     def __init__(self, args):
         self.args = args
@@ -83,6 +93,7 @@ class Session:
         self.processes = {}
         self.logs = []
         self.app_runs = 0
+        self.bus = start_private_bus(self.artifacts, self.runtime, self.env)
 
     # Processes.
 
@@ -119,6 +130,8 @@ class Session:
     def close(self):
         for name in list(self.processes):
             self.stop(name)
+        self.processes["bus"] = self.bus
+        self.stop("bus")
         shutil.rmtree(self.runtime, ignore_errors=True)
 
     def wait(self, predicate, description, timeout=15.0):
