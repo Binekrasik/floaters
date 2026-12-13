@@ -23,6 +23,8 @@ KEY_F10 = 68
 KEY_LEFT = 105
 KEY_RIGHT = 106
 KEY_DOWN = 108
+KEY_UP = 103
+KEY_END = 107
 SHELL_SETTLE = 1.0
 # The shell's taskbar geometry: 40 px Start and Search slots 2 px from the left edge, and 40 px
 # application slots centred on the bar.
@@ -241,6 +243,7 @@ class Session:
         self.action("fullscreen")
         self.action("restore")
         self.check_popups(bar_y)
+        self.check_window_menu(bar_y)
         self.check_pin_replacement(bar_y)
         self.check_tile_editing(bar_y)
         self.check_compact_taskbar(width, height)
@@ -407,6 +410,28 @@ class Session:
                         if window["title"] == "Floaters shell launch test")
         self.request(dict(type="action", action="close", window=launched["id"]))
         self.wait_for(lambda: len(self.snapshot()["windows"]) == 2, "closing the launched window")
+
+    def check_window_menu(self, bar_y):
+        # A right click on a server-drawn title bar opens the window menu at the pointer. Close
+        # is its last row and the always-on-top switch sits right above it.
+        self.action("activate")
+        self.wait_for_animations()
+        x, y, _, _ = self.window()["geometry"]
+        self.click(x + 80, y + 16, code=273)
+        menu = self.wait_for(lambda: self.layers_named("floaters-menu"), "the window menu")[0]["geometry"]
+        assert menu[0] <= x + 80 <= menu[0] + menu[2] and menu[1] <= y + 16 <= menu[1] + menu[3], menu
+        assert not self.window()["always_on_top"]
+        self.combination(KEY_END)
+        self.combination(KEY_UP)
+        self.combination(KEY_ENTER)
+        self.wait_for(lambda: self.window()["always_on_top"], "the switch keeping the window on top")
+        time.sleep(0.3)
+        assert self.layers_named("floaters-menu"), "the always-on-top switch closed the window menu"
+        self.capture("shell-window-menu")
+        self.combination(KEY_ENTER)
+        self.wait_for(lambda: not self.window()["always_on_top"], "the switch turning always on top off")
+        self.combination(KEY_ESCAPE)
+        self.wait_for(lambda: not self.layers_named("floaters-menu"), "Escape closing the window menu")
 
     def layers_named(self, namespace):
         return [layer for layer in self.snapshot()["layers"] if layer["namespace"] == namespace]

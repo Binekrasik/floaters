@@ -391,6 +391,7 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
                 WindowAction::SnapRight => Action::Snap(Snap::Right),
                 WindowAction::ShowDesktop => Action::ShowDesktop,
                 WindowAction::Cycle => Action::Cycle(false),
+                WindowAction::AlwaysOnTop => Action::AlwaysOnTop,
             };
             state.apply_action(action, target);
         }
@@ -613,6 +614,7 @@ fn snapshot(state: &State) -> Snapshot {
                     Placement::Snapped(_) => "snapped",
                 }
                 .into(),
+                always_on_top: window.always_on_top(),
             })
         })
         .collect();
@@ -646,6 +648,7 @@ fn snapshot(state: &State) -> Snapshot {
             }
         })
         .collect();
+    let switcher_output = state.shortcut_output();
     Snapshot {
         workspace: state.policy.workspace().0,
         animating: state.animation_timer.is_some(),
@@ -658,11 +661,13 @@ fn snapshot(state: &State) -> Snapshot {
             &state.policy,
             &state.windows,
             state.animation_timer.is_some(),
+            switcher_output,
         ),
         next_switcher_reverse: state.switcher.upcoming_reverse(
             &state.policy,
             &state.windows,
             state.animation_timer.is_some(),
+            switcher_output,
         ),
         shell: shell_integration(state),
         keyboard: state.keyboard_layouts_snapshot(),

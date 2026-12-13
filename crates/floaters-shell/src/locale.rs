@@ -17,6 +17,7 @@ pub(crate) struct Strings {
     pub(crate) search: String,
     pub(crate) more_applications: String,
     pub(crate) show_desktop: String,
+    pub(crate) show_hidden_icons: String,
     pub(crate) compact_taskbar: String,
     pub(crate) display_settings: String,
     pub(crate) launch: String,
@@ -30,6 +31,7 @@ pub(crate) struct Strings {
     pub(crate) restore: String,
     pub(crate) close: String,
     pub(crate) close_all: String,
+    pub(crate) always_on_top: String,
     pub(crate) windows_count: String,
     pub(crate) open_app: String,
     pub(crate) open: String,
@@ -74,6 +76,7 @@ pub(crate) struct Strings {
     pub(crate) a11y_desktop: String,
     pub(crate) a11y_switcher: String,
     pub(crate) a11y_layouts: String,
+    pub(crate) a11y_tray: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

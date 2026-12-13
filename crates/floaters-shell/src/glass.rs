@@ -1,13 +1,12 @@
 //! The shell's acrylic: a dense tint over the compositor's blurred backdrop with a fine grain,
-//! edged by a hairline outline and a rim that catches light from above.
+//! edged by one solid pixel, the same edge the Alt+Tab switcher has.
 //!
-//! [`material`] sets the tint of translucent panels, [`panel`] paints a floating panel in that
-//! material and [`docked`] the taskbar. [`popup`] paints the denser material of menus, tooltips
-//! and the layout switcher, which sit above everything else. The controls on the acrylic keep
+//! [`material`] sets the tint of translucent panels, [`panel`] paints a floating panel, menu or
+//! tooltip in that material and [`docked`] the taskbar. The controls on the acrylic keep
 //! `ThornyUI`'s flat look.
 use std::sync::{Arc, LazyLock};
 use thornyui::{
-    Bounds, Image, LinearGradient, Quad, Rgba, Scene, Shadow, Theme,
+    Bounds, Image, Quad, Rgba, Scene, Shadow, Theme,
     controls::{drop_shadow, panel_surface},
     geometry::coordinate,
     rgba,
@@ -97,19 +96,22 @@ pub(crate) fn material(theme: &Theme) -> Theme {
     theme
 }
 
-/// The light edge just inside a panel's outline, at its top and fading toward its bottom.
-fn rim(theme: &Theme) -> (Rgba, Rgba) {
+/// The edge of the Alt+Tab switcher, which is dark in every scheme.
+pub(crate) const DARK_EDGE: u32 = 0x6060_6080;
+/// The light scheme's edge: as visible on a light tint as [`DARK_EDGE`] is on a dark one.
+const LIGHT_EDGE: u32 = 0x0000_0033;
+
+/// The one-pixel edge around panels, popups and along the top of the taskbar.
+fn edge(theme: &Theme) -> Rgba {
     match theme.scheme {
-        ColorScheme::Dark => (rgba(0xffff_ff3d), rgba(0xffff_ff0d)),
-        ColorScheme::Light => (rgba(0xffff_ffcc), rgba(0xffff_ff40)),
+        ColorScheme::Dark => rgba(DARK_EDGE),
+        ColorScheme::Light => rgba(LIGHT_EDGE),
     }
 }
 
-/// A floating glass panel at `bounds` filled with `fill`, its corners rounded to `radius`.
-///
-/// From the outside in: `ThornyUI`'s hairline outline, a one-pixel rim lit from above, and the
-/// tint with its grain. The rim's light also shows faintly through the tint as a sheen. High
-/// contrast draws `ThornyUI`'s plain panel instead.
+/// A floating glass panel, menu or tooltip at `bounds` filled with `fill`, its corners rounded
+/// to `radius`: the tint with its grain inside a solid one-pixel edge. High contrast draws
+/// `ThornyUI`'s plain panel instead.
 pub(crate) fn panel(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -123,50 +125,6 @@ pub(crate) fn panel(
         return;
     }
     let radius = coordinate(radius);
-    let (top, bottom) = rim(theme);
-    let rim_bounds = bounds.inset(1.0, 1.0);
-    scene.quad(Quad {
-        gradient: Some(LinearGradient {
-            end: bottom,
-            angle: 90.0,
-        }),
-        ..Quad::filled(rim_bounds, top).rounded((radius - 1.0).max(0.0))
-    });
-    let tint = rim_bounds.inset(1.0, 1.0);
-    let tint_radius = (radius - 2.0).max(0.0);
-    scene.quad(Quad::filled(tint, fill).rounded(tint_radius));
-    if grained(theme) {
-        grain(scene, tint, tint_radius);
-    }
-    scene.quad(
-        Quad::filled(bounds, rgba(0))
-            .border(1.0, theme.outline)
-            .rounded(radius),
-    );
-}
-
-/// A popup at `bounds` filled with `fill`: menus, tooltips and the layout switcher.
-///
-/// The edge is the same all the way round, whatever lies behind: a dark hairline that holds
-/// the shape against any backdrop and, inside it, a faint light one that keeps it from looking
-/// cut out. High contrast draws `ThornyUI`'s plain panel instead.
-pub(crate) fn popup(
-    scene: &mut Scene,
-    bounds: impl Into<Bounds>,
-    theme: &Theme,
-    fill: Rgba,
-    radius: u32,
-) {
-    let bounds = bounds.into();
-    if theme.high_contrast {
-        panel_surface(scene, bounds, theme, fill, radius);
-        return;
-    }
-    let (edge, light) = match theme.scheme {
-        ColorScheme::Dark => (rgba(0x0000_00a6), rgba(0xffff_ff1f)),
-        ColorScheme::Light => (rgba(0x0000_002e), rgba(0xffff_ffb3)),
-    };
-    let radius = coordinate(radius);
     let inner = bounds.inset(1.0, 1.0);
     let inner_radius = (radius - 1.0).max(0.0);
     scene.quad(Quad::filled(inner, fill).rounded(inner_radius));
@@ -174,13 +132,8 @@ pub(crate) fn popup(
         grain(scene, inner, inner_radius);
     }
     scene.quad(
-        Quad::filled(inner, rgba(0))
-            .border(1.0, light)
-            .rounded(inner_radius),
-    );
-    scene.quad(
         Quad::filled(bounds, rgba(0))
-            .border(1.0, edge)
+            .border(1.0, edge(theme))
             .rounded(radius),
     );
 }
@@ -240,19 +193,21 @@ pub(crate) fn grain(scene: &mut Scene, bounds: Bounds, radius: f32) {
     scene.pop_clip();
 }
 
-/// A panel docked to the bottom of the screen: the strip tint with its grain under a lit
-/// hairline along the top row. High contrast draws only the outline there.
+/// A panel docked to the bottom of the screen: the strip tint with its grain under a solid
+/// one-pixel edge along the top row. High contrast draws its outline there.
 pub(crate) fn docked(scene: &mut Scene, bounds: impl Into<Bounds>, theme: &Theme) {
     let bounds = bounds.into();
     scene.fill(bounds, theme.strip_fill);
     if grained(theme) {
         grain(scene, bounds, 0.0);
     }
-    let edge = Bounds::new(bounds.x, bounds.y, bounds.width, 1.0);
-    scene.fill(edge, theme.outline);
-    if !theme.high_contrast {
-        scene.fill(edge, rim(theme).0);
-    }
+    let top = Bounds::new(bounds.x, bounds.y, bounds.width, 1.0);
+    let color = if theme.high_contrast {
+        theme.outline
+    } else {
+        edge(theme)
+    };
+    scene.fill(top, color);
 }
 
 #[cfg(test)]

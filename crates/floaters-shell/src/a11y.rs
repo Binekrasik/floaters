@@ -36,6 +36,10 @@ pub(crate) enum A11yTarget {
     TaskbarApp(GroupKey),
     TaskbarOverflow,
     TaskbarShowDesktop,
+    /// The chevron that opens the tray drawer.
+    TrayChevron,
+    /// A tray icon, by its address.
+    TrayItem(String),
     MenuRow {
         menu_id: u64,
         index: usize,

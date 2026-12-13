@@ -9,6 +9,10 @@ schema_version = 1
 pins = ["org.gnome.Calculator", "firefox"]
 scope = "output"
 
+[tray]
+pins = ["steam", "Discord"]
+order = ["nm-applet"]
+
 [[start.groups]]
 name = "Tools"
 tiles = [{ desktop_id = "firefox", size = "wide" }, { desktop_id = "org.gnome.Calculator", size = "small" }]
@@ -43,6 +47,8 @@ compact_taskbar = false
 | `schema_version` | `1` | Required. Other versions are rejected. |
 | `taskbar.pins` | Desktop-entry IDs, at most 128 | Pinned applications in order. |
 | `taskbar.scope` | `output`, `all` | Show windows from this output or all outputs. Pins appear on every taskbar. |
+| `tray.pins` | Tray keys, at most 128 | Tray icons shown on the taskbar beside the drawer's chevron, in order. The shell sets it when you pin, unpin or drag icons. |
+| `tray.order` | Tray keys, at most 128 | The order of icons in the tray drawer. Icons not listed follow in the order they appeared. |
 | `start.groups` | At most 32 groups of at most 128 tiles | Named tile groups. Tile sizes are `small`, `medium` and `wide`. |
 | `appearance.transparency` | `translucent`, `strong`, `opaque` | Panel material. `opaque` also turns off compositor blur for shell panels. |
 | `appearance.high_contrast` | Boolean | Opaque fills and clear outlines. |
@@ -58,6 +64,8 @@ compact_taskbar = false
 | `wallpaper.fit` | `fill`, `fit` | Cover the output, cropping, or fit inside it over the solid color. |
 | `wallpaper.outputs.<connector>` | Same keys as `wallpaper` | Per-output override, by connector name. |
 | `experimental.compact_taskbar` | Boolean | Shortens the taskbar to 32 px with 22 px icons and a single-line locale date and time (`date, time`). The **Compact taskbar** switch in the taskbar's right-click menu sets it. |
+
+A tray key is the icon's `StatusNotifierItem` `Id`. Chromium and Electron applications number their icons (`chrome_status_icon_1`), so those, and icons without an `Id`, use their title instead.
 
 Files are limited to 256 KiB. Unknown keys are rejected. Translucent and strong materials use an opaque fallback while blur is unavailable on a panel's output or namespace. A configuration reload or load recovery restores the chosen material.
 

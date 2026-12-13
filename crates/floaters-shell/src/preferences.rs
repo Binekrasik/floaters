@@ -19,6 +19,8 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// Largest accepted file, in bytes.
 pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_PINS: usize = 128;
+/// Tray icons remembered in each of the taskbar's and the drawer's orders.
+pub(crate) const MAX_TRAY_ITEMS: usize = 128;
 pub(crate) const MAX_TILE_GROUPS: usize = 32;
 pub(crate) const MAX_TILES_PER_GROUP: usize = 128;
 const MAX_ID_LENGTH: usize = 512;
@@ -125,6 +127,11 @@ pub(crate) struct TileGroup {
 )]
 pub(crate) struct Preferences {
     pub(crate) taskbar_pins: Vec<String>,
+    /// Tray icons shown on the taskbar beside the drawer's chevron, in order, by tray key.
+    pub(crate) tray_pins: Vec<String>,
+    /// The order of icons inside the tray drawer, by tray key. Icons not listed follow in the
+    /// order they appeared.
+    pub(crate) tray_order: Vec<String>,
     pub(crate) tile_groups: Vec<TileGroup>,
     pub(crate) transparency: TransparencyPreference,
     pub(crate) high_contrast: bool,
@@ -149,6 +156,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             taskbar_pins: Vec::new(),
+            tray_pins: Vec::new(),
+            tray_order: Vec::new(),
             tile_groups: Vec::new(),
             transparency: TransparencyPreference::Translucent,
             high_contrast: false,
@@ -194,6 +203,8 @@ struct Document {
     #[serde(default)]
     taskbar: TaskbarSection,
     #[serde(default)]
+    tray: TraySection,
+    #[serde(default)]
     start: StartSection,
     #[serde(default)]
     appearance: AppearanceSection,
@@ -218,6 +229,13 @@ struct TaskbarSection {
     pins: Vec<String>,
     #[serde(default)]
     scope: TaskbarScope,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TraySection {
+    pins: Vec<String>,
+    order: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -288,12 +306,15 @@ fn validate(document: Document) -> Result<Preferences> {
     let Document {
         schema_version: _,
         taskbar,
+        tray,
         start,
         appearance,
         clock,
         wallpaper,
         experimental,
     } = document;
+    let tray_pins = tray_keys(tray.pins)?;
+    let tray_order = tray_keys(tray.order)?;
     ensure!(taskbar.pins.len() <= MAX_PINS, "too many taskbar pins");
     let mut pins = Vec::with_capacity(taskbar.pins.len());
     for pin in taskbar.pins {
@@ -329,6 +350,8 @@ fn validate(document: Document) -> Result<Preferences> {
     }
     Ok(Preferences {
         taskbar_pins: pins,
+        tray_pins,
+        tray_order,
         tile_groups,
         transparency: appearance.transparency,
         high_contrast: appearance.high_contrast,
@@ -356,6 +379,24 @@ fn language_tag(tag: String) -> Result<String> {
             && tag.starts_with(|c: char| c.is_ascii_alphabetic()));
     ensure!(valid, "appearance.language must be auto or a language tag");
     Ok(tag)
+}
+
+/// Validates a list of tray keys and drops repeats, keeping the first.
+fn tray_keys(keys: Vec<String>) -> Result<Vec<String>> {
+    ensure!(keys.len() <= MAX_TRAY_ITEMS, "too many tray icons");
+    let mut valid = Vec::with_capacity(keys.len());
+    for key in keys {
+        ensure!(
+            !key.is_empty()
+                && key.chars().count() <= MAX_NAME_LENGTH
+                && !key.chars().any(char::is_control),
+            "invalid tray key"
+        );
+        if !valid.contains(&key) {
+            valid.push(key);
+        }
+    }
+    Ok(valid)
 }
 
 fn desktop_id(id: String) -> Result<String> {
@@ -424,6 +465,10 @@ pub(crate) fn to_text(preferences: &Preferences) -> Result<String> {
         taskbar: TaskbarSection {
             pins: preferences.taskbar_pins.clone(),
             scope: preferences.taskbar_scope,
+        },
+        tray: TraySection {
+            pins: preferences.tray_pins.clone(),
+            order: preferences.tray_order.clone(),
         },
         start: StartSection {
             groups: preferences.tile_groups.clone(),
@@ -533,6 +578,10 @@ schema_version = 1
 pins = ["org.gnome.Calculator", "firefox"]
 scope = "all"
 
+[tray]
+pins = ["steam", "Discord"]
+order = ["nm-applet"]
+
 [[start.groups]]
 name = "Tools"
 tiles = [{ desktop_id = "firefox", size = "wide" }, { desktop_id = "calc", size = "small" }]
@@ -598,6 +647,8 @@ compact_taskbar = true
         let parsed = parse(FULL).expect("valid file");
         assert_eq!(parsed.taskbar_pins, ["org.gnome.Calculator", "firefox"]);
         assert_eq!(parsed.taskbar_scope, TaskbarScope::All);
+        assert_eq!(parsed.tray_pins, ["steam", "Discord"]);
+        assert_eq!(parsed.tray_order, ["nm-applet"]);
         assert_eq!(parsed.tile_groups[0].tiles[0].size, TileSize::Wide);
         assert_eq!(parsed.accent, 0x10_2030);
         assert_eq!(parsed.hour_cycle, HourCycle::TwentyFour);
@@ -632,6 +683,8 @@ compact_taskbar = true
             "schema_version = 1\n[taskbar]\npins = [\"a/b\"]\n",
             "schema_version = 1\n[clock]\nformat = \"bogus\"\n",
             "schema_version = 1\n[experimental]\nunknown = true\n",
+            "schema_version = 1\n[tray]\npins = [\"\"]\n",
+            "schema_version = 1\n[tray]\nhidden = []\n",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }

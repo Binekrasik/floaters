@@ -27,6 +27,7 @@ use smithay::{
 use std::process::Stdio;
 
 mod cursor;
+mod screen_change;
 mod work_area;
 
 #[cfg(test)]

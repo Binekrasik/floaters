@@ -58,6 +58,7 @@ pub struct Window {
     placement: Placement,
     fullscreen_restore: Placement,
     minimized: bool,
+    always_on_top: bool,
     size_constraints: SizeConstraints,
 }
 impl Window {
@@ -89,6 +90,10 @@ impl Window {
     pub fn minimized(&self) -> bool {
         self.minimized
     }
+    /// Whether the window stacks above every window without this flag.
+    pub fn always_on_top(&self) -> bool {
+        self.always_on_top
+    }
 }
 #[derive(Debug, Clone, Copy)]
 struct Output {
@@ -102,7 +107,8 @@ struct Slot {
     window: Option<Window>,
 }
 
-/// Owns policy state. Stacking order is bottom to top; focus never waits for animation.
+/// Owns policy state. Stacking order is bottom to top, with always-on-top windows in a band
+/// above the rest; focus never waits for animation.
 #[derive(Debug)]
 pub struct WindowManager {
     slots: Vec<Slot>,
@@ -344,9 +350,10 @@ impl WindowManager {
             placement: Placement::Floating,
             fullscreen_restore: Placement::Floating,
             minimized: false,
+            always_on_top: false,
             size_constraints: SizeConstraints::default(),
         });
-        self.stack.push(id);
+        self.raise(id);
         if workspace == self.workspace {
             self.focused = Some(id);
         }
@@ -382,10 +389,33 @@ impl WindowManager {
         let window = self.window_mut(id)?;
         window.minimized = false;
         self.workspace = window.workspace;
-        self.stack.retain(|candidate| *candidate != id);
-        self.stack.push(id);
+        self.raise(id);
         self.focused = Some(id);
         Ok(())
+    }
+    /// Keeps a window above every window without the flag, or returns it to the normal band.
+    /// Either way it ends on top of its band, as if it had just been raised.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles.
+    pub fn set_always_on_top(&mut self, id: WindowId, on: bool) -> Result<(), PolicyError> {
+        self.window_mut(id)?.always_on_top = on;
+        self.raise(id);
+        Ok(())
+    }
+    /// Moves `id` to the top of its stacking band.
+    fn raise(&mut self, id: WindowId) {
+        self.stack.retain(|candidate| *candidate != id);
+        let on_top = self.window(id).is_some_and(|window| window.always_on_top);
+        let index = if on_top {
+            self.stack.len()
+        } else {
+            self.stack
+                .iter()
+                .position(|candidate| self.window(*candidate).is_some_and(|w| w.always_on_top))
+                .unwrap_or(self.stack.len())
+        };
+        self.stack.insert(index, id);
     }
     /// Minimizes without changing placement or saved floating geometry.
     ///
@@ -1119,6 +1149,48 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn always_on_top_windows_stay_above_raised_and_new_windows() {
+        let mut m = desktop();
+        let pinned = create(&mut m);
+        let below = create(&mut m);
+        let order = |m: &WindowManager| m.windows().map(Window::id).collect::<Vec<_>>();
+        assert_eq!(order(&m), [pinned, below]);
+        m.set_always_on_top(pinned, true).unwrap();
+        assert!(m.window(pinned).unwrap().always_on_top());
+        assert_eq!(order(&m), [below, pinned]);
+        m.focus(below).unwrap();
+        assert_eq!(order(&m), [below, pinned], "raising stays under the band");
+        assert_eq!(m.focused(), Some(below));
+        let newer = create(&mut m);
+        assert_eq!(
+            order(&m),
+            [below, newer, pinned],
+            "new windows open under the band"
+        );
+        let second = create(&mut m);
+        m.set_always_on_top(second, true).unwrap();
+        assert_eq!(order(&m), [below, newer, pinned, second]);
+        m.focus(pinned).unwrap();
+        assert_eq!(
+            order(&m),
+            [below, newer, second, pinned],
+            "the band raises within itself"
+        );
+        m.set_always_on_top(pinned, false).unwrap();
+        assert_eq!(order(&m), [below, newer, pinned, second]);
+        assert!(
+            m.set_always_on_top(
+                WindowId {
+                    slot: 99,
+                    generation: 0
+                },
+                true
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn stale_handles_never_reach_reused_slot() {
         let mut m = desktop();

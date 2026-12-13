@@ -218,10 +218,15 @@ impl Shell {
         output: Option<u32>,
         cx: &mut ShellContext<'_>,
     ) {
-        let display = output
-            .and_then(|output| self.display_of_output(output, cx))
-            .or_else(|| self.panels.keys().next().copied());
-        let Some(display) = display else {
+        let exact = output.and_then(|output| self.display_of_output(output, cx));
+        if let ShellShortcut::WindowMenu { window, x, y } = shortcut {
+            // The point is relative to that output, so no other display will do.
+            if let Some(display) = exact {
+                self.open_window_menu(display, window, (x, y), cx);
+            }
+            return;
+        }
+        let Some(display) = exact.or_else(|| self.panels.keys().next().copied()) else {
             return;
         };
         match shortcut {
@@ -237,6 +242,7 @@ impl Shell {
                     self.group_click(display, &key, cx);
                 }
             }
+            ShellShortcut::WindowMenu { .. } => {}
         }
     }
 
@@ -405,6 +411,7 @@ mod tests {
                 geometry: [0, 0, 1, 1],
                 minimized,
                 placement: "floating".into(),
+                always_on_top: false,
             }],
             outputs: Vec::new(),
             layers: Vec::new(),

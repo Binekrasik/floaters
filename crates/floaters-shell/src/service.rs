@@ -15,6 +15,7 @@
 use crate::{
     ipc::{self, Watch, WatchEvent},
     preferences::{self, FileStamp, Preferences},
+    tray::{self, TrayEvent, TrayRequest},
 };
 use anyhow::Error;
 use floaters_ipc::{Command, Snapshot, TaskbarLayout, WindowAction};
@@ -121,32 +122,40 @@ pub(crate) enum Event {
     },
     /// `shell.toml` changed outside the shell and parsed successfully.
     Preferences(Box<Preferences>),
+    /// The notification area changed.
+    Tray(TrayEvent),
     /// The compositor IPC failed in a way the shell cannot recover from.
     Fatal(Error),
 }
 
 /// Handle the UI uses to enqueue work without blocking.
 pub(crate) struct Requests {
-    requests: SyncSender<Request>,
+    queue: SyncSender<Request>,
     /// Holds only the newest unsaved preferences text.
     saves: Latest<String>,
+    /// The notification area's requests; `None` when the shell runs without one.
+    tray: Option<async_channel::Sender<TrayRequest>>,
 }
 
 impl Requests {
     /// Queues `request`. Returns it when the worker's bounded queue is full or the worker stopped.
     pub(crate) fn submit(&self, request: Request) -> Result<(), Box<Request>> {
-        self.requests
-            .try_send(request)
-            .map_err(|error| match error {
-                TrySendError::Full(request) | TrySendError::Disconnected(request) => {
-                    Box::new(request)
-                }
-            })
+        self.queue.try_send(request).map_err(|error| match error {
+            TrySendError::Full(request) | TrySendError::Disconnected(request) => Box::new(request),
+        })
     }
 
     /// Queues `text` for an atomic save, replacing any save not yet written.
     pub(crate) fn save_preferences(&self, text: String) {
         self.saves.set(text);
+    }
+
+    /// Queues `request` for the notification area. A full queue drops it: tray requests are
+    /// clicks, and a click the tray is too busy for is better lost than late.
+    pub(crate) fn tray(&self, request: TrayRequest) {
+        if let Some(tray) = &self.tray {
+            let _ = tray.try_send(request);
+        }
     }
 }
 
@@ -183,6 +192,7 @@ impl Service {
     pub(crate) fn start(
         socket: PathBuf,
         preferences_path: Option<PathBuf>,
+        with_tray: bool,
         ping: &Ping,
     ) -> anyhow::Result<(Self, Requests, ServiceChannels)> {
         let (request_sender, request_receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
@@ -196,9 +206,30 @@ impl Service {
             ping: Some(ping.clone()),
         };
         let settings_events = event_sender.clone();
+        let tray_events = event_sender.clone();
         let mut service = Self {
             stop: Arc::clone(&stop),
-            threads: Vec::with_capacity(3),
+            threads: Vec::with_capacity(4),
+        };
+        let tray = if with_tray {
+            let (sender, receiver) = async_channel::bounded(REQUEST_CAPACITY);
+            let stop = Arc::clone(&stop);
+            service
+                .threads
+                .push(
+                    thread::Builder::new()
+                        .name("shell-tray".into())
+                        .spawn(move || {
+                            tray::host::run(
+                                |event| tray_events.send(Event::Tray(event)),
+                                &receiver,
+                                &stop,
+                            );
+                        })?,
+                );
+            Some(sender)
+        } else {
+            None
         };
         service.threads.push({
             let socket = socket.clone();
@@ -238,8 +269,9 @@ impl Service {
         Ok((
             service,
             Requests {
-                requests: request_sender,
+                queue: request_sender,
                 saves,
+                tray,
             },
             ServiceChannels { snapshots, events },
         ))

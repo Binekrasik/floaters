@@ -18,7 +18,7 @@ use crate::{
     runtime::{
         BackgroundResult, DisplayId, LayerAnchor, LayerKeyboard, LayerSpec, PaintOutput,
         ShellContext, ShellLayer, SurfaceId, TimerAction, TimerId,
-        input::{KeyEvent, PointerEvent},
+        input::{KeyEvent, PointerButton, PointerEvent},
     },
     service::{Event, LaunchId, Request, Requests},
     start::StartState,
@@ -81,6 +81,7 @@ pub(crate) enum SurfaceRole {
     Picker(u64),
     BarTooltip(u64),
     Layouts(u64),
+    TrayDrawer(u64),
 }
 
 pub(crate) struct Panel {
@@ -181,6 +182,8 @@ pub(crate) struct Shell {
     pub(crate) tooltip_timer: Option<TimerId>,
     /// The Super+Space keyboard layout switcher surface.
     pub(crate) layout_popup: Option<LayoutPopup>,
+    /// Notification-area icons and the drawer.
+    pub(crate) tray: crate::tray::view::TrayState,
     pub(crate) next_layout_popup: u64,
 }
 
@@ -238,6 +241,7 @@ impl Shell {
             hover_timer: None,
             tooltip_timer: None,
             layout_popup: None,
+            tray: crate::tray::view::TrayState::default(),
             next_layout_popup: 0,
         }
     }
@@ -652,6 +656,7 @@ impl Shell {
                 }
             }
             Event::Preferences(preferences) => self.replace_preferences(*preferences, cx),
+            Event::Tray(event) => self.handle_tray_event(event, cx),
             Event::Fatal(error) => cx.quit(Some(error)),
         }
     }
@@ -992,6 +997,7 @@ impl Shell {
         let start_open = self.start.is_some();
         let now = Instant::now();
         let mut icons: Vec<(String, f32, u32)> = Vec::new();
+        let (tray_icons, tray_drawer) = self.tray_counts();
         let displays: Vec<DisplayId> = self.panels.keys().copied().collect();
         for display in displays {
             let output_id =
@@ -1016,6 +1022,8 @@ impl Shell {
                 direction: self.locale.direction,
                 clock_width,
                 density,
+                tray_icons,
+                tray_drawer,
             };
             let theme = self.surface_theme_for_output(output_id, "floaters-taskbar");
             let Some(panel) = self.panels.get_mut(&display) else {
@@ -1161,6 +1169,15 @@ impl Shell {
             {
                 self.picker_key(event, cx);
             }
+            SurfaceRole::TrayDrawer(id)
+                if self
+                    .tray
+                    .drawer
+                    .as_ref()
+                    .is_some_and(|drawer| drawer.id == id) =>
+            {
+                self.tray_drawer_key(event, cx);
+            }
             _ => {}
         }
     }
@@ -1191,10 +1208,23 @@ impl Shell {
             {
                 self.picker_pointer_event(event, cx);
             }
+            SurfaceRole::TrayDrawer(id)
+                if self
+                    .tray
+                    .drawer
+                    .as_ref()
+                    .is_some_and(|drawer| drawer.id == id) =>
+            {
+                self.tray_drawer_pointer(event, cx);
+            }
             _ => {}
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per accessible control and action"
+    )]
     pub(crate) fn handle_a11y_action(
         &mut self,
         surface: SurfaceId,
@@ -1232,6 +1262,29 @@ impl Shell {
                 self.close_start(cx);
                 self.dismiss_all_popups(cx);
                 self.window_action(WindowAction::ShowDesktop, None, cx);
+            }
+            (SurfaceRole::Taskbar(display), A11yTarget::TrayChevron, A11yAction::Click) => {
+                self.toggle_tray_drawer(display, cx);
+            }
+            (SurfaceRole::Taskbar(display), A11yTarget::TrayItem(address), A11yAction::Click) => {
+                self.tray_a11y(display, &address, PointerButton::Left, cx);
+            }
+            (
+                SurfaceRole::Taskbar(display),
+                A11yTarget::TrayItem(address),
+                A11yAction::ShowContextMenu,
+            ) => {
+                self.tray_a11y(display, &address, PointerButton::Right, cx);
+            }
+            (SurfaceRole::TrayDrawer(_), A11yTarget::TrayItem(address), action) => {
+                let button = if action == A11yAction::ShowContextMenu {
+                    PointerButton::Right
+                } else {
+                    PointerButton::Left
+                };
+                if let Some(display) = self.tray.drawer.as_ref().map(|drawer| drawer.display) {
+                    self.tray_a11y(display, &address, button, cx);
+                }
             }
             (SurfaceRole::Menu(_), A11yTarget::MenuRow { menu_id, index }, A11yAction::Click) => {
                 if let Some(level) = self.menu_level(menu_id) {
@@ -1339,6 +1392,7 @@ impl Shell {
             SurfaceRole::Layouts(generation) => {
                 layouts::paint(self, generation, logical_size, scene, text, glyphs)
             }
+            SurfaceRole::TrayDrawer(id) => self.paint_tray_drawer(id, logical_size, scale, scene),
         }
     }
 

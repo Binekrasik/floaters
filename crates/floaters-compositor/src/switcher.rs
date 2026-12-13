@@ -46,8 +46,9 @@ struct Session {
 }
 
 impl Session {
-    /// The session an Alt+Tab would open now, before the first step of the cycle.
-    fn opening(policy: &WindowManager, backwards: bool) -> Option<Self> {
+    /// The session an Alt+Tab would open now, before the first step of the cycle. It shows on
+    /// `output` when that output exists, otherwise on the selected window's output.
+    fn opening(policy: &WindowManager, backwards: bool, output: Option<OutputId>) -> Option<Self> {
         let order: Vec<_> = policy
             .windows()
             .rev()
@@ -65,10 +66,14 @@ impl Session {
                     *order.last().expect("nonempty candidates")
                 }
             });
-        let output = policy
-            .window(selected)
-            .expect("candidate belongs to policy")
-            .output();
+        let output = output
+            .filter(|output| policy.output_bounds(*output).is_some())
+            .unwrap_or_else(|| {
+                policy
+                    .window(selected)
+                    .expect("candidate belongs to policy")
+                    .output()
+            });
         let now = Instant::now();
         Some(Self {
             order,
@@ -220,7 +225,8 @@ impl State {
     pub(crate) fn cycle_switcher(&mut self, backwards: bool) {
         self.refresh_switcher();
         if !self.switcher.is_open() {
-            let Some(session) = Session::opening(&self.policy, backwards) else {
+            let output = self.shortcut_output();
+            let Some(session) = Session::opening(&self.policy, backwards, output) else {
                 return;
             };
             self.switcher.session = Some(session);
@@ -403,7 +409,7 @@ mod tests {
             .collect();
         assert_eq!(order, [on_right, on_left]);
 
-        let mut forward = Session::opening(&policy, false).unwrap();
+        let mut forward = Session::opening(&policy, false, None).unwrap();
         assert_eq!(forward.output, OutputId(1), "the bottom window's output");
         forward.advance(false, 1);
         assert_eq!(
@@ -411,7 +417,7 @@ mod tests {
             "the cycle wraps to the top window"
         );
 
-        let mut backward = Session::opening(&policy, true).unwrap();
+        let mut backward = Session::opening(&policy, true, None).unwrap();
         assert_eq!(backward.output, OutputId(2), "the top window's output");
         backward.advance(true, 1);
         assert_eq!(
@@ -425,13 +431,25 @@ mod tests {
         let (mut policy, on_left, on_right) = unfocused_desktop();
         policy.focus(on_left).unwrap();
         for backwards in [false, true] {
-            let mut session = Session::opening(&policy, backwards).unwrap();
+            let mut session = Session::opening(&policy, backwards, None).unwrap();
             assert_eq!(session.output, OutputId(1));
             session.advance(backwards, 1);
             assert_eq!(
                 session.selected, on_right,
                 "two windows: both ways reach the other"
             );
+        }
+    }
+
+    #[test]
+    fn a_given_output_wins_over_the_focused_window_unless_it_is_gone() {
+        let (mut policy, on_left, _) = unfocused_desktop();
+        policy.focus(on_left).unwrap();
+        for backwards in [false, true] {
+            let session = Session::opening(&policy, backwards, Some(OutputId(2))).unwrap();
+            assert_eq!(session.output, OutputId(2), "the pointer's output");
+            let session = Session::opening(&policy, backwards, Some(OutputId(9))).unwrap();
+            assert_eq!(session.output, OutputId(1), "a missing output falls back");
         }
     }
 

@@ -1,5 +1,6 @@
 //! Publish output work areas on the X root window. X11 clients such as Steam and other Chromium
 //! and GTK apps place notifications and popups inside them, clear of panels.
+use super::screen_change::ScreenChange;
 use anyhow::{Context, Result};
 use floaters_core::{Rect, WindowManager};
 use smithay::reexports::x11rb::{
@@ -64,6 +65,8 @@ pub(crate) struct RootProperties {
     gtk_workareas: Atom,
     published: Option<WorkAreas>,
     shield_mapped: bool,
+    /// Tells clients that only watch `RandR` to re-read the work areas.
+    screen_change: Option<ScreenChange>,
 }
 
 impl RootProperties {
@@ -139,6 +142,9 @@ impl RootProperties {
             &CreateWindowAux::new().override_redirect(1),
         )?;
         connection.flush().context("flush work area hints")?;
+        let screen_change = ScreenChange::spawn(display_number)
+            .inspect_err(|error| tracing::warn!(?error, "announce X11 work area changes"))
+            .ok();
         Ok(Self {
             connection,
             root,
@@ -147,6 +153,7 @@ impl RootProperties {
             gtk_workareas,
             published: None,
             shield_mapped: false,
+            screen_change,
         })
     }
 
@@ -196,7 +203,8 @@ impl RootProperties {
         Ok(())
     }
 
-    /// Writes the areas unless they are already on the root window.
+    /// Writes the areas unless they are already on the root window. The per-output areas go
+    /// first, so a client woken by the `_NET_WORKAREA` change reads both new values.
     pub(super) fn publish(&mut self, areas: WorkAreas) -> Result<()> {
         if self.published.as_ref() == Some(&areas) {
             return Ok(());
@@ -204,19 +212,22 @@ impl RootProperties {
         self.connection.change_property32(
             PropMode::REPLACE,
             self.root,
-            self.net_workarea,
-            AtomEnum::CARDINAL,
-            &areas.primary,
-        )?;
-        self.connection.change_property32(
-            PropMode::REPLACE,
-            self.root,
             self.gtk_workareas,
             AtomEnum::CARDINAL,
             &areas.outputs,
         )?;
+        self.connection.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.net_workarea,
+            AtomEnum::CARDINAL,
+            &areas.primary,
+        )?;
         self.connection.flush().context("flush work areas")?;
-        self.published = Some(areas);
+        let changed = self.published.replace(areas).is_some();
+        if changed && let Some(screen_change) = &self.screen_change {
+            screen_change.announce();
+        }
         Ok(())
     }
 }

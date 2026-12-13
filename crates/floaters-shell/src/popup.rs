@@ -70,12 +70,25 @@ pub(crate) enum MenuAction {
     Activate(u64),
     Minimize(u64),
     ToggleMaximize(u64),
+    /// Flips whether the window stays above others. The row shows a switch.
+    ToggleAlwaysOnTop(u64),
     Close(u64),
     CloseAll(GroupKey),
     Group(GroupKey),
     TileAction(start::TileAction),
     /// Turns a setting on or off.
     Toggle(Setting),
+    /// Activates the tray item at this address.
+    TrayActivate(String),
+    /// A row of a tray item's own menu.
+    TrayMenuItem {
+        address: String,
+        id: i32,
+    },
+    /// Pins the tray icon with this key to the taskbar.
+    TrayPin(String),
+    /// Moves the tray icon with this key back into the drawer.
+    TrayUnpin(String),
 }
 
 /// A shell setting that a menu row turns on and off.
@@ -434,6 +447,7 @@ impl Shell {
             .first()
             .map(|menu| menu.display)
             .or_else(|| self.picker.as_ref().map(|picker| picker.display))
+            .or_else(|| self.tray.drawer.as_ref().map(|drawer| drawer.display))
     }
 
     /// Closes every menu, picker and tooltip; the compositor runs each close transition.
@@ -441,6 +455,7 @@ impl Shell {
         self.hide_bar_tooltip(cx);
         self.close_all_menus(cx);
         self.close_picker(cx);
+        self.close_tray_drawer(cx);
     }
 
     pub(crate) fn close_all_menus(&mut self, cx: &mut ShellContext<'_>) {
@@ -482,6 +497,16 @@ impl Shell {
             .is_some_and(|tooltip| tooltip.surface == surface)
         {
             self.bar_tooltip = None;
+        }
+        if self
+            .tray
+            .drawer
+            .take_if(|drawer| drawer.surface == surface)
+            .is_some()
+        {
+            for panel in self.panels.values() {
+                cx.mark_dirty(panel.surface);
+            }
         }
     }
 
@@ -532,7 +557,7 @@ impl Shell {
         }
     }
 
-    fn show_menu(
+    pub(crate) fn show_menu(
         &mut self,
         display: DisplayId,
         rows: Vec<MenuEntry>,
@@ -710,49 +735,129 @@ impl Shell {
     /// Application actions come first, then the window actions, then closing, each group set
     /// apart by a hairline.
     fn group_menu_rows(&self, group: &TaskGroup) -> Vec<MenuEntry> {
+        let (windows, closing) = self.window_menu_rows(group);
+        grouped([self.application_rows(group), windows, closing])
+    }
+
+    /// `group`'s application rows: launching or opening another window, and its taskbar pin.
+    fn application_rows(&self, group: &TaskGroup) -> Vec<MenuEntry> {
         let key = &group.key;
         let strings = std::sync::Arc::clone(&self.locale.strings);
         let mut application = Vec::new();
-        if let Some(desktop_id) = &group.desktop_id {
-            if group.missing_entry {
-                application.extend(missing_pin_rows(
-                    &strings,
-                    desktop_id,
-                    &self.catalog,
-                    &self.preferences.taskbar_pins,
-                ));
-            } else {
-                let single = self
-                    .catalog
-                    .find(desktop_id)
-                    .is_some_and(|application| application.single_main_window);
-                if group.windows.is_empty() {
-                    application.push(MenuEntry::action(
-                        strings.launch.clone(),
-                        icons::LAUNCH,
-                        MenuAction::Launch(desktop_id.clone()),
-                    ));
-                } else if !single {
-                    application.push(MenuEntry::action(
-                        strings.new_window.clone(),
-                        icons::NEW_WINDOW,
-                        MenuAction::NewInstance(key.clone()),
-                    ));
-                }
-                let (pin_label, pin_icon) = if self.pinned_to_taskbar(desktop_id) {
-                    (strings.unpin_from_taskbar.clone(), icons::UNPIN)
-                } else {
-                    (strings.pin_to_taskbar.clone(), icons::PIN)
-                };
-                application.push(MenuEntry::action(
-                    pin_label,
-                    pin_icon,
-                    MenuAction::ToggleTaskbarPin(desktop_id.clone()),
-                ));
-            }
+        let Some(desktop_id) = &group.desktop_id else {
+            return application;
+        };
+        if group.missing_entry {
+            application.extend(missing_pin_rows(
+                &strings,
+                desktop_id,
+                &self.catalog,
+                &self.preferences.taskbar_pins,
+            ));
+            return application;
         }
-        let (windows, closing) = self.window_menu_rows(group);
-        grouped([application, windows, closing])
+        let single = self
+            .catalog
+            .find(desktop_id)
+            .is_some_and(|application| application.single_main_window);
+        if group.windows.is_empty() {
+            application.push(MenuEntry::action(
+                strings.launch.clone(),
+                icons::LAUNCH,
+                MenuAction::Launch(desktop_id.clone()),
+            ));
+        } else if !single {
+            application.push(MenuEntry::action(
+                strings.new_window.clone(),
+                icons::NEW_WINDOW,
+                MenuAction::NewInstance(key.clone()),
+            ));
+        }
+        let (pin_label, pin_icon) = if self.pinned_to_taskbar(desktop_id) {
+            (strings.unpin_from_taskbar.clone(), icons::UNPIN)
+        } else {
+            (strings.pin_to_taskbar.clone(), icons::PIN)
+        };
+        application.push(MenuEntry::action(
+            pin_label,
+            pin_icon,
+            MenuAction::ToggleTaskbarPin(desktop_id.clone()),
+        ));
+        application
+    }
+
+    /// Opens `window`'s menu at output-local `(x, y)`, for a right click on its title bar: the
+    /// taskbar's rows for its application and for that one window, and a switch that keeps it
+    /// on top.
+    pub(crate) fn open_window_menu(
+        &mut self,
+        display: DisplayId,
+        window: u64,
+        (x, y): (i32, i32),
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(target) = self.window(window).cloned() else {
+            return;
+        };
+        let group = self
+            .panels
+            .get(&display)
+            .into_iter()
+            .chain(self.panels.values())
+            .flat_map(|panel| &panel.groups)
+            .find(|group| group.windows.contains(&window))
+            .cloned();
+        let application = group
+            .as_ref()
+            .map(|group| self.application_rows(group))
+            .unwrap_or_default();
+        let (mut rows, closing) = self.single_window_rows(&target);
+        rows.push(MenuEntry {
+            toggled: Some(target.always_on_top),
+            ..MenuEntry::action(
+                self.strings().always_on_top.clone(),
+                icons::ON_TOP,
+                MenuAction::ToggleAlwaysOnTop(window),
+            )
+        });
+        let rows = grouped([application, rows, closing]);
+        let point = (u32::try_from(x).unwrap_or(0), u32::try_from(y).unwrap_or(0));
+        self.show_menu(display, rows, MenuAnchor::Point(point.0, point.1), cx);
+    }
+
+    /// The rows acting on one window, and the row closing it.
+    fn single_window_rows(
+        &self,
+        window: &floaters_ipc::Window,
+    ) -> (Vec<MenuEntry>, Vec<MenuEntry>) {
+        let strings = &self.locale.strings;
+        let mut rows = Vec::new();
+        if !window.minimized {
+            rows.push(MenuEntry::action(
+                strings.minimize.clone(),
+                icons::MINIMIZE,
+                MenuAction::Minimize(window.id),
+            ));
+        }
+        let (label, icon) = if window.placement == "maximized" {
+            (strings.restore.clone(), icons::RESTORE)
+        } else {
+            (strings.maximize.clone(), icons::MAXIMIZE)
+        };
+        rows.push(MenuEntry::action(
+            label,
+            icon,
+            MenuAction::ToggleMaximize(window.id),
+        ));
+        let closing = vec![
+            MenuEntry::action(
+                strings.close.clone(),
+                icons::CLOSE,
+                MenuAction::Close(window.id),
+            )
+            .destructive(),
+        ];
+        (rows, closing)
     }
 
     /// The rows acting on `group`'s windows, and the rows closing them: one window directly,
@@ -765,36 +870,9 @@ impl Shell {
         match group.windows.as_slice() {
             [] => {}
             [window] => {
-                let window = *window;
-                let snapshot_window = self.window(window).cloned();
-                if snapshot_window.as_ref().is_some_and(|w| !w.minimized) {
-                    rows.push(MenuEntry::action(
-                        strings.minimize.clone(),
-                        icons::MINIMIZE,
-                        MenuAction::Minimize(window),
-                    ));
+                if let Some(target) = self.window(*window) {
+                    (rows, closing) = self.single_window_rows(target);
                 }
-                let (label, icon) = if snapshot_window
-                    .as_ref()
-                    .is_some_and(|w| w.placement == "maximized")
-                {
-                    (strings.restore.clone(), icons::RESTORE)
-                } else {
-                    (strings.maximize.clone(), icons::MAXIMIZE)
-                };
-                rows.push(MenuEntry::action(
-                    label,
-                    icon,
-                    MenuAction::ToggleMaximize(window),
-                ));
-                closing.push(
-                    MenuEntry::action(
-                        strings.close.clone(),
-                        icons::CLOSE,
-                        MenuAction::Close(window),
-                    )
-                    .destructive(),
-                );
             }
             windows => {
                 let named: Vec<MenuEntry> = windows
@@ -962,6 +1040,21 @@ impl Shell {
             self.menu_open_submenu(level, index, cx);
             return;
         };
+        if let MenuAction::ToggleAlwaysOnTop(window) = action {
+            // Like a setting, the switch flips in place and the menu stays open.
+            self.close_menu_level(level + 1, cx);
+            self.run_menu_action(display, action.clone(), cx);
+            if let Some(menu) = self.menus.get_mut(level)
+                && let Some(row) = menu
+                    .rows
+                    .iter_mut()
+                    .find(|row| row.action == Some(MenuAction::ToggleAlwaysOnTop(window)))
+            {
+                row.toggled = row.toggled.map(|on| !on);
+                cx.mark_dirty(menu.surface);
+            }
+            return;
+        }
         if let MenuAction::Toggle(setting) = action {
             // A setting flips in place: the menu stays open, its switch slides over, and a
             // click anywhere else closes it.
@@ -1031,6 +1124,9 @@ impl Shell {
             MenuAction::ToggleMaximize(window) => {
                 self.window_action(WindowAction::Maximize, Some(window), cx);
             }
+            MenuAction::ToggleAlwaysOnTop(window) => {
+                self.window_action(WindowAction::AlwaysOnTop, Some(window), cx);
+            }
             MenuAction::Close(window) => self.window_action(WindowAction::Close, Some(window), cx),
             MenuAction::CloseAll(key) => {
                 if let Some(group) = self.group(display, &key).cloned() {
@@ -1045,6 +1141,10 @@ impl Shell {
                 |preferences| setting.set(preferences, !setting.is_on(preferences)),
                 cx,
             ),
+            action @ (MenuAction::TrayActivate(_)
+            | MenuAction::TrayMenuItem { .. }
+            | MenuAction::TrayPin(_)
+            | MenuAction::TrayUnpin(_)) => self.run_tray_action(action, cx),
         }
     }
 

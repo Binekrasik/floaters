@@ -9,11 +9,14 @@ license.workspace = true
 accesskit = "0.24"
 accesskit_unix = "0.22"
 anyhow = "1"
+async-channel = "2"
+async-io = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
 env_logger = { version = "0.11", default-features = false }
 floaters-ipc = { path = "../floaters-ipc" }
 floaters-protocols = { workspace = true, features = ["client"] }
 freedesktop-icons = "0.4"
+futures-lite = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pollster = "1"
 pure-rust-locales = "0.8"
@@ -27,6 +30,7 @@ toml_edit = { version = "0.25.13", features = ["serde"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+zbus = "5"
 
 [lints]
 workspace = true

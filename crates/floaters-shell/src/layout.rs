@@ -105,6 +105,14 @@ impl BarDensity {
         }
     }
 
+    /// The width of a notification-area icon's slot, and of the drawer's chevron.
+    pub(crate) const fn tray_slot(self) -> u32 {
+        match self {
+            Self::Regular => 28,
+            Self::Compact => 24,
+        }
+    }
+
     pub(crate) const fn from_height(height: u32) -> Option<Self> {
         match height {
             BAR_HEIGHT => Some(Self::Regular),
@@ -113,6 +121,8 @@ impl BarDensity {
         }
     }
 }
+/// Side of a notification-area icon, in logical pixels.
+pub(crate) const TRAY_ICON: u32 = 16;
 /// Below these widths the clock, then Search, then Start give up their space to applications.
 const CLOCK_MINIMUM_WIDTH: u32 = 360;
 const SEARCH_MINIMUM_WIDTH: u32 = 200;
@@ -136,6 +146,11 @@ pub(crate) struct BarLayout {
     pub(crate) overflowed: Vec<usize>,
     pub(crate) clock: Option<Rect>,
     pub(crate) desktop: Option<Rect>,
+    /// The tray icons pinned to the taskbar that fit, in pin order. Pinned icons past these
+    /// show in the drawer.
+    pub(crate) tray: Vec<Rect>,
+    /// The chevron that opens the tray drawer, when the drawer holds icons.
+    pub(crate) chevron: Option<Rect>,
 }
 
 impl BarLayout {
@@ -160,6 +175,10 @@ pub(crate) struct BarOptions {
     /// Width the clock's labels need; the clock never gets less than its default width.
     pub(crate) clock_width: u32,
     pub(crate) density: BarDensity,
+    /// Tray icons pinned to the taskbar.
+    pub(crate) tray_icons: usize,
+    /// Whether tray icons wait in the drawer.
+    pub(crate) tray_drawer: bool,
 }
 
 impl Default for BarOptions {
@@ -168,14 +187,17 @@ impl Default for BarOptions {
             direction: Direction::LeftToRight,
             clock_width: CLOCK_WIDTH,
             density: BarDensity::Regular,
+            tray_icons: 0,
+            tray_drawer: false,
         }
     }
 }
 
 /// Lays out `group_count` application groups on a panel `width` pixels wide.
 ///
-/// Start and Search sit at the start edge, the clock and Show desktop at the end, and the
-/// application buttons are centred on the bar, moving aside only when they would cover Search or
+/// Start and Search sit at the start edge, the clock and Show desktop at the end, with the tray's
+/// chevron and pinned icons just before the clock, and the application buttons are centred on
+/// the bar, moving aside only when they would cover Search or
 /// the clock. Groups that do not fit go behind an overflow button, so every group stays reachable.
 /// On very narrow panels the clock, then Search, then Start, give up their space first. A
 /// right-to-left language mirrors the whole bar, so Show desktop still reaches a screen edge and
@@ -184,8 +206,10 @@ pub(crate) fn bar_layout(width: u32, group_count: usize, options: BarOptions) ->
     let layout = bar_layout_left_to_right(
         width,
         group_count,
-        options.clock_width.max(CLOCK_WIDTH),
-        options.density,
+        BarOptions {
+            clock_width: options.clock_width.max(CLOCK_WIDTH),
+            ..options
+        },
     );
     match options.direction {
         Direction::LeftToRight => layout,
@@ -210,15 +234,23 @@ fn mirror_bar(layout: BarLayout, width: u32) -> BarLayout {
         overflowed: layout.overflowed,
         clock: mirror(layout.clock),
         desktop: mirror(layout.desktop),
+        tray: layout
+            .tray
+            .into_iter()
+            .map(|rect| rect.mirrored(width))
+            .collect(),
+        chevron: mirror(layout.chevron),
     }
 }
 
-fn bar_layout_left_to_right(
-    width: u32,
-    group_count: usize,
-    clock_width: u32,
-    density: BarDensity,
-) -> BarLayout {
+fn bar_layout_left_to_right(width: u32, group_count: usize, options: BarOptions) -> BarLayout {
+    let BarOptions {
+        clock_width,
+        density,
+        tray_icons,
+        tray_drawer,
+        ..
+    } = options;
     let bar_height = density.height();
     let gap = density.gap();
     let button = density.button_width();
@@ -240,9 +272,27 @@ fn bar_layout_left_to_right(
         (Some(start), None) => start.right() + gap,
         (None, None) => 0,
     };
-    let apps_right = match &clock {
-        Some(clock) => clock.x.saturating_sub(gap),
-        None => desktop.map_or(width, |desktop| desktop.x),
+    // The tray shows with the clock, and takes at most a third of what the clock leaves.
+    let (tray, chevron) = clock.map_or((Vec::new(), None), |clock| {
+        let side = density.tray_slot();
+        let budget = width.saturating_sub(DESKTOP_WIDTH + clock.width) / 3;
+        let room = usize::try_from((budget / side).saturating_sub(1)).unwrap_or(0);
+        let shown = tray_icons.min(room);
+        let chevron_shown = tray_drawer || shown < tray_icons;
+        let count = u32::try_from(shown).unwrap_or(0) + u32::from(chevron_shown);
+        let left = clock.x.saturating_sub(count * side);
+        let chevron = chevron_shown.then(|| slot(left, side, bar_height));
+        let first = left + if chevron_shown { side } else { 0 };
+        let tray = (0..u32::try_from(shown).unwrap_or(0))
+            .map(|index| slot(first + index * side, side, bar_height))
+            .collect();
+        (tray, chevron)
+    });
+    let tray_left = chevron.or_else(|| tray.first().copied()).map(|rect| rect.x);
+    let apps_right = match (&clock, tray_left) {
+        (_, Some(left)) => left.saturating_sub(gap),
+        (Some(clock), None) => clock.x.saturating_sub(gap),
+        (None, None) => desktop.map_or(width, |desktop| desktop.x),
     };
     let available = apps_right.saturating_sub(apps_left);
     let capacity = usize::try_from(available / button).unwrap_or(0);
@@ -288,6 +338,8 @@ fn bar_layout_left_to_right(
         overflowed,
         clock,
         desktop,
+        tray,
+        chevron,
     }
 }
 
@@ -863,6 +915,64 @@ mod tests {
         assert_eq!(layout.overflow, None);
         assert_eq!(layout.clock, Some(slot(1920 - 8 - 88, 88, BAR_HEIGHT)));
         assert_eq!(layout.desktop, Some(slot(1912, 8, BAR_HEIGHT)));
+    }
+
+    #[test]
+    fn the_tray_sits_before_the_clock_with_its_chevron_first() {
+        let options = BarOptions {
+            tray_icons: 2,
+            tray_drawer: true,
+            ..BarOptions::default()
+        };
+        let layout = bar_layout(1920, 30, options);
+        let clock = layout.clock.expect("the clock fits");
+        assert_eq!(layout.chevron, Some(slot(clock.x - 84, 28, BAR_HEIGHT)));
+        assert_eq!(
+            layout.tray,
+            [
+                slot(clock.x - 56, 28, BAR_HEIGHT),
+                slot(clock.x - 28, 28, BAR_HEIGHT)
+            ]
+        );
+        let last = layout.apps.last().expect("buttons fit").rect;
+        assert!(last.right() <= clock.x - 84 - BarDensity::Regular.gap());
+
+        let pinned_only = bar_layout(
+            1920,
+            3,
+            BarOptions {
+                tray_drawer: false,
+                ..options
+            },
+        );
+        assert_eq!(pinned_only.chevron, None, "an empty drawer has no chevron");
+        assert_eq!(pinned_only.tray.len(), 2);
+
+        let crowded = bar_layout(
+            500,
+            3,
+            BarOptions {
+                tray_icons: 20,
+                tray_drawer: false,
+                ..options
+            },
+        );
+        assert!(crowded.tray.len() < 20);
+        assert!(
+            crowded.chevron.is_some(),
+            "icons that do not fit go in the drawer"
+        );
+
+        let mirrored = bar_layout(
+            1920,
+            3,
+            BarOptions {
+                direction: Direction::RightToLeft,
+                ..options
+            },
+        );
+        let chevron = mirrored.chevron.expect("chevron");
+        assert!(mirrored.tray.iter().all(|rect| rect.right() <= chevron.x));
     }
 
     #[test]

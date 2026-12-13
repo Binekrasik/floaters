@@ -1539,6 +1539,11 @@ impl State {
         match self.pointer_target() {
             Some(SurfaceTarget::Decoration(id, hit)) => {
                 self.focus(id);
+                if button == 0x111 && hit == crate::decorations::Hit::TitleBar {
+                    self.publish_window_menu(id, self.pointer_location);
+                    self.consumed_buttons.insert(button);
+                    return true;
+                }
                 if button != 0x110 {
                     return false;
                 }

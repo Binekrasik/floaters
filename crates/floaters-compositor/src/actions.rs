@@ -1,7 +1,10 @@
 //! User actions share policy, whether requested by a shortcut, decoration, or shell.
 use crate::protocol::State;
 use floaters_core::{Placement, Snap, WindowId, WorkspaceId};
-use smithay::input::keyboard::{ModifiersState, keysyms};
+use smithay::{
+    input::keyboard::{ModifiersState, keysyms},
+    utils::{Logical, Point},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -16,6 +19,8 @@ pub(crate) enum Action {
     Cycle(bool),
     Workspace(i8),
     ShowDesktop,
+    /// Toggles keeping the window above windows that are not kept on top.
+    AlwaysOnTop,
     /// A shortcut handed to the shell; not taken while no taskbar is mapped.
     Shell(floaters_ipc::ShellShortcut),
     /// Starts a rectangle screenshot.
@@ -33,10 +38,18 @@ pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Opti
     }))
 }
 
-/// Publishes `shortcut` for the shell, bounded to the newest
+/// Publishes `shortcut` for the shell on the output it applies to, bounded to the newest
 /// [`floaters_ipc::MAX_RECENT_SHORTCUTS`] events.
 fn publish_shell_shortcut(state: &mut State, shortcut: floaters_ipc::ShellShortcut) {
     let output = state.shortcut_output().map(|id| id.0);
+    publish_shell_event(state, output, shortcut);
+}
+
+fn publish_shell_event(
+    state: &mut State,
+    output: Option<u32>,
+    shortcut: floaters_ipc::ShellShortcut,
+) {
     let sequence = state.next_shortcut_sequence;
     state.next_shortcut_sequence = state.next_shortcut_sequence.saturating_add(1);
     state
@@ -52,24 +65,55 @@ fn publish_shell_shortcut(state: &mut State, shortcut: floaters_ipc::ShellShortc
 }
 
 impl State {
-    /// The output a keyboard shortcut applies to: the focused window's, then the pointer's.
+    /// The output under the pointer.
+    pub(crate) fn pointer_output(&self) -> Option<floaters_core::OutputId> {
+        self.output_areas()
+            .into_iter()
+            .find(|(_, area)| area.contains(self.pointer_location.x, self.pointer_location.y))
+            .map(|(id, _)| id)
+    }
+
+    /// The output Start, the taskbar shortcuts and keyboard-opened overlays act on: the one
+    /// under the pointer, or the focused window's when the pointer is on none.
     pub(crate) fn shortcut_output(&self) -> Option<floaters_core::OutputId> {
-        self.policy
-            .focused()
-            .and_then(|id| self.policy.window(id))
-            .map(floaters_core::Window::output)
-            .or_else(|| {
-                self.output_areas()
-                    .into_iter()
-                    .find(|(_, area)| {
-                        area.contains(self.pointer_location.x, self.pointer_location.y)
-                    })
-                    .map(|(id, _)| id)
-            })
+        self.pointer_output().or_else(|| {
+            self.policy
+                .focused()
+                .and_then(|id| self.policy.window(id))
+                .map(floaters_core::Window::output)
+        })
     }
 
     pub(crate) fn publish_super_tap(&mut self) {
         publish_shell_shortcut(self, floaters_ipc::ShellShortcut::Start);
+    }
+
+    /// Asks the shell to open `id`'s window menu at desktop point `at`. A point outside every
+    /// output asks for nothing.
+    pub(crate) fn publish_window_menu(&mut self, id: WindowId, at: Point<f64, Logical>) {
+        let Some(window) = self.windows.get(&id).map(|window| window.external_id) else {
+            return;
+        };
+        let Some((output, area)) = self
+            .output_areas()
+            .into_iter()
+            .find(|(_, area)| area.contains(at.x, at.y))
+        else {
+            return;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a point inside the output is within its i32 extent"
+        )]
+        let (x, y) = (
+            (at.x - f64::from(area.x())).floor() as i32,
+            (at.y - f64::from(area.y())).floor() as i32,
+        );
+        publish_shell_event(
+            self,
+            Some(output.0),
+            floaters_ipc::ShellShortcut::WindowMenu { window, x, y },
+        );
     }
 }
 
@@ -249,6 +293,13 @@ impl State {
                 self.policy.set_fullscreen(id, !fullscreen)
             }
             Action::Snap(snap) => self.policy.snap(id, snap),
+            Action::AlwaysOnTop => {
+                let on = self
+                    .policy
+                    .window(id)
+                    .is_some_and(floaters_core::Window::always_on_top);
+                self.policy.set_always_on_top(id, !on)
+            }
             Action::Exit
             | Action::SwitchVt(_)
             | Action::Cycle(_)

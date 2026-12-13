@@ -1476,6 +1476,21 @@ impl XdgShellHandler for State {
             self.configure_windows();
         }
     }
+    fn show_window_menu(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        location: Point<i32, Logical>,
+    ) {
+        let Some(id) = self.window_id(surface.wl_surface()) else {
+            return;
+        };
+        let at = self
+            .surface_origin_for(surface.wl_surface())
+            .map_or(self.pointer_location, |origin| origin + location.to_f64());
+        self.publish_window_menu(id, at);
+    }
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
         if Seat::<Self>::from_resource(&seat) == Some(self.seat.clone()) {
             self.start_client_interaction(surface.wl_surface(), serial, None);

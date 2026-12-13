@@ -56,7 +56,7 @@ impl Shell {
         if menu.shaped {
             glass::popup_shadow(scene, panel, radius);
         }
-        glass::popup(scene, panel, &theme, theme.menu_fill, radius);
+        glass::panel(scene, panel, &theme, theme.menu_fill, radius);
         let blur = if theme.transparency == Transparency::Opaque {
             BlurRequest::Off
         } else {
@@ -354,7 +354,7 @@ impl Shell {
         let mut fill = theme.menu_fill;
         fill.alpha = 1.0;
         let surface_rect = Rect::new(0, 0, logical_size.0, logical_size.1);
-        glass::popup(scene, surface_rect, theme, fill, TOOLTIP_RADIUS);
+        glass::panel(scene, surface_rect, theme, fill, TOOLTIP_RADIUS);
         let size = theme.text(TEXT_CAPTION);
         let shaped = text.shape(&tooltip.text, size, FontWeight::NORMAL, scene.scale());
         let bounds = Bounds::from(surface_rect);

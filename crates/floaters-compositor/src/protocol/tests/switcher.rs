@@ -192,12 +192,17 @@ fn switcher_publishes_the_next_session_and_chrome_identity_ignores_only_the_sele
     }
     let forecast = state
         .switcher
-        .upcoming(&state.policy, &state.windows, false)
+        .upcoming(
+            &state.policy,
+            &state.windows,
+            false,
+            state.shortcut_output(),
+        )
         .expect("windows exist");
     assert!(
         state
             .switcher
-            .upcoming(&state.policy, &state.windows, true)
+            .upcoming(&state.policy, &state.windows, true, state.shortcut_output())
             .is_none(),
         "animations move previews every frame, so no forecast is published"
     );
@@ -214,7 +219,12 @@ fn switcher_publishes_the_next_session_and_chrome_identity_ignores_only_the_sele
     assert!(
         state
             .switcher
-            .upcoming(&state.policy, &state.windows, false)
+            .upcoming(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output()
+            )
             .is_none(),
         "an open session is published instead of a forecast"
     );

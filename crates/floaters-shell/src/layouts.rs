@@ -246,7 +246,7 @@ pub(crate) fn paint(
     if shaped {
         glass::popup_shadow(scene, panel, PANEL_RADIUS);
     }
-    glass::popup(scene, panel, &theme, theme.menu_fill, PANEL_RADIUS);
+    glass::panel(scene, panel, &theme, theme.menu_fill, PANEL_RADIUS);
     let items: Vec<menu::Item<'_>> = rows
         .iter()
         .map(|row| menu::Item::action(&row.name).detail(&row.code))

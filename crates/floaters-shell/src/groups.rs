@@ -180,6 +180,7 @@ mod tests {
                 geometry: [0, 0, 1, 1],
                 minimized: *minimized,
                 placement: "floating".to_owned(),
+                always_on_top: false,
             })
             .collect();
         Snapshot {

@@ -131,6 +131,8 @@ pub enum WindowAction {
     ShowDesktop,
     /// Focus the next window.
     Cycle,
+    /// Toggle keeping the window above windows that are not kept on top.
+    AlwaysOnTop,
 }
 /// Synthetic input for isolated interactive tests.
 #[derive(Debug, Serialize, Deserialize)]
@@ -346,7 +348,7 @@ pub struct ShortcutEvent {
     /// What the user pressed.
     pub shortcut: ShellShortcut,
 }
-/// Keyboard shortcuts the compositor hands to the shell.
+/// Keyboard shortcuts and window menu requests the compositor hands to the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShellShortcut {
@@ -358,6 +360,16 @@ pub enum ShellShortcut {
     ActivateApp {
         /// Zero-based button index, 0 through 8.
         index: u8,
+    },
+    /// A right click on a window's title bar, or the application asking for its window menu.
+    WindowMenu {
+        /// The window, by opaque identity from [`Snapshot::windows`].
+        window: u64,
+        /// Where the menu opens, in logical pixels relative to the origin of
+        /// [`ShortcutEvent::output`].
+        x: i32,
+        /// Where the menu opens, as for `x`.
+        y: i32,
     },
 }
 /// Window metadata without buffer contents or compositor internals.
@@ -379,6 +391,9 @@ pub struct Window {
     pub minimized: bool,
     /// Placement name.
     pub placement: String,
+    /// Whether the window stays above windows that are not kept on top.
+    #[serde(default)]
+    pub always_on_top: bool,
 }
 /// An output and its current logical area.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

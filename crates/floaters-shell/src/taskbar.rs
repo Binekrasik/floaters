@@ -118,6 +118,10 @@ pub(crate) enum BarHit {
     Overflow,
     Clock,
     ShowDesktop,
+    /// The chevron that opens the tray drawer.
+    Chevron,
+    /// A tray icon pinned to the taskbar, by its address.
+    Tray(String),
     /// The bar between its controls, which opens the taskbar's own menu.
     Background,
 }
@@ -233,7 +237,17 @@ impl Shell {
             PointerEvent::Release { button, x, y } => {
                 self.taskbar_pointer_release(display, button, x, y, cx);
             }
-            PointerEvent::Scroll(_) => {}
+            PointerEvent::Scroll(scroll) => {
+                if let Some((BarHit::Tray(address), _)) =
+                    self.taskbar_hit(display, scroll.x, scroll.y)
+                    && let Some(down) = scroll.down()
+                {
+                    self.requests.tray(crate::tray::TrayRequest::Scroll {
+                        address,
+                        delta: if down { -120 } else { 120 },
+                    });
+                }
+            }
         }
     }
 
@@ -244,6 +258,15 @@ impl Shell {
         y: f32,
         cx: &mut ShellContext<'_>,
     ) {
+        // A pressed tray icon becomes a drag once the pointer travels.
+        if let Some((drag_display, drag)) = &mut self.tray.bar_drag
+            && *drag_display == display
+            && drag.moved(x, y)
+            && let Some(panel) = self.panels.get_mut(&display)
+        {
+            panel.ui.pressed = None;
+            cx.mark_dirty(panel.surface);
+        }
         // Handle pin drag reorder if left button is dragging a pinned app.
         let mut dragging_changed = false;
         let rtl = self.theme.is_rtl();
@@ -374,6 +397,15 @@ impl Shell {
             self.close_all_menus(cx);
         }
         let hit = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
+        if hit != Some(BarHit::Chevron) {
+            self.close_tray_drawer(cx);
+        }
+        if button == PointerButton::Left
+            && let Some(BarHit::Tray(address)) = &hit
+        {
+            self.tray.bar_drag =
+                Some((display, crate::tray::view::Drag::new(address.clone(), x, y)));
+        }
         if let Some(panel) = self.panels.get_mut(&display) {
             panel.ui.pressed = hit.clone().map(|h| (button, h));
             if button == PointerButton::Left
@@ -405,6 +437,19 @@ impl Shell {
         y: f32,
         cx: &mut ShellContext<'_>,
     ) {
+        if button == PointerButton::Left
+            && let Some((drag_display, drag)) = self.tray.bar_drag.take()
+            && drag_display == display
+            && drag.dragging
+        {
+            if let Some(panel) = self.panels.get_mut(&display) {
+                panel.ui.pressed = None;
+                cx.mark_dirty(panel.surface);
+            }
+            self.sync_taskbar_pointer(display, cx);
+            self.drop_on_taskbar(display, &drag.address, (x, y), cx);
+            return;
+        }
         let pin_press = if button == PointerButton::Left {
             self.panels
                 .get_mut(&display)
@@ -441,6 +486,16 @@ impl Shell {
             return;
         }
         match (button, target) {
+            (PointerButton::Left, BarHit::Chevron) => self.toggle_tray_drawer(display, cx),
+            (button, BarHit::Tray(address)) => {
+                let slot = self
+                    .taskbar_hit(display, x, y)
+                    .map(|(_, rect)| rect)
+                    .unwrap_or_default();
+                if let Some(item) = self.tray.item(&address).cloned() {
+                    self.tray_click(display, &item, button, slot, cx);
+                }
+            }
             (PointerButton::Left, BarHit::Start) => self.toggle_start(display, false, cx),
             (PointerButton::Left, BarHit::Search) => self.toggle_start(display, true, cx),
             (PointerButton::Left, BarHit::App(key)) => self.group_click(display, &key, cx),
@@ -489,6 +544,17 @@ impl Shell {
         {
             return Some((BarHit::Overflow, rect));
         }
+        if let Some(rect) = panel.bar.chevron
+            && contains(rect)
+        {
+            return Some((BarHit::Chevron, rect));
+        }
+        let (pinned, _) = self.tray_lists(display);
+        for (rect, item) in panel.bar.tray.iter().zip(pinned) {
+            if contains(*rect) {
+                return Some((BarHit::Tray(item.address.clone()), *rect));
+            }
+        }
         if let Some(rect) = panel.bar.clock
             && contains(rect)
         {
@@ -513,6 +579,12 @@ impl Shell {
             BarHit::Overflow => Some(self.strings().more_applications.clone()),
             BarHit::Background => None,
             BarHit::ShowDesktop => Some(self.strings().show_desktop.clone()),
+            BarHit::Chevron => Some(self.strings().show_hidden_icons.clone()),
+            BarHit::Tray(address) => self
+                .tray
+                .item(address)
+                .map(|item| item.label().to_owned())
+                .filter(|label| !label.is_empty()),
             BarHit::Clock => {
                 let preferred = self.bar_density();
                 let panel = self.panels.get(&display)?;
@@ -571,6 +643,7 @@ pub(crate) fn paint(
     let preferred_density = shell.bar_density();
     let reduced_motion = shell.preferences.reduced_motion;
     let start_open = shell.start.is_some();
+    let drawer_open = shell.tray_drawer_open(display);
     let (density, animating) = {
         let Some(panel) = shell.panels.get_mut(&display) else {
             return PaintOutput::default();
@@ -580,6 +653,10 @@ pub(crate) fn paint(
             .ui
             .anim
             .set_start_open(start_open, reduced_motion, now);
+        panel
+            .ui
+            .anim
+            .set_drawer_open(drawer_open, reduced_motion, now);
         let animating = panel.ui.anim.settle(now, reduced_motion);
         (density, animating)
     };
@@ -753,6 +830,76 @@ pub(crate) fn paint(
         if focused {
             tree.set_focus(id);
         }
+        toolbar_children.push(id);
+    }
+
+    if let Some(rect) = bar.chevron {
+        let focused = false;
+        let visual = panel.ui.anim.chevron_visual(now);
+        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        let size = coordinate(layout::TRAY_ICON) * visual.mark_scale;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the mark is small and scale factors positive"
+        )]
+        let physical = (size * scene.scale()).ceil() as u32;
+        let slot = mark_slot(rect, visual);
+        let bounds = Bounds::new(
+            slot.x + (slot.width - size) / 2.0,
+            slot.y + (slot.height - size) / 2.0,
+            size,
+            size,
+        );
+        let mask = crate::tray::view::chevron_mask(physical, visual.selected);
+        scene.mask(bounds, &mask, theme.text_primary);
+        let id = tree.alloc();
+        let mut node = a11y::node(
+            Role::Button,
+            shell.strings().show_hidden_icons.clone(),
+            rect,
+        );
+        node.set_expanded(drawer_open);
+        a11y::clickable(&mut node);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TrayChevron);
+        toolbar_children.push(id);
+    }
+
+    let dragged = shell
+        .tray
+        .bar_drag
+        .as_ref()
+        .filter(|(drag_display, drag)| *drag_display == display && drag.dragging)
+        .map(|(_, drag)| drag);
+    for (rect, item) in bar.tray.iter().zip(shell.tray_lists(display).0) {
+        let visual = panel.ui.anim.tray_visual(&item.address, now);
+        paint_chrome_tile(scene, *rect, &theme, density, radius, false, visual);
+        let size = coordinate(layout::TRAY_ICON) * visual.mark_scale;
+        let slot = mark_slot(*rect, visual);
+        let bounds = Bounds::new(
+            slot.x + (slot.width - size) / 2.0,
+            slot.y + (slot.height - size) / 2.0,
+            size,
+            size,
+        );
+        let icon = shell.tray_icon(item, scale);
+        match dragged.filter(|drag| drag.address == item.address) {
+            Some(drag) => {
+                // The icon follows the pointer along the bar, and lifts once it leaves it.
+                scene.image(bounds, &icon, 0.3);
+                let lift = drag.at.1.min(0.0).max(-size);
+                let follow = Bounds::new(drag.at.0 - size / 2.0, bounds.y + lift, size, size);
+                scene.image(follow, &icon, 1.0);
+            }
+            None => scene.image(bounds, &icon, 1.0),
+        }
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Button, item.label().to_owned(), *rect);
+        a11y::clickable(&mut node);
+        node.add_action(Action::ShowContextMenu);
+        tree.push(id, node);
+        tree.bind_target(id, A11yTarget::TrayItem(item.address.clone()));
         toolbar_children.push(id);
     }
 

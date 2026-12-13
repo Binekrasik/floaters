@@ -187,7 +187,7 @@ impl WindowSwitcher {
         describe(self.session.as_ref()?, policy, windows)
     }
 
-    /// The session the next Alt+Tab would open, for the shell to draw ahead of time.
+    /// The session the next Alt+Tab would open on `output`, for the shell to draw ahead of time.
     ///
     /// `None` while a session is open, or while animations change preview shapes every frame.
     pub(crate) fn upcoming(
@@ -195,8 +195,9 @@ impl WindowSwitcher {
         policy: &WindowManager,
         windows: &HashMap<WindowId, ManagedWindow>,
         animating: bool,
+        output: Option<OutputId>,
     ) -> Option<floaters_ipc::Switcher> {
-        self.forecast(policy, windows, animating, false)
+        self.forecast(policy, windows, animating, false, output)
     }
 
     /// The session the next Alt+Shift+Tab would open, under the same conditions as
@@ -206,8 +207,9 @@ impl WindowSwitcher {
         policy: &WindowManager,
         windows: &HashMap<WindowId, ManagedWindow>,
         animating: bool,
+        output: Option<OutputId>,
     ) -> Option<floaters_ipc::Switcher> {
-        self.forecast(policy, windows, animating, true)
+        self.forecast(policy, windows, animating, true, output)
     }
 
     fn forecast(
@@ -216,11 +218,12 @@ impl WindowSwitcher {
         windows: &HashMap<WindowId, ManagedWindow>,
         animating: bool,
         backwards: bool,
+        output: Option<OutputId>,
     ) -> Option<floaters_ipc::Switcher> {
         if self.is_open() || animating {
             return None;
         }
-        let mut session = Session::opening(policy, backwards)?;
+        let mut session = Session::opening(policy, backwards, output)?;
         session.advance(backwards, 1);
         describe(&session, policy, windows)
     }

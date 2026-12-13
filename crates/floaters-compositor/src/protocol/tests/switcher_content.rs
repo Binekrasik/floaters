@@ -413,7 +413,12 @@ fn a_reverse_opening_on_another_page_goes_without_the_stale_overlay() -> anyhow:
     let _wires = windows(&mut display, &mut state, PAGED)?;
     let forecast = state
         .switcher
-        .upcoming(&state.policy, &state.windows, false)
+        .upcoming(
+            &state.policy,
+            &state.windows,
+            false,
+            state.shortcut_output(),
+        )
         .expect("windows exist");
     let prerendered = buffer_of(&forecast, Instant::now());
 
@@ -464,11 +469,21 @@ fn each_direction_forecast_is_the_session_it_opens() -> anyhow::Result<()> {
 fn assert_forecasts_open_their_sessions(state: &mut State) {
     let forward = state
         .switcher
-        .upcoming(&state.policy, &state.windows, false)
+        .upcoming(
+            &state.policy,
+            &state.windows,
+            false,
+            state.shortcut_output(),
+        )
         .expect("windows exist");
     let reverse = state
         .switcher
-        .upcoming_reverse(&state.policy, &state.windows, false)
+        .upcoming_reverse(
+            &state.policy,
+            &state.windows,
+            false,
+            state.shortcut_output(),
+        )
         .expect("windows exist");
     let open_and_close = |state: &mut State, backwards: bool| {
         key(state, 56, true);
@@ -503,13 +518,19 @@ fn a_reverse_first_frame_draws_the_surface_that_prepared_it() -> anyhow::Result<
     let _wires = windows(&mut display, &mut state, PAGED)?;
     let upcoming = |state: &State, reverse: bool| {
         if reverse {
-            state
-                .switcher
-                .upcoming_reverse(&state.policy, &state.windows, false)
+            state.switcher.upcoming_reverse(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output(),
+            )
         } else {
-            state
-                .switcher
-                .upcoming(&state.policy, &state.windows, false)
+            state.switcher.upcoming(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output(),
+            )
         }
         .expect("windows exist")
     };
@@ -561,14 +582,24 @@ fn a_forward_first_frame_keeps_the_primary_surface_and_ignores_the_other() -> an
     let forward = buffer_of(
         &state
             .switcher
-            .upcoming(&state.policy, &state.windows, false)
+            .upcoming(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output(),
+            )
             .expect("windows exist"),
         Instant::now(),
     );
     let reverse = buffer_of(
         &state
             .switcher
-            .upcoming_reverse(&state.policy, &state.windows, false)
+            .upcoming_reverse(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output(),
+            )
             .expect("windows exist"),
         Instant::now(),
     );
@@ -774,7 +805,12 @@ fn a_trailing_highlight_stays_on_the_surface_drawn_last() -> anyhow::Result<()> 
     let forward = buffer_of(
         &state
             .switcher
-            .upcoming(&state.policy, &state.windows, false)
+            .upcoming(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output(),
+            )
             .expect("windows exist"),
         Instant::now(),
     );
@@ -782,7 +818,12 @@ fn a_trailing_highlight_stays_on_the_surface_drawn_last() -> anyhow::Result<()> 
     let reverse = buffer_of(
         &state
             .switcher
-            .upcoming_reverse(&state.policy, &state.windows, false)
+            .upcoming_reverse(
+                &state.policy,
+                &state.windows,
+                false,
+                state.shortcut_output(),
+            )
             .expect("windows exist"),
         forward.at + Duration::from_millis(1),
     );

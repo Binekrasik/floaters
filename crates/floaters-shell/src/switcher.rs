@@ -30,7 +30,6 @@ pub(crate) const NAMESPACE: &str = "floaters-switcher";
 
 const PANEL_RADIUS: f32 = 10.0;
 const PANEL_FILL: u32 = 0x2020_2040;
-const PANEL_BORDER: u32 = 0x6060_6080;
 const SELECTED_FILL: u32 = 0xffff_ff26;
 const CARD_RADIUS: f32 = 6.0;
 const CARD_PADDING: u32 = 5;
@@ -192,7 +191,7 @@ pub(crate) fn paint(
         glass::grain(scene, panel_bounds, PANEL_RADIUS);
         scene.quad(
             Quad::filled(panel_bounds, rgba(0))
-                .border(1.0, rgba(PANEL_BORDER))
+                .border(1.0, rgba(glass::DARK_EDGE))
                 .rounded(PANEL_RADIUS),
         );
         for card in &model.cards {
@@ -447,6 +446,7 @@ mod tests {
             geometry: [0, 0, 1, 1],
             minimized: false,
             placement: "floating".to_owned(),
+            always_on_top: false,
         };
         assert_eq!(card_title(Some(&window)), "");
         let mut untitled = window;

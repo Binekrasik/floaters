@@ -32,6 +32,8 @@ pub(crate) const MAXIMIZE: Icon = icon!("maximize");
 pub(crate) const RESTORE: Icon = icon!("restore");
 /// Closes windows.
 pub(crate) const CLOSE: Icon = icon!("close");
+/// Keeps a window above the others: a window in front of another.
+pub(crate) const ON_TOP: Icon = icon!("on-top");
 /// Lists a group's windows.
 pub(crate) const WINDOWS: Icon = icon!("windows");
 /// Puts another application in a missing one's place.
@@ -68,6 +70,7 @@ mod tests {
             MAXIMIZE,
             RESTORE,
             CLOSE,
+            ON_TOP,
             WINDOWS,
             REPLACE,
             TRASH,

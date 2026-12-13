@@ -802,6 +802,10 @@ pub(crate) struct TaskbarAnim {
     search: ChromeAnim,
     overflow: ChromeAnim,
     desktop: ChromeAnim,
+    /// The tray drawer's chevron; its selection turns it from pointing up to pointing down.
+    chevron: ChromeAnim,
+    /// Tray icons by address, kept while they move or stay lit.
+    tray: HashMap<String, ChromeAnim>,
     overflow_x: Option<Animated<f32>>,
     prev_windows: HashMap<u64, WindowState>,
     prev_group_windows: HashMap<GroupKey, usize>,
@@ -1027,6 +1031,24 @@ impl TaskbarAnim {
             reduced_motion,
             now,
         );
+        self.chevron.set_pointer(
+            hovered == Some(&BarHit::Chevron),
+            active_press(&BarHit::Chevron),
+            reduced_motion,
+            now,
+        );
+        if let Some(BarHit::Tray(address)) = hovered {
+            self.tray.entry(address.clone()).or_default();
+        }
+        for (address, icon) in &mut self.tray {
+            let target = BarHit::Tray(address.clone());
+            icon.set_pointer(
+                hovered == Some(&target),
+                active_press(&target),
+                reduced_motion,
+                now,
+            );
+        }
         for (key, app) in &mut self.apps {
             let target = BarHit::App(key.clone());
             let is_hovered = hovered == Some(&target);
@@ -1052,6 +1074,13 @@ impl TaskbarAnim {
         self.start.set_selected(open, reduced_motion, hop, now);
     }
 
+    /// Turns the chevron toward whether the tray drawer is open.
+    pub(crate) fn set_drawer_open(&mut self, open: bool, reduced_motion: bool, now: Instant) {
+        if (self.chevron.selected.target() > 0.5) != open {
+            self.chevron.set_selected(open, reduced_motion, 0.0, now);
+        }
+    }
+
     /// Advances settled animations, drops finished departing buttons, and returns whether any
     /// animation is still active.
     pub(crate) fn settle(&mut self, now: Instant, reduced_motion: bool) -> bool {
@@ -1064,6 +1093,13 @@ impl TaskbarAnim {
         active |= self.search.settle(now);
         active |= self.overflow.settle(now);
         active |= self.desktop.settle(now);
+        active |= self.chevron.settle(now);
+        // An icon at rest and unlit needs no state; it starts from rest when lit again.
+        self.tray.retain(|_, icon| {
+            let moving = icon.settle(now);
+            active |= moving;
+            moving || icon.hover.target() > 0.0 || icon.press.target() > 0.0
+        });
         if let Some(overflow_x) = &mut self.overflow_x {
             active |= overflow_x.settle(now);
         }
@@ -1085,6 +1121,10 @@ impl TaskbarAnim {
         self.search.snap();
         self.overflow.snap();
         self.desktop.snap();
+        self.chevron.snap();
+        for icon in self.tray.values_mut() {
+            icon.snap();
+        }
         if let Some(overflow_x) = &mut self.overflow_x {
             overflow_x.snap(overflow_x.target());
         }
@@ -1107,6 +1147,21 @@ impl TaskbarAnim {
 
     pub(crate) fn desktop_visual(&self, now: Instant) -> ChromeVisual {
         self.desktop.sample(self.density, now)
+    }
+
+    /// The chevron's highlight; its `selected` is how far it has turned toward pointing down.
+    pub(crate) fn chevron_visual(&self, now: Instant) -> ChromeVisual {
+        self.chevron.sample(self.density, now)
+    }
+
+    pub(crate) fn tray_visual(&self, address: &str, now: Instant) -> ChromeVisual {
+        self.tray.get(address).map_or(
+            ChromeVisual {
+                mark_scale: 1.0,
+                ..ChromeVisual::default()
+            },
+            |icon| icon.sample(self.density, now),
+        )
     }
 
     pub(crate) fn overflow_x(&self, fallback: u32, now: Instant) -> f32 {
@@ -1285,6 +1340,7 @@ mod tests {
                     geometry: [0, 0, 400, 300],
                     minimized: *minimized,
                     placement: (*placement).to_owned(),
+                    always_on_top: false,
                 })
                 .collect(),
             outputs: Vec::new(),
