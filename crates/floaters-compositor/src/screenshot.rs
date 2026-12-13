@@ -356,7 +356,16 @@ impl State {
                 }
                 self.request_redraw();
             }
-            (LEFT, ButtonState::Released) => self.finish_screenshot(),
+            (LEFT, ButtonState::Released) => {
+                // Ignore releasing a button that was already held before the screenshot began.
+                if self
+                    .screenshot
+                    .as_ref()
+                    .is_some_and(|shot| shot.anchor.is_some())
+                {
+                    self.finish_screenshot();
+                }
+            }
             (_, ButtonState::Pressed) => self.cancel_screenshot(),
             (_, ButtonState::Released) => {}
         }
@@ -492,5 +501,40 @@ mod tests {
             shot.crop(OutputId(2), Rect::new(0, 0, 1, 1).unwrap())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn releasing_an_already_held_primary_button_does_not_dismiss_screenshot() -> Result<()> {
+        use smithay::backend::input::ButtonState;
+        use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+
+        let event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let bounds = Rect::new(0, 0, 800, 600).unwrap();
+        state.policy.add_output(OutputId(1), bounds)?;
+        state.test_output_area = Some((OutputId(1), bounds));
+        state.pointer_location = (100.0, 100.0).into();
+
+        // Hold primary button before triggering the screenshot tool.
+        state.button(0x110, ButtonState::Pressed, 1);
+        state.start_screenshot();
+        assert!(state.screenshot.is_some());
+
+        // Releasing that already-held button must keep the screenshot tool active.
+        state.button(0x110, ButtonState::Released, 2);
+        assert!(state.screenshot.is_some());
+
+        // A fresh press and release finishes the screenshot.
+        state.button(0x110, ButtonState::Pressed, 3);
+        assert!(
+            state
+                .screenshot
+                .as_ref()
+                .is_some_and(|shot| shot.anchor.is_some())
+        );
+        state.button(0x110, ButtonState::Released, 4);
+        assert!(state.screenshot.is_none());
+        Ok(())
     }
 }

@@ -158,6 +158,22 @@ def check_screenshots(profile, artifacts):
         with Image.open(newest) as image:
             assert image.size == (WIDTH, HEIGHT), image.size
         print("click: ok")
+
+        # Releasing a primary button already held before Super+Shift+S keeps the tool open.
+        compositor.motion(5, 5)
+        compositor.button(LEFT, True)
+        compositor.press(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_S)
+        compositor.wait_for(lambda: dimmed(compositor.shot("held-freeze"), reference, (x + 100, y + 100)), "freeze while held")
+        compositor.button(LEFT, False)
+        time.sleep(0.25)
+        still_frozen = compositor.shot("held-released")
+        assert dimmed(still_frozen, reference, (x + 100, y + 100)), "releasing an already-held button dismissed the screenshot tool"
+        assert len(compositor.screenshots()) == 2, compositor.screenshots()
+        compositor.press(KEY_ESC)
+        compositor.wait_for(
+            lambda: compositor.shot("held-cancelled").getpixel((x + 100, y + 100)) == reference.getpixel((x + 100, y + 100)),
+            "Escape ending the held-button screenshot")
+        print("held button: ok")
     finally:
         compositor.close()
 
