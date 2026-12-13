@@ -303,7 +303,7 @@ impl Gesture {
             start: now,
             y: Track::new(end, Duration::ZERO)
                 .eased(0.0, from.y, Easing::Out(Curve::Quad))
-                .eased(lift, from.y.min(0.0) - lift_height, Easing::In(Curve::Quad))
+                .eased(lift, from.y - lift_height, Easing::In(Curve::Quad))
                 .hold(end, depth.below),
             scale_x: shrink(from.scale_x),
             scale_y: shrink(from.scale_y),
@@ -657,11 +657,38 @@ impl AppAnim {
         if self
             .gesture
             .as_ref()
-            .is_some_and(|gesture| gesture.is_finished(now))
+            .is_some_and(|gesture| gesture.kind != GestureKind::Exit && gesture.is_finished(now))
         {
             self.gesture = None;
         }
         active || self.gesture.is_some()
+    }
+
+    /// Advances a departing button; returns `false` once its exit gesture has finished.
+    ///
+    /// Unlike [`Self::settle`], an exit gesture is never cleared to `None`, because clearing it
+    /// would make [`Self::pose`] fall back to [`Pose::REST`] and flash the departed icon back at
+    /// full opacity while slower properties (such as `x` or a delayed pill spring) finish.
+    fn settle_exit(&mut self, now: Instant) -> bool {
+        let running = self
+            .gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.kind == GestureKind::Exit && !gesture.is_finished(now));
+        if !running {
+            return false;
+        }
+        for value in [
+            &mut self.x,
+            &mut self.hover,
+            &mut self.press,
+            &mut self.selected,
+            &mut self.pill_width,
+            &mut self.multi_alpha,
+        ] {
+            value.settle(now);
+        }
+        self.pill_color.settle(now);
+        true
     }
 
     fn snap(&mut self) {
@@ -857,8 +884,12 @@ impl TaskbarAnim {
             || reduced_motion;
         let depth = Depth::for_density(density);
 
-        if snap_all {
+        if snap_all || width != self.width {
             self.exiting.clear();
+        } else {
+            // Drop any exit gestures that already finished before this sync arrived, so a
+            // returning group starts a fresh entrance instead of reviving a finished exit.
+            self.exiting.retain_mut(|item| item.anim.settle_exit(now));
         }
 
         let visible_keys: HashSet<&GroupKey> = bar
@@ -867,8 +898,11 @@ impl TaskbarAnim {
             .filter_map(|slot| groups.get(slot.group))
             .map(|group| &group.key)
             .collect();
-        // Neighbours close a departing button's gap only once it has dropped away.
-        let departing = self.apps.keys().any(|key| !visible_keys.contains(key));
+        // Neighbours close a departing button's gap only once a visible button has dropped away.
+        let departing = self
+            .apps
+            .iter()
+            .any(|(key, anim)| !visible_keys.contains(key) && anim.pose(now).opacity > 0.0);
         let slide = if snap_all || width != self.width {
             None
         } else if departing {
@@ -902,21 +936,13 @@ impl TaskbarAnim {
             next_apps.insert(group.key.clone(), anim);
         }
 
-        // Any group previously visible that is no longer in `bar.apps` starts leaving.
-        for (key, mut departed) in self.apps.drain() {
-            if snap_all || next_apps.contains_key(&key) {
-                continue;
-            }
-            departed.start_exit(depth, now);
-            if self.exiting.len() >= MAX_EXITING {
-                self.exiting.remove(0);
-            }
-            self.exiting.push(ExitingApp {
-                key,
-                anim: departed,
-                slot_width: density.button_width(),
-            });
-        }
+        self.retire_departed(
+            &next_apps,
+            snap_all || width != self.width,
+            depth,
+            density.button_width(),
+            now,
+        );
         self.apps = next_apps;
 
         self.start
@@ -940,6 +966,33 @@ impl TaskbarAnim {
         self.prev_windows = curr_windows;
         self.prev_group_windows = next_group_windows;
         self.prev_pending = next_pending;
+    }
+
+    /// Starts the exit gesture for every previously visible group missing from `next_apps`,
+    /// skipping groups that never became visible or when layout snapped.
+    fn retire_departed(
+        &mut self,
+        next_apps: &HashMap<GroupKey, AppAnim>,
+        snapped: bool,
+        depth: Depth,
+        slot_width: u32,
+        now: Instant,
+    ) {
+        for (key, mut departed) in self.apps.drain() {
+            if snapped || next_apps.contains_key(&key) || departed.pose(now).opacity <= 0.0 {
+                continue;
+            }
+            departed.start_exit(depth, now);
+            self.exiting.retain(|item| item.key != key);
+            if self.exiting.len() >= MAX_EXITING {
+                self.exiting.remove(0);
+            }
+            self.exiting.push(ExitingApp {
+                key,
+                anim: departed,
+                slot_width,
+            });
+        }
     }
 
     #[expect(
@@ -1131,7 +1184,7 @@ impl TaskbarAnim {
                 active = true;
             }
         }
-        self.exiting.retain_mut(|item| item.anim.settle(now));
+        self.exiting.retain_mut(|item| item.anim.settle_exit(now));
         active |= !self.exiting.is_empty();
         active
     }
@@ -1755,6 +1808,247 @@ mod tests {
         assert!(
             highest < -hop * 0.6,
             "the mark hops while the press lets go: {highest}"
+        );
+    }
+
+    #[test]
+    fn exiting_before_entrance_finishes_retires_cleanly_without_ghosting() {
+        let t0 = Instant::now();
+        let theme = Theme::new(ThemeOptions::default());
+        let g1 = vec![group("one", &[1], true, false)];
+        let s1 = snapshot(&[(1, "one", false, "floating")]);
+        let g2 = vec![
+            group("one", &[1], false, false),
+            group("two", &[2], true, false),
+        ];
+        let s2 = snapshot(&[(1, "one", false, "floating"), (2, "two", false, "floating")]);
+        let depth = Depth::for_density(BarDensity::Regular);
+        let exit_len = secs(flight(depth.peak * EXIT_LIFT) + timing::DROP);
+
+        // Depart at several points during the entrance: before the delay expires, mid-rise,
+        // near the peak, and right after landing while the pill spring is still running.
+        for depart_ms in [30_u64, 110, 220, 440] {
+            let mut anim = TaskbarAnim::default();
+            sync_frame(&mut anim, &g1, &s1, BarDensity::Regular, false, t0);
+            let t_enter = t0 + ms(20);
+            sync_frame(&mut anim, &g2, &s2, BarDensity::Regular, false, t_enter);
+
+            let t_depart = t_enter + ms(depart_ms);
+            let pose_at_depart =
+                anim.app_visual(&g2[1], 0, &theme, BarDensity::Regular, false, t_depart);
+            sync_frame(&mut anim, &g1, &s1, BarDensity::Regular, false, t_depart);
+
+            if ms(depart_ms) < ENTRANCE_DELAY {
+                assert!(
+                    anim.exiting.is_empty(),
+                    "an icon still hidden below the bar needs no exit slot"
+                );
+                continue;
+            }
+            assert_eq!(anim.exiting.len(), 1, "depart at {depart_ms} ms");
+
+            // While exiting from mid-rise, the icon only lifts by EXIT_LIFT from where it was,
+            // never catapulting above its resting slot.
+            if pose_at_depart.y_offset > depth.peak {
+                let lift_at = t_depart + secs(flight(depth.peak * EXIT_LIFT));
+                let lifted = anim.exiting_slots(&theme, BarDensity::Regular, false, lift_at)[0]
+                    .visual
+                    .y_offset;
+                assert!(
+                    lifted > 0.0,
+                    "mid-rise exit should not jump above rest (depart {depart_ms} ms: {lifted})"
+                );
+            }
+
+            // Sample every 10 ms well past the delayed pill spring (~1.3 s): opacity must never
+            // jump back up, and the exiting slot must be dropped as soon as the exit gesture ends.
+            let mut prev_opacity = pose_at_depart.opacity;
+            for step in (10..=1500_u64).step_by(10) {
+                let now = t_depart + ms(step);
+                anim.settle(now, false);
+                let slots = anim.exiting_slots(&theme, BarDensity::Regular, false, now);
+                if now >= t_depart + exit_len {
+                    assert!(
+                        slots.is_empty(),
+                        "exiting slot leaked past exit end at +{step} ms (depart {depart_ms} ms)"
+                    );
+                } else if let Some(slot) = slots.first() {
+                    assert!(
+                        slot.visual.opacity <= prev_opacity + 1e-3,
+                        "exiting opacity jumped at +{step} ms (depart {depart_ms} ms): {} after {prev_opacity}",
+                        slot.visual.opacity
+                    );
+                    prev_opacity = slot.visual.opacity;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exiting_while_sliding_or_releasing_press_never_flashes_back() {
+        let t0 = Instant::now();
+        let theme = Theme::new(ThemeOptions::default());
+        let mut anim = TaskbarAnim::default();
+        let g2 = vec![
+            group("one", &[1], false, false),
+            group("two", &[2], true, false),
+        ];
+        let s2 = snapshot(&[(1, "one", false, "floating"), (2, "two", false, "floating")]);
+        sync_frame(&mut anim, &g2, &s2, BarDensity::Regular, false, t0);
+
+        // Start a slow SLIDE spring on "two" by adding "three", plus a PRESS_UP spring on "two".
+        let g3 = vec![
+            group("one", &[1], false, false),
+            group("two", &[2], true, false),
+            group("three", &[3], false, false),
+        ];
+        let s3 = snapshot(&[
+            (1, "one", false, "floating"),
+            (2, "two", false, "floating"),
+            (3, "three", false, "floating"),
+        ]);
+        let hit_two = BarHit::App(GroupKey::AppId("two".into()));
+        anim.set_pointer(Some(&hit_two), Some(&hit_two), false, t0 + ms(10));
+        anim.set_pointer(Some(&hit_two), None, false, t0 + ms(60));
+        sync_frame(&mut anim, &g3, &s3, BarDensity::Regular, false, t0 + ms(70));
+
+        // Now remove "two" while both its SLIDE spring and PRESS_UP spring are still running.
+        let g_no_two = vec![
+            group("one", &[1], false, false),
+            group("three", &[3], true, false),
+        ];
+        let s_no_two = snapshot(&[
+            (1, "one", false, "floating"),
+            (3, "three", false, "floating"),
+        ]);
+        let t_depart = t0 + ms(90);
+        sync_frame(
+            &mut anim,
+            &g_no_two,
+            &s_no_two,
+            BarDensity::Regular,
+            false,
+            t_depart,
+        );
+        let depth = Depth::for_density(BarDensity::Regular);
+        let exit_len = secs(flight(depth.peak * EXIT_LIFT) + timing::DROP);
+
+        let after_exit = t_depart + exit_len + ms(10);
+        anim.settle(after_exit, false);
+        assert!(
+            anim.exiting_slots(&theme, BarDensity::Regular, false, after_exit)
+                .is_empty(),
+            "departed icon must not outlive its exit gesture"
+        );
+    }
+
+    #[test]
+    fn rapid_repeated_monitor_drags_leave_no_stuck_exiting_icons() {
+        let t0 = Instant::now();
+        let theme = Theme::new(ThemeOptions::default());
+        let mut anim = TaskbarAnim::default();
+        let g_without = vec![group("one", &[1], true, false)];
+        let s_without = snapshot(&[(1, "one", false, "floating")]);
+        let g_with = vec![
+            group("one", &[1], false, false),
+            group("two", &[2], true, false),
+        ];
+        let s_with = snapshot(&[(1, "one", false, "floating"), (2, "two", false, "floating")]);
+        sync_frame(
+            &mut anim,
+            &g_without,
+            &s_without,
+            BarDensity::Regular,
+            false,
+            t0,
+        );
+
+        let mut now = t0;
+        let mut present = false;
+        for step_ms in [
+            40_u64, 50, 90, 60, 120, 80, 150, 70, 30, 110, 200, 90, 50, 140,
+        ] {
+            now += ms(step_ms);
+            anim.settle(now, false);
+            present = !present;
+            if present {
+                sync_frame(&mut anim, &g_with, &s_with, BarDensity::Regular, false, now);
+            } else {
+                sync_frame(
+                    &mut anim,
+                    &g_without,
+                    &s_without,
+                    BarDensity::Regular,
+                    false,
+                    now,
+                );
+            }
+            assert!(anim.exiting.len() <= 1, "no duplicate exiting slots");
+        }
+        // End with the window gone and verify it exits cleanly and settles completely.
+        if present {
+            now += ms(100);
+            sync_frame(
+                &mut anim,
+                &g_without,
+                &s_without,
+                BarDensity::Regular,
+                false,
+                now,
+            );
+        }
+        let depth = Depth::for_density(BarDensity::Regular);
+        let exit_len = secs(flight(depth.peak * EXIT_LIFT) + timing::DROP);
+        let after_exit = now + exit_len + ms(10);
+        anim.settle(after_exit, false);
+        assert!(
+            anim.exiting_slots(&theme, BarDensity::Regular, false, after_exit)
+                .is_empty(),
+            "all exiting slots gone after exit duration"
+        );
+        let rest = until_still(after_exit, |t| anim.settle(t, false));
+        assert!(
+            anim.exiting_slots(&theme, BarDensity::Regular, false, rest)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn returning_after_exit_finished_without_paint_starts_fresh_entrance() {
+        let t0 = Instant::now();
+        let theme = Theme::new(ThemeOptions::default());
+        let mut anim = TaskbarAnim::default();
+        let g2 = vec![
+            group("one", &[1], false, false),
+            group("two", &[2], true, false),
+        ];
+        let s2 = snapshot(&[(1, "one", false, "floating"), (2, "two", false, "floating")]);
+        sync_frame(&mut anim, &g2, &s2, BarDensity::Regular, false, t0);
+
+        let t_depart = t0 + ms(20);
+        let g1 = vec![group("one", &[1], true, false)];
+        let s1 = snapshot(&[(1, "one", false, "floating")]);
+        sync_frame(&mut anim, &g1, &s1, BarDensity::Regular, false, t_depart);
+        assert_eq!(anim.exiting.len(), 1);
+
+        // No settle/paint runs before the exit finishes; the app returns after exit ended.
+        let depth = Depth::for_density(BarDensity::Regular);
+        let exit_len = secs(flight(depth.peak * EXIT_LIFT) + timing::DROP);
+        let t_return = t_depart + exit_len + ms(50);
+        sync_frame(&mut anim, &g2, &s2, BarDensity::Regular, false, t_return);
+        assert!(anim.exiting.is_empty());
+        // Fresh entrance waits ENTRANCE_DELAY below the bar before rising.
+        let waiting = anim.app_visual(
+            &g2[1],
+            0,
+            &theme,
+            BarDensity::Regular,
+            false,
+            t_return + ms(10),
+        );
+        assert!(
+            (waiting.y_offset - depth.below).abs() < 0.01 && waiting.opacity <= 0.0,
+            "fresh entrance waits below the bar: {waiting:?}"
         );
     }
 }
