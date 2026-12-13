@@ -110,9 +110,13 @@ def chrome_surface(selected):
     return rgb, alpha
 
 
-def ellipsis_gap(title):
-    """Blank columns between a title's last glyph and its ellipsis dots, from the bright ink in `title`."""
-    columns = [any(min(title.getpixel((column, row))) > 225 for row in range(title.height)) for column in range(title.width)]
+def ellipsis_gap(title, card):
+    """Blank columns between a title's last glyph and its ellipsis dots.
+
+    Ink is what stands out above `card`, the title area's expected color without text. Any fixed
+    brightness cutoff fails once a light window shows through the panel behind the title."""
+    columns = [any(min(ink - plain for ink, plain in zip(title.getpixel((column, row)), card(column, row))) > 25
+                   for row in range(title.height)) for column in range(title.width)]
     runs = []
     for column, inked in enumerate(columns):
         if inked:
@@ -181,7 +185,7 @@ def main():
     parser.add_argument("--shell", action="store_true")
     parser.add_argument("--bin-dir", type=Path, help="directory holding floaters, floaters-shell and examples/window")
     args = parser.parse_args()
-    for tool in ["cage", "grim", "Xwayland"]:
+    for tool in ["cage", "grim", "Xwayland", "/usr/bin/dbus-broker-launch", "/usr/bin/python3"]:
         if not shutil.which(tool):
             parser.error(f"{tool} is required")
     repository = Path(__file__).resolve().parent.parent
@@ -227,6 +231,7 @@ color_bias = {bias!r}
         (applications / f"{identity}.desktop").write_text(
             f"[Desktop Entry]\nType=Application\nName={identity}\nIcon={icon}\nStartupWMClass={identity}\n")
     try:
+        session.private_bus()
         native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1",
                           XDG_DATA_HOME=str(artifacts / "data"))
         render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
@@ -321,7 +326,8 @@ color_bias = {bias!r}
             assert any(min(title.getpixel((px, py))) > 150 for py in range(title.height)
                        for px in range(title.width)), "missing title text"
             if index == 1:
-                assert ellipsis_gap(title) >= 3, "the space before the ellipsis must stay"
+                assert ellipsis_gap(title, lambda column, row: card_pixel((x + 44 + column, y + 5 + row), True)) >= 3, \
+                    "the space before the ellipsis must stay"
             preview = image.crop((x + 5, y + 42, x + 279, y + 42 + container_height))
             assert len(preview.getcolors(100_000)) > 3, "missing live preview"
             _, _, source_width, source_height = [x11, native, vulkan][index]["geometry"]
@@ -352,8 +358,11 @@ color_bias = {bias!r}
                                          later.crop((x, y, x + 284, y + 37))).getbbox() is None
 
         configure_blur(True, [0.5, 0.0, 0.0])
-        # Right of the last preview, over the dark desktop, where the red bias has room to show.
-        point = (positions[2][0] + 281, positions[2][1] + 60)
+        # The red bias needs a dark backdrop to show. Window placement varies between runs, so take
+        # the darkest point in the panel's side margins, beside the outer cards.
+        margins = [(column, row) for column in (positions[0][0] - 3, positions[2][0] + 281)
+                   for row in range(positions[0][1] + 45, positions[0][1] + 180, 5)]
+        point = min(margins, key=lambda candidate: image.getpixel(candidate)[0])
 
         def presented_blur():
             blurred = capture(session, "switcher-blurred")

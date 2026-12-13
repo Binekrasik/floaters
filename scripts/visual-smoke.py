@@ -37,6 +37,34 @@ def app_x(slot, count, width):
     return (width - 40 * count) // 2 + 40 * slot + 20
 
 
+BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+# dbus-broker-launch takes its listening socket by socket activation.
+BUS_LAUNCHER = """
+import os, socket, sys
+path = sys.argv[1]
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(path)
+listener.listen(64)
+if listener.fileno() != 3:
+    os.dup2(listener.fileno(), 3)
+os.set_inheritable(3, True)
+env = dict(os.environ, LISTEN_FDS="1", LISTEN_PID=str(os.getpid()))
+os.execve("/usr/bin/dbus-broker-launch",
+          ["dbus-broker-launch", "--scope", "user", "--config-file", sys.argv[2]], env)
+"""
+
+
 class Session:
     def __init__(self, repository, artifacts):
         self.repository = repository
@@ -44,6 +72,8 @@ class Session:
         self.runtime = artifacts / "runtime"
         self.runtime.mkdir(mode=0o700)
         self.processes = []
+        # Helpers outside the compositor's process tree, stopped after it.
+        self.services = []
         self.logs = []
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime),
                         WAYLAND_DISPLAY="wayland-floaters-test", GDK_BACKEND="wayland",
@@ -59,6 +89,20 @@ class Session:
         process = subprocess.Popen(command, env=self.env | (extra_env or {}), stdout=log, stderr=log, start_new_session=True)
         self.processes.append(process)
         return process
+
+    def private_bus(self):
+        """Start a session bus of the test's own and point later launches at it.
+
+        The shell serves org.kde.StatusNotifierWatcher, which must never reach the real session bus.
+        Call it before launching the compositor."""
+        (self.artifacts / "bus.conf").write_text(BUS_CONFIG)
+        (self.artifacts / "bus.py").write_text(BUS_LAUNCHER)
+        path = self.runtime / "bus"
+        self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={path}"
+        self.launch("bus", ["/usr/bin/python3", "-I", str(self.artifacts / "bus.py"), str(path),
+                            str(self.artifacts / "bus.conf")])
+        self.services.append(self.processes.pop())
+        self.wait_for(lambda: path.exists(), "private session bus")
 
     def request(self, command, version=1, socket_name="wayland-floaters-test"):
         with socket.socket(socket.AF_UNIX) as connection:
@@ -87,7 +131,7 @@ class Session:
                     return value
             except (ConnectionError, FileNotFoundError, StopIteration):
                 pass
-            if self.processes[0].poll() is not None:
+            if self.processes and self.processes[0].poll() is not None:
                 raise AssertionError("Cage or Floaters exited during " + description)
             time.sleep(0.02)
         layers = [(layer["namespace"], layer["previews"]) for layer in self.snapshot()["layers"]]
@@ -600,15 +644,16 @@ class Session:
         self.action("restore")
 
     def close(self):
-        for process in reversed(self.processes):
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-        for process in self.processes:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        for group in [self.processes, self.services]:
+            for process in reversed(group):
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+            for process in group:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
         for log in self.logs:
             log.close()
 

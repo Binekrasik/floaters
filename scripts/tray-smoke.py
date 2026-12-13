@@ -24,32 +24,6 @@ KEY_HOME = 102
 KEY_END = 107
 KEY_ENTER = 28
 
-BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <type>session</type>
-  <policy context="default">
-    <allow send_destination="*"/>
-    <allow receive_sender="*"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>
-"""
-
-# dbus-broker-launch takes its listening socket by socket activation.
-BUS_LAUNCHER = """
-import os, socket, sys
-path = sys.argv[1]
-listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-listener.bind(path)
-listener.listen(64)
-if listener.fileno() != 3:
-    os.dup2(listener.fileno(), 3)
-os.set_inheritable(3, True)
-env = dict(os.environ, LISTEN_FDS="1", LISTEN_PID=str(os.getpid()))
-os.execve("/usr/bin/dbus-broker-launch",
-          ["dbus-broker-launch", "--scope", "user", "--config-file", sys.argv[2]], env)
-"""
 
 # A StatusNotifierItem with a one-colour icon and a two-row dbusmenu, logging what it is asked.
 ITEM = """
@@ -137,22 +111,16 @@ def main():
     spec.loader.exec_module(smoke)
     artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-tray-"))
     artifacts.mkdir(parents=True, exist_ok=True)
-    (artifacts / "bus.conf").write_text(BUS_CONFIG)
-    (artifacts / "bus.py").write_text(BUS_LAUNCHER)
     (artifacts / "item.py").write_text(ITEM)
     config = artifacts / "config" / "floaters"
     config.mkdir(parents=True)
     (config / "shell.toml").write_text('schema_version = 1\n\n[tray]\npins = ["alpha"]\n')
     session = smoke.Session(repository, artifacts)
     profile = "release" if args.release else "debug"
-    bus_path = session.runtime / "bus"
-    session.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
     session.env["XDG_CONFIG_HOME"] = str(artifacts / "config")
     session.env["XDG_DATA_HOME"] = str(artifacts / "data")
     try:
-        session.launch("bus", ["/usr/bin/python3", "-I", str(artifacts / "bus.py"), str(bus_path),
-                               str(artifacts / "bus.conf")])
-        session.wait_for(lambda: bus_path.exists(), "private session bus")
+        session.private_bus()
         native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
         nodes = sorted(Path("/dev/dri").glob("renderD*"))
         if nodes:
