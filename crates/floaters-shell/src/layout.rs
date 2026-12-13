@@ -41,7 +41,7 @@ impl BarDensity {
     pub(crate) const fn gap(self) -> u32 {
         match self {
             Self::Regular => 4,
-            Self::Compact => 2,
+            Self::Compact => 3,
         }
     }
 
@@ -58,7 +58,7 @@ impl BarDensity {
     pub(crate) const fn app_icon(self) -> u32 {
         match self {
             Self::Regular => 24,
-            Self::Compact => 22,
+            Self::Compact => 18,
         }
     }
 

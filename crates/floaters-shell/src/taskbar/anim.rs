@@ -47,44 +47,44 @@ const SLIDE: Spring = Spring::from_response(0.4, 1.0);
 /// How long an arriving button waits for its neighbours to make room before it rises.
 const ENTRANCE_DELAY: Duration = Duration::from_millis(70);
 /// How long neighbours wait before closing the gap a departing button leaves.
-const CLOSE_GAP_DELAY: Duration = Duration::from_millis(150);
+const CLOSE_GAP_DELAY: Duration = Duration::from_millis(100);
 const HOVER_IN: Transition =
-    Transition::timed(Duration::from_millis(110), Easing::Out(Curve::Cubic));
+    Transition::timed(Duration::from_millis(100), Easing::Out(Curve::Cubic));
 const HOVER_OUT: Transition =
-    Transition::timed(Duration::from_millis(220), Easing::Out(Curve::Cubic));
+    Transition::timed(Duration::from_millis(160), Easing::Out(Curve::Cubic));
 const SELECTED_TRANSITION: Transition =
-    Transition::timed(Duration::from_millis(180), Easing::STANDARD);
+    Transition::timed(Duration::from_millis(160), Easing::STANDARD);
 const PRESS_DOWN: Transition =
-    Transition::timed(Duration::from_millis(130), Easing::Out(Curve::Cubic));
+    Transition::timed(Duration::from_millis(110), Easing::Out(Curve::Cubic));
 /// The release: nearly critically damped, so the icon comes back up with only a trace of give.
 const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.36, 0.82));
 /// How much a fully pressed icon shrinks.
-const PRESS_SHRINK: f32 = 0.14;
+const PRESS_SHRINK: f32 = 0.1;
 /// How much a fully pressed chrome mark shrinks.
-const MARK_PRESS_SHRINK: f32 = 0.14;
+const MARK_PRESS_SHRINK: f32 = 0.2;
 const PILL_SPRING: Spring = Spring::from_response(0.34, 0.9);
 const PILL_COLOR_TRANSITION: Transition =
-    Transition::timed(Duration::from_millis(180), Easing::STANDARD);
+    Transition::timed(Duration::from_millis(160), Easing::STANDARD);
 const MAX_EXITING: usize = 16;
 
 /// The timing of gestures in seconds.
 mod timing {
     /// The entrance's rise from below the bar to its peak.
-    pub(super) const RISE: f32 = 0.27;
+    pub(super) const RISE: f32 = 0.16;
     /// How long a landing gives: the squash and its recovery.
-    pub(super) const SETTLE: f32 = 0.18;
+    pub(super) const SETTLE: f32 = 0.12;
     /// When the squash is deepest, after touchdown.
-    pub(super) const SQUASH: f32 = 0.06;
+    pub(super) const SQUASH: f32 = 0.2;
     /// How long an entering icon takes to fade in as it clears the bar's edge.
-    pub(super) const FADE: f32 = 0.1;
+    pub(super) const FADE: f32 = 0.16;
     /// The exit's fall from its small lift to below the bar.
-    pub(super) const DROP: f32 = 0.26;
+    pub(super) const DROP: f32 = 0.16;
     /// A nod's dip, and its slower way back.
-    pub(super) const NOD_DOWN: f32 = 0.12;
-    pub(super) const NOD_UP: f32 = 0.3;
+    pub(super) const NOD_DOWN: f32 = 0.15;
+    pub(super) const NOD_UP: f32 = 0.16;
     /// A swell's growth, and its slower way back.
-    pub(super) const SWELL_OUT: f32 = 0.18;
-    pub(super) const SWELL_BACK: f32 = 0.34;
+    pub(super) const SWELL_OUT: f32 = 0.12;
+    pub(super) const SWELL_BACK: f32 = 0.17;
 }
 
 /// Seconds an arc takes to rise `height` logical pixels from rest, or to fall them. Under gravity
@@ -130,23 +130,23 @@ impl Depth {
         match density {
             BarDensity::Regular => Self {
                 below,
-                peak: 7.0,
-                press: 3.0,
-                launch_hop: 6.0,
-                open_hop: 4.0,
-                restore_hop: 5.0,
-                minimize_nod: 3.5,
-                close_nod: 2.0,
+                peak: 5.0,
+                press: 1.5,
+                launch_hop: 3.0,
+                open_hop: 3.0,
+                restore_hop: 3.0,
+                minimize_nod: 3.0,
+                close_nod: 2.5,
             },
             BarDensity::Compact => Self {
                 below,
-                peak: 5.0,
-                press: 2.0,
-                launch_hop: 4.5,
-                open_hop: 3.0,
-                restore_hop: 3.5,
+                peak: 4.0,
+                press: 1.5,
+                launch_hop: 2.5,
+                open_hop: 2.5,
+                restore_hop: 2.5,
                 minimize_nod: 2.5,
-                close_nod: 1.5,
+                close_nod: 2.0,
             },
         }
     }
