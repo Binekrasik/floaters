@@ -89,10 +89,10 @@ impl Shell {
             })
             .collect();
         let viewport = Bounds::new(
-            ox + thornyui::menu::PADDING,
-            oy + thornyui::menu::PADDING,
-            (coordinate(panel.width) - thornyui::menu::PADDING * 2.0).max(0.0),
-            (coordinate(panel.height) - thornyui::menu::PADDING * 2.0).max(0.0),
+            ox + rows::MENU_PADDING,
+            oy + rows::MENU_PADDING,
+            (coordinate(panel.width) - rows::MENU_PADDING * 2.0).max(0.0),
+            (coordinate(panel.height) - rows::MENU_PADDING * 2.0).max(0.0),
         );
         let reduced_motion = self.preferences.reduced_motion;
         let Some(menu) = self.menus.iter_mut().find(|menu| menu.id == id) else {

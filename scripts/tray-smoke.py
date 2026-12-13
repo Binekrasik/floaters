@@ -165,7 +165,23 @@ def main():
         assert drawer[1] + drawer[3] <= top, drawer
         region = (drawer[0], drawer[1], drawer[0] + drawer[2], drawer[1] + drawer[3])
         beta = session.wait_for(lambda: find("tray-drawer", COLORS["beta"], region), "beta in the drawer")
-        assert find("tray-drawer", COLORS["gamma"], region), "gamma is missing from the drawer"
+        gamma = session.wait_for(lambda: find("tray-drawer", COLORS["gamma"], region), "gamma in the drawer")
+
+        # Right-clicking an icon in the drawer opens its menu above the drawer without covering it.
+        session.click(*beta, code=273)
+        session.wait_for(lambda: len(session.layers_named("floaters-menu")) == 2, "beta's menu above the drawer")
+        assert find("tray-drawer-with-menu", COLORS["beta"], region), "beta's menu covered the tray drawer"
+        assert find("tray-drawer-with-menu", COLORS["gamma"], region), "beta's menu covered gamma in the tray drawer"
+        # Clicking gamma in the drawer closes beta's menu and activates gamma.
+        session.click(*gamma)
+        session.wait_for(lambda: "gamma Activate" in (artifacts / "item-gamma.log").read_text(), "clicking gamma while beta's menu was open")
+        session.wait_for(lambda: not session.layers_named("floaters-menu"), "activation closing the menu and drawer")
+
+        # Reopen drawer and check direct activation on beta.
+        session.click(*chevron)
+        drawer = session.wait_for(lambda: session.layers_named("floaters-menu"), "reopening drawer")[0]["geometry"]
+        region = (drawer[0], drawer[1], drawer[0] + drawer[2], drawer[1] + drawer[3])
+        beta = session.wait_for(lambda: find("tray-drawer-beta", COLORS["beta"], region), "beta in reopened drawer")
         session.click(*beta)
         session.wait_for(lambda: "beta Activate" in (artifacts / "item-beta.log").read_text(), "a click activating beta")
         session.wait_for(lambda: not session.layers_named("floaters-menu"), "activation closing the drawer")
@@ -187,7 +203,7 @@ def main():
         session.wait_for(lambda: tray_settings().get("pins") == [], "unpinning alpha")
         session.wait_for(lambda: find("tray-unpinned", COLORS["alpha"], taskbar) is None, "alpha leaving the taskbar")
 
-        # Drag gamma out of the drawer onto the taskbar.
+        # Drag gamma out of the drawer across the screen (icon follows cursor everywhere) onto the taskbar.
         # With nothing pinned the chevron sits right before the clock, where alpha was.
         chevron_x = alpha[0]
         session.click(chevron_x, bar_y)
@@ -197,14 +213,56 @@ def main():
         gamma = session.wait_for(lambda: find("tray-drawer-again", COLORS["gamma"], region), "gamma in the drawer")
         session.motion(*gamma)
         session.button(True)
+        # First drag out to open desktop to verify the drag icon follows the cursor system-wide.
+        mid = (width // 2, top // 2)
+        for step in range(1, 6):
+            session.motion(gamma[0] + (mid[0] - gamma[0]) * step // 5,
+                           gamma[1] + (mid[1] - gamma[1]) * step // 5)
+            time.sleep(0.02)
+        drag_box = (mid[0] - 24, mid[1] - 24, mid[0] + 24, mid[1] + 24)
+        drag_pos = session.wait_for(lambda: find("tray-drag-mid", COLORS["gamma"], drag_box),
+                                    "gamma drag icon pinned to cursor outside drawer")
+        assert abs(drag_pos[0] - mid[0]) <= 6 and abs(drag_pos[1] - mid[1]) <= 6, (drag_pos, mid)
         for step in range(1, 9):
-            session.motion(gamma[0] + (chevron_x - 40 - gamma[0]) * step // 8,
-                           gamma[1] + (bar_y - gamma[1]) * step // 8)
+            session.motion(mid[0] + (chevron_x - 40 - mid[0]) * step // 8,
+                           mid[1] + (bar_y - mid[1]) * step // 8)
             time.sleep(0.02)
         session.button(False)
         session.wait_for(lambda: tray_settings().get("pins") == ["gamma"], "dropping gamma on the taskbar")
         session.motion(width // 2, top // 2)
-        session.wait_for(lambda: find("tray-dragged", COLORS["gamma"], taskbar), "gamma on the taskbar")
+        gamma_bar = session.wait_for(lambda: find("tray-dragged", COLORS["gamma"], taskbar), "gamma on the taskbar")
+
+        # Holding a pinned icon on the taskbar must not close an already-open tray drawer.
+        chevron_pinned = (gamma_bar[0] - 28, bar_y)
+        if not session.layers_named("floaters-menu"):
+            session.click(*chevron_pinned)
+            session.wait_for(lambda: session.layers_named("floaters-menu"), "opening drawer before bar hold")
+        session.motion(*gamma_bar)
+        session.button(True)
+        time.sleep(0.25)
+        assert session.layers_named("floaters-menu"), "pressing a pinned taskbar icon closed the open drawer"
+        session.button(False)
+        session.wait_for(lambda: not session.layers_named("floaters-menu"), "clicking gamma closes drawer")
+
+        # Dragging a pinned taskbar icon over the chevron expands the closed drawer, keeps the icon
+        # centered on the cursor, and dropping in the drawer unpins it.
+        session.motion(*gamma_bar)
+        session.button(True)
+        for step in range(1, 6):
+            session.motion(gamma_bar[0] + (chevron_pinned[0] - gamma_bar[0]) * step // 5, bar_y)
+            time.sleep(0.02)
+        expanded = session.wait_for(lambda: session.layers_named("floaters-menu"),
+                                    "drawer expanding on hover with dragged taskbar icon")[0]["geometry"]
+        drop_target = (expanded[0] + expanded[2] // 2, expanded[1] + expanded[3] // 2)
+        for step in range(1, 6):
+            session.motion(chevron_pinned[0] + (drop_target[0] - chevron_pinned[0]) * step // 5,
+                           bar_y + (drop_target[1] - bar_y) * step // 5)
+            time.sleep(0.02)
+        session.button(False)
+        session.wait_for(lambda: tray_settings().get("pins") == [], "dropping gamma into expanded drawer to unpin")
+        session.motion(width // 2, top // 2)
+        session.wait_for(lambda: find("tray-re-unpinned", COLORS["gamma"], taskbar) is None,
+                         "gamma leaving taskbar after drop in drawer")
         for path in artifacts.glob("*.log"):
             log = path.read_text(errors="replace")
             assert "panicked at" not in log and "Validation Error" not in log, path

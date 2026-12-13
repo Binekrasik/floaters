@@ -13,10 +13,11 @@ use crate::{
     popup::{MenuAction, MenuAnchor, MenuEntry, RowIcon, grouped, popup_layer_spec},
     runtime::{
         DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
-        input::{KeyEvent, PointerButton, PointerEvent},
+        input::{DragEvent, KeyEvent, PointerButton, PointerEvent},
     },
     shell::{Shell, SurfaceRole},
     surface_protocols::BlurRequest,
+    taskbar::BarHit,
 };
 use accesskit::Role;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
@@ -31,9 +32,9 @@ const DRAWER_NAMESPACE: &str = "floaters-menu";
 /// Icons per row in the drawer.
 const DRAWER_COLUMNS: usize = 5;
 /// Side of one icon's cell in the drawer.
-const CELL: u32 = 32;
+const CELL: u32 = 34;
 /// Space between the drawer's edge and its cells.
-const DRAWER_PADDING: u32 = 6;
+const DRAWER_PADDING: u32 = 5;
 const CELL_RADIUS: f32 = 5.0;
 /// Pointer travel before a press on an icon becomes a drag.
 const DRAG_THRESHOLD: f32 = 8.0;
@@ -52,38 +53,36 @@ pub(crate) struct TrayDrawer {
     /// The cell under the pointer.
     hovered: Option<usize>,
     pressed: Option<(PointerButton, usize)>,
-    drag: Option<Drag>,
 }
 
-/// A press on an icon that may become a drag.
-pub(crate) struct Drag {
+/// Where a tray-icon press or drag started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayDragOrigin {
+    Drawer(DisplayId),
+    Taskbar(DisplayId),
+}
+
+/// A press on a tray icon that may become a system-wide Wayland drag.
+pub(crate) struct TrayDrag {
     pub(crate) address: String,
-    pub(crate) from: (f32, f32),
-    /// Where the pointer is now.
-    pub(crate) at: (f32, f32),
-    pub(crate) dragging: bool,
+    pub(crate) origin: TrayDragOrigin,
+    from: (f32, f32),
+    pub(crate) active: bool,
 }
 
-impl Drag {
-    pub(crate) fn new(address: String, x: f32, y: f32) -> Self {
+impl TrayDrag {
+    pub(crate) fn new(address: String, origin: TrayDragOrigin, x: f32, y: f32) -> Self {
         Self {
             address,
+            origin,
             from: (x, y),
-            at: (x, y),
-            dragging: false,
+            active: false,
         }
     }
 
-    /// Notes the pointer at `(x, y)`; returns whether the press became a drag.
-    pub(crate) fn moved(&mut self, x: f32, y: f32) -> bool {
-        self.at = (x, y);
-        if !self.dragging
-            && ((x - self.from.0).abs() >= DRAG_THRESHOLD
-                || (y - self.from.1).abs() >= DRAG_THRESHOLD)
-        {
-            self.dragging = true;
-        }
-        self.dragging
+    /// Whether `(x, y)` has travelled far enough from the press point to start a drag.
+    pub(crate) fn past_threshold(&self, x: f32, y: f32) -> bool {
+        (x - self.from.0).abs() >= DRAG_THRESHOLD || (y - self.from.1).abs() >= DRAG_THRESHOLD
     }
 }
 
@@ -104,13 +103,28 @@ pub(crate) struct TrayState {
     pending_menu: Option<PendingMenu>,
     next_token: u64,
     next_drawer: u64,
-    /// A pinned icon pressed on a taskbar.
-    pub(crate) bar_drag: Option<(DisplayId, Drag)>,
+    /// A tray icon currently pressed or being dragged via Wayland drag-and-drop.
+    pub(crate) drag: Option<TrayDrag>,
 }
 
 impl TrayState {
     pub(crate) fn item(&self, address: &str) -> Option<&TrayItem> {
         self.items.iter().find(|item| item.address == address)
+    }
+
+    /// The address of the tray item currently being dragged across surfaces, if any.
+    pub(crate) fn active_drag_address(&self) -> Option<&str> {
+        self.drag
+            .as_ref()
+            .filter(|drag| drag.active)
+            .map(|drag| drag.address.as_str())
+    }
+
+    /// Whether a pinned taskbar icon is currently being dragged.
+    pub(crate) fn dragging_from_taskbar(&self) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.active && matches!(drag.origin, TrayDragOrigin::Taskbar(_)))
     }
 }
 
@@ -258,7 +272,7 @@ impl Shell {
         let Some(display) = self.tray.drawer.as_ref().map(|drawer| drawer.display) else {
             return;
         };
-        if self.tray_lists(display).1.is_empty() {
+        if self.tray_lists(display).1.is_empty() && !self.tray.dragging_from_taskbar() {
             self.close_tray_drawer(cx);
         } else {
             self.place_tray_drawer(cx);
@@ -288,7 +302,10 @@ impl Shell {
             &self.preferences.tray_pins,
             &self.preferences.tray_order,
         );
-        (pinned.len(), !drawer.is_empty())
+        (
+            pinned.len(),
+            !drawer.is_empty() || self.tray.dragging_from_taskbar(),
+        )
     }
 
     /// The image an item shows at `scale`.
@@ -302,16 +319,16 @@ impl Shell {
 
     /// Opens the drawer above `display`'s chevron, or closes it when it is open.
     pub(crate) fn toggle_tray_drawer(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
-        if self
-            .tray
-            .drawer
-            .take_if(|drawer| drawer.display == display)
-            .is_some_and(|drawer| {
-                self.dismiss_surface(drawer.surface, cx);
-                true
-            })
-        {
-            self.refresh_chevrons(cx);
+        if self.tray_drawer_open(display) {
+            self.close_tray_drawer(cx);
+            return;
+        }
+        self.open_tray_drawer(display, cx);
+    }
+
+    /// Opens the drawer above `display`'s chevron when it is not already open there.
+    pub(crate) fn open_tray_drawer(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        if self.tray_drawer_open(display) {
             return;
         }
         self.close_tray_drawer(cx);
@@ -345,13 +362,20 @@ impl Shell {
             shaped,
             hovered: None,
             pressed: None,
-            drag: None,
         });
         self.refresh_chevrons(cx);
     }
 
     pub(crate) fn close_tray_drawer(&mut self, cx: &mut ShellContext<'_>) {
         if let Some(drawer) = self.tray.drawer.take() {
+            if self
+                .tray
+                .pending_menu
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.anchor, MenuAnchor::Above { .. }))
+            {
+                self.tray.pending_menu = None;
+            }
             self.dismiss_surface(drawer.surface, cx);
             self.refresh_chevrons(cx);
         }
@@ -380,7 +404,7 @@ impl Shell {
     ) -> Option<PopupSurface> {
         let chevron = self.panels.get(&display)?.bar.chevron?;
         let count = self.tray_lists(display).1.len();
-        if count == 0 {
+        if count == 0 && !self.tray.dragging_from_taskbar() {
             return None;
         }
         let work_area = self.work_area(display, cx)?;
@@ -445,11 +469,18 @@ impl Shell {
         let list_id = tree.alloc();
         tree.add_root_child(list_id);
         let mut children = Vec::new();
-        let dragged = drawer
-            .drag
-            .as_ref()
-            .filter(|drag| drag.dragging)
-            .map(|drag| drag.address.as_str());
+        let dragged = self.tray.active_drag_address();
+        if items.is_empty() && drawer.hovered == Some(0) {
+            let cell = drawer_cell(0, rtl, 1);
+            let tile = Bounds::from(Rect::new(
+                panel.x + cell.x,
+                panel.y + cell.y,
+                cell.width,
+                cell.height,
+            ))
+            .inset(2.0, 2.0);
+            scene.quad(Quad::filled(tile, theme.hover).rounded(CELL_RADIUS));
+        }
         for (index, item) in items.iter().enumerate() {
             let cell = drawer_cell(index, rtl, items.len());
             let cell = Rect::new(panel.x + cell.x, panel.y + cell.y, cell.width, cell.height);
@@ -474,17 +505,12 @@ impl Shell {
                 size,
             );
             let icon = self.tray_icon(item, scale);
-            if dragged == Some(item.address.as_str()) {
-                // The icon follows the pointer, and its cell keeps a faint copy where it was.
-                scene.image(bounds, &icon, 0.3);
-                if let Some(drag) = &drawer.drag {
-                    let follow =
-                        Bounds::new(drag.at.0 - size / 2.0, drag.at.1 - size / 2.0, size, size);
-                    scene.image(follow, &icon, 1.0);
-                }
+            let alpha = if dragged == Some(item.address.as_str()) {
+                0.3
             } else {
-                scene.image(bounds, &icon, 1.0);
-            }
+                1.0
+            };
+            scene.image(bounds, &icon, alpha);
             let node_id = tree.alloc();
             let mut node = a11y::node(Role::Button, item.label().to_owned(), cell);
             a11y::clickable(&mut node);
@@ -531,17 +557,260 @@ impl Shell {
         }
     }
 
+    /// Starts a system-wide Wayland drag for the currently pressed tray icon.
+    pub(crate) fn begin_tray_drag(
+        &mut self,
+        origin_surface: SurfaceId,
+        cx: &mut ShellContext<'_>,
+    ) -> bool {
+        let Some((address, display)) =
+            self.tray
+                .drag
+                .as_ref()
+                .filter(|drag| !drag.active)
+                .map(|drag| {
+                    let display = match drag.origin {
+                        TrayDragOrigin::Drawer(display) | TrayDragOrigin::Taskbar(display) => {
+                            display
+                        }
+                    };
+                    (drag.address.clone(), display)
+                })
+        else {
+            return false;
+        };
+        let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
+        let Some(icon) = self
+            .tray
+            .item(&address)
+            .map(|item| self.tray_icon(item, scale))
+        else {
+            self.tray.drag = None;
+            return false;
+        };
+        self.cancel_hover_timer(cx);
+        self.cancel_tooltip_timer(cx);
+        self.hide_bar_tooltip(cx);
+        if !cx.start_tray_drag(origin_surface, &icon, TRAY_ICON) {
+            return false;
+        }
+        if let Some(drag) = &mut self.tray.drag {
+            drag.active = true;
+        }
+        if let Some(drawer) = &mut self.tray.drawer {
+            drawer.pressed = None;
+            drawer.hovered = None;
+            cx.mark_dirty(drawer.surface);
+        }
+        let displays: Vec<DisplayId> = self.panels.keys().copied().collect();
+        for panel_display in displays {
+            if let Some(panel) = self.panels.get_mut(&panel_display) {
+                panel.ui.clear_pointer();
+            }
+            self.sync_taskbar_pointer(panel_display, cx);
+        }
+        self.refresh_panels(cx);
+        true
+    }
+
+    /// Whether `surface` accepts drops of an active tray-icon drag.
+    pub(crate) fn accepts_tray_drag(&self, surface: SurfaceId) -> bool {
+        self.tray.drag.as_ref().is_some_and(|drag| drag.active)
+            && matches!(
+                self.surface_roles.get(&surface),
+                Some(SurfaceRole::Taskbar(_) | SurfaceRole::TrayDrawer(_))
+            )
+    }
+
+    /// Handles Wayland drag-and-drop events for an internal tray-icon drag.
+    pub(crate) fn handle_tray_drag(&mut self, event: DragEvent, cx: &mut ShellContext<'_>) {
+        match event {
+            DragEvent::Enter { surface, x, y } | DragEvent::Motion { surface, x, y } => {
+                self.tray_drag_hover(surface, x, y, cx);
+            }
+            DragEvent::Leave => {
+                if let Some(drawer) = &mut self.tray.drawer
+                    && drawer.hovered.take().is_some()
+                {
+                    cx.mark_dirty(drawer.surface);
+                }
+            }
+            DragEvent::Drop { surface, x, y } => {
+                let Some(drag) = self.tray.drag.take() else {
+                    return;
+                };
+                if let Some(drawer) = &mut self.tray.drawer {
+                    drawer.hovered = None;
+                }
+                self.tray_drag_drop(&drag, surface, x, y, cx);
+            }
+            DragEvent::Ended => {
+                if self.tray.drag.take().is_some() {
+                    if let Some(drawer) = &mut self.tray.drawer {
+                        drawer.hovered = None;
+                    }
+                    self.tray_changed(cx);
+                }
+            }
+        }
+    }
+
+    fn tray_drag_hover(&mut self, surface: SurfaceId, x: f32, y: f32, cx: &mut ShellContext<'_>) {
+        match self.surface_roles.get(&surface).copied() {
+            Some(SurfaceRole::Taskbar(display)) => {
+                if self.tray.dragging_from_taskbar()
+                    && matches!(self.taskbar_hit(display, x, y), Some((BarHit::Chevron, _)))
+                    && !self.tray_drawer_open(display)
+                {
+                    self.open_tray_drawer(display, cx);
+                }
+                if let Some(drawer) = &mut self.tray.drawer
+                    && drawer.hovered.take().is_some()
+                {
+                    cx.mark_dirty(drawer.surface);
+                }
+            }
+            Some(SurfaceRole::TrayDrawer(id)) => {
+                let Some(display) = self
+                    .tray
+                    .drawer
+                    .as_ref()
+                    .filter(|drawer| drawer.id == id)
+                    .map(|drawer| drawer.display)
+                else {
+                    return;
+                };
+                let hit = self
+                    .drawer_hit(x, y)
+                    .or_else(|| self.tray_lists(display).1.is_empty().then_some(0));
+                if let Some(drawer) = &mut self.tray.drawer
+                    && drawer.hovered != hit
+                {
+                    drawer.hovered = hit;
+                    cx.mark_dirty(drawer.surface);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tray_drag_drop(
+        &mut self,
+        drag: &TrayDrag,
+        surface: SurfaceId,
+        x: f32,
+        y: f32,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(key) = self.tray.item(&drag.address).map(|item| item.key.clone()) else {
+            self.tray_changed(cx);
+            return;
+        };
+        match self.surface_roles.get(&surface).copied() {
+            Some(SurfaceRole::Taskbar(display)) => match drag.origin {
+                TrayDragOrigin::Drawer(_) => {
+                    let before = self.tray_pin_before(display, x);
+                    self.edit_preferences(
+                        |preferences| place(&mut preferences.tray_pins, &key, before.as_deref()),
+                        cx,
+                    );
+                }
+                TrayDragOrigin::Taskbar(_) => {
+                    if matches!(self.taskbar_hit(display, x, y), Some((BarHit::Chevron, _))) {
+                        self.unpin_tray(&key, cx);
+                        return;
+                    }
+                    let before = self
+                        .tray_pin_before(display, x)
+                        .filter(|before| *before != key);
+                    self.edit_preferences(
+                        |preferences| place(&mut preferences.tray_pins, &key, before.as_deref()),
+                        cx,
+                    );
+                }
+            },
+            Some(SurfaceRole::TrayDrawer(id)) => {
+                let Some(display) = self
+                    .tray
+                    .drawer
+                    .as_ref()
+                    .filter(|drawer| drawer.id == id)
+                    .map(|drawer| drawer.display)
+                else {
+                    self.tray_changed(cx);
+                    return;
+                };
+                let target = self.drawer_hit(x, y);
+                match drag.origin {
+                    TrayDragOrigin::Taskbar(_) => {
+                        self.unpin_tray_at(display, &key, target, cx);
+                        return;
+                    }
+                    TrayDragOrigin::Drawer(_) => {
+                        if let Some(target) = target {
+                            self.reorder_drawer_item(display, &key, target, cx);
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.tray_changed(cx);
+    }
+
+    /// The output-local cell and above-drawer menu anchor for cell `index` in the open drawer.
+    fn drawer_cell_anchor(&self, display: DisplayId, index: usize) -> (Rect, MenuAnchor) {
+        if let Some(placement) = self
+            .tray
+            .drawer
+            .as_ref()
+            .filter(|drawer| drawer.display == display)
+            .map(|drawer| drawer.placement)
+        {
+            let count = self.tray_lists(display).1.len();
+            let cell = drawer_cell(index, self.theme.is_rtl(), count);
+            let rect = Rect::new(
+                placement.surface.x + placement.panel.x + cell.x,
+                placement.surface.y + placement.panel.y + cell.y,
+                cell.width,
+                cell.height,
+            );
+            let above_y = placement.surface.y + placement.panel.y;
+            (
+                rect,
+                MenuAnchor::Above {
+                    anchor: rect,
+                    above_y,
+                },
+            )
+        } else {
+            let rect = Rect::new(0, 0, CELL, CELL);
+            (rect, MenuAnchor::Control(rect))
+        }
+    }
+
     pub(crate) fn tray_drawer_pointer(&mut self, event: PointerEvent, cx: &mut ShellContext<'_>) {
-        let Some(display) = self.tray.drawer.as_ref().map(|drawer| drawer.display) else {
+        let Some((display, drawer_surface)) = self
+            .tray
+            .drawer
+            .as_ref()
+            .map(|drawer| (drawer.display, drawer.surface))
+        else {
             return;
         };
         match event {
             PointerEvent::Enter { x, y } | PointerEvent::Motion { x, y } => {
+                if self.tray.drag.as_ref().is_some_and(|drag| {
+                    drag.origin == TrayDragOrigin::Drawer(display)
+                        && !drag.active
+                        && drag.past_threshold(x, y)
+                }) && self.begin_tray_drag(drawer_surface, cx)
+                {
+                    return;
+                }
                 let hovered = self.drawer_hit(x, y);
                 if let Some(drawer) = &mut self.tray.drawer {
-                    if let Some(drag) = &mut drawer.drag {
-                        drag.moved(x, y);
-                    }
                     drawer.hovered = hovered;
                     cx.mark_dirty(drawer.surface);
                 }
@@ -553,6 +822,12 @@ impl Shell {
                 }
             }
             PointerEvent::Press { button, x, y } => {
+                // Clicking anywhere in the drawer closes an open item menu while keeping the
+                // drawer itself open.
+                if !self.menus.is_empty() {
+                    self.close_all_menus(cx);
+                }
+                self.tray.pending_menu = None;
                 let hit = self.drawer_hit(x, y);
                 let address = hit.and_then(|index| {
                     self.tray_lists(display)
@@ -560,30 +835,33 @@ impl Shell {
                         .get(index)
                         .map(|item| item.address.clone())
                 });
+                if button == PointerButton::Left {
+                    self.tray.drag = address.map(|address| {
+                        TrayDrag::new(address, TrayDragOrigin::Drawer(display), x, y)
+                    });
+                }
                 if let Some(drawer) = &mut self.tray.drawer {
                     drawer.pressed = hit.map(|index| (button, index));
-                    if button == PointerButton::Left {
-                        drawer.drag = address.map(|address| Drag::new(address, x, y));
-                    }
                     cx.mark_dirty(drawer.surface);
                 }
             }
             PointerEvent::Release { button, x, y } => {
+                if button == PointerButton::Left
+                    && let Some(drag) = self
+                        .tray
+                        .drag
+                        .take_if(|drag| drag.origin == TrayDragOrigin::Drawer(display))
+                    && drag.active
+                {
+                    cx.cancel_tray_drag();
+                    self.tray_changed(cx);
+                    return;
+                }
                 let Some(drawer) = &mut self.tray.drawer else {
                     return;
                 };
                 let pressed = drawer.pressed.take();
-                let drag = if button == PointerButton::Left {
-                    drawer.drag.take()
-                } else {
-                    None
-                };
-                let origin = drawer.placement.surface;
                 cx.mark_dirty(drawer.surface);
-                if let Some(drag) = drag.filter(|drag| drag.dragging) {
-                    self.drop_from_drawer(display, &drag.address, origin, (x, y), cx);
-                    return;
-                }
                 let Some((pressed_button, index)) = pressed else {
                     return;
                 };
@@ -598,18 +876,8 @@ impl Shell {
                 else {
                     return;
                 };
-                let panel = self.tray.drawer.as_ref().map(|drawer| drawer.placement);
-                let cell = panel.map_or(Rect::new(0, 0, CELL, CELL), |placement| {
-                    let cell =
-                        drawer_cell(index, self.theme.is_rtl(), self.tray_lists(display).1.len());
-                    Rect::new(
-                        placement.surface.x + placement.panel.x + cell.x,
-                        placement.surface.y + placement.panel.y + cell.y,
-                        cell.width,
-                        cell.height,
-                    )
-                });
-                self.tray_click(display, &item, button, cell, cx);
+                let (cell, menu_anchor) = self.drawer_cell_anchor(display, index);
+                self.tray_click(display, &item, button, cell, menu_anchor, cx);
             }
             PointerEvent::Scroll(scroll) => {
                 if let Some(index) = self.drawer_hit(scroll.x, scroll.y)
@@ -625,53 +893,70 @@ impl Shell {
         }
     }
 
-    /// Ends a drag that started in the drawer at surface-local `(x, y)`: onto the taskbar it
-    /// pins the icon there, inside the drawer it moves the icon to the cell under the pointer.
-    fn drop_from_drawer(
+    /// Moves drawer item `key` to cell `target`, keeping absent keys in their saved order.
+    fn reorder_drawer_item(
         &mut self,
         display: DisplayId,
-        address: &str,
-        origin: Rect,
-        (x, y): (f32, f32),
+        key: &str,
+        target: usize,
         cx: &mut ShellContext<'_>,
     ) {
-        let Some(key) = self.tray.item(address).map(|item| item.key.clone()) else {
-            return;
-        };
-        let output_x = coordinate(origin.x) + x;
-        let output_y = coordinate(origin.y) + y;
-        let bar_top = self.output_size(display, cx).and_then(|(_, height)| {
-            self.panels
-                .get(&display)
-                .map(|panel| coordinate(height.saturating_sub(panel.height)))
-        });
-        if bar_top.is_some_and(|top| output_y >= top) {
-            let before = self.tray_pin_before(display, output_x);
-            self.edit_preferences(
-                |preferences| place(&mut preferences.tray_pins, &key, before.as_deref()),
-                cx,
-            );
-            self.tray_changed(cx);
-            return;
-        }
-        let Some(target) = self.drawer_hit(x, y) else {
-            return;
-        };
         let keys: Vec<String> = self
             .tray_lists(display)
             .1
             .iter()
             .map(|item| item.key.clone())
             .collect();
-        let Some(from) = keys.iter().position(|candidate| *candidate == key) else {
+        let Some(from) = keys.iter().position(|candidate| candidate == key) else {
             return;
         };
         if from == target {
+            self.tray_changed(cx);
             return;
         }
         let mut reordered = keys;
         let moved = reordered.remove(from);
         reordered.insert(target.min(reordered.len()), moved);
+        self.save_drawer_order(reordered, cx);
+        self.tray_changed(cx);
+    }
+
+    /// Unpins `key` and inserts it at `target` in `display`'s drawer (or at the end if `None`).
+    fn unpin_tray_at(
+        &mut self,
+        display: DisplayId,
+        key: &str,
+        target: Option<usize>,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let mut reordered: Vec<String> = self
+            .tray_lists(display)
+            .1
+            .iter()
+            .map(|item| item.key.clone())
+            .filter(|candidate| candidate != key)
+            .collect();
+        let index = target.unwrap_or(reordered.len()).min(reordered.len());
+        reordered.insert(index, key.to_owned());
+        self.edit_preferences(
+            |preferences| {
+                preferences.tray_pins.retain(|pin| pin != key);
+                let absent: Vec<String> = preferences
+                    .tray_order
+                    .iter()
+                    .filter(|candidate| !reordered.contains(candidate))
+                    .cloned()
+                    .collect();
+                reordered.extend(absent);
+                reordered.truncate(crate::preferences::MAX_TRAY_ITEMS);
+                preferences.tray_order = reordered;
+            },
+            cx,
+        );
+        self.tray_changed(cx);
+    }
+
+    fn save_drawer_order(&mut self, mut reordered: Vec<String>, cx: &mut ShellContext<'_>) {
         self.edit_preferences(
             |preferences| {
                 // The drawer's icons in their new order lead; keys of absent icons keep theirs.
@@ -687,7 +972,6 @@ impl Shell {
             },
             cx,
         );
-        self.tray_changed(cx);
     }
 
     /// The pinned icon a drop at taskbar `x` goes before, or `None` for the end.
@@ -700,32 +984,6 @@ impl Shell {
             let before = if rtl { x > centre } else { x < centre };
             before.then(|| item.key.clone())
         })
-    }
-
-    /// Ends a drag of a pinned taskbar icon at bar-local `(x, y)`: above the bar it unpins the
-    /// icon, along the bar it moves it among the pinned icons.
-    pub(crate) fn drop_on_taskbar(
-        &mut self,
-        display: DisplayId,
-        address: &str,
-        (x, y): (f32, f32),
-        cx: &mut ShellContext<'_>,
-    ) {
-        let Some(key) = self.tray.item(address).map(|item| item.key.clone()) else {
-            return;
-        };
-        if y < 0.0 {
-            self.unpin_tray(&key, cx);
-            return;
-        }
-        let before = self
-            .tray_pin_before(display, x)
-            .filter(|before| *before != key);
-        self.edit_preferences(
-            |preferences| place(&mut preferences.tray_pins, &key, before.as_deref()),
-            cx,
-        );
-        self.tray_changed(cx);
     }
 
     pub(crate) fn pin_tray(&mut self, key: &str, cx: &mut ShellContext<'_>) {
@@ -748,20 +1006,22 @@ impl Shell {
         self.tray_changed(cx);
     }
 
-    /// Runs a click on `item`, whose control sits at output-local `anchor`.
+    /// Runs a click on `item`, whose control sits at output-local `control`, anchoring any menu
+    /// with `menu_anchor`.
     pub(crate) fn tray_click(
         &mut self,
         display: DisplayId,
         item: &TrayItem,
         button: PointerButton,
-        anchor: Rect,
+        control: Rect,
+        menu_anchor: MenuAnchor,
         cx: &mut ShellContext<'_>,
     ) {
-        let (x, y) = self.desktop_point(display, anchor, cx);
+        let (x, y) = self.desktop_point(display, control, cx);
         let address = item.address.clone();
         match button {
             PointerButton::Left if item.item_is_menu => {
-                self.open_tray_menu(display, item, anchor, cx);
+                self.open_tray_menu(display, item, menu_anchor, cx);
             }
             PointerButton::Left => {
                 self.close_tray_drawer(cx);
@@ -772,7 +1032,7 @@ impl Shell {
                 self.requests
                     .tray(TrayRequest::SecondaryActivate { address, x, y });
             }
-            PointerButton::Right => self.open_tray_menu(display, item, anchor, cx),
+            PointerButton::Right => self.open_tray_menu(display, item, menu_anchor, cx),
         }
     }
 
@@ -790,16 +1050,18 @@ impl Shell {
         )
     }
 
-    /// Shows `item`'s menu above `anchor`: the application's rows, once it sends them, and
-    /// the row that pins or unpins it.
+    /// Shows `item`'s menu at `anchor`: the application's rows, once it sends them, and the row
+    /// that pins or unpins it.
     pub(crate) fn open_tray_menu(
         &mut self,
         display: DisplayId,
         item: &TrayItem,
-        anchor: Rect,
+        anchor: MenuAnchor,
         cx: &mut ShellContext<'_>,
     ) {
-        let anchor = MenuAnchor::Control(anchor);
+        if matches!(anchor, MenuAnchor::Control(_)) {
+            self.close_tray_drawer(cx);
+        }
         if !item.has_menu {
             let rows = self.tray_menu_rows(item, &[]);
             self.show_menu(display, rows, anchor, cx);
@@ -884,21 +1146,28 @@ impl Shell {
         let Some(item) = self.tray.item(address).cloned() else {
             return;
         };
-        let anchor = self
-            .panels
-            .get(&display)
-            .and_then(|panel| {
-                let (pinned, _) = self.tray_lists(display);
+        let (pinned, drawer_items) = self.tray_lists(display);
+        let (control, menu_anchor) = if let Some(slot) =
+            self.panels.get(&display).and_then(|panel| {
                 let index = pinned.iter().position(|pinned| pinned.address == address)?;
                 panel.bar.tray.get(index).copied()
-            })
-            .or_else(|| {
-                self.panels
-                    .get(&display)
-                    .and_then(|panel| panel.bar.chevron)
-            })
-            .unwrap_or(Rect::new(0, 0, CELL, CELL));
-        self.tray_click(display, &item, button, anchor, cx);
+            }) {
+            (slot, MenuAnchor::Control(slot))
+        } else if let Some(index) = drawer_items
+            .iter()
+            .position(|candidate| candidate.address == address)
+            && self.tray_drawer_open(display)
+        {
+            self.drawer_cell_anchor(display, index)
+        } else {
+            let rect = self
+                .panels
+                .get(&display)
+                .and_then(|panel| panel.bar.chevron)
+                .unwrap_or(Rect::new(0, 0, CELL, CELL));
+            (rect, MenuAnchor::Control(rect))
+        };
+        self.tray_click(display, &item, button, control, menu_anchor, cx);
     }
 }
 
@@ -946,15 +1215,16 @@ mod tests {
 
     #[test]
     fn the_drawer_wraps_its_icons_into_rows_of_five() {
-        assert_eq!(drawer_size(3), (3 * CELL + 12, CELL + 12));
-        assert_eq!(drawer_size(7), (5 * CELL + 12, 2 * CELL + 12));
+        let pad = DRAWER_PADDING * 2;
+        assert_eq!(drawer_size(3), (3 * CELL + pad, CELL + pad));
+        assert_eq!(drawer_size(7), (5 * CELL + pad, 2 * CELL + pad));
         assert_eq!(
             drawer_cell(6, false, 7),
-            Rect::new(6 + CELL, 6 + CELL, CELL, CELL)
+            Rect::new(DRAWER_PADDING + CELL, DRAWER_PADDING + CELL, CELL, CELL)
         );
         assert_eq!(
             drawer_cell(0, true, 7),
-            Rect::new(6 + 4 * CELL, 6, CELL, CELL)
+            Rect::new(DRAWER_PADDING + 4 * CELL, DRAWER_PADDING, CELL, CELL)
         );
     }
 

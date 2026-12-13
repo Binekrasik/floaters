@@ -144,8 +144,15 @@ pub(crate) struct TaskbarState {
     pub(crate) anim: anim::TaskbarAnim,
 }
 
+impl TaskbarState {
+    pub(crate) fn clear_pointer(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+    }
+}
+
 impl Shell {
-    fn sync_taskbar_pointer(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+    pub(crate) fn sync_taskbar_pointer(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
         let reduced_motion = self.preferences.reduced_motion;
         if let Some(panel) = self.panels.get_mut(&display) {
             let hovered = panel.ui.hovered.clone();
@@ -258,14 +265,15 @@ impl Shell {
         y: f32,
         cx: &mut ShellContext<'_>,
     ) {
-        // A pressed tray icon becomes a drag once the pointer travels.
-        if let Some((drag_display, drag)) = &mut self.tray.bar_drag
-            && *drag_display == display
-            && drag.moved(x, y)
-            && let Some(panel) = self.panels.get_mut(&display)
+        // A pressed tray icon becomes a system-wide drag once the pointer travels.
+        if self.tray.drag.as_ref().is_some_and(|drag| {
+            drag.origin == crate::tray::view::TrayDragOrigin::Taskbar(display)
+                && !drag.active
+                && drag.past_threshold(x, y)
+        }) && let Some(surface) = self.panels.get(&display).map(|panel| panel.surface)
+            && self.begin_tray_drag(surface, cx)
         {
-            panel.ui.pressed = None;
-            cx.mark_dirty(panel.surface);
+            return;
         }
         // Handle pin drag reorder if left button is dragging a pinned app.
         let mut dragging_changed = false;
@@ -397,14 +405,20 @@ impl Shell {
             self.close_all_menus(cx);
         }
         let hit = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
-        if hit != Some(BarHit::Chevron) {
+        let keep_drawer = hit == Some(BarHit::Chevron)
+            || (button == PointerButton::Left && matches!(hit, Some(BarHit::Tray(_))));
+        if !keep_drawer {
             self.close_tray_drawer(cx);
         }
         if button == PointerButton::Left
             && let Some(BarHit::Tray(address)) = &hit
         {
-            self.tray.bar_drag =
-                Some((display, crate::tray::view::Drag::new(address.clone(), x, y)));
+            self.tray.drag = Some(crate::tray::view::TrayDrag::new(
+                address.clone(),
+                crate::tray::view::TrayDragOrigin::Taskbar(display),
+                x,
+                y,
+            ));
         }
         if let Some(panel) = self.panels.get_mut(&display) {
             panel.ui.pressed = hit.clone().map(|h| (button, h));
@@ -438,16 +452,19 @@ impl Shell {
         cx: &mut ShellContext<'_>,
     ) {
         if button == PointerButton::Left
-            && let Some((drag_display, drag)) = self.tray.bar_drag.take()
-            && drag_display == display
-            && drag.dragging
+            && let Some(drag) = self
+                .tray
+                .drag
+                .take_if(|drag| drag.origin == crate::tray::view::TrayDragOrigin::Taskbar(display))
+            && drag.active
         {
+            cx.cancel_tray_drag();
             if let Some(panel) = self.panels.get_mut(&display) {
                 panel.ui.pressed = None;
                 cx.mark_dirty(panel.surface);
             }
             self.sync_taskbar_pointer(display, cx);
-            self.drop_on_taskbar(display, &drag.address, (x, y), cx);
+            self.tray_changed(cx);
             return;
         }
         let pin_press = if button == PointerButton::Left {
@@ -493,7 +510,14 @@ impl Shell {
                     .map(|(_, rect)| rect)
                     .unwrap_or_default();
                 if let Some(item) = self.tray.item(&address).cloned() {
-                    self.tray_click(display, &item, button, slot, cx);
+                    self.tray_click(
+                        display,
+                        &item,
+                        button,
+                        slot,
+                        crate::popup::MenuAnchor::Control(slot),
+                        cx,
+                    );
                 }
             }
             (PointerButton::Left, BarHit::Start) => self.toggle_start(display, false, cx),
@@ -514,7 +538,7 @@ impl Shell {
         }
     }
 
-    fn taskbar_hit(&self, display: DisplayId, x: f32, y: f32) -> Option<(BarHit, Rect)> {
+    pub(crate) fn taskbar_hit(&self, display: DisplayId, x: f32, y: f32) -> Option<(BarHit, Rect)> {
         let panel = self.panels.get(&display)?;
         let contains = |rect: Rect| Bounds::from(rect).contains(x, y);
         // Start takes the sliver between its slot and the screen edge, so the corner hits it.
@@ -866,12 +890,7 @@ pub(crate) fn paint(
         toolbar_children.push(id);
     }
 
-    let dragged = shell
-        .tray
-        .bar_drag
-        .as_ref()
-        .filter(|(drag_display, drag)| *drag_display == display && drag.dragging)
-        .map(|(_, drag)| drag);
+    let dragged = shell.tray.active_drag_address();
     for (rect, item) in bar.tray.iter().zip(shell.tray_lists(display).0) {
         let visual = panel.ui.anim.tray_visual(&item.address, now);
         paint_chrome_tile(scene, *rect, &theme, density, radius, false, visual);
@@ -884,16 +903,12 @@ pub(crate) fn paint(
             size,
         );
         let icon = shell.tray_icon(item, scale);
-        match dragged.filter(|drag| drag.address == item.address) {
-            Some(drag) => {
-                // The icon follows the pointer along the bar, and lifts once it leaves it.
-                scene.image(bounds, &icon, 0.3);
-                let lift = drag.at.1.min(0.0).max(-size);
-                let follow = Bounds::new(drag.at.0 - size / 2.0, bounds.y + lift, size, size);
-                scene.image(follow, &icon, 1.0);
-            }
-            None => scene.image(bounds, &icon, 1.0),
-        }
+        let alpha = if dragged == Some(item.address.as_str()) {
+            0.3
+        } else {
+            1.0
+        };
+        scene.image(bounds, &icon, alpha);
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, item.label().to_owned(), *rect);
         a11y::clickable(&mut node);

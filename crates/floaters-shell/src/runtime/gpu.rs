@@ -32,7 +32,10 @@ use thornyui::{
 };
 use wayland_client::{
     Connection, Proxy,
-    protocol::{wl_shm, wl_surface::WlSurface},
+    protocol::{
+        wl_shm,
+        wl_surface::{self, WlSurface},
+    },
 };
 
 /// How many device losses trigger a permanent fallback to CPU rendering.
@@ -526,4 +529,51 @@ pub(super) fn present_software(
     surface.damage_buffer(0, 0, width, height);
     surface.commit();
     true
+}
+
+/// Draws a single drag-icon frame into a shared-memory buffer and commits it with `offset`.
+pub(super) fn present_drag_icon(
+    shm: &Shm,
+    surface: &WlSurface,
+    physical: (u32, u32),
+    offset: (i32, i32),
+    scene: &Scene,
+) -> Option<SoftwareBuffers> {
+    let (Ok(width), Ok(height)) = (i32::try_from(physical.0), i32::try_from(physical.1)) else {
+        return None;
+    };
+    let stride = width.checked_mul(4)?;
+    let len = usize::try_from(stride)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(stride, height)| stride.checked_mul(height))?;
+    let mut pool = SlotPool::new(len, shm).ok()?;
+    let (buffer, canvas) = pool
+        .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
+        .ok()?;
+    if !render_into(
+        scene,
+        physical.0,
+        physical.1,
+        Rgba::TRANSPARENT,
+        canvas,
+        ChannelOrder::Bgra,
+    ) {
+        return None;
+    }
+    if surface.version() >= wl_surface::REQ_OFFSET_SINCE {
+        if buffer.attach_to(surface).is_err() {
+            return None;
+        }
+        surface.offset(offset.0, offset.1);
+    } else {
+        surface.attach(Some(buffer.wl_buffer()), offset.0, offset.1);
+    }
+    surface.damage_buffer(0, 0, width, height);
+    surface.commit();
+    Some(SoftwareBuffers {
+        pool,
+        slots: vec![buffer],
+        size: physical,
+    })
 }

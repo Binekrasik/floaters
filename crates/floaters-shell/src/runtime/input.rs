@@ -199,6 +199,28 @@ pub(crate) enum PointerEvent {
     Scroll(Scroll),
 }
 
+/// Wayland drag-and-drop events for an internal tray-icon drag.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DragEvent {
+    Enter {
+        surface: super::SurfaceId,
+        x: f32,
+        y: f32,
+    },
+    Motion {
+        surface: super::SurfaceId,
+        x: f32,
+        y: f32,
+    },
+    Leave,
+    Drop {
+        surface: super::SurfaceId,
+        x: f32,
+        y: f32,
+    },
+    Ended,
+}
+
 /// One scroll event, with what `thornyui-widgets` scroll views need for their physics.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scroll {

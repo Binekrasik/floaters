@@ -9,8 +9,8 @@ pub(crate) mod input;
 mod surface;
 
 use self::{
-    gpu::{Gpu, Presented, present_software},
-    input::{KeyEvent, Modifiers, PointerButton, PointerEvent},
+    gpu::{Gpu, Presented, present_drag_icon, present_software},
+    input::{DragEvent, KeyEvent, Modifiers, PointerButton, PointerEvent},
     surface::{AppliedScale, Frames, Scale, Surface},
 };
 use crate::{
@@ -31,8 +31,14 @@ use floaters_protocols::client::{
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region as WlRegion},
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm, delegate_touch,
+    data_device_manager::{
+        DataDeviceManagerState, WritePipe,
+        data_device::{DataDevice, DataDeviceData, DataDeviceHandler},
+        data_offer::{DataOfferHandler, DragOffer},
+        data_source::{DataSourceHandler, DragSource},
+    },
+    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_layer, delegate_output,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_touch,
     output::{OutputHandler, OutputInfo, OutputState},
     reexports::{
         calloop::{EventLoop, LoopHandle, ping::Ping},
@@ -67,13 +73,16 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use thornyui::{Glyphs, Image, Rect, Rgba, Scene, TextSystem};
+use thornyui::{Bounds, Glyphs, Image, Rect, Rgba, Scene, TextSystem, geometry::coordinate};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
     backend::ObjectId,
     delegate_noop,
     globals::registry_queue_init,
     protocol::{
+        wl_data_device::WlDataDevice,
+        wl_data_device_manager::DndAction,
+        wl_data_source::WlDataSource,
         wl_keyboard::WlKeyboard,
         wl_output::WlOutput,
         wl_pointer::{self, WlPointer},
@@ -277,26 +286,50 @@ impl BackgroundTasks {
     }
 }
 
+/// Private MIME type for internal tray-icon drag-and-drop operations.
+const TRAY_DRAG_MIME: &str = "application/x-floaters-tray-item";
+
+/// Resources owned for the duration of an active Wayland tray-icon drag.
+struct ActiveDrag {
+    source: DragSource,
+    icon_surface: WlSurface,
+    _icon_buffers: Option<gpu::SoftwareBuffers>,
+}
+
+impl Drop for ActiveDrag {
+    fn drop(&mut self) {
+        self.icon_surface.destroy();
+    }
+}
+
 struct SeatEntry {
     seat: WlSeat,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
     touch: Option<WlTouch>,
+    data_device: Option<DataDevice>,
     keyboard_focus: Option<SurfaceId>,
     pointer_focus: Option<SurfaceId>,
+    last_pointer_press: Option<(SurfaceId, u32)>,
+    last_touch_press: Option<(SurfaceId, u32)>,
+    active_offer: Option<(SurfaceId, DragOffer)>,
     touch_points: HashMap<i32, (SurfaceId, (f32, f32))>,
     modifiers: Modifiers,
 }
 
 impl SeatEntry {
-    fn new(seat: WlSeat) -> Self {
+    fn new(seat: WlSeat, data_device: Option<DataDevice>) -> Self {
         Self {
             seat,
             keyboard: None,
             pointer: None,
             touch: None,
+            data_device,
             keyboard_focus: None,
             pointer_focus: None,
+            last_pointer_press: None,
+            last_touch_press: None,
+            active_offer: None,
             touch_points: HashMap::new(),
             modifiers: Modifiers::default(),
         }
@@ -309,6 +342,21 @@ impl SeatEntry {
         if self.pointer_focus == Some(id) {
             self.pointer_focus = None;
         }
+        if self
+            .last_pointer_press
+            .is_some_and(|(surface, _)| surface == id)
+        {
+            self.last_pointer_press = None;
+        }
+        if self
+            .last_touch_press
+            .is_some_and(|(surface, _)| surface == id)
+        {
+            self.last_touch_press = None;
+        }
+        if self.active_offer.as_ref().is_some_and(|(s, _)| *s == id) {
+            self.active_offer = None;
+        }
         self.touch_points.retain(|_, (surface, _)| *surface != id);
     }
 }
@@ -320,6 +368,7 @@ struct Globals {
     seats: SeatState,
     layer_shell: LayerShell,
     shm: Shm,
+    data_device_manager: Option<DataDeviceManagerState>,
     viewporter: Option<WpViewporter>,
     fractional_scale: Option<WpFractionalScaleManagerV1>,
     protocols: ProtocolManagers,
@@ -335,6 +384,7 @@ pub(crate) struct RuntimeInner {
     surface_by_wl: HashMap<ObjectId, SurfaceId>,
     next_surface_id: u64,
     seats: Vec<SeatEntry>,
+    active_drag: Option<ActiveDrag>,
     a11y: A11yInbox,
     text: TextSystem,
     glyphs: Glyphs,
@@ -547,6 +597,72 @@ impl ShellContext<'_> {
             .spawn(self.inner.bg_sender.clone(), self.inner.ping.clone(), task);
     }
 
+    /// Starts a system-wide Wayland drag-and-drop operation for a tray icon, pinning `icon`
+    /// centered at the pointer hotspot across all outputs.
+    pub(crate) fn start_tray_drag(
+        &mut self,
+        origin: SurfaceId,
+        icon: &Arc<Image>,
+        logical_size: u32,
+    ) -> bool {
+        let Some(ddm) = &self.inner.globals.data_device_manager else {
+            return false;
+        };
+        let Some(origin_wl) = self
+            .inner
+            .surfaces
+            .get(&origin)
+            .map(|surface| surface.wl_surface().clone())
+        else {
+            return false;
+        };
+        let Some((seat_index, serial)) = self.inner.seats.iter().enumerate().find_map(|(i, s)| {
+            s.data_device.as_ref()?;
+            let serial = s
+                .last_pointer_press
+                .filter(|(surface, _)| *surface == origin)
+                .or_else(|| s.last_touch_press.filter(|(surface, _)| *surface == origin))
+                .map(|(_, serial)| serial)?;
+            Some((i, serial))
+        }) else {
+            return false;
+        };
+        let Some(data_device) = self.inner.seats[seat_index].data_device.as_ref() else {
+            return false;
+        };
+        let qh = &self.inner.qh;
+        let source = ddm.create_drag_and_drop_source(qh, [TRAY_DRAG_MIME], DndAction::Move);
+        let icon_surface = self.inner.globals.compositor.create_surface(qh);
+        apply_input_region(&self.inner.globals.compositor, &icon_surface, Some(&[]));
+        source.start_drag(data_device, &origin_wl, Some(&icon_surface), serial);
+
+        let scale = 2_u32;
+        let physical = logical_size.saturating_mul(scale).max(1);
+        let size = coordinate(logical_size);
+        let mut scene = Scene::new(coordinate(scale));
+        scene.image(Bounds::new(0.0, 0.0, size, size), icon, 1.0);
+        icon_surface.set_buffer_scale(i32::try_from(scale).unwrap_or(2));
+        let half = i32::try_from(logical_size / 2).unwrap_or(8);
+        let buffers = present_drag_icon(
+            &self.inner.globals.shm,
+            &icon_surface,
+            (physical, physical),
+            (-half, -half),
+            &scene,
+        );
+        self.inner.active_drag = Some(ActiveDrag {
+            source,
+            icon_surface,
+            _icon_buffers: buffers,
+        });
+        true
+    }
+
+    /// Aborts any active Wayland tray drag and destroys its drag-icon surface.
+    pub(crate) fn cancel_tray_drag(&mut self) {
+        self.inner.active_drag = None;
+    }
+
     pub(crate) fn quit(&mut self, error: Option<anyhow::Error>) {
         if error.is_some() {
             self.inner.failure = error;
@@ -581,7 +697,13 @@ impl RuntimeState {
         if let Some(index) = self.seat_index(&seat) {
             return index;
         }
-        self.inner.seats.push(SeatEntry::new(seat));
+        let data_device = self
+            .inner
+            .globals
+            .data_device_manager
+            .as_ref()
+            .map(|ddm| ddm.get_data_device(&self.inner.qh, &seat));
+        self.inner.seats.push(SeatEntry::new(seat, data_device));
         self.inner.seats.len() - 1
     }
 
@@ -1088,6 +1210,7 @@ pub(crate) fn run(
     let seats = SeatState::new(&globals_list, &qh);
     let layer_shell = LayerShell::bind(&globals_list, &qh).context("bind zwlr_layer_shell_v1")?;
     let shm = Shm::bind(&globals_list, &qh).context("bind wl_shm")?;
+    let data_device_manager = DataDeviceManagerState::bind(&globals_list, &qh).ok();
     let viewporter = globals_list.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
     let fractional_scale = globals_list
         .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
@@ -1116,6 +1239,7 @@ pub(crate) fn run(
             seats,
             layer_shell,
             shm,
+            data_device_manager,
             viewporter,
             fractional_scale,
             protocols,
@@ -1126,6 +1250,7 @@ pub(crate) fn run(
         surface_by_wl: HashMap::new(),
         next_surface_id: 1,
         seats: Vec::new(),
+        active_drag: None,
         a11y,
         text: TextSystem::new(),
         glyphs: Glyphs::new(),
@@ -1188,7 +1313,8 @@ pub(crate) fn run(
         state.draw_dirty();
     }
 
-    // Tear down all GPU targets before Wayland surfaces and join background workers.
+    // Tear down active drags and GPU targets before Wayland surfaces and join background workers.
+    state.inner.active_drag = None;
     state.inner.surfaces.clear();
     state.inner.bg_tasks.shutdown();
     state.inner.failure.take().map_or(Ok(()), Err)
@@ -1626,10 +1752,24 @@ impl PointerHandler for RuntimeState {
                     Some(PointerEvent::Leave)
                 }
                 PointerEventKind::Motion { .. } => Some(PointerEvent::Motion { x, y }),
-                PointerEventKind::Press { button, .. } => PointerButton::from_linux(button)
-                    .map(|button| PointerEvent::Press { button, x, y }),
-                PointerEventKind::Release { button, .. } => PointerButton::from_linux(button)
-                    .map(|button| PointerEvent::Release { button, x, y }),
+                PointerEventKind::Press { serial, button, .. } => {
+                    let parsed = PointerButton::from_linux(button);
+                    if let Some(seat) = seat_idx
+                        && parsed == Some(PointerButton::Left)
+                    {
+                        self.inner.seats[seat].last_pointer_press = Some((id, serial));
+                    }
+                    parsed.map(|button| PointerEvent::Press { button, x, y })
+                }
+                PointerEventKind::Release { button, .. } => {
+                    let parsed = PointerButton::from_linux(button);
+                    if let Some(seat) = seat_idx
+                        && parsed == Some(PointerButton::Left)
+                    {
+                        self.inner.seats[seat].last_pointer_press = None;
+                    }
+                    parsed.map(|button| PointerEvent::Release { button, x, y })
+                }
                 PointerEventKind::Axis {
                     time,
                     horizontal,
@@ -1702,7 +1842,7 @@ impl TouchHandler for RuntimeState {
         _: &Connection,
         _: &QueueHandle<Self>,
         touch: &WlTouch,
-        _: u32,
+        serial: u32,
         _: u32,
         surface: WlSurface,
         id: i32,
@@ -1732,6 +1872,7 @@ impl TouchHandler for RuntimeState {
             .touch_points
             .insert(id, (surface_id, (x, y)));
         if first_on_surface {
+            self.inner.seats[seat_idx].last_touch_press = Some((surface_id, serial));
             let mut cx = ShellContext {
                 inner: &mut self.inner,
             };
@@ -1774,6 +1915,12 @@ impl TouchHandler for RuntimeState {
             .values()
             .any(|(existing, _)| *existing == surface_id);
         if !remaining {
+            if self.inner.seats[seat_idx]
+                .last_touch_press
+                .is_some_and(|(surface, _)| surface == surface_id)
+            {
+                self.inner.seats[seat_idx].last_touch_press = None;
+            }
             let mut cx = ShellContext {
                 inner: &mut self.inner,
             };
@@ -1858,6 +2005,7 @@ impl TouchHandler for RuntimeState {
             .drain()
             .map(|(_, (id, _))| id)
             .collect();
+        self.inner.seats[seat_idx].last_touch_press = None;
         for surface_id in surfaces {
             let mut cx = ShellContext {
                 inner: &mut self.inner,
@@ -1866,6 +2014,218 @@ impl TouchHandler for RuntimeState {
                 .handle_pointer(surface_id, PointerEvent::Leave, &mut cx);
         }
     }
+}
+
+impl DataDeviceHandler for RuntimeState {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        data_device: &WlDataDevice,
+        x: f64,
+        y: f64,
+        wl_surface: &WlSurface,
+    ) {
+        let Some(seat_idx) = self.inner.seats.iter().position(|seat| {
+            seat.data_device
+                .as_ref()
+                .is_some_and(|device| device.inner() == data_device)
+        }) else {
+            return;
+        };
+        let Some(offer) = data_device
+            .data::<DataDeviceData>()
+            .and_then(DataDeviceData::drag_offer)
+        else {
+            return;
+        };
+        let has_tray_mime =
+            offer.with_mime_types(|mimes| mimes.iter().any(|mime| mime == TRAY_DRAG_MIME));
+        let target = self
+            .surface_for(wl_surface)
+            .filter(|&surface| has_tray_mime && self.shell.accepts_tray_drag(surface));
+        if let Some(surface) = target {
+            offer.accept_mime_type(offer.serial, Some(TRAY_DRAG_MIME.to_owned()));
+            offer.set_actions(DndAction::Move, DndAction::Move);
+            self.inner.seats[seat_idx].active_offer = Some((surface, offer));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "surface drag coordinates are small logical positions"
+            )]
+            let (x, y) = (x as f32, y as f32);
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell
+                .handle_tray_drag(DragEvent::Enter { surface, x, y }, &mut cx);
+        } else {
+            offer.accept_mime_type(offer.serial, None);
+            offer.set_actions(DndAction::None, DndAction::None);
+            self.inner.seats[seat_idx].active_offer = None;
+        }
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, data_device: &WlDataDevice) {
+        let Some(seat_idx) = self.inner.seats.iter().position(|seat| {
+            seat.data_device
+                .as_ref()
+                .is_some_and(|device| device.inner() == data_device)
+        }) else {
+            return;
+        };
+        if self.inner.seats[seat_idx].active_offer.take().is_some() {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell.handle_tray_drag(DragEvent::Leave, &mut cx);
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        data_device: &WlDataDevice,
+        x: f64,
+        y: f64,
+    ) {
+        let Some(seat_idx) = self.inner.seats.iter().position(|seat| {
+            seat.data_device
+                .as_ref()
+                .is_some_and(|device| device.inner() == data_device)
+        }) else {
+            return;
+        };
+        let Some((surface, _)) = self.inner.seats[seat_idx].active_offer.as_ref() else {
+            return;
+        };
+        let surface = *surface;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "surface drag coordinates are small logical positions"
+        )]
+        let (x, y) = (x as f32, y as f32);
+        let mut cx = ShellContext {
+            inner: &mut self.inner,
+        };
+        self.shell
+            .handle_tray_drag(DragEvent::Motion { surface, x, y }, &mut cx);
+    }
+
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        data_device: &WlDataDevice,
+    ) {
+        let Some(seat_idx) = self.inner.seats.iter().position(|seat| {
+            seat.data_device
+                .as_ref()
+                .is_some_and(|device| device.inner() == data_device)
+        }) else {
+            return;
+        };
+        let Some((surface, offer)) = self.inner.seats[seat_idx].active_offer.take() else {
+            return;
+        };
+        let latest = data_device
+            .data::<DataDeviceData>()
+            .and_then(DataDeviceData::drag_offer);
+        let (x, y) = latest
+            .as_ref()
+            .map_or((offer.x, offer.y), |current| (current.x, current.y));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "surface drag coordinates are small logical positions"
+        )]
+        let (x, y) = (x as f32, y as f32);
+        {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell
+                .handle_tray_drag(DragEvent::Drop { surface, x, y }, &mut cx);
+        }
+        offer.finish();
+        offer.destroy();
+    }
+}
+
+impl DataOfferHandler for RuntimeState {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+}
+
+impl DataSourceHandler for RuntimeState {
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlDataSource,
+        _: Option<String>,
+    ) {
+    }
+
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlDataSource,
+        _: String,
+        _: WritePipe,
+    ) {
+    }
+
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self
+            .inner
+            .active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source.inner() == source)
+        {
+            self.inner.active_drag = None;
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell.handle_tray_drag(DragEvent::Ended, &mut cx);
+        }
+    }
+
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self
+            .inner
+            .active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source.inner() == source)
+        {
+            self.inner.active_drag = None;
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell.handle_tray_drag(DragEvent::Ended, &mut cx);
+        }
+    }
+
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }
 
 impl ShmHandler for RuntimeState {
@@ -1892,6 +2252,7 @@ impl Dispatch<WpFractionalScaleV1, SurfaceId> for RuntimeState {
 }
 
 delegate_compositor!(RuntimeState);
+delegate_data_device!(RuntimeState);
 delegate_output!(RuntimeState);
 delegate_shm!(RuntimeState);
 delegate_seat!(RuntimeState);

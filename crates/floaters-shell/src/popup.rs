@@ -26,12 +26,7 @@ use crate::{
 };
 use floaters_ipc::{MAX_PREVIEW_CARDS, WindowAction};
 use std::time::{Duration, Instant};
-use thornyui::{
-    Bounds, Icon, Rect, Theme,
-    anim::Easing,
-    menu::{self, Kind},
-    theme::Transparency,
-};
+use thornyui::{Bounds, Icon, Rect, Theme, anim::Easing, menu::Kind, theme::Transparency};
 
 const MENU_NAMESPACE: &str = "floaters-menu";
 pub(crate) const PICKER_NAMESPACE: &str = "floaters-picker";
@@ -215,7 +210,7 @@ impl MenuEntry {
         }
     }
 
-    /// The kind of row [`menu`] draws.
+    /// The kind of row [`rows`] draws.
     pub(crate) fn kind(&self) -> Kind {
         if self.separator {
             Kind::Separator
@@ -268,8 +263,8 @@ pub(crate) struct MenuState {
 
 impl MenuState {
     /// Where the rows sit in the panel under `theme`.
-    pub(super) fn layout(&self, theme: &Theme) -> menu::Layout {
-        menu::Layout::new(
+    fn layout(&self, theme: &Theme) -> rows::MenuLayout {
+        rows::MenuLayout::new(
             theme,
             self.rows.iter().map(MenuEntry::kind),
             self.panel.width,
@@ -434,6 +429,9 @@ impl PickerState {
 pub(crate) enum MenuAnchor {
     /// Above this taskbar control, lined up with its inline-start edge.
     Control(Rect),
+    /// Above a floating panel whose top sits at `above_y`, lined up with `anchor`'s inline-start
+    /// edge so the menu does not cover the panel beneath it.
+    Above { anchor: Rect, above_y: u32 },
     /// Above the taskbar, starting at this output-local x in the reading direction.
     Taskbar(u32),
     /// Starting at this output-local point in the reading direction, for menus inside Start.
@@ -581,6 +579,13 @@ impl Shell {
                 width,
                 height,
             ),
+            MenuAnchor::Above { anchor, above_y } => layout::menu_above_y(
+                work_area,
+                layout::anchored_x(anchor, width, self.locale.direction),
+                above_y,
+                width,
+                height,
+            ),
             MenuAnchor::Taskbar(x) => layout::menu_above(work_area, start_at(x), width, height),
             MenuAnchor::Point(x, y) => layout::menu_at(work_area, start_at(x), y, width, height),
         };
@@ -589,34 +594,8 @@ impl Shell {
 
     /// The panel size that fits `rows` at the current text size, before the work area limits it.
     fn menu_size(&self, rows: &[MenuEntry], cx: &mut ShellContext<'_>) -> (u32, u32) {
-        let items: Vec<menu::Item<'_>> = rows
-            .iter()
-            .map(|row| menu::Item {
-                kind: row.kind(),
-                label: &row.label,
-                leading: match &row.icon {
-                    RowIcon::None => menu::Leading::None,
-                    RowIcon::Icon(icon) => menu::Leading::Icon(*icon),
-                    // Any image holds the icon column; the width does not depend on which.
-                    RowIcon::App(_) => menu::Leading::Icon(icons::LAUNCH),
-                },
-                detail: "",
-                destructive: row.destructive,
-            })
-            .collect();
-        // The library's switch is wider than the mark `menu::width` leaves room for.
-        let switch_room = if rows.iter().any(|row| row.toggled.is_some()) {
-            rows::SWITCH_WIDTH - 28.0
-        } else {
-            0.0
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a few logical pixels"
-        )]
-        let width = menu::width(&self.theme, cx.text_mut(), &items) + switch_room.ceil() as u32;
-        let natural = menu::Layout::new(
+        let width = rows::menu_width(&self.theme, cx.text_mut(), rows);
+        let natural = rows::MenuLayout::new(
             &self.theme,
             rows.iter().map(MenuEntry::kind),
             width,
@@ -1016,7 +995,7 @@ impl Shell {
         let rows: Vec<MenuEntry> = submenu.into_iter().take(MAX_MENU_ROWS).collect();
         let size = self.menu_size(&rows, cx);
         // The submenu's first row lines up with the row that opened it.
-        let row_top = layout::whole_pixels(row.y - menu::PADDING);
+        let row_top = layout::whole_pixels(row.y - rows::MENU_PADDING);
         let submenu = layout::submenu_beside(
             work_area,
             panel,

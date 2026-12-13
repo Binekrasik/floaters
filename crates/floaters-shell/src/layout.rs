@@ -657,6 +657,33 @@ pub(crate) fn menu_above(work_area: Rect, anchor_x: u32, width: u32, height: u32
     clamped_panel(work_area, anchor_x, u32::MAX, width, height)
 }
 
+/// A menu's position above a floating panel whose top edge is at `above_y`, staying clear of it.
+///
+/// Leaves [`OUTPUT_MARGIN`] between the menu's bottom and `above_y`, clamping height into the
+/// space above `above_y` when that fits so the menu scrolls instead of covering the panel beneath.
+pub(crate) fn menu_above_y(
+    work_area: Rect,
+    anchor_x: u32,
+    above_y: u32,
+    width: u32,
+    height: u32,
+) -> Rect {
+    let bounds = inset_work_area(work_area);
+    let max_bottom = above_y.saturating_sub(OUTPUT_MARGIN);
+    if max_bottom <= bounds.y {
+        return clamped_panel(work_area, anchor_x, bounds.y, width, height);
+    }
+    let width = width.min(bounds.width);
+    let available = max_bottom.min(bounds.bottom()).saturating_sub(bounds.y);
+    let height = height.min(available).max(1);
+    Rect::new(
+        anchor_x.clamp(bounds.x, bounds.right() - width),
+        max_bottom.min(bounds.bottom()).saturating_sub(height),
+        width,
+        height,
+    )
+}
+
 /// A menu's position at a point, clamped inside the work area on both axes.
 pub(crate) fn menu_at(work_area: Rect, x: u32, y: u32, width: u32, height: u32) -> Rect {
     clamped_panel(work_area, x, y, width, height)
@@ -1542,5 +1569,20 @@ mod tests {
         assert!(inside(parts.close, card));
         assert!(inside(parts.title, card));
         assert!(inside(parts.icon, card));
+    }
+
+    #[test]
+    fn menu_above_y_stays_clear_of_the_panel_beneath() {
+        let work_area = Rect::new(0, 0, 1280, 676);
+        let drawer_top = 676 - OUTPUT_MARGIN - 44;
+        let menu = menu_above_y(work_area, 1100, drawer_top, 220, 200);
+        assert!(inside(menu, work_area));
+        assert_eq!(menu.bottom(), drawer_top - OUTPUT_MARGIN);
+        assert_eq!(menu.right(), 1280 - OUTPUT_MARGIN);
+
+        // A menu taller than the space above the drawer shrinks instead of overlapping it.
+        let tall = menu_above_y(work_area, 900, drawer_top, 200, 1000);
+        assert!(inside(tall, work_area));
+        assert!(tall.bottom() <= drawer_top - OUTPUT_MARGIN);
     }
 }
