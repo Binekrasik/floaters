@@ -242,9 +242,9 @@ def main():
         session.input("key", code=code, pressed=True)
         session.input("key", code=code, pressed=False)
 
-    def picker_layer():
+    def picker_window():
         return next(
-            (layer for layer in session.snapshot()["layers"] if layer["namespace"] == "floaters-portal-picker"),
+            (window for window in session.snapshot()["windows"] if window["app_id"] == "floaters-portal-picker"),
             None,
         )
 
@@ -342,7 +342,8 @@ def main():
             stderr=subprocess.PIPE,
             text=True,
         )
-        session.wait_for(picker_layer, "ScreenCast picker overlay (cancel test)")
+        picker = session.wait_for(picker_window, "ScreenCast picker window (cancel test)")
+        assert picker["always_on_top"], f"ScreenCast picker must stay on top: {picker}"
         time.sleep(0.3)
         comp_log = (artifacts / "compositor.log").read_text(errors="replace")
         assert "secure mode on" not in comp_log, "ScreenCast picker must stay on regular desktop, not secure mode"
@@ -359,7 +360,7 @@ def main():
         assert cancel_proc.returncode == 0, f"cancel driver failed: {cancel_out}\n{cancel_err}"
         cancel_json = json.loads(cancel_out.strip())
         assert cancel_json["response"] == 1, f"expected response 1 (Cancelled), got {cancel_json}"
-        session.wait_for(lambda: picker_layer() is None, "picker closed after Escape")
+        session.wait_for(lambda: picker_window() is None, "picker closed after Escape")
         print("portal cancel flow: OK")
 
         # 7. Full xdg-desktop-portal ScreenCast capture flow -> Select -> OpenPipeWireRemote -> GStreamer frame!
@@ -371,7 +372,7 @@ def main():
             stderr=subprocess.PIPE,
             text=True,
         )
-        session.wait_for(picker_layer, "ScreenCast picker overlay (capture test)")
+        session.wait_for(picker_window, "ScreenCast picker window (capture test)")
         time.sleep(0.3)
         tap(KEY_ENTER)
         cap_out, cap_err = capture_proc.communicate(timeout=25)
@@ -384,7 +385,7 @@ def main():
         assert cap_json["position"] == [0, 0], cap_json
         assert (cap_json["frame_width"], cap_json["frame_height"]) == (800, 600), cap_json
         assert cap_json["magenta_pixels"] > 50_000, cap_json
-        session.wait_for(lambda: picker_layer() is None, "picker closed after Select")
+        session.wait_for(lambda: picker_window() is None, "picker closed after Select")
 
         # 8. Check compositor log for Vulkan validation errors or panics.
         comp_log = (artifacts / "compositor.log").read_text(errors="replace")

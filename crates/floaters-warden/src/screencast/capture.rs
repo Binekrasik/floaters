@@ -287,6 +287,8 @@ impl CaptureManager {
             .toplevel_order
             .iter()
             .filter_map(|tag| self.toplevels.get(tag)?.committed.clone())
+            // The picker's own window is not something to share.
+            .filter(|window| window.app_id != super::PICKER_APP_ID)
             .collect();
         SourceCatalog {
             outputs: out_list,

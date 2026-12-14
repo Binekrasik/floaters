@@ -10,6 +10,9 @@
 //! with the `thornyui` software renderer into shared memory, so the process that handles passwords
 //! never initializes a GPU driver. The surface takes the dialog card's height after each layout.
 //!
+//! The `ScreenCast` source picker is an ordinary window with a server-side title bar. The
+//! compositor keeps windows from the warden's connection above other windows.
+//!
 //! Dragging the dialog's header with the pointer or a finger asks the compositor to move the prompt
 //! with `floaters_prompt_v1.move`, and the layout switcher selects layouts with
 //! `set_keyboard_layout`. The warden binds no tablet protocol, so a stylus reaches it as the
@@ -28,7 +31,7 @@ use crate::{
     hub::{Hub, PromptId, Snapshot},
     prompt::Action,
     screencast::{
-        PickerAnswer, PickerRequest, ScreencastCommand, ScreencastHub,
+        PICKER_APP_ID, PickerAnswer, PickerRequest, ScreencastCommand, ScreencastHub,
         capture::{CaptureFrameTag, CaptureManager, CaptureSessionTag, ToplevelTag},
     },
 };
@@ -40,7 +43,8 @@ use floaters_protocols::client::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm, delegate_touch,
+    delegate_registry, delegate_seat, delegate_shm, delegate_touch, delegate_xdg_shell,
+    delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, channel},
@@ -62,6 +66,10 @@ use smithay_client_toolkit::{
         wlr_layer::{
             KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
+        },
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
@@ -113,8 +121,6 @@ use wayland_protocols::{
 /// The surface height before the first layout measured the card.
 const INITIAL_HEIGHT: u32 = 360;
 const NAMESPACE: &str = "floaters-warden";
-/// Namespace of the regular-desktop `ScreenCast` picker overlay (never enters secure mode).
-const PICKER_NAMESPACE: &str = "floaters-portal-picker";
 /// How often animations redraw while something moves.
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
@@ -162,6 +168,7 @@ pub fn run(hub: &Hub, screencast: &ScreencastHub) -> Result<std::convert::Infall
         outputs: OutputState::new(&globals, &qh),
         compositor: CompositorState::bind(&globals, &qh).context("wl_compositor")?,
         layer_shell: LayerShell::bind(&globals, &qh).context("zwlr_layer_shell_v1")?,
+        xdg_shell: XdgShell::bind(&globals, &qh).context("xdg_wm_base")?,
         shm: Shm::bind(&globals, &qh).context("wl_shm")?,
         prompt_manager,
         capture,
@@ -237,13 +244,15 @@ struct Active {
     presented: bool,
 }
 
-/// The regular-desktop `ScreenCast` source picker popup on screen.
+/// The regular-desktop `ScreenCast` source picker window on screen.
 struct ActivePicker {
     host: AppHost<PickerApp>,
     outbox: PickerOutbox,
     reply: Option<async_channel::Sender<PickerAnswer>>,
-    layer: LayerSurface,
+    window: Window,
+    /// The logical size drawn at, set once the compositor configured the window.
     size: Option<(u32, u32)>,
+    /// The content's logical size, which is also the window's minimum and maximum size.
     requested: (u32, u32),
     scale: i32,
     pool: Option<SlotPool>,
@@ -258,6 +267,7 @@ struct Runtime {
     outputs: OutputState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    xdg_shell: XdgShell,
     shm: Shm,
     prompt_manager: Option<FloatersPromptManagerV1>,
     capture: CaptureManager,
@@ -428,31 +438,26 @@ impl Runtime {
         self.close_picker(PickerAnswer::Cancelled);
         self.publish_catalog();
         let catalog = self.screencast.catalog();
+        let config = PickerConfig {
+            requester_name: request.requester_name,
+            allow_monitors: request.allow_monitors,
+            allow_windows: request.allow_windows,
+            multiple: request.multiple,
+            persist_requested: request.persist_requested,
+        };
         let surface = self.compositor.create_surface(&self.qh);
-        let layer = self.layer_shell.create_layer_surface(
-            &self.qh,
-            surface,
-            Layer::Overlay,
-            Some(PICKER_NAMESPACE),
-            None,
-        );
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        let window =
+            self.xdg_shell
+                .create_window(surface, WindowDecorations::RequestServer, &self.qh);
+        window.set_title(config.title());
+        window.set_app_id(PICKER_APP_ID);
         let width = logical(PICKER_WIDTH);
-        layer.set_size(width, INITIAL_HEIGHT);
-        layer.commit();
+        window.set_min_size(Some((width, INITIAL_HEIGHT)));
+        window.set_max_size(Some((width, INITIAL_HEIGHT)));
+        window.commit();
         let outbox = PickerOutbox::default();
         let mut host = AppHost::new(
-            PickerApp::new(
-                PickerConfig {
-                    requester_name: request.requester_name,
-                    allow_monitors: request.allow_monitors,
-                    allow_windows: request.allow_windows,
-                    multiple: request.multiple,
-                    persist_requested: request.persist_requested,
-                },
-                catalog,
-                Rc::clone(&outbox),
-            ),
+            PickerApp::new(config, catalog, Rc::clone(&outbox)),
             HostOptions::new(TextSystem::new()),
         );
         host.start(LayerSettings::default());
@@ -461,7 +466,7 @@ impl Runtime {
             host,
             outbox,
             reply: Some(request.reply),
-            layer,
+            window,
             size: None,
             requested: (width, INITIAL_HEIGHT),
             scale: 1,
@@ -638,9 +643,21 @@ impl Runtime {
         {
             let height = logical(card.height);
             if height > 0 && height != picker.requested.1 {
+                // The window takes the content's height; the next frame commits the new limits
+                // with a buffer of that size.
                 picker.requested.1 = height;
-                picker.layer.set_size(picker.requested.0, height);
-                picker.layer.commit();
+                picker.window.set_min_size(Some(picker.requested));
+                picker.window.set_max_size(Some(picker.requested));
+                if picker.size.is_some() {
+                    picker.size = Some(picker.requested);
+                    picker.needs_draw = true;
+                    #[expect(clippy::cast_precision_loss, reason = "small integers")]
+                    picker.host.resized(
+                        WindowId::MAIN,
+                        Size::new(picker.requested.0 as f32, height as f32),
+                        picker.scale as f32,
+                    );
+                }
             }
         }
         let Some((width, height)) = picker.size else {
@@ -663,10 +680,10 @@ impl Runtime {
         let mut scene = Scene::new(scale as f32);
         picker.host.paint(WindowId::MAIN, &mut scene);
         picker.host.end_frame();
-        if !commit_layer_frame(
+        if !commit_surface_frame(
             shm,
             &qh,
-            &picker.layer,
+            picker.window.wl_surface(),
             &mut picker.pool,
             &scene,
             (pixel_width, pixel_height),
@@ -708,16 +725,16 @@ impl Runtime {
     fn is_picker_surface(&self, surface: &WlSurface) -> bool {
         self.picker
             .as_ref()
-            .is_some_and(|picker| picker.layer.wl_surface() == surface)
+            .is_some_and(|picker| picker.window.wl_surface() == surface)
     }
 }
 
 /// Draws `scene` into a shared memory buffer of `pixel_width` by `pixel_height` and commits it to
-/// `layer`. Returns whether a frame went out.
-fn commit_layer_frame(
+/// `surface`. Returns whether a frame went out.
+fn commit_surface_frame(
     shm: &Shm,
     qh: &QueueHandle<Runtime>,
-    layer: &LayerSurface,
+    surface: &WlSurface,
     pool_slot: &mut Option<SlotPool>,
     scene: &Scene,
     (pixel_width, pixel_height): (u32, u32),
@@ -774,7 +791,6 @@ fn commit_layer_frame(
         tracing::warn!(pixel_width, pixel_height, "draw the dialog");
         return false;
     }
-    let surface = layer.wl_surface();
     surface.set_buffer_scale(scale);
     surface.damage_buffer(0, 0, width_i32, height_i32);
     surface.frame(qh, surface.clone());
@@ -782,7 +798,7 @@ fn commit_layer_frame(
         tracing::warn!(%error, "attach the dialog buffer");
         return false;
     }
-    layer.commit();
+    surface.commit();
     true
 }
 
@@ -794,7 +810,15 @@ fn commit_frame(
     size: (u32, u32),
     scale: i32,
 ) -> bool {
-    commit_layer_frame(shm, qh, &active.layer, &mut active.pool, scene, size, scale)
+    commit_surface_frame(
+        shm,
+        qh,
+        active.layer.wl_surface(),
+        &mut active.pool,
+        scene,
+        size,
+        scale,
+    )
 }
 
 fn dialog_width() -> u32 {
@@ -836,7 +860,7 @@ impl CompositorHandler for Runtime {
         } else if let Some(picker) = self
             .picker
             .as_mut()
-            .filter(|picker| picker.layer.wl_surface() == surface)
+            .filter(|picker| picker.window.wl_surface() == surface)
         {
             picker.scale = factor.max(1);
             picker.needs_draw = true;
@@ -870,7 +894,7 @@ impl CompositorHandler for Runtime {
         } else if let Some(picker) = self
             .picker
             .as_mut()
-            .filter(|picker| picker.layer.wl_surface() == surface)
+            .filter(|picker| picker.window.wl_surface() == surface)
         {
             picker.frame_pending = false;
         }
@@ -900,12 +924,6 @@ impl LayerShellHandler for Runtime {
         if let Some(active) = self.active.as_ref().filter(|active| active.layer == *layer) {
             tracing::warn!("the compositor closed the prompt surface");
             self.hub.act(active.id, active.revision, Action::Cancel);
-        } else if self
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.layer == *layer)
-        {
-            self.close_picker(PickerAnswer::Cancelled);
         }
     }
 
@@ -939,20 +957,37 @@ impl LayerShellHandler for Runtime {
                 Size::new(size.0 as f32, size.1 as f32),
                 active.scale as f32,
             );
-        } else if let Some(picker) = self.picker.as_mut().filter(|picker| picker.layer == *layer) {
-            let (width, height) = configure.new_size;
-            let size = (
-                if width == 0 {
-                    picker.requested.0
-                } else {
-                    width
-                },
-                if height == 0 {
-                    picker.requested.1
-                } else {
-                    height
-                },
-            );
+        }
+    }
+}
+
+impl WindowHandler for Runtime {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.window == *window)
+        {
+            self.close_picker(PickerAnswer::Cancelled);
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        window: &Window,
+        _: WindowConfigure,
+        _: u32,
+    ) {
+        // The picker has a fixed size, its content's, whatever size the compositor suggests.
+        if let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.window == *window)
+            && picker.size != Some(picker.requested)
+        {
+            let size = picker.requested;
             picker.size = Some(size);
             picker.needs_draw = true;
             #[expect(clippy::cast_precision_loss, reason = "small integers")]
@@ -1616,4 +1651,6 @@ delegate_keyboard!(Runtime);
 delegate_pointer!(Runtime);
 delegate_touch!(Runtime);
 delegate_layer!(Runtime);
+delegate_xdg_shell!(Runtime);
+delegate_xdg_window!(Runtime);
 delegate_registry!(Runtime);

@@ -1030,6 +1030,17 @@ impl State {
                 };
                 let external_id = self.next_window_id;
                 self.next_window_id = next_id;
+                // The warden's windows (the ScreenCast source picker) answer a request another
+                // application is waiting on, so they stay above ordinary windows.
+                if surface
+                    .wl_surface()
+                    .client()
+                    .and_then(|client| client.get_data::<ClientState>().map(ClientState::role))
+                    == Some(Role::Prompter)
+                    && let Err(error) = self.policy.set_always_on_top(id, true)
+                {
+                    tracing::warn!(?error, "keep the warden window on top");
+                }
                 self.windows.insert(
                     id,
                     ManagedWindow {

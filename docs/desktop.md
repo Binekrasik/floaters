@@ -135,7 +135,7 @@ sudo ./scripts/install-portal.sh
 
 This installs `data/floaters.portal` and `data/floaters-portals.conf` under `/usr/share/xdg-desktop-portal/` (honoring `PREFIX` and `DESTDIR`) and restarts `xdg-desktop-portal.service`. Remove them with `sudo ./scripts/uninstall-portal.sh`.
 
-ScreenCast opens its monitor/window picker as an always-on-top popup on the normal desktop (without entering secure mode) and streams to PipeWire via `ext-image-copy-capture-v1`, `ext-image-capture-source-v1`, `ext-foreign-toplevel-list-v1`, `wl_output` v4, and DMA-BUF or SHM buffers.
+ScreenCast opens its monitor/window picker as an ordinary window with a compositor title bar, kept on top of other windows, on the normal desktop (without entering secure mode) and streams to PipeWire via `ext-image-copy-capture-v1`, `ext-image-capture-source-v1`, `ext-foreign-toplevel-list-v1`, `wl_output` v4, and DMA-BUF or SHM buffers.
 
 ## Display settings (`floaters-display-settings`)
 

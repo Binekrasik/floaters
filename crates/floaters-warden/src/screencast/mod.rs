@@ -80,6 +80,9 @@ impl OutputInfo {
     }
 }
 
+/// App ID of the source picker window, which the picker leaves out of its window list.
+pub const PICKER_APP_ID: &str = "floaters-portal-picker";
+
 /// Information about a live mapped toplevel from `ext-foreign-toplevel-list-v1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowInfo {
