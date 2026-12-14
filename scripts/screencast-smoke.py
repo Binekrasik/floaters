@@ -355,6 +355,15 @@ def main():
         # Verify the magenta desktop window is still visible around the centered popup (not blurred/hidden!).
         assert picker_shot["magenta_pixels"] > 10_000, "desktop should remain live behind regular-desktop picker"
 
+        # Dragging the header moves the picker like any window.
+        x, y, _, _ = picker["geometry"]
+        session.input("motion", x=x + 60, y=y + 20)
+        session.input("button", code=272, pressed=True)
+        session.input("motion", x=x + 50, y=y + 10)
+        session.input("motion", x=x + 20, y=y - 10)
+        session.wait_for(lambda: picker_window()["geometry"][:2] == [x - 40, y - 30], "picker moved by its header")
+        session.input("button", code=272, pressed=False)
+
         tap(KEY_ESC)
         cancel_out, cancel_err = cancel_proc.communicate(timeout=15)
         assert cancel_proc.returncode == 0, f"cancel driver failed: {cancel_out}\n{cancel_err}"

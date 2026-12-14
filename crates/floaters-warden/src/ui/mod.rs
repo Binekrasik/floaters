@@ -10,8 +10,9 @@
 //! with the `thornyui` software renderer into shared memory, so the process that handles passwords
 //! never initializes a GPU driver. The surface takes the dialog card's height after each layout.
 //!
-//! The `ScreenCast` source picker is an ordinary window with a server-side title bar. The
-//! compositor keeps windows from the warden's connection above other windows.
+//! The `ScreenCast` source picker is an ordinary window that draws its own decorations; dragging
+//! its header moves it with `xdg_toplevel.move`. The compositor keeps windows from the warden's
+//! connection above other windows.
 //!
 //! Dragging the dialog's header with the pointer or a finger asks the compositor to move the prompt
 //! with `floaters_prompt_v1.move`, and the layout switcher selects layouts with
@@ -25,7 +26,10 @@ mod widgets;
 
 use self::{
     dialog::{CARD, Dialog, Layout, Message, Outbox, WIDTH},
-    picker::{PICKER_CARD, PICKER_WIDTH, PickerApp, PickerConfig, PickerMessage, PickerOutbox},
+    picker::{
+        CARD_WIDTH, MARGIN, PICKER_CARD, PICKER_WIDTH, PickerApp, PickerConfig, PickerMessage,
+        PickerOutbox,
+    },
 };
 use crate::{
     hub::{Hub, PromptId, Snapshot},
@@ -68,7 +72,7 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
         xdg::{
-            XdgShell,
+            XdgShell, XdgSurface as _,
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
@@ -252,7 +256,7 @@ struct ActivePicker {
     window: Window,
     /// The logical size drawn at, set once the compositor configured the window.
     size: Option<(u32, u32)>,
-    /// The content's logical size, which is also the window's minimum and maximum size.
+    /// The content's logical size, the card and its shadow margin.
     requested: (u32, u32),
     scale: i32,
     pool: Option<SlotPool>,
@@ -285,8 +289,8 @@ struct Runtime {
     caps_lock: bool,
     layouts: Vec<Layout>,
     layout: u32,
-    /// The serial of the last pointer button press or touch down on the prompt, which a move
-    /// needs.
+    /// The serial of the last pointer button press or touch down on the prompt or the picker,
+    /// which a move needs.
     press_serial: Option<u32>,
     active: Option<Active>,
     picker: Option<ActivePicker>,
@@ -446,14 +450,13 @@ impl Runtime {
             persist_requested: request.persist_requested,
         };
         let surface = self.compositor.create_surface(&self.qh);
-        let window =
-            self.xdg_shell
-                .create_window(surface, WindowDecorations::RequestServer, &self.qh);
+        let window = self
+            .xdg_shell
+            .create_window(surface, WindowDecorations::None, &self.qh);
         window.set_title(config.title());
         window.set_app_id(PICKER_APP_ID);
         let width = logical(PICKER_WIDTH);
-        window.set_min_size(Some((width, INITIAL_HEIGHT)));
-        window.set_max_size(Some((width, INITIAL_HEIGHT)));
+        set_picker_geometry(&window, (width, INITIAL_HEIGHT));
         window.commit();
         let outbox = PickerOutbox::default();
         let mut host = AppHost::new(
@@ -562,7 +565,16 @@ impl Runtime {
             if picker.host.is_animating(WindowId::MAIN) {
                 picker.host.animate(WindowId::MAIN, now);
             }
-            let _ = picker.host.take_requests();
+            for request in picker.host.take_requests() {
+                // The header is the picker's only drag area; it draws no other window controls
+                // but the close button, which answers through close_requested.
+                if let HostRequest::Action(_, WindowAction::Drag) = request
+                    && let (Some(seat), Some(serial)) =
+                        (self.seats.seats().next(), self.press_serial)
+                {
+                    picker.window.move_(&seat, serial);
+                }
+            }
             let answer = picker.outbox.borrow_mut().take();
             if let Some(answer) = answer {
                 self.close_picker(answer);
@@ -646,8 +658,7 @@ impl Runtime {
                 // The window takes the content's height; the next frame commits the new limits
                 // with a buffer of that size.
                 picker.requested.1 = height;
-                picker.window.set_min_size(Some(picker.requested));
-                picker.window.set_max_size(Some(picker.requested));
+                set_picker_geometry(&picker.window, picker.requested);
                 if picker.size.is_some() {
                     picker.size = Some(picker.requested);
                     picker.needs_draw = true;
@@ -819,6 +830,19 @@ fn commit_frame(
         size,
         scale,
     )
+}
+
+/// Gives the picker window the geometry of its card inside the `size` surface, shadow margin
+/// excluded, and fixes the window at that size.
+fn set_picker_geometry(window: &Window, size: (u32, u32)) {
+    let margin = logical(MARGIN);
+    let card = (
+        logical(CARD_WIDTH),
+        size.1.saturating_sub(margin.saturating_mul(2)).max(1),
+    );
+    window.set_window_geometry(margin, margin, card.0, card.1);
+    window.set_min_size(Some(card));
+    window.set_max_size(Some(card));
 }
 
 fn dialog_width() -> u32 {
@@ -1293,6 +1317,7 @@ impl TouchHandler for Runtime {
             }
         } else if self.is_picker_surface(&surface) {
             self.picker_touches.insert(id);
+            self.press_serial = Some(serial);
             if let Some(picker) = &mut self.picker {
                 picker.host.input(
                     WindowId::MAIN,

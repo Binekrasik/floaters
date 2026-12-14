@@ -1,24 +1,30 @@
 //! Regular-desktop source picker window for `org.freedesktop.impl.portal.ScreenCast`.
 //!
-//! The picker is the content of an ordinary window: the compositor draws its title bar with
-//! [`PickerConfig::title`] and its close button. Below that sit the requester line, a
-//! screen/window selector built from `thornyui` controls, and a footer with "Close" and "Select"
-//! buttons.
+//! The window draws its own decorations as a native `thornyui` system popup card: no application
+//! title bar, a header that moves the window when dragged, the close button in the top-right
+//! corner where the title bar would sit, a screen/window selector built from `thornyui` controls,
+//! and a footer with "Close" and "Select" buttons. The card's drop shadow falls in a transparent
+//! margin outside the window geometry.
+use super::widgets::frame;
 use crate::screencast::{PickerAnswer, SelectedSource, SourceCatalog};
 use std::{cell::RefCell, rc::Rc};
 use thornyui_app::{
     App, AppContext, AppEvent, Axis, Element, Event, EventCx, Key, LayoutCx, PaintCx,
     PointerButton, Size, Status, Widget, WidgetExt as _, WindowId,
-    thornyui::{Bounds, Theme, ThemeOptions, Transparency, rgba, theme::ColorScheme},
+    thornyui::{Bounds, FontWeight, Theme, ThemeOptions, Transparency, rgba, theme::ColorScheme},
     widgets::{
-        Align, Insets, button, checkbox, container, hstack, multiline_text, radio, scroll_view,
-        spacer, text, vstack,
+        Align, Insets, WindowControl, button, checkbox, container, drag_area, hstack,
+        multiline_text, radio, scroll_view, spacer, text, vstack, window_button,
     },
 };
 
-/// Logical width of the picker window's content.
-pub const PICKER_WIDTH: f32 = 480.0;
-/// Element name whose measured height sets the window height.
+/// Logical width of the picker card, which is the window geometry's width.
+pub const CARD_WIDTH: f32 = 480.0;
+/// Transparent margin around the card for its drop shadow, outside the window geometry.
+pub const MARGIN: f32 = 28.0;
+/// Total Wayland surface logical width.
+pub const PICKER_WIDTH: f32 = CARD_WIDTH + 2.0 * MARGIN;
+/// Element name whose measured height sets the Wayland surface height.
 pub const PICKER_CARD: &str = "screencast-picker-card";
 /// Named elements for automated verification and focus.
 pub const SELECT_BUTTON: &str = "screencast-select";
@@ -26,6 +32,8 @@ pub const SELECT_BUTTON: &str = "screencast-select";
 pub const CLOSE_BUTTON: &str = "screencast-close";
 
 const PADDING: f32 = 24.0;
+const CLOSE_WIDTH: f32 = 46.0;
+const CLOSE_HEIGHT: f32 = 36.0;
 const FOOTER_SHADE: u32 = 0x0000_0033;
 const LIST_MAX_HEIGHT: f32 = 280.0;
 
@@ -54,7 +62,7 @@ pub enum PickerMessage {
     Persist(bool),
     /// Confirmed the selection ("Select" button or Enter).
     Confirm,
-    /// Dismissed the dialog ("Close" button or Escape).
+    /// Dismissed the dialog ("Close" button, top-right close button, or Escape).
     Cancel,
 }
 
@@ -78,7 +86,7 @@ pub struct PickerConfig {
 }
 
 impl PickerConfig {
-    /// The window title, which names what the requester may capture.
+    /// The dialog's heading and window title, which names what the requester may capture.
     #[must_use]
     pub const fn title(&self) -> &'static str {
         match (self.allow_monitors, self.allow_windows) {
@@ -170,18 +178,35 @@ impl PickerApp {
         *self.outbox.borrow_mut() = Some(answer);
     }
 
-    fn requester(&self) -> Option<Element<PickerMessage>> {
-        if self.config.requester_name.is_empty() {
-            return None;
+    fn header(&self) -> Element<PickerMessage> {
+        let mut titles = vec![Element::from(
+            text(self.config.title())
+                .size(18.0)
+                .weight(FontWeight::SEMIBOLD),
+        )];
+        if !self.config.requester_name.is_empty() {
+            titles.push(
+                text(format!(
+                    "{} wants to capture your desktop",
+                    self.config.requester_name
+                ))
+                .size(12.0)
+                .color(self.theme.text_secondary)
+                .into(),
+            );
         }
-        Some(
-            multiline_text(format!(
-                "{} wants to capture your desktop",
-                self.config.requester_name
-            ))
-            .color(self.theme.text_secondary)
-            .into(),
-        )
+        let row = hstack([Element::from(vstack(titles).spacing(2.0)), spacer().into()]);
+        // Dragging anywhere on the header but the close button moves the window.
+        let title = drag_area(container(row).padding(Insets {
+            top: 20.0,
+            right: 0.0,
+            bottom: 8.0,
+            left: PADDING,
+        }));
+        let close = container(window_button(WindowControl::Close))
+            .width(CLOSE_WIDTH)
+            .height(CLOSE_HEIGHT);
+        hstack([Element::from(title), close.into()]).into()
     }
 
     fn tabs(&self) -> Option<Element<PickerMessage>> {
@@ -375,9 +400,6 @@ impl App for PickerApp {
 
     fn view(&self, _window: WindowId) -> Element<PickerMessage> {
         let mut body: Vec<Element<PickerMessage>> = Vec::new();
-        if let Some(requester) = self.requester() {
-            body.push(requester);
-        }
         if let Some(tabs) = self.tabs() {
             body.push(tabs);
         }
@@ -389,19 +411,25 @@ impl App for PickerApp {
                     .into(),
             );
         }
-        let content = container(
+        let card = frame(
             vstack([
+                self.header(),
                 container(vstack(body).spacing(12.0).align(Align::Stretch))
-                    .padding(Insets::symmetric(20.0, PADDING))
+                    .padding(Insets {
+                        top: 8.0,
+                        right: PADDING,
+                        bottom: 20.0,
+                        left: PADDING,
+                    })
                     .into(),
                 self.footer(),
             ])
             .align(Align::Stretch),
-        )
-        .width(PICKER_WIDTH)
-        .background(self.theme.menu_fill)
-        .name(PICKER_CARD);
-        vstack([content, spacer().into()]).into()
+        );
+        let card = container(container(card).width(CARD_WIDTH))
+            .padding(MARGIN)
+            .name(PICKER_CARD);
+        vstack([card, spacer().into()]).into()
     }
 
     fn event(&self, _window: WindowId, event: &AppEvent) -> Option<PickerMessage> {
