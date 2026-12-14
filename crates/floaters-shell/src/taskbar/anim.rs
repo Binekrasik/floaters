@@ -1416,6 +1416,8 @@ mod tests {
                     minimized: *minimized,
                     placement: (*placement).to_owned(),
                     always_on_top: false,
+                    icon_name: None,
+                    icon_path: None,
                 })
                 .collect(),
             outputs: Vec::new(),

@@ -323,6 +323,7 @@ impl<D: XdgToplevelIconHandler> Dispatch<XdgToplevelIconV1, XdgToplevelIconUserD
                         "Request made after the icon has been assigned to a toplevel via 'set_icon'"
                             .to_string(),
                     );
+                    return;
                 }
 
                 data.set_icon_name(icon_name);
@@ -335,6 +336,7 @@ impl<D: XdgToplevelIconHandler> Dispatch<XdgToplevelIconV1, XdgToplevelIconUserD
                         "Request made after the icon has been assigned to a toplevel via 'set_icon'"
                             .to_string(),
                     );
+                    return;
                 }
 
                 let Some(shm) = buffer.data::<ShmBufferUserData>() else {
@@ -346,11 +348,11 @@ impl<D: XdgToplevelIconHandler> Dispatch<XdgToplevelIconV1, XdgToplevelIconUserD
                     return;
                 };
 
-                if shm.data.width != shm.data.height {
+                if shm.data.width <= 0 || shm.data.width != shm.data.height || scale < 1 {
                     dh.post_error(
                         icon,
                         xdg_toplevel_icon_v1::Error::InvalidBuffer as u32,
-                        "The wl_buffer must be a square".to_string(),
+                        "The wl_buffer must be a positive square with scale >= 1".to_string(),
                     );
                     return;
                 };
@@ -368,7 +370,9 @@ impl<D: XdgToplevelIconHandler> Dispatch<XdgToplevelIconV1, XdgToplevelIconUserD
                 });
                 data.add_buffer(buffer.clone(), scale, shm);
             }
-            Request::Destroy => {}
+            Request::Destroy => {
+                data.unregister_all_hooks();
+            }
             _ => unreachable!(),
         }
     }

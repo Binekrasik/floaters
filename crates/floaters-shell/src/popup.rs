@@ -895,7 +895,7 @@ impl Shell {
                             target.title.clone()
                         };
                         Some(MenuEntry {
-                            icon: RowIcon::App(target.app_id.clone()),
+                            icon: RowIcon::App(crate::switcher::icons::window_icon(target, None)),
                             ..MenuEntry::plain(
                                 thornyui::text::single_line(&name),
                                 MenuAction::Activate(*window),
@@ -1286,8 +1286,7 @@ impl Shell {
         if group.windows.is_empty() {
             return;
         }
-        let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
-        self.queue_icons([group.icon.clone()], layout::PICKER_ICON, scale, cx);
+        self.queue_picker_icons(display, &group, cx);
         let anchor = self
             .panels
             .get(&display)
@@ -1534,6 +1533,25 @@ impl Shell {
         self.dismiss_surface(picker.surface, cx);
     }
 
+    fn queue_picker_icons(
+        &mut self,
+        display: DisplayId,
+        group: &crate::groups::TaskGroup,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
+        let mut picker_icons = vec![group.icon.clone()];
+        for &window_id in &group.windows {
+            if let Some(target) = self.window(window_id) {
+                picker_icons.push(crate::switcher::icons::window_icon(
+                    target,
+                    Some(&group.icon),
+                ));
+            }
+        }
+        self.queue_icons(picker_icons, layout::PICKER_ICON, scale, cx);
+    }
+
     /// Reconciles the open picker with the current group: drops closed windows, keeps the
     /// selection where possible and closes when none remain.
     pub(crate) fn refresh_picker(&mut self, cx: &mut ShellContext<'_>) {
@@ -1555,6 +1573,7 @@ impl Shell {
             self.close_picker(cx);
             return;
         }
+        self.queue_picker_icons(display, &group, cx);
         let unchanged = self
             .picker
             .as_ref()

@@ -430,11 +430,26 @@ impl DrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         event: bool,
     ) -> Result<(), Error> {
+        self.page_flip_with_tearing(planes, event, false).map(|_| ())
+    }
+
+    /// Page-flip the underlying [`crtc`](drm::control::crtc), optionally attempting an
+    /// asynchronous (tearing) flip when `allow_tearing` is true and the driver supports it.
+    ///
+    /// Returns `Ok(true)` if the flip was submitted asynchronously, or `Ok(false)` if it
+    /// fell back to synchronized presentation.
+    #[profiling::function]
+    pub fn page_flip_with_tearing<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+        allow_tearing: bool,
+    ) -> Result<bool, Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event),
+            DrmSurfaceInternal::Atomic(surf) => surf.page_flip_with_tearing(planes, event, allow_tearing),
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
-                surf.page_flip(fb, event)
+                surf.page_flip_with_tearing(fb, event, allow_tearing)
             }
         }
     }

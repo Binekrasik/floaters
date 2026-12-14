@@ -277,6 +277,23 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .context("register presentation wakeups")?;
     }
     state.dmabuf_global(&renderer)?;
+    if let Some(dev_id) = renderer.render_device()
+        && let Ok(node) = smithay::backend::drm::DrmNode::from_dev_id(dev_id)
+        && let Some(path) = node.dev_path()
+        && let Ok(file) = std::fs::File::options().read(true).write(true).open(&path)
+    {
+        let drm_fd = smithay::backend::drm::DrmDeviceFd::new(smithay::utils::DeviceFd::from(
+            std::os::fd::OwnedFd::from(file),
+        ));
+        if smithay::wayland::drm_syncobj::supports_syncobj_eventfd(&drm_fd) {
+            state.syncobj = Some(
+                smithay::wayland::drm_syncobj::DrmSyncobjState::new::<State>(
+                    &display.handle(),
+                    drm_fd,
+                ),
+            );
+        }
+    }
     let output = Output::new(
         "Wayland-1".into(),
         PhysicalProperties {
@@ -377,6 +394,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         state.poll_configuration_if_due();
         display.flush_clients().context("flush nested input")?;
         state.render_nested()?;
+        let now = Duration::from(state.clock.now());
+        state.service_commit_timing_and_fifo(now);
         state.service_captures();
         state.follow_switcher_chrome();
         display
@@ -391,6 +410,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         let timeout = nested_deadline
             .into_iter()
             .chain(state.capture.next_deadline(now))
+            .chain(state.next_timing_deadline(now))
             .min()
             .map(|deadline| deadline.saturating_sub(now));
         compositor_loop
@@ -584,6 +604,7 @@ impl State {
             nested.callback_deadline = now.saturating_add(Duration::from_nanos(16_666_667));
         }
         crate::scene::update_surface_outputs(&surfaces, &nested.output, &result.states);
+        let mut fifo_signaled = Vec::new();
         for surface in surfaces {
             send_frames_surface_tree(
                 &surface,
@@ -592,7 +613,10 @@ impl State {
                 None,
                 surface_primary_scanout_output,
             );
+            crate::fifo::clear_surface_tree(&surface, Some(&nested.output), &mut fifo_signaled);
         }
+        self.finish_blocker_clears(fifo_signaled);
+        self.fifo.prune();
         Ok(())
     }
 }

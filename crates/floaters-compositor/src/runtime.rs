@@ -100,6 +100,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         &display.handle(),
         u32::try_from(state.clock.id() as i32).expect("monotonic clock ID is positive"),
     );
+    crate::commit_timing::init(&display.handle());
     let backend = NativeBackend::new(
         session.clone(),
         options.device.as_deref(),
@@ -221,6 +222,7 @@ fn run_native_loop(
                     .chain(output.schedule.deadline(now))
             })
             .chain(state.capture.next_deadline(now))
+            .chain(state.next_timing_deadline(now))
             .min();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop

@@ -1330,6 +1330,8 @@ impl State {
         reason = "admission, cursor updates and the scene of every output share one pass"
     )]
     pub(crate) fn render(&mut self) -> Result<()> {
+        let now = Duration::from(self.clock.now());
+        self.service_commit_timing_and_fifo(now);
         let Some(backend) = &mut self.backend else {
             return Ok(());
         };
@@ -1346,10 +1348,40 @@ impl State {
         });
         let mut caption_hover: Option<Option<(floaters_core::WindowId, crate::actions::Action)>> =
             None;
+        let mut fifo_signaled = Vec::new();
         for step in 0..output_count {
             let index = multi_order.as_ref().map_or(step, |order| order[step]);
             self.poll_input()?;
             let now = Duration::from_micros(self.clock.now().as_micros());
+            let (output_id, allow_tearing) = {
+                let Some(backend) = &self.backend else {
+                    break;
+                };
+                let Some(output) = backend.outputs.get(index) else {
+                    continue;
+                };
+                (
+                    output.id,
+                    !output.vrr && !output.modeset_pending && self.output_allows_tearing(output.id),
+                )
+            };
+            let pre_release_target = {
+                let Some(backend) = &mut self.backend else {
+                    break;
+                };
+                let Some(output) = backend.outputs.get_mut(index) else {
+                    continue;
+                };
+                output.schedule.set_tearing(allow_tearing);
+                if !output.vrr && !allow_tearing && output.schedule.desktop_due(now) {
+                    output.schedule.target(now)
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = pre_release_target {
+                self.release_commit_timing_for_output(output_id, target);
+            }
             let Some(backend) = &mut self.backend else {
                 break;
             };
@@ -1371,6 +1403,7 @@ impl State {
                 (self.pointer_location, self.pointer_sample),
                 self.drag_icon.is_some(),
                 now,
+                &mut fifo_signaled,
             )?;
             if !output.schedule.can_render(now) {
                 continue;
@@ -1385,6 +1418,7 @@ impl State {
                     self.pointer_location,
                     self.pointer_sample,
                     now,
+                    &mut fifo_signaled,
                 )?
             {
                 continue;
@@ -1450,11 +1484,15 @@ impl State {
                 render_started,
                 &self.clock,
                 &self.handle,
+                allow_tearing,
+                &mut fifo_signaled,
             ) {
                 output.cancel_prepared();
                 output.retry_session_frame(error, now)?;
             }
         }
+        self.finish_blocker_clears(fifo_signaled);
+        self.fifo.prune();
         Ok(())
     }
     pub(crate) fn vblank(&mut self, crtc: crtc::Handle, metadata: Option<DrmEventMetadata>) {
@@ -1477,6 +1515,7 @@ impl State {
             return;
         }
         output.observe_committed_readiness();
+        let tearing_flip = std::mem::take(&mut output.tearing_flip);
         if let Some(timing) = &mut output.timing
             && let Some(timestamp) = timestamp
         {
@@ -1485,6 +1524,7 @@ impl State {
                 timestamp.saturating_sub(timing.sampled),
             );
             let missed = !output.cursor_only
+                && !tearing_flip
                 && timing.target.is_some_and(|target| {
                     timestamp > target.saturating_add(Duration::from_millis(1))
                 });
@@ -1496,57 +1536,8 @@ impl State {
                 .frame(&output.output.name(), timing, timestamp, missed);
         }
         match output.scanout.frame_submitted() {
-            Ok(Some(mut feedback)) => {
-                let (time, seq, flags) = match metadata {
-                    Some(DrmEventMetadata {
-                        time: smithay::backend::drm::DrmEventTime::Monotonic(time),
-                        sequence,
-                    }) => (
-                        smithay::utils::Time::<Monotonic>::from(time),
-                        u64::from(sequence),
-                        wp_presentation_feedback::Kind::Vsync
-                            | wp_presentation_feedback::Kind::HwClock
-                            | wp_presentation_feedback::Kind::HwCompletion,
-                    ),
-                    _ => (self.clock.now(), 0, wp_presentation_feedback::Kind::Vsync),
-                };
-                let refresh = output
-                    .output
-                    .current_mode()
-                    .and_then(|mode| u64::try_from(mode.refresh).ok())
-                    .filter(|rate| *rate > 0)
-                    .map_or(Refresh::Unknown, |rate| {
-                        Refresh::fixed(Duration::from_nanos(1_000_000_000_000 / rate))
-                    });
-                feedback.presented(time, refresh, seq, flags);
-                if !output.cursor_only {
-                    output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
-                }
-                let timing = output.timing.take();
-                if timing.as_ref().is_some_and(|timing| timing.trial_card) {
-                    output.card_frames = output.card_frames.saturating_add(1);
-                }
-                if !output.cursor_only
-                    && let Some(timing) = &timing
-                {
-                    output.schedule.observe_frame_cost(
-                        timing
-                            .rendered
-                            .saturating_add(timing.readiness.unwrap_or_default())
-                            .saturating_add(timing.commit_cpu.unwrap_or_default()),
-                    );
-                }
-                let interval = output
-                    .output
-                    .current_mode()
-                    .and_then(|mode| u64::try_from(mode.refresh).ok())
-                    .filter(|refresh| *refresh > 0)
-                    .map(|refresh| Duration::from_nanos(1_000_000_000_000 / refresh));
-                if let Some(frame) = output.schedule.completed(timestamp, interval)
-                    && let (Some(timestamp), Some(timing)) = (timestamp, &timing)
-                {
-                    output.perf.presented(timestamp, frame, timing);
-                }
+            Ok(Some(feedback)) => {
+                present_vblank_feedback(output, feedback, metadata, tearing_flip, self.clock.now());
             }
             Ok(None) => {
                 output.schedule.completed(None, None);
@@ -1557,6 +1548,76 @@ impl State {
                 output.schedule.reset();
             }
         }
+    }
+}
+
+fn present_vblank_feedback(
+    output: &mut NativeOutput,
+    mut feedback: OutputPresentationFeedback,
+    metadata: Option<DrmEventMetadata>,
+    tearing_flip: bool,
+    fallback_now: smithay::utils::Time<Monotonic>,
+) {
+    let timestamp = metadata.and_then(|metadata| match metadata.time {
+        smithay::backend::drm::DrmEventTime::Monotonic(time) => Some(time),
+        smithay::backend::drm::DrmEventTime::Realtime(_) => None,
+    });
+    let vsync_flag = if tearing_flip {
+        wp_presentation_feedback::Kind::empty()
+    } else {
+        wp_presentation_feedback::Kind::Vsync
+    };
+    let (time, seq, flags) = match metadata {
+        Some(DrmEventMetadata {
+            time: smithay::backend::drm::DrmEventTime::Monotonic(time),
+            sequence,
+        }) => (
+            smithay::utils::Time::<Monotonic>::from(time),
+            u64::from(sequence),
+            vsync_flag
+                | wp_presentation_feedback::Kind::HwClock
+                | wp_presentation_feedback::Kind::HwCompletion,
+        ),
+        _ => (fallback_now, 0, vsync_flag),
+    };
+    let refresh = output
+        .output
+        .current_mode()
+        .and_then(|mode| u64::try_from(mode.refresh).ok())
+        .filter(|rate| *rate > 0)
+        .map_or(Refresh::Unknown, |rate| {
+            Refresh::fixed(Duration::from_nanos(1_000_000_000_000 / rate))
+        });
+    feedback.presented(time, refresh, seq, flags);
+    if !output.cursor_only {
+        output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
+    }
+    let timing = output.timing.take();
+    if timing.as_ref().is_some_and(|timing| timing.trial_card) {
+        output.card_frames = output.card_frames.saturating_add(1);
+    }
+    if !output.cursor_only
+        && let Some(timing) = &timing
+    {
+        output.schedule.observe_frame_cost(
+            timing
+                .rendered
+                .saturating_add(timing.readiness.unwrap_or_default())
+                .saturating_add(timing.commit_cpu.unwrap_or_default()),
+        );
+    }
+    let interval = output
+        .output
+        .current_mode()
+        .and_then(|mode| u64::try_from(mode.refresh).ok())
+        .filter(|refresh| *refresh > 0)
+        .map(|refresh| Duration::from_nanos(1_000_000_000_000 / refresh));
+    if let Some(frame) = output
+        .schedule
+        .completed((!tearing_flip).then_some(timestamp).flatten(), interval)
+        && let (Some(timestamp), Some(timing)) = (timestamp, &timing)
+    {
+        output.perf.presented(timestamp, frame, timing);
     }
 }
 
@@ -1617,7 +1678,7 @@ impl NativeOutput {
             .sync
             .as_ref()
             .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached);
-        if ready && !frame.hardware_cursor {
+        if ready && (!frame.hardware_cursor || frame.allow_tearing) {
             return Some(now);
         }
         if !ready && (!self.scanout.supports_fencing() || self.schedule.hold_fenced_commit()) {
@@ -1687,6 +1748,10 @@ impl NativeOutput {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-output prepared-frame submission helper"
+    )]
     fn advance_prepared(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -1695,6 +1760,7 @@ impl NativeOutput {
         pointer: (Point<f64, Logical>, Option<Duration>),
         drag_icon: bool,
         now: Duration,
+        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) -> Result<()> {
         if self
             .prepared_commit_at(now)
@@ -1720,7 +1786,7 @@ impl NativeOutput {
                     if let Some(frame) = &mut self.prepared {
                         frame.timing.cursor = shown;
                     }
-                    self.send_cursor_frames(cursor, now);
+                    self.send_cursor_frames(cursor, now, fifo_signaled);
                 } else {
                     // A cursor that hid, left this output or now travels with a drag icon is
                     // removed. One the plane cannot show stays as prepared until the next
@@ -1764,12 +1830,20 @@ impl NativeOutput {
             .sync
             .as_ref()
             .is_some_and(|sync| !sync.is_reached());
+        let allow_tearing = frame.allow_tearing && !self.vrr && !self.modeset_pending;
         let commit_started = std::time::Instant::now();
-        if let Err(error) = self.scanout.queue_frame(frame.feedback) {
-            self.scanout.discard_prepared_frame();
-            self.schedule.cancel_render();
-            return Err(anyhow::Error::new(error).context("queue ready KMS frame"));
-        }
+        let tearing_used = match self
+            .scanout
+            .queue_frame_with_tearing(frame.feedback, allow_tearing)
+        {
+            Ok(tearing_used) => tearing_used,
+            Err(error) => {
+                self.scanout.discard_prepared_frame();
+                self.schedule.cancel_render();
+                return Err(anyhow::Error::new(error).context("queue ready KMS frame"));
+            }
+        };
+        self.tearing_flip = tearing_used;
         self.pending_buffers = frame.buffers;
         if std::mem::take(&mut self.modeset_pending) {
             if self.vrr_hold == crate::backend::VrrHold::Modeset {
@@ -1806,6 +1880,10 @@ impl NativeOutput {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-output cursor-plane update helper"
+    )]
     fn update_cursor(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -1814,6 +1892,7 @@ impl NativeOutput {
         pointer_location: Point<f64, Logical>,
         pointer_sample: Option<Duration>,
         now: Duration,
+        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) -> Result<bool> {
         let (elements, _) = cursor_elements(
             renderer,
@@ -1870,12 +1949,12 @@ impl NativeOutput {
                         now.saturating_sub(sample),
                     );
                 }
-                self.send_cursor_frames(cursor, now);
+                self.send_cursor_frames(cursor, now, fifo_signaled);
                 return Ok(true);
             }
             CursorUpdate::Unchanged => {
                 self.schedule.cursor_updated();
-                self.send_cursor_frames(cursor, now);
+                self.send_cursor_frames(cursor, now, fifo_signaled);
                 if !self.schedule.can_render(now) {
                     return Ok(true);
                 }
@@ -1896,11 +1975,13 @@ impl NativeOutput {
         &self,
         cursor: &smithay::input::pointer::CursorImageStatus,
         now: Duration,
+        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) {
         if let smithay::input::pointer::CursorImageStatus::Surface(surface) = cursor {
             send_frames_surface_tree(surface, &self.output, now, None, |_, _| {
                 Some(self.output.clone())
             });
+            crate::fifo::clear_surface_tree(surface, None, fifo_signaled);
         }
     }
     #[expect(
@@ -1917,6 +1998,8 @@ impl NativeOutput {
         render_started: std::time::Instant,
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
+        allow_tearing: bool,
+        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) -> Result<()> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
@@ -2122,6 +2205,7 @@ impl NativeOutput {
                 buffers: scanout_guards,
                 timing,
                 hardware_cursor,
+                allow_tearing,
             });
         }
         let now = clock.now();
@@ -2133,6 +2217,7 @@ impl NativeOutput {
                 None,
                 surface_primary_scanout_output,
             );
+            crate::fifo::clear_surface_tree(&surface, Some(&self.output), fifo_signaled);
         }
         let schedule = &mut self.schedule;
         self.backdrops

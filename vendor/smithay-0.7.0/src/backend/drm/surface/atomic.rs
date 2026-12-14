@@ -5,6 +5,7 @@ use drm::control::Device as ControlDevice;
 use drm::control::{
     connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane, property, AtomicCommitFlags, Mode, PlaneType,
 };
+use drm::{Device as DrmDeviceTrait, DriverCapability};
 
 #[cfg(debug_assertions)]
 use std::collections::HashMap;
@@ -858,6 +859,17 @@ impl AtomicDrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         event: bool,
     ) -> Result<(), Error> {
+        self.page_flip_with_tearing(planes, event, false).map(|_| ())
+    }
+
+    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
+    #[profiling::function]
+    pub fn page_flip_with_tearing<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+        allow_tearing: bool,
+    ) -> Result<bool, Error> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
         }
@@ -877,27 +889,49 @@ impl AtomicDrmSurface {
             &*planes,
         )?;
 
+        let base_flags = if event {
+            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+        } else {
+            AtomicCommitFlags::NONBLOCK
+        };
+        let can_async = allow_tearing
+            && matches!(
+                self.fd
+                    .get_driver_capability(DriverCapability::AtomicASyncPageFlip),
+                Ok(1)
+            );
+
         // .. and without `AtomicCommitFlags::AllowModeset`.
         // If we would set anything here, that would require a modeset, this would fail,
         // indicating a problem in our assumptions.
-        trace!(?planes, "Queueing page flip: {:?}", req);
-        let res = self
-            .fd
-            .atomic_commit(
-                if event {
-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
-                } else {
-                    AtomicCommitFlags::NONBLOCK
-                },
-                req.build()?,
-            )
-            .map_err(|source| {
-                Error::Access(AccessError {
-                    errmsg: "Page flip commit failed",
-                    dev: self.fd.dev_path(),
-                    source,
-                })
-            });
+        trace!(?planes, can_async, "Queueing page flip: {:?}", req);
+        let (res, tearing_used) = if can_async {
+            match self
+                .fd
+                .atomic_commit(base_flags | AtomicCommitFlags::PAGE_FLIP_ASYNC, req.build()?)
+            {
+                Ok(()) => (Ok(()), true),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    trace!(?err, "Async page flip rejected by kernel; falling back to vsync");
+                    (self.fd.atomic_commit(base_flags, req.build()?), false)
+                }
+                Err(err) => (Err(err), false),
+            }
+        } else {
+            (self.fd.atomic_commit(base_flags, req.build()?), false)
+        };
+        let res = res.map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Page flip commit failed",
+                dev: self.fd.dev_path(),
+                source,
+            })
+        });
 
         if res.is_ok() {
             for plane in planes.iter() {
@@ -909,7 +943,7 @@ impl AtomicDrmSurface {
             }
         }
 
-        res
+        res.map(|()| tearing_used)
     }
 
     // this helper function disconnects the plane.

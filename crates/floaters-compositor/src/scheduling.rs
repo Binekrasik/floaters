@@ -100,6 +100,10 @@ const LATCH_DECAY_HITS: u32 = 60;
 /// Minimum step by which `latch_penalty` decays once [`LATCH_DECAY_HITS`] frames land on time.
 const LATCH_DECAY_MIN: Duration = Duration::from_micros(100);
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-output frame scheduling flags"
+)]
 pub(crate) struct Schedule {
     scheduler: FrameScheduler,
     pending: Option<Presentation>,
@@ -127,6 +131,7 @@ pub(crate) struct Schedule {
     interval: Duration,
     retry: Duration,
     capacity_blocked: bool,
+    tearing: bool,
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -149,6 +154,7 @@ impl Default for Schedule {
             interval: Duration::from_nanos(16_666_667),
             retry: Duration::ZERO,
             capacity_blocked: false,
+            tearing: false,
         }
     }
 }
@@ -198,6 +204,10 @@ impl Schedule {
     }
     pub(crate) fn set_cursor_plane(&mut self, assigned: bool) {
         self.hardware_cursor = assigned;
+    }
+    /// Enables immediate (unlatched) rendering while a fullscreen tearing client drives this output.
+    pub(crate) fn set_tearing(&mut self, tearing: bool) {
+        self.tearing = tearing;
     }
     /// Whether a frame still rendering should wait for its fence in userspace instead of
     /// going to KMS with it: the output shows a hardware cursor and each of the recent
@@ -264,7 +274,7 @@ impl Schedule {
     /// output was idle, fewer than [`LATCH_COSTS`] frame costs are known, or the lead
     /// covers the whole interval, which renders at once.
     fn latch_deadline(&self, now: Duration) -> Option<Duration> {
-        if self.cost_samples < LATCH_COSTS {
+        if self.tearing || self.cost_samples < LATCH_COSTS {
             return None;
         }
         let active = self
@@ -295,6 +305,31 @@ impl Schedule {
         if let Some(prepared) = &mut self.rendering {
             prepared.frame.latched = true;
         }
+    }
+    /// Wakeup time for a `wp_commit_timer_v1` target on this fixed-refresh output.
+    ///
+    /// When the output has a known refresh phase, returns `refresh - latch_lead` for the
+    /// earliest refresh at or after `target_presentation`, so the commit unblocks in time to
+    /// latch for that refresh without presenting early. Returns `target_presentation` without a
+    /// known phase.
+    pub(crate) fn commit_timing_wakeup(
+        &self,
+        target_presentation: Duration,
+        now: Duration,
+    ) -> Duration {
+        let Some(first_refresh) = self.target(now) else {
+            return target_presentation;
+        };
+        let lead = self.latch_lead().min(self.interval);
+        let refresh = if target_presentation <= first_refresh {
+            first_refresh
+        } else {
+            let delta = target_presentation.saturating_sub(first_refresh);
+            let interval_ns = self.interval.as_nanos().max(1);
+            let steps = u32::try_from(delta.as_nanos().div_ceil(interval_ns)).unwrap_or(u32::MAX);
+            first_refresh.saturating_add(self.interval.saturating_mul(steps))
+        };
+        refresh.saturating_sub(lead)
     }
     /// Records one desktop frame's CPU render, submission-to-fence readiness and KMS commit time.
     pub(crate) fn observe_frame_cost(&mut self, cost: Duration) {

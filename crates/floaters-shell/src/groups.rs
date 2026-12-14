@@ -121,12 +121,28 @@ pub(crate) fn build(source: &GroupSource<'_>) -> Vec<TaskGroup> {
             groups.len() - 1
         });
         let group = &mut groups[index];
+        if (window.icon_name.is_some() || window.icon_path.is_some())
+            && !group_has_window_icon(&group.icon)
+        {
+            let desktop_icon = group
+                .desktop_id
+                .as_deref()
+                .and_then(|id| source.catalog.find(id))
+                .and_then(|app| app.icon.as_deref());
+            if !group.pinned || desktop_icon.is_none() {
+                group.icon = crate::switcher::icons::window_icon(window, desktop_icon);
+            }
+        }
         group.windows.push(window.id);
         if snapshot.focused == Some(window.id) && !window.minimized {
             group.focused = true;
         }
     }
     groups
+}
+
+fn group_has_window_icon(icon: &str) -> bool {
+    icon.contains('\0') || std::path::Path::new(icon).is_absolute()
 }
 
 fn new_running_group(
@@ -139,13 +155,12 @@ fn new_running_group(
         Identity::Desktop(id) => source.catalog.find(id),
         Identity::AppId(_) | Identity::Window(_) => None,
     };
+    let desktop_icon = application.and_then(|app| app.icon.as_deref());
     TaskGroup {
         key,
         desktop_id: application.map(|app| app.id.clone()),
         name: application.map_or_else(|| window_label(window).to_owned(), |app| app.name.clone()),
-        icon: application
-            .and_then(|app| app.icon.clone())
-            .unwrap_or_else(|| window.app_id.clone()),
+        icon: crate::switcher::icons::window_icon(window, desktop_icon),
         windows: Vec::new(),
         pinned: false,
         focused: false,
@@ -181,6 +196,8 @@ mod tests {
                 minimized: *minimized,
                 placement: "floating".to_owned(),
                 always_on_top: false,
+                icon_name: None,
+                icon_path: None,
             })
             .collect();
         Snapshot {
@@ -310,5 +327,28 @@ mod tests {
         assert_eq!(groups[0].name, "gone-app");
         assert!(groups[1].pending);
         assert!(!groups[1].missing_entry);
+    }
+
+    #[test]
+    fn toplevel_icon_supplies_taskbar_group_icon_for_unpinned_and_iconless_pinned_apps() {
+        let catalog = catalog();
+        let mut snap = snapshot(
+            &[
+                (1, "com.mojang.minecraft", 0, 1, false),
+                (2, "org.gnome.Calculator", 0, 1, false),
+            ],
+            Some(1),
+        );
+        snap.windows[0].icon_path = Some("/run/user/1000/floaters/icons/grass.png".to_owned());
+        snap.windows[1].icon_path = Some("/run/user/1000/floaters/icons/calc.png".to_owned());
+        let built = groups(&snap, &catalog, &["org.gnome.Calculator"], None);
+        assert_eq!(
+            built[0].icon, "/run/user/1000/floaters/icons/calc.png\0org.gnome.Calculator",
+            "pinned group without a desktop icon adopts the running window's toplevel icon"
+        );
+        assert_eq!(
+            built[1].icon, "/run/user/1000/floaters/icons/grass.png\0com.mojang.minecraft",
+            "unpinned app without a desktop file uses its compositor-cached toplevel icon"
+        );
     }
 }

@@ -394,6 +394,12 @@ pub struct Window {
     /// Whether the window stays above windows that are not kept on top.
     #[serde(default)]
     pub always_on_top: bool,
+    /// Theme icon name supplied by the application via `xdg_toplevel_icon_v1`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_name: Option<String>,
+    /// Absolute path to a compositor-cached PNG decoded from `xdg_toplevel_icon_v1`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
 }
 /// An output and its current logical area.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

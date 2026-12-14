@@ -476,6 +476,7 @@ impl HeadlessOutput {
         render_started: Instant,
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &LoopHandle<'static, State>,
+        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) -> Result<()> {
         let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
             return Ok(());
@@ -606,6 +607,7 @@ impl HeadlessOutput {
                 None,
                 surface_primary_scanout_output,
             );
+            crate::fifo::clear_surface_tree(&surface, Some(&self.output), fifo_signaled);
         }
         let schedule = &mut self.schedule;
         self.backdrops
@@ -1178,6 +1180,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         &display.handle(),
         u32::try_from(state.clock.id() as i32).expect("monotonic clock ID is positive"),
     );
+    crate::commit_timing::init(&display.handle());
     let specs = if options.headless_outputs.is_empty() {
         vec![HeadlessOutputSpec::single(1920, 1080, 60)]
     } else {
@@ -1296,6 +1299,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .flat_map(|backend| &backend.outputs)
             .filter_map(|output| output.next_wakeup(now))
             .chain(state.capture.next_deadline(now))
+            .chain(state.next_timing_deadline(now))
             .min();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop
@@ -1314,6 +1318,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 
 impl State {
     pub(crate) fn render_headless(&mut self) -> Result<()> {
+        let now = Duration::from(self.clock.now());
+        self.service_commit_timing_and_fifo(now);
         let Some(backend) = &mut self.headless else {
             return Ok(());
         };
@@ -1341,9 +1347,25 @@ impl State {
         });
         let mut caption_hover: Option<Option<(floaters_core::WindowId, crate::actions::Action)>> =
             None;
+        let mut fifo_signaled = Vec::new();
         for step in 0..output_count {
             let index = multi_order.as_ref().map_or(step, |order| order[step]);
             let now = Duration::from_micros(self.clock.now().as_micros());
+            let pre_release = {
+                let Some(backend) = &self.headless else {
+                    break;
+                };
+                let Some(output) = backend.outputs.get(index) else {
+                    continue;
+                };
+                (output.enabled
+                    && output.schedule.can_render(now)
+                    && output.schedule.desktop_due(now))
+                .then_some((output.id, output.next_vblank))
+            };
+            if let Some((output_id, next_vblank)) = pre_release {
+                self.release_commit_timing_for_output(output_id, next_vblank);
+            }
             let Some(backend) = &mut self.headless else {
                 break;
             };
@@ -1416,11 +1438,14 @@ impl State {
                 render_started,
                 &self.clock,
                 &self.handle,
+                &mut fifo_signaled,
             ) {
                 output.cancel_prepared();
                 return Err(error);
             }
         }
+        self.finish_blocker_clears(fifo_signaled);
+        self.fifo.prune();
         Ok(())
     }
 }

@@ -491,7 +491,7 @@ impl Shell {
             .snapshot
             .windows
             .iter()
-            .map(|window| window.app_id.clone())
+            .map(|window| icons::window_icon(window, None))
             .collect();
         self.queue_icons(names, switcher::ICON_SIZE, 1.0, cx);
     }

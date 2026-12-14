@@ -253,7 +253,14 @@ impl Shell {
                     })
                 },
             );
-            app_icon(scene, &icon, icon_rect, card.icon.width);
+            let card_icon = target.map_or_else(
+                || std::sync::Arc::clone(&icon),
+                |target| {
+                    let spec = crate::switcher::icons::window_icon(target, Some(icon_name));
+                    self.app_icon(&spec, layout::PICKER_ICON, scale)
+                },
+            );
+            app_icon(scene, &card_icon, icon_rect, card.icon.width);
             label(
                 scene,
                 text,

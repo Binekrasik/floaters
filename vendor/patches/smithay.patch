@@ -93,7 +93,33 @@
  mod frame_result;
  
  use elements::*;
-@@ -850,6 +853,101 @@
+@@ -749,10 +752,24 @@
+         allow_partial_update: bool,
+         event: bool,
+     ) -> Result<(), crate::backend::drm::error::Error> {
++        self.page_flip_with_tearing(surface, supports_fencing, allow_partial_update, event, false)
++            .map(|_| ())
++    }
++
++    #[profiling::function]
++    fn page_flip_with_tearing(
++        &mut self,
++        surface: &DrmSurface,
++        supports_fencing: bool,
++        allow_partial_update: bool,
++        event: bool,
++        allow_tearing: bool,
++    ) -> Result<bool, crate::backend::drm::error::Error> {
+         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+-        surface.page_flip(
++        surface.page_flip_with_tearing(
+             self.build_planes(surface, supports_fencing, allow_partial_update),
+             event,
++            allow_tearing,
+         )
+     }
+ 
+@@ -850,6 +867,101 @@
      pixman_renderer: Option<PixmanRenderer>,
  }
  
@@ -195,7 +221,15 @@
  #[derive(Debug, thiserror::Error, Copy, Clone)]
  enum ExportBufferError {
      #[error("the buffer has no underlying storage")]
-@@ -1016,6 +1114,39 @@
+@@ -963,6 +1075,7 @@
+ struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
+     prepared_frame: PreparedFrame<A, F>,
+     user_data: U,
++    allow_tearing: bool,
+ }
+ 
+ impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
+@@ -1016,6 +1129,39 @@
      }
  }
  
@@ -235,7 +269,7 @@
  bitflags::bitflags! {
      /// Possible flags for a DMA buffer
      #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-@@ -1073,6 +1204,7 @@
+@@ -1073,6 +1219,7 @@
  
      cursor_size: Size<i32, Physical>,
      cursor_state: Option<CursorState<G>>,
@@ -243,7 +277,7 @@
  
      element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
      previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
-@@ -1255,6 +1387,7 @@
+@@ -1255,6 +1402,7 @@
                          framebuffer_exporter,
                          cursor_size,
                          cursor_state,
@@ -251,7 +285,7 @@
                          surface,
                          damage_tracker,
                          output_mode_source,
-@@ -1437,6 +1570,7 @@
+@@ -1437,6 +1585,7 @@
              framebuffer_exporter,
              cursor_size,
              cursor_state,
@@ -259,7 +293,7 @@
              surface,
              damage_tracker,
              output_mode_source,
-@@ -2413,6 +2547,180 @@
+@@ -2413,6 +2562,180 @@
          Ok(frame_reference)
      }
  
@@ -440,7 +474,86 @@
      /// Queues the current frame for scan-out.
      ///
      /// If `render_frame` has not been called prior to this function or returned no damage
-@@ -2752,6 +3060,12 @@
+@@ -2431,6 +2754,16 @@
+     /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
+     #[profiling::function]
+     pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
++        self.queue_frame_with_tearing(user_data, false).map(|_| ())
++    }
++
++    /// Queues the current frame for scan-out, optionally requesting an asynchronous tearing flip
++    /// when `allow_tearing` is true and no modeset is pending.
++    ///
++    /// Returns `Ok(true)` if the frame was immediately submitted as an async tearing flip, or
++    /// `Ok(false)` otherwise.
++    #[profiling::function]
++    pub fn queue_frame_with_tearing(&mut self, user_data: U, allow_tearing: bool) -> FrameResult<bool, A, F> {
+         if !self.surface.is_active() {
+             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
+         }
+@@ -2456,11 +2789,13 @@
+         self.queued_frame = Some(QueuedFrame {
+             prepared_frame,
+             user_data,
++            allow_tearing,
+         });
+         if self.pending_frame.is_none() {
+-            self.submit()?;
++            self.submit()
++        } else {
++            Ok(false)
+         }
+-        Ok(())
+     }
+ 
+     /// Commits the current frame for scan-out.
+@@ -2527,24 +2862,36 @@
+     }
+ 
+     #[profiling::function]
+-    fn submit(&mut self) -> FrameResult<(), A, F> {
++    fn submit(&mut self) -> FrameResult<bool, A, F> {
+         let QueuedFrame {
+             mut prepared_frame,
+             user_data,
++            allow_tearing,
+         } = self.queued_frame.take().unwrap();
+ 
+         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
+-        let flip = if self.surface.commit_pending() {
+-            prepared_frame
+-                .frame
+-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
++        let (flip, tearing_used) = if self.surface.commit_pending() {
++            (
++                prepared_frame
++                    .frame
++                    .commit(&self.surface, self.supports_fencing, allow_partial_update, true),
++                false,
++            )
+         } else {
+-            prepared_frame
+-                .frame
+-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
++            match prepared_frame.frame.page_flip_with_tearing(
++                &self.surface,
++                self.supports_fencing,
++                allow_partial_update,
++                true,
++                allow_tearing,
++            ) {
++                Ok(tearing) => (Ok(()), tearing),
++                Err(err) => (Err(err), false),
++            }
+         };
+ 
+-        self.handle_flip(prepared_frame, Some(user_data), flip)
++        self.handle_flip(prepared_frame, Some(user_data), flip)?;
++        Ok(tearing_used)
+     }
+ 
+     fn handle_flip(
+@@ -2752,6 +3099,12 @@
          &self.surface
      }
  
@@ -453,7 +566,7 @@
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -3201,156 +3515,137 @@
+@@ -3201,156 +3554,137 @@
              plane_info.handle
          );
  
@@ -728,7 +841,7 @@
          };
  
          let src = Rectangle::from_size(cursor_buffer_size).to_f64();
-@@ -3362,12 +3657,9 @@
+@@ -3362,12 +3696,9 @@
                  dst,
                  alpha: 1.0,
                  transform: Transform::Normal,
@@ -743,7 +856,7 @@
              damage_clips: None,
              plane_claim,
              sync: None,
-@@ -4207,24 +4499,12 @@
+@@ -4207,24 +4538,12 @@
      let bo_format = bo.format().code;
      let bo_stride = bo.stride();
  
@@ -774,14 +887,235 @@
      };
  
      match underlying_storage {
---- a/src/backend/libinput/mod.rs
-+++ b/src/backend/libinput/mod.rs
-@@ -48,6 +48,168 @@
-             token: None,
-             span,
-         }
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -5,6 +5,7 @@
+ use drm::control::{
+     connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane, property, AtomicCommitFlags, Mode, PlaneType,
+ };
++use drm::{Device as DrmDeviceTrait, DriverCapability};
+ 
+ #[cfg(debug_assertions)]
+ use std::collections::HashMap;
+@@ -858,6 +859,17 @@
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         event: bool,
+     ) -> Result<(), Error> {
++        self.page_flip_with_tearing(planes, event, false).map(|_| ())
 +    }
 +
++    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
++    #[profiling::function]
++    pub fn page_flip_with_tearing<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        event: bool,
++        allow_tearing: bool,
++    ) -> Result<bool, Error> {
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+@@ -877,27 +889,49 @@
+             &*planes,
+         )?;
+ 
++        let base_flags = if event {
++            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
++        } else {
++            AtomicCommitFlags::NONBLOCK
++        };
++        let can_async = allow_tearing
++            && matches!(
++                self.fd
++                    .get_driver_capability(DriverCapability::AtomicASyncPageFlip),
++                Ok(1)
++            );
++
+         // .. and without `AtomicCommitFlags::AllowModeset`.
+         // If we would set anything here, that would require a modeset, this would fail,
+         // indicating a problem in our assumptions.
+-        trace!(?planes, "Queueing page flip: {:?}", req);
+-        let res = self
+-            .fd
+-            .atomic_commit(
+-                if event {
+-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+-                } else {
+-                    AtomicCommitFlags::NONBLOCK
+-                },
+-                req.build()?,
+-            )
+-            .map_err(|source| {
+-                Error::Access(AccessError {
+-                    errmsg: "Page flip commit failed",
+-                    dev: self.fd.dev_path(),
+-                    source,
+-                })
+-            });
++        trace!(?planes, can_async, "Queueing page flip: {:?}", req);
++        let (res, tearing_used) = if can_async {
++            match self
++                .fd
++                .atomic_commit(base_flags | AtomicCommitFlags::PAGE_FLIP_ASYNC, req.build()?)
++            {
++                Ok(()) => (Ok(()), true),
++                Err(err)
++                    if matches!(
++                        err.raw_os_error(),
++                        Some(libc::EINVAL | libc::EOPNOTSUPP)
++                    ) =>
++                {
++                    trace!(?err, "Async page flip rejected by kernel; falling back to vsync");
++                    (self.fd.atomic_commit(base_flags, req.build()?), false)
++                }
++                Err(err) => (Err(err), false),
++            }
++        } else {
++            (self.fd.atomic_commit(base_flags, req.build()?), false)
++        };
++        let res = res.map_err(|source| {
++            Error::Access(AccessError {
++                errmsg: "Page flip commit failed",
++                dev: self.fd.dev_path(),
++                source,
++            })
++        });
+ 
+         if res.is_ok() {
+             for plane in planes.iter() {
+@@ -909,7 +943,7 @@
+             }
+         }
+ 
+-        res
++        res.map(|()| tearing_used)
+     }
+ 
+     // this helper function disconnects the plane.
+--- a/src/backend/drm/surface/legacy.rs
++++ b/src/backend/drm/surface/legacy.rs
+@@ -1,4 +1,5 @@
+ use drm::control::{connector, crtc, encoder, framebuffer, Device as ControlDevice, Mode, PageFlipFlags};
++use drm::{Device as DrmDeviceTrait, DriverCapability};
+ 
+ use std::collections::HashSet;
+ use std::sync::{
+@@ -334,6 +335,17 @@
+     #[instrument(level = "trace", parent = &self.span, skip(self))]
+     #[profiling::function]
+     pub fn page_flip(&self, framebuffer: framebuffer::Handle, event: bool) -> Result<(), Error> {
++        self.page_flip_with_tearing(framebuffer, event, false).map(|_| ())
++    }
++
++    #[instrument(level = "trace", parent = &self.span, skip(self))]
++    #[profiling::function]
++    pub fn page_flip_with_tearing(
++        &self,
++        framebuffer: framebuffer::Handle,
++        event: bool,
++        allow_tearing: bool,
++    ) -> Result<bool, Error> {
+         trace!("Queueing Page flip");
+ 
+         if !self.active.load(Ordering::SeqCst) {
+@@ -347,18 +359,48 @@
+             *dpms = true;
+         }
+ 
+-        ControlDevice::page_flip(
+-            &*self.fd,
+-            self.crtc,
+-            framebuffer,
+-            if event {
+-                PageFlipFlags::EVENT
+-            } else {
+-                PageFlipFlags::empty()
+-            },
+-            None,
+-        )
+-        .map_err(|source| {
++        let base_flags = if event {
++            PageFlipFlags::EVENT
++        } else {
++            PageFlipFlags::empty()
++        };
++        let can_async = allow_tearing
++            && matches!(
++                self.fd.get_driver_capability(DriverCapability::ASyncPageFlip),
++                Ok(1)
++            );
++
++        let (res, tearing_used) = if can_async {
++            match ControlDevice::page_flip(
++                &*self.fd,
++                self.crtc,
++                framebuffer,
++                base_flags | PageFlipFlags::ASYNC,
++                None,
++            ) {
++                Ok(()) => (Ok(()), true),
++                Err(err)
++                    if matches!(
++                        err.raw_os_error(),
++                        Some(libc::EINVAL | libc::EOPNOTSUPP)
++                    ) =>
++                {
++                    trace!(?err, "Legacy async page flip rejected; falling back to vsync");
++                    (
++                        ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, base_flags, None),
++                        false,
++                    )
++                }
++                Err(err) => (Err(err), false),
++            }
++        } else {
++            (
++                ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, base_flags, None),
++                false,
++            )
++        };
++
++        res.map(|()| tearing_used).map_err(|source| {
+             Error::Access(AccessError {
+                 errmsg: "Failed to page flip",
+                 dev: self.fd.dev_path(),
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -430,11 +430,26 @@
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         event: bool,
+     ) -> Result<(), Error> {
++        self.page_flip_with_tearing(planes, event, false).map(|_| ())
++    }
++
++    /// Page-flip the underlying [`crtc`](drm::control::crtc), optionally attempting an
++    /// asynchronous (tearing) flip when `allow_tearing` is true and the driver supports it.
++    ///
++    /// Returns `Ok(true)` if the flip was submitted asynchronously, or `Ok(false)` if it
++    /// fell back to synchronized presentation.
++    #[profiling::function]
++    pub fn page_flip_with_tearing<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        event: bool,
++        allow_tearing: bool,
++    ) -> Result<bool, Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event),
++            DrmSurfaceInternal::Atomic(surf) => surf.page_flip_with_tearing(planes, event, allow_tearing),
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+-                surf.page_flip(fb, event)
++                surf.page_flip_with_tearing(fb, event, allow_tearing)
+             }
+         }
+     }
+--- a/src/backend/libinput/mod.rs
++++ b/src/backend/libinput/mod.rs
+@@ -50,6 +50,168 @@
+         }
+     }
+ 
 +    /// Dispatches a bounded batch of ready events without waiting, preserving libinput order.
 +    /// Call again before sleeping if 256 events were delivered.
 +    pub fn dispatch_new_events<F>(&mut self, mut callback: F) -> io::Result<usize>
@@ -942,9 +1276,11 @@
 +            }
 +
 +        Ok(count)
-     }
-
++    }
++
      /// Returns a reference to the underlying libinput context
+     pub fn context(&self) -> &libinput::Libinput {
+         &self.context
 @@ -716,158 +878,7 @@
          F: FnMut(Self::Event, &mut ()) -> Self::Ret,
      {
@@ -1103,7 +1439,7 @@
 -            }
 +            while self.dispatch_new_events(&mut callback)? == 256 {}
          }
-
+ 
          Ok(PostAction::Continue)
 --- a/src/backend/session/libseat.rs
 +++ b/src/backend/session/libseat.rs
@@ -1111,9 +1447,9 @@
                      }
                      SeatEvent::Disable => {
                          internal.active.store(false, Ordering::SeqCst);
-+                        callback(SessionEvent::PauseSession, &mut ());
-                         internal.seat.borrow_mut().disable().unwrap();
--                        callback(SessionEvent::PauseSession, &mut ());
+-                        internal.seat.borrow_mut().disable().unwrap();
+                         callback(SessionEvent::PauseSession, &mut ());
++                        internal.seat.borrow_mut().disable().unwrap();
                      }
                  },
                  channel::Event::Closed => {
@@ -1139,7 +1475,7 @@
 +            .or_else(|| handle.current_focus());
 +        handle.motion(data, focus, event);
      }
-
+ 
      fn relative_motion(
 --- a/src/input/touch/grab.rs
 +++ b/src/input/touch/grab.rs
@@ -1156,11 +1492,11 @@
 +        handle.down(data, focus, event, seq);
          self.touch_points += 1;
      }
-
+ 
 --- a/src/input/touch/mod.rs
 +++ b/src/input/touch/mod.rs
 @@ -621,10 +621,8 @@
-
+ 
      fn cancel(&mut self, data: &mut D, seat: &Seat<D>, seq: Serial) {
          for state in self.focus.values_mut() {
 -            if state.current.map(|c| c >= state.pending).unwrap_or(false) {
@@ -1175,19 +1511,30 @@
 +++ b/src/wayland/seat/pointer.rs
 @@ -249,7 +249,7 @@
              pointer.wl_pointer.leave(self, serial, time);
-
+ 
              with_pointer_constraint(self, &pointer, |constraint| {
 -                if let Some(constraint) = constraint {
 +                if let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) {
                      constraint.deactivate();
                  }
              });
+--- a/src/wayland/shm/mod.rs
++++ b/src/wayland/shm/mod.rs
+@@ -493,7 +493,7 @@
+ 
+     pub(crate) fn remove_destruction_hook(&self, hook_id: HookId) {
+         let mut guard = self.destruction_hooks.lock().unwrap();
+-        if let Some(id) = guard.iter().position(|hook| hook.id != hook_id) {
++        if let Some(id) = guard.iter().position(|hook| hook.id == hook_id) {
+             guard.remove(id);
+         }
+     }
 --- a/src/wayland/tablet_manager/tablet_tool.rs
 +++ b/src/wayland/tablet_manager/tablet_tool.rs
 @@ -314,6 +314,17 @@
          self.inner.lock().unwrap().instances.push(wl_tool.downgrade());
      }
-
+ 
 +    /// Whether the client owning `surface` has an object for this tool, so tablet events
 +    /// focused on `surface` reach it.
 +    pub fn has_instance_for(&self, surface: &WlSurface) -> bool {
@@ -1222,14 +1569,57 @@
 +        return true;
 +    };
 +    let viewport = viewport.lock().unwrap();
-
+ 
      if let Some(viewport) = &*viewport {
          let mut guard = states.cached_state.get::<ViewportCachedState>();
+--- a/src/wayland/xdg_toplevel_icon.rs
++++ b/src/wayland/xdg_toplevel_icon.rs
+@@ -323,6 +323,7 @@
+                         "Request made after the icon has been assigned to a toplevel via 'set_icon'"
+                             .to_string(),
+                     );
++                    return;
+                 }
+ 
+                 data.set_icon_name(icon_name);
+@@ -335,6 +336,7 @@
+                         "Request made after the icon has been assigned to a toplevel via 'set_icon'"
+                             .to_string(),
+                     );
++                    return;
+                 }
+ 
+                 let Some(shm) = buffer.data::<ShmBufferUserData>() else {
+@@ -346,11 +348,11 @@
+                     return;
+                 };
+ 
+-                if shm.data.width != shm.data.height {
++                if shm.data.width <= 0 || shm.data.width != shm.data.height || scale < 1 {
+                     dh.post_error(
+                         icon,
+                         xdg_toplevel_icon_v1::Error::InvalidBuffer as u32,
+-                        "The wl_buffer must be a square".to_string(),
++                        "The wl_buffer must be a positive square with scale >= 1".to_string(),
+                     );
+                     return;
+                 };
+@@ -368,7 +370,9 @@
+                 });
+                 data.add_buffer(buffer.clone(), scale, shm);
+             }
+-            Request::Destroy => {}
++            Request::Destroy => {
++                data.unregister_all_hooks();
++            }
+             _ => unreachable!(),
+         }
+     }
 --- a/src/xwayland/xserver.rs
 +++ b/src/xwayland/xserver.rs
 @@ -349,7 +349,7 @@
              trace!(?res, "read from XWayland displayfd");
-
+ 
              match res {
 -                Ok(0) => return Ok(None),
 +                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Xwayland exited before readiness")),
@@ -1241,7 +1631,7 @@
 @@ -268,6 +268,11 @@
      /// [`X11Wm`] getter for a given ID.
      fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
-
+ 
 +    /// An EWMH ping was returned through the root window.
 +    fn pong(&mut self, xwm: XwmId, window: X11Surface, timestamp: u32) {
 +        let _ = (xwm, window, timestamp);
@@ -1261,7 +1651,7 @@
 @@ -907,9 +913,13 @@
              span,
          };
-
+ 
 -        let event_handle = handle.clone();
 +        // Event sources must not retain the loop that owns them and its native seat.
 +        let event_handle = handle.downgrade();
@@ -1276,14 +1666,14 @@
 @@ -1159,6 +1169,7 @@
                  .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
          }
-
+ 
 +        self.conn.flush()?;
          Ok(())
      }
-
+ 
 @@ -1245,11 +1256,14 @@
          }
-
+ 
          let selection_type = selection.type_;
 -        let loop_handle_clone = loop_handle.clone();
 +        let transfer_handle = loop_handle.downgrade();
@@ -1328,7 +1718,7 @@
      DeleteWindow,
 +    Ping,
  }
-
+ 
  /// https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html#input_focus
 @@ -795,6 +796,7 @@
              .filter_map(|atom| match atom {
@@ -1341,7 +1731,7 @@
 @@ -931,6 +933,24 @@
          conn.flush()
      }
-
+ 
 +    /// Send an EWMH responsiveness probe, returning false when the client does not support it.
 +    pub fn send_ping(&self, timestamp: u32) -> Result<bool, ConnectionError> {
 +        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;

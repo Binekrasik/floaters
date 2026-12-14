@@ -583,7 +583,7 @@ fn inject_stylus_test_input(
     Ok(())
 }
 
-fn snapshot(state: &State) -> Snapshot {
+pub(crate) fn snapshot(state: &State) -> Snapshot {
     let focused = state
         .policy
         .focused()
@@ -595,6 +595,7 @@ fn snapshot(state: &State) -> Snapshot {
         .filter_map(|window| {
             let managed = state.windows.get(&window.id())?;
             let (title, app_id) = managed.surface.metadata();
+            let icon = crate::toplevel_icon::window_icon(managed.surface.wl_surface());
             let rect = window.geometry();
             Some(floaters_ipc::Window {
                 id: managed.external_id,
@@ -617,6 +618,8 @@ fn snapshot(state: &State) -> Snapshot {
                 }
                 .into(),
                 always_on_top: window.always_on_top(),
+                icon_name: icon.name,
+                icon_path: icon.path,
             })
         })
         .collect();

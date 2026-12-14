@@ -514,6 +514,7 @@ fn describe(
                 &card_description.preview,
                 card_description.window,
                 managed.surface.metadata(),
+                crate::toplevel_icon::window_icon(managed.surface.wl_surface()),
             )
                 .hash(&mut chrome);
             Some(card_description)

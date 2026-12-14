@@ -144,6 +144,8 @@ pub(crate) struct State {
     pub(crate) foreign_toplevel_list: ForeignToplevelListState,
     pub(crate) capture: crate::capture::CaptureState,
     pub(crate) syncobj: Option<DrmSyncobjState>,
+    pub(crate) fifo: crate::fifo::FifoState,
+    pub(crate) commit_timing: crate::commit_timing::CommitTimingState,
     pub(crate) seat: Seat<Self>,
     pub(crate) cursor: CursorImageStatus,
     client_cursor: CursorImageStatus,
@@ -152,6 +154,7 @@ pub(crate) struct State {
     pub(crate) cursor_theme: crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
     pub(crate) toplevel_drags: crate::toplevel_drag::ToplevelDrags,
+    pub(crate) toplevel_icons: crate::toplevel_icon::ToplevelIconCache,
     pub(crate) xdg_outputs: crate::xdg_output::XdgOutputs,
     drag_bounds: Option<smithay::utils::Rectangle<i32, Logical>>,
     cursor_animation: Option<RegistrationToken>,
@@ -265,11 +268,14 @@ impl State {
         PointerConstraintsState::new::<Self>(&display);
         CursorShapeManagerState::new::<Self>(&display);
         crate::toplevel_drag::init(&display);
+        crate::toplevel_icon::init(&display);
         crate::xdg_output::init(&display);
         crate::switcher::content::init(&display);
         crate::shell_surface::init(&display);
         crate::secure::init(&display);
         crate::capture::init(&display);
+        crate::fifo::init(&display);
+        crate::tearing::init(&display);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -311,6 +317,7 @@ impl State {
             cursor_theme,
             drag_icon: None,
             toplevel_drags: crate::toplevel_drag::ToplevelDrags::default(),
+            toplevel_icons: crate::toplevel_icon::ToplevelIconCache::default(),
             xdg_outputs: crate::xdg_output::XdgOutputs::default(),
             drag_bounds: None,
             cursor_animation: None,
@@ -350,6 +357,8 @@ impl State {
             next_window_id: 1,
             clock,
             syncobj: None,
+            fifo: crate::fifo::FifoState::default(),
+            commit_timing: crate::commit_timing::CommitTimingState::default(),
             interaction: None,
             caption_grab: None,
             last_caption_hover: None,
@@ -591,6 +600,115 @@ impl State {
             .outputs()
             .filter(|output| crate::scene::shows_on(&self.policy, window.output(), visual, *output))
             .collect()
+    }
+    /// Outputs that show `surface`, covering toplevels, popups, subsurfaces and layers.
+    fn surface_outputs(&self, surface: &WlSurface) -> Vec<floaters_core::OutputId> {
+        let outputs = self.committed_outputs(surface);
+        if !outputs.is_empty() {
+            return outputs;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = compositor::get_parent(&root) {
+            root = parent;
+        }
+        self.layers
+            .iter()
+            .filter(|layer| layer.surface.wl_surface() == &root)
+            .map(|layer| layer.output)
+            .collect()
+    }
+    /// Runs Smithay's `blocker_cleared` once per unique client in `clients`.
+    pub(crate) fn finish_blocker_clears(
+        &mut self,
+        clients: Vec<smithay::reexports::wayland_server::Client>,
+    ) {
+        if clients.is_empty() {
+            return;
+        }
+        let display = self.display.clone();
+        let mut seen = std::collections::HashSet::with_capacity(clients.len());
+        for client in clients {
+            if seen.insert(client.id()) {
+                self.client_compositor_state(&client)
+                    .blocker_cleared(self, &display);
+            }
+        }
+    }
+    /// Releases wall-clock-due `wp_commit_timer_v1` blockers and fallback-expired FIFO barriers.
+    pub(crate) fn service_commit_timing_and_fifo(&mut self, now: Duration) {
+        let due_timers = self.commit_timing.release_due(now);
+        self.finish_blocker_clears(due_timers);
+        let expired_fifo = self.fifo.clear_expired(now);
+        self.finish_blocker_clears(expired_fifo);
+    }
+    /// Releases `wp_commit_timer_v1` blockers for surfaces on `output_id` whose target presentation
+    /// time is at or before `presentation_target`, so the upcoming fixed-refresh render latches
+    /// them on time.
+    pub(crate) fn release_commit_timing_for_output(
+        &mut self,
+        output_id: floaters_core::OutputId,
+        presentation_target: Duration,
+    ) {
+        if !self.commit_timing.has_pending() {
+            return;
+        }
+        let mut timing = std::mem::take(&mut self.commit_timing);
+        let signaled = timing.release_for_presentation(presentation_target, |surface| {
+            self.surface_outputs(surface).contains(&output_id)
+        });
+        self.commit_timing = timing;
+        self.finish_blocker_clears(signaled);
+    }
+    /// Earliest wakeup needed for any pending FIFO fallback or `wp_commit_timer_v1` deadline.
+    pub(crate) fn next_timing_deadline(&self, now: Duration) -> Option<Duration> {
+        let fifo = self.fifo.next_deadline();
+        let commit_timing = self.commit_timing.next_deadline(now, |surface, target| {
+            let outputs = self.surface_outputs(surface);
+            if let Some(backend) = &self.backend
+                && backend.active
+                && let Some(wakeup) = backend
+                    .outputs
+                    .iter()
+                    .filter(|output| !output.vrr && outputs.contains(&output.id))
+                    .map(|output| output.schedule.commit_timing_wakeup(target, now))
+                    .min()
+            {
+                return wakeup;
+            }
+            if let Some(headless) = &self.headless
+                && let Some(wakeup) = headless
+                    .outputs
+                    .iter()
+                    .filter(|output| output.enabled() && outputs.contains(&output.id))
+                    .map(|output| output.schedule.commit_timing_wakeup(target, now))
+                    .min()
+            {
+                return wakeup;
+            }
+            target
+        });
+        fifo.into_iter().chain(commit_timing).min()
+    }
+    /// Whether `output_id` is currently showing a fullscreen window that requested tearing and has
+    /// no compositor overlays (switcher, secure prompt, screenshot, confirmation card or recovery
+    /// prompt) covering it.
+    pub(crate) fn output_allows_tearing(&self, output_id: floaters_core::OutputId) -> bool {
+        if self.secure.is_active()
+            || self.screenshot.is_some()
+            || self.confirm.is_some()
+            || self.switcher.is_open()
+            || self.recovery_prompt.is_some()
+        {
+            return false;
+        }
+        self.policy.windows().any(|window| {
+            window.output() == output_id
+                && window.placement() == Placement::Fullscreen
+                && self.policy.is_visible(window.id())
+                && self.windows.get(&window.id()).is_some_and(|managed| {
+                    crate::tearing::surface_tree_allows_tearing(managed.surface.wl_surface())
+                })
+        })
     }
     /// Constrains `positioner` for `surface` to its output's work area, or output bounds when the
     /// owning window is fullscreen. Coordinates stay relative to the immediate parent's XDG window
@@ -1289,6 +1407,8 @@ impl CompositorHandler for State {
                 .is_some()
         });
         on_commit_buffer_handler::<Self>(surface);
+        self.fifo
+            .on_commit(surface, Duration::from(self.clock.now()));
         if self.commit_layer(surface) {
             return;
         }
@@ -1839,6 +1959,7 @@ smithay::delegate_seat!(State);
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_xdg_shell!(State);
 smithay::delegate_xdg_decoration!(State);
+smithay::delegate_xdg_toplevel_icon!(State);
 smithay::delegate_output!(State);
 smithay::delegate_dmabuf!(State);
 smithay::delegate_drm_syncobj!(State);

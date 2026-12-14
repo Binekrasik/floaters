@@ -752,10 +752,24 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         allow_partial_update: bool,
         event: bool,
     ) -> Result<(), crate::backend::drm::error::Error> {
+        self.page_flip_with_tearing(surface, supports_fencing, allow_partial_update, event, false)
+            .map(|_| ())
+    }
+
+    #[profiling::function]
+    fn page_flip_with_tearing(
+        &mut self,
+        surface: &DrmSurface,
+        supports_fencing: bool,
+        allow_partial_update: bool,
+        event: bool,
+        allow_tearing: bool,
+    ) -> Result<bool, crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
-        surface.page_flip(
+        surface.page_flip_with_tearing(
             self.build_planes(surface, supports_fencing, allow_partial_update),
             event,
+            allow_tearing,
         )
     }
 
@@ -1061,6 +1075,7 @@ where
 struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
     prepared_frame: PreparedFrame<A, F>,
     user_data: U,
+    allow_tearing: bool,
 }
 
 impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
@@ -2739,6 +2754,16 @@ where
     /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
     #[profiling::function]
     pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
+        self.queue_frame_with_tearing(user_data, false).map(|_| ())
+    }
+
+    /// Queues the current frame for scan-out, optionally requesting an asynchronous tearing flip
+    /// when `allow_tearing` is true and no modeset is pending.
+    ///
+    /// Returns `Ok(true)` if the frame was immediately submitted as an async tearing flip, or
+    /// `Ok(false)` otherwise.
+    #[profiling::function]
+    pub fn queue_frame_with_tearing(&mut self, user_data: U, allow_tearing: bool) -> FrameResult<bool, A, F> {
         if !self.surface.is_active() {
             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
         }
@@ -2764,11 +2789,13 @@ where
         self.queued_frame = Some(QueuedFrame {
             prepared_frame,
             user_data,
+            allow_tearing,
         });
         if self.pending_frame.is_none() {
-            self.submit()?;
+            self.submit()
+        } else {
+            Ok(false)
         }
-        Ok(())
     }
 
     /// Commits the current frame for scan-out.
@@ -2835,24 +2862,36 @@ where
     }
 
     #[profiling::function]
-    fn submit(&mut self) -> FrameResult<(), A, F> {
+    fn submit(&mut self) -> FrameResult<bool, A, F> {
         let QueuedFrame {
             mut prepared_frame,
             user_data,
+            allow_tearing,
         } = self.queued_frame.take().unwrap();
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
-        let flip = if self.surface.commit_pending() {
-            prepared_frame
-                .frame
-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+        let (flip, tearing_used) = if self.surface.commit_pending() {
+            (
+                prepared_frame
+                    .frame
+                    .commit(&self.surface, self.supports_fencing, allow_partial_update, true),
+                false,
+            )
         } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            match prepared_frame.frame.page_flip_with_tearing(
+                &self.surface,
+                self.supports_fencing,
+                allow_partial_update,
+                true,
+                allow_tearing,
+            ) {
+                Ok(tearing) => (Ok(()), tearing),
+                Err(err) => (Err(err), false),
+            }
         };
 
-        self.handle_flip(prepared_frame, Some(user_data), flip)
+        self.handle_flip(prepared_frame, Some(user_data), flip)?;
+        Ok(tearing_used)
     }
 
     fn handle_flip(

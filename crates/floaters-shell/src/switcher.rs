@@ -58,6 +58,7 @@ struct Card {
     preview: [u32; 4],
     title: String,
     app_id: String,
+    icon: String,
     selected: bool,
     close_hovered: bool,
 }
@@ -149,6 +150,7 @@ fn card_model(snapshot: &Snapshot, switcher: &Switcher, card: &SwitcherCard) -> 
         preview: card.preview,
         title: card_title(window),
         app_id: window.map_or_else(String::new, |window| window.app_id.clone()),
+        icon: window.map_or_else(String::new, |window| icons::window_icon(window, None)),
         selected: switcher.selected == card.window,
         close_hovered: switcher.close_hover == Some(card.window),
     }
@@ -235,7 +237,7 @@ fn paint_card(card: &Card, shell: &Shell, scene: &mut Scene, text: &mut TextSyst
                 .rounded(CARD_RADIUS),
         );
     }
-    let icon = shell.switcher_icon(&card.app_id);
+    let icon = shell.switcher_icon(&card.icon);
     scene.image(
         rect_bounds([
             x + CARD_PADDING + ICON_INSET,
@@ -447,6 +449,8 @@ mod tests {
             minimized: false,
             placement: "floating".to_owned(),
             always_on_top: false,
+            icon_name: None,
+            icon_path: None,
         };
         assert_eq!(card_title(Some(&window)), "");
         let mut untitled = window;

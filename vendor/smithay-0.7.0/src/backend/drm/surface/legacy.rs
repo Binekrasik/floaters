@@ -1,4 +1,5 @@
 use drm::control::{connector, crtc, encoder, framebuffer, Device as ControlDevice, Mode, PageFlipFlags};
+use drm::{Device as DrmDeviceTrait, DriverCapability};
 
 use std::collections::HashSet;
 use std::sync::{
@@ -334,6 +335,17 @@ impl LegacyDrmSurface {
     #[instrument(level = "trace", parent = &self.span, skip(self))]
     #[profiling::function]
     pub fn page_flip(&self, framebuffer: framebuffer::Handle, event: bool) -> Result<(), Error> {
+        self.page_flip_with_tearing(framebuffer, event, false).map(|_| ())
+    }
+
+    #[instrument(level = "trace", parent = &self.span, skip(self))]
+    #[profiling::function]
+    pub fn page_flip_with_tearing(
+        &self,
+        framebuffer: framebuffer::Handle,
+        event: bool,
+        allow_tearing: bool,
+    ) -> Result<bool, Error> {
         trace!("Queueing Page flip");
 
         if !self.active.load(Ordering::SeqCst) {
@@ -347,18 +359,48 @@ impl LegacyDrmSurface {
             *dpms = true;
         }
 
-        ControlDevice::page_flip(
-            &*self.fd,
-            self.crtc,
-            framebuffer,
-            if event {
-                PageFlipFlags::EVENT
-            } else {
-                PageFlipFlags::empty()
-            },
-            None,
-        )
-        .map_err(|source| {
+        let base_flags = if event {
+            PageFlipFlags::EVENT
+        } else {
+            PageFlipFlags::empty()
+        };
+        let can_async = allow_tearing
+            && matches!(
+                self.fd.get_driver_capability(DriverCapability::ASyncPageFlip),
+                Ok(1)
+            );
+
+        let (res, tearing_used) = if can_async {
+            match ControlDevice::page_flip(
+                &*self.fd,
+                self.crtc,
+                framebuffer,
+                base_flags | PageFlipFlags::ASYNC,
+                None,
+            ) {
+                Ok(()) => (Ok(()), true),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    trace!(?err, "Legacy async page flip rejected; falling back to vsync");
+                    (
+                        ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, base_flags, None),
+                        false,
+                    )
+                }
+                Err(err) => (Err(err), false),
+            }
+        } else {
+            (
+                ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, base_flags, None),
+                false,
+            )
+        };
+
+        res.map(|()| tearing_used).map_err(|source| {
             Error::Access(AccessError {
                 errmsg: "Failed to page flip",
                 dev: self.fd.dev_path(),

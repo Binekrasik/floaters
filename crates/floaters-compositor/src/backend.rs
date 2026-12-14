@@ -92,6 +92,7 @@ pub(crate) struct PreparedDesktop {
     pub(crate) buffers: Vec<smithay::backend::renderer::utils::Buffer>,
     pub(crate) timing: crate::latency::FrameTiming,
     pub(crate) hardware_cursor: bool,
+    pub(crate) allow_tearing: bool,
 }
 /// Most recently rendered primary-plane image on a native output, reused by zero-recomposition
 /// async screen capture.
@@ -124,6 +125,8 @@ pub(crate) struct NativeOutput {
     pub(crate) latency: crate::latency::Diagnostics,
     pub(crate) timing: Option<crate::latency::FrameTiming>,
     pub(crate) cursor_only: bool,
+    /// Whether the currently pending flip was submitted with `DRM_MODE_PAGE_FLIP_ASYNC`.
+    pub(crate) tearing_flip: bool,
     pub(crate) cursor_plane_disabled: bool,
     pub(crate) last_submission_id: u64,
     pub(crate) origin: (i32, i32),
@@ -564,6 +567,7 @@ impl NativeBackend {
                 latency: crate::latency::Diagnostics::default(),
                 timing: None,
                 cursor_only: false,
+                tearing_flip: false,
                 cursor_plane_disabled: false,
                 last_submission_id: 0,
                 origin: (x, 0),
