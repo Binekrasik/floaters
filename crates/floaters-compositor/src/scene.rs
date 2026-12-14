@@ -1330,7 +1330,6 @@ impl State {
         reason = "admission, cursor updates and the scene of every output share one pass"
     )]
     pub(crate) fn render(&mut self) -> Result<()> {
-        let caption_hover = self.caption_hover();
         let Some(backend) = &mut self.backend else {
             return Ok(());
         };
@@ -1339,11 +1338,16 @@ impl State {
         }
         backend.retire_submissions()?;
         let now = Duration::from_micros(self.clock.now().as_micros());
-        let order =
+        let output_count = backend.outputs.len();
+        let multi_order = (output_count > 1).then(|| {
             crate::scheduling::admission_order(backend.outputs.iter().enumerate().map(
                 |(index, output)| (index, output.last_rendered, output.schedule.deadline(now)),
-            ));
-        for index in order {
+            ))
+        });
+        let mut caption_hover: Option<Option<(floaters_core::WindowId, crate::actions::Action)>> =
+            None;
+        for step in 0..output_count {
+            let index = multi_order.as_ref().map_or(step, |order| order[step]);
             self.poll_input()?;
             let now = Duration::from_micros(self.clock.now().as_micros());
             let Some(backend) = &mut self.backend else {
@@ -1392,6 +1396,13 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
+            let hover = *caption_hover.get_or_insert_with(|| self.caption_hover());
+            let Some(backend) = &mut self.backend else {
+                break;
+            };
+            let Some(output) = backend.outputs.get_mut(index) else {
+                continue;
+            };
             output.last_rendered = now;
             let render_started = std::time::Instant::now();
             let overlay = match self.overlay.as_mut() {
@@ -1413,7 +1424,7 @@ impl State {
                     recovery_prompt: self.recovery_prompt.as_mut(),
                     confirm: self.confirm.as_mut(),
                     title_font: self.title_font.as_ref(),
-                    caption_hover,
+                    caption_hover: hover,
                     layers: &self.layers,
                     effects_suspended: output.effects.suspended(),
                     layer_blur: self
@@ -1909,6 +1920,10 @@ impl NativeOutput {
     ) -> Result<()> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
+        let capture_eligible = self.transform == crate::config::schema::Transform::Normal
+            && self.overscan == 0
+            && scene.overlay.is_none()
+            && scene.secure.is_none();
         self.backdrops
             .begin(self.effects.suspended(), std::time::Instant::now());
         let (elements, surfaces, guards) =
@@ -1984,6 +1999,18 @@ impl NativeOutput {
             PrimaryPlaneElement::Swapchain(element) if !empty => Some(element.sync.clone()),
             _ => None,
         };
+        if !empty {
+            if capture_eligible && result.overlay_elements.is_empty() {
+                self.update_primary_capture(
+                    renderer,
+                    &result.primary_element,
+                    sync.as_ref(),
+                    !hardware_cursor,
+                );
+            } else {
+                self.last_primary = None;
+            }
+        }
         let scanout = (!empty).then(|| {
             let output = self
                 .output
@@ -2111,5 +2138,62 @@ impl NativeOutput {
         self.backdrops
             .schedule(handle, || schedule.request_damage());
         Ok(())
+    }
+
+    fn update_primary_capture<B, F>(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        primary: &PrimaryPlaneElement<'_, B, F, SceneElement>,
+        sync: Option<&smithay::backend::renderer::sync::SyncPoint>,
+        cursor_embedded: bool,
+    ) where
+        B: smithay::backend::allocator::Buffer
+            + smithay::backend::allocator::dmabuf::AsDmabuf
+            + smithay::reexports::drm::buffer::Buffer,
+        F: smithay::backend::drm::Framebuffer,
+    {
+        match primary {
+            PrimaryPlaneElement::Swapchain(element) => {
+                let bo = element.buffer();
+                let handle = smithay::reexports::drm::buffer::Buffer::handle(bo);
+                let cached = self
+                    .primary_cache
+                    .iter()
+                    .find(|(cached_handle, _)| *cached_handle == handle)
+                    .map(|(_, image)| image.clone());
+                let image = cached.or_else(|| {
+                    let dmabuf = bo.export().ok()?;
+                    let imported = renderer.import_dmabuf_target(&dmabuf).ok()?;
+                    if self.primary_cache.len() >= 8 {
+                        self.primary_cache.remove(0);
+                    }
+                    self.primary_cache.push((handle, imported.clone()));
+                    Some(imported)
+                });
+                self.last_primary = image.map(|image| crate::backend::PrimaryCaptureSource {
+                    image,
+                    sync: sync.cloned(),
+                    cursor_embedded,
+                });
+            }
+            PrimaryPlaneElement::Element(element) => {
+                let image = smithay::backend::renderer::element::RenderElement::underlying_storage(
+                    *element, renderer,
+                )
+                .and_then(|storage| match storage {
+                    smithay::backend::renderer::element::UnderlyingStorage::Wayland(buffer) => {
+                        smithay::wayland::dmabuf::get_dmabuf(buffer)
+                            .ok()
+                            .and_then(|dmabuf| renderer.import_dmabuf_source(dmabuf).ok())
+                    }
+                    smithay::backend::renderer::element::UnderlyingStorage::Memory(_) => None,
+                });
+                self.last_primary = image.map(|image| crate::backend::PrimaryCaptureSource {
+                    image,
+                    sync: None,
+                    cursor_embedded,
+                });
+            }
+        }
     }
 }

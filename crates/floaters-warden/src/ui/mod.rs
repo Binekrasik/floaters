@@ -502,10 +502,11 @@ impl Runtime {
                 .next_wake(now)
                 .map(|wake| wake.saturating_duration_since(now))
         });
-        match (prompt_timeout, picker_timeout) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let capture_timeout = self.capture.next_deadline(now);
+        [prompt_timeout, picker_timeout, capture_timeout]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Runs after every wake: screencast events, timers, answers, layout and drawing.
@@ -514,6 +515,7 @@ impl Runtime {
             self.publish_catalog();
         }
         self.drain_screencast();
+        self.capture.pump_due_streams(&self.qh);
         let now = Instant::now();
         if let Some(active) = &mut self.active {
             active.host.tick(now);

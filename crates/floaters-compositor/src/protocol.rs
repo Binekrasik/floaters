@@ -128,6 +128,7 @@ impl PolicyScene {
 }
 pub(crate) struct State {
     pub(crate) config: Option<crate::config::Coordinator>,
+    pub(crate) config_poll_due: bool,
     pub(crate) display: DisplayHandle,
     pub(crate) handle: LoopHandle<'static, Self>,
     compositor: CompositorState,
@@ -194,6 +195,7 @@ pub(crate) struct State {
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) interaction: Option<Interaction>,
     pub(crate) caption_grab: Option<(WindowId, crate::actions::Action)>,
+    pub(crate) last_caption_hover: Option<(WindowId, crate::actions::Action)>,
     pub(crate) title_bar_click: Option<crate::input::TitleBarClick>,
     pub(crate) shortcut_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     /// A Super key held since nothing else was pressed; its release opens Start.
@@ -279,6 +281,7 @@ impl State {
         let cursor_bounds = crate::cursor::bounds(&cursor, &cursor_theme, (0.0, 0.0).into());
         let mut state = Self {
             config: None,
+            config_poll_due: false,
             compositor: CompositorState::new::<Self>(&display),
             shell: XdgShellState::new::<Self>(&display),
             xwayland: crate::xwayland::XwaylandState::new(&display),
@@ -349,6 +352,7 @@ impl State {
             syncobj: None,
             interaction: None,
             caption_grab: None,
+            last_caption_hover: None,
             title_bar_click: None,
             shortcut_keys: std::collections::HashSet::new(),
             super_tap: None,

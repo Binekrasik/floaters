@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 use wayland_client::{
     Proxy as _, QueueHandle, WEnum,
@@ -102,6 +103,7 @@ impl Drop for StreamWlBuffer {
 struct InFlightFrame {
     frame: ExtImageCopyCaptureFrameV1,
     buf_id: u64,
+    started_at: Instant,
     pts_ns: i64,
     damage: Option<(i32, i32, u32, u32)>,
 }
@@ -159,6 +161,8 @@ struct ActiveStream {
     dmabuf_formats: Vec<DmabufFormat>,
     pw: Option<PwStream>,
     streaming: bool,
+    frame_interval: Duration,
+    next_capture_at: Option<Instant>,
     buffers: HashMap<u64, StreamWlBuffer>,
     in_flight: Option<InFlightFrame>,
     start_reply: Option<async_channel::Sender<Result<StartedStream, String>>>,
@@ -433,6 +437,8 @@ impl CaptureManager {
                 dmabuf_formats: Vec::new(),
                 pw: None,
                 streaming: false,
+                frame_interval: Duration::from_nanos(16_666_667),
+                next_capture_at: None,
                 buffers: HashMap::new(),
                 in_flight: None,
                 start_reply: Some(reply),
@@ -767,6 +773,7 @@ impl CaptureManager {
                             // Only send cursor bitmap once per change.
                             cursor.meta.bitmap = None;
                         }
+                        stream.next_capture_at = Some(in_flight.started_at + stream.frame_interval);
                         pump = true;
                     }
                 }
@@ -855,34 +862,32 @@ impl CaptureManager {
                     stream_id,
                     node_id,
                     object_serial,
-                } => {
-                    if let Some(stream) = self.streams.get_mut(&stream_id)
-                        && let Some(reply) = stream.start_reply.take()
-                    {
-                        let (w, h) = stream.size.unwrap_or((1, 1));
-                        let _ = reply.try_send(Ok(StartedStream {
-                            stream_id,
-                            node_id,
-                            object_serial,
-                            source_type: stream.source_type,
-                            position: stream.position,
-                            size: (
-                                i32::try_from(w).unwrap_or(i32::MAX),
-                                i32::try_from(h).unwrap_or(i32::MAX),
-                            ),
-                        }));
-                    }
-                }
+                } => self.handle_node_ready(stream_id, node_id, object_serial),
                 PwEvent::Streaming {
                     stream_id,
                     streaming,
                 } => {
                     if let Some(stream) = self.streams.get_mut(&stream_id) {
                         stream.streaming = streaming;
+                        if !streaming {
+                            stream.next_capture_at = None;
+                        }
                     }
                     if streaming {
                         self.pump_stream(stream_id, qh);
                     }
+                }
+                PwEvent::FormatChanged {
+                    stream_id,
+                    is_dmabuf,
+                    width,
+                    height,
+                    fps_num,
+                    fps_den,
+                } => {
+                    self.handle_format_changed(
+                        stream_id, is_dmabuf, width, height, fps_num, fps_den,
+                    );
                 }
                 PwEvent::BufferAdded {
                     stream_id,
@@ -936,6 +941,57 @@ impl CaptureManager {
         }
     }
 
+    fn handle_node_ready(&mut self, stream_id: u64, node_id: u32, object_serial: u64) {
+        if let Some(stream) = self.streams.get_mut(&stream_id)
+            && let Some(reply) = stream.start_reply.take()
+        {
+            let (w, h) = stream.size.unwrap_or((1, 1));
+            let _ = reply.try_send(Ok(StartedStream {
+                stream_id,
+                node_id,
+                object_serial,
+                source_type: stream.source_type,
+                position: stream.position,
+                size: (
+                    i32::try_from(w).unwrap_or(i32::MAX),
+                    i32::try_from(h).unwrap_or(i32::MAX),
+                ),
+            }));
+        }
+    }
+
+    fn handle_format_changed(
+        &mut self,
+        stream_id: u64,
+        is_dmabuf: bool,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+    ) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        let interval_ns = if fps_num > 0 && fps_den > 0 {
+            (u128::from(fps_den).saturating_mul(1_000_000_000) / u128::from(fps_num))
+                .clamp(4_000_000, 1_000_000_000)
+        } else {
+            16_666_667
+        };
+        stream.frame_interval =
+            Duration::from_nanos(u64::try_from(interval_ns).unwrap_or(16_666_667));
+        tracing::info!(
+            stream_id,
+            label = %stream.label,
+            is_dmabuf,
+            width,
+            height,
+            fps_num,
+            fps_den,
+            "PipeWire screencast format negotiated"
+        );
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors zwp_linux_buffer_params_v1.add + create_immed parameters"
@@ -969,6 +1025,37 @@ impl CaptureManager {
         Some(buffer)
     }
 
+    /// Earliest pacing sleep duration needed before the next capture frame is due.
+    pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        self.streams
+            .values()
+            .filter(|stream| stream.streaming && stream.in_flight.is_none())
+            .filter_map(|stream| stream.next_capture_at)
+            .map(|due| due.saturating_duration_since(now))
+            .min()
+    }
+
+    /// Pumps any streaming capture whose frame-pacing deadline has arrived.
+    pub fn pump_due_streams<D>(&mut self, qh: &QueueHandle<D>)
+    where
+        D: wayland_client::Dispatch<ExtImageCopyCaptureFrameV1, CaptureFrameTag> + 'static,
+    {
+        let now = Instant::now();
+        let due_ids: Vec<u64> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, stream)| {
+                (stream.streaming
+                    && stream.in_flight.is_none()
+                    && stream.next_capture_at.is_some_and(|due| now >= due))
+                .then_some(id)
+            })
+            .collect();
+        for id in due_ids {
+            self.pump_stream(id, qh);
+        }
+    }
+
     fn pump_stream<D>(&mut self, stream_id: u64, qh: &QueueHandle<D>)
     where
         D: wayland_client::Dispatch<ExtImageCopyCaptureFrameV1, CaptureFrameTag> + 'static,
@@ -977,6 +1064,10 @@ impl CaptureManager {
             return;
         };
         if !stream.streaming || stream.in_flight.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if stream.next_capture_at.is_some_and(|due| now < due) {
             return;
         }
         let Some(pw) = &stream.pw else {
@@ -1004,9 +1095,11 @@ impl CaptureManager {
         frame.attach_buffer(&wl_buf.wl_buffer);
         frame.damage_buffer(0, 0, w, h);
         frame.capture();
+        stream.next_capture_at = None;
         stream.in_flight = Some(InFlightFrame {
             frame,
             buf_id,
+            started_at: now,
             pts_ns: 0,
             damage: None,
         });

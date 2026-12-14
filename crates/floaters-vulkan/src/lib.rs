@@ -160,6 +160,88 @@ impl OffscreenBuffer {
     }
 }
 
+/// A retained imported DMA-BUF image kept alive across capture frames so repeated captures do not
+/// re-import (`vkAllocateMemory`/`vkFreeMemory`) on every frame.
+#[derive(Clone, Debug)]
+pub struct DmabufImage {
+    image: Rc<ffi::Image>,
+}
+
+impl DmabufImage {
+    /// Image dimensions in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.image.width(), self.image.height())
+    }
+
+    /// Declared pixel format.
+    pub fn format(&self) -> Fourcc {
+        self.image.format()
+    }
+
+    /// Whether this imported DMA-BUF supports GPU transfer reads (`VK_IMAGE_USAGE_TRANSFER_SRC_BIT`).
+    pub fn can_transfer_src(&self) -> bool {
+        self.image.can_transfer_src()
+    }
+
+    /// Whether this imported DMA-BUF supports GPU transfer writes (`VK_IMAGE_USAGE_TRANSFER_DST_BIT`).
+    pub fn can_transfer_dst(&self) -> bool {
+        self.image.can_transfer_dst()
+    }
+
+    /// Returns a [`VulkanTexture`] backed by this DMA-BUF when imported with `SAMPLED` usage.
+    pub fn texture(&self) -> Option<VulkanTexture> {
+        self.image.can_sample().then(|| VulkanTexture {
+            image: Rc::clone(&self.image),
+            flipped: false,
+        })
+    }
+}
+
+/// A reusable host-visible readback buffer (preferring `HOST_CACHED` system RAM) for non-blocking
+/// GPU-to-CPU image copies started with [`VulkanRenderer::start_readback`].
+#[derive(Default)]
+pub struct ReadbackBuffer {
+    inner: Option<Rc<ffi::HostBuffer>>,
+}
+
+impl std::fmt::Debug for ReadbackBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadbackBuffer")
+            .field("allocated", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl ReadbackBuffer {
+    /// Creates an empty readback handle whose allocation is lazily sized on first readback.
+    pub const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    /// Maps the first `len` bytes of the completed readback buffer for reading.
+    ///
+    /// Call only after the [`SyncPoint`] returned by [`VulkanRenderer::start_readback`] is reached.
+    ///
+    /// # Errors
+    /// Returns an error if no readback has been allocated yet, `len` exceeds capacity, or mapping fails.
+    pub fn with_bytes<R>(&self, len: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R, Error> {
+        let buffer = self
+            .inner
+            .as_ref()
+            .ok_or(Error::Invalid("readback buffer is empty"))?;
+        ffi::with_host_bytes(buffer, len, f)
+    }
+
+    /// Returns the persistently mapped host-visible pointer and allocated byte capacity.
+    ///
+    /// Callers offloading copies to a worker thread MUST keep this [`ReadbackBuffer`] alive and
+    /// unmutated (not reused in another readback) until the worker thread finishes reading, and
+    /// must wait for the readback's [`SyncPoint`] before dereferencing the pointer.
+    pub fn mapped_ptr(&self) -> Option<(*const u8, usize)> {
+        self.inner.as_deref().and_then(ffi::HostBuffer::mapped_ptr)
+    }
+}
+
 /// A framebuffer retains its allocation and borrows the target until it is released.
 #[derive(Debug)]
 pub struct VulkanFramebuffer<'a> {
@@ -315,15 +397,122 @@ impl VulkanRenderer {
     pub fn readback(&mut self, buffer: &OffscreenBuffer) -> Result<Vec<u8>, Error> {
         self.engine.readback(&buffer.image)
     }
+    /// Starts a non-blocking GPU copy from `buffer` into `target` (`HOST_CACHED` persistently
+    /// mapped system RAM) on the dedicated capture queue and returns `(sync, byte_len)`. Read
+    /// `target` only after `sync.is_reached()`.
+    ///
+    /// # Errors
+    /// Returns errors for device mismatch, exhausted capture slots, or a failed copy submission.
+    pub fn start_readback(
+        &mut self,
+        buffer: &OffscreenBuffer,
+        target: &mut ReadbackBuffer,
+        wait: Option<&SyncPoint>,
+    ) -> Result<(SyncPoint, usize), Error> {
+        self.engine
+            .start_readback(&buffer.image, &mut target.inner, wait)
+    }
+    /// Starts a non-blocking GPU copy from an imported transfer-capable DMA-BUF `source` into
+    /// `target` on the dedicated capture queue and returns `(sync, byte_len)`.
+    ///
+    /// # Errors
+    /// Returns errors for unsupported transfer usage, exhausted capture slots, or submission failure.
+    pub fn start_readback_dmabuf(
+        &mut self,
+        source: &DmabufImage,
+        target: &mut ReadbackBuffer,
+        wait: Option<&SyncPoint>,
+    ) -> Result<(SyncPoint, usize), Error> {
+        self.engine
+            .start_readback(&source.image, &mut target.inner, wait)
+    }
+    /// Copies an offscreen image directly into a cached DMA-BUF capture target on the dedicated
+    /// async capture queue without scene re-composition or shader dispatches.
+    ///
+    /// # Errors
+    /// Returns errors for mismatched sizes/formats, missing transfer usage, or submission failure.
+    pub fn start_copy_offscreen_to_dmabuf(
+        &mut self,
+        source: &OffscreenBuffer,
+        target: &DmabufImage,
+        wait: Option<&SyncPoint>,
+    ) -> Result<SyncPoint, Error> {
+        self.engine
+            .start_copy_image(&source.image, &target.image, wait)
+    }
+    /// Copies a transfer-capable DMA-BUF (such as a composited swapchain buffer) directly into a
+    /// cached DMA-BUF capture target on the dedicated async capture queue.
+    ///
+    /// # Errors
+    /// Returns errors for mismatched sizes/formats, missing transfer usage, or submission failure.
+    pub fn start_copy_dmabuf_to_dmabuf(
+        &mut self,
+        source: &DmabufImage,
+        target: &DmabufImage,
+        wait: Option<&SyncPoint>,
+    ) -> Result<SyncPoint, Error> {
+        self.engine
+            .start_copy_image(&source.image, &target.image, wait)
+    }
+    /// Imports and retains a renderable DMA-BUF target so repeated captures reuse the Vulkan image
+    /// and memory allocation instead of calling `vkAllocateMemory` on every frame.
+    ///
+    /// # Errors
+    /// Returns errors when the DMA-BUF format/modifier or external memory import fails.
+    pub fn import_dmabuf_target(&mut self, dmabuf: &Dmabuf) -> Result<DmabufImage, Error> {
+        Ok(DmabufImage {
+            image: self.engine.import_dma(dmabuf, true)?,
+        })
+    }
+    /// Imports and retains a sampled/transfer-readable DMA-BUF source (e.g. a direct-scanout buffer).
+    ///
+    /// # Errors
+    /// Returns errors when the DMA-BUF format/modifier or external memory import fails.
+    pub fn import_dmabuf_source(&mut self, dmabuf: &Dmabuf) -> Result<DmabufImage, Error> {
+        Ok(DmabufImage {
+            image: self.engine.import_dma(dmabuf, false)?,
+        })
+    }
+    /// Binds a cached [`DmabufImage`] as a framebuffer without re-importing it.
+    ///
+    /// # Errors
+    /// Returns an error if the image belongs to another device or is not renderable.
+    pub fn bind_dmabuf_image<'a>(
+        &mut self,
+        target: &'a mut DmabufImage,
+    ) -> Result<VulkanFramebuffer<'a>, Error> {
+        self.engine.check_image(&target.image)?;
+        Ok(VulkanFramebuffer {
+            image: Rc::clone(&target.image),
+            _target: std::marker::PhantomData,
+        })
+    }
+    /// Marks the next rendered frame as background capture work so its timing does not affect
+    /// adaptive lane selection or display frame metrics.
+    pub fn mark_next_frame_background(&mut self) {
+        self.engine.mark_next_draw_background();
+    }
     /// Polls completed submission slots without blocking.
     /// # Errors
     /// Returns the Vulkan fence status error if the device failed.
     pub fn reap(&mut self) -> Result<(), Error> {
         self.engine.reap()
     }
+    /// Whether no display or capture GPU work is currently pending.
+    pub fn is_idle(&self) -> bool {
+        self.engine.is_idle()
+    }
     /// Whether a submission slot is available after the most recent `reap`.
     pub fn has_submission_capacity(&self) -> bool {
         self.engine.has_capacity()
+    }
+    /// Number of immediately available display submission slots on the active queue.
+    pub fn available_submission_slots(&self) -> usize {
+        self.engine.available_slots()
+    }
+    /// Number of immediately available capture transfer slots on the dedicated capture queue.
+    pub fn available_capture_slots(&self) -> usize {
+        self.engine.available_capture_slots()
     }
     /// Sets how many submissions each queue may have in flight, at least two. Backends that
     /// keep one prepared and one queued frame per output pass twice their output count, so

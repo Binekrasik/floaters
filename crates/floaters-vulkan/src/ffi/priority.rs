@@ -18,11 +18,17 @@ pub(super) fn extension(
     .find(|name| has(name))
 }
 
+pub(super) struct QueueRequest {
+    pub(super) family: u32,
+    pub(super) priorities: &'static [f32],
+    pub(super) high_global: bool,
+}
+
 pub(super) fn create(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     info: &vk::DeviceCreateInfo<'_>,
-    families: &[u32],
+    requests: &[QueueRequest],
     priority: GpuPriority,
     extension: Option<&CStr>,
 ) -> Result<ash::Device, vk::Result> {
@@ -30,24 +36,27 @@ pub(super) fn create(
         tracing::warn!("GPU global priority unsupported; compositor uses normal GPU priority");
     }
     with_fallback(extension.is_some(), |high| {
-        let priorities = [1.0];
         let mut globals = vec![
             vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
                 .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
-            families.len()
+            requests.len()
         ];
-        let queues: Vec<_> = families
+        let queues: Vec<_> = requests
             .iter()
             .zip(&mut globals)
-            .map(|(family, global)| {
+            .map(|(request, global)| {
                 let queue = vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(*family)
-                    .queue_priorities(&priorities);
-                if high { queue.push_next(global) } else { queue }
+                    .queue_family_index(request.family)
+                    .queue_priorities(request.priorities);
+                if high && request.high_global {
+                    queue.push_next(global)
+                } else {
+                    queue
+                }
             })
             .collect();
         let info = (*info).queue_create_infos(&queues);
-        // SAFETY: Queried features and an existing family are requested; all create-info chains live through the call.
+        // SAFETY: Queried features and existing families are requested; all create-info chains live through the call.
         let device = unsafe { instance.create_device(physical, &info, None) }?;
         if priority == GpuPriority::High {
             tracing::info!(

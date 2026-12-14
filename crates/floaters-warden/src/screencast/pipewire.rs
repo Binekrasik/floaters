@@ -61,6 +61,21 @@ pub enum PwEvent {
         /// Whether a consumer is actively receiving frames.
         streaming: bool,
     },
+    /// `PipeWire` negotiated the video format, buffer mode, and framerate cap.
+    FormatChanged {
+        /// Identifier of the local stream.
+        stream_id: u64,
+        /// True when `SPA_DATA_DmaBuf` was negotiated, false for `SPA_DATA_MemFd`.
+        is_dmabuf: bool,
+        /// Negotiated width in pixels.
+        width: u32,
+        /// Negotiated height in pixels.
+        height: u32,
+        /// Negotiated framerate numerator.
+        fps_num: u32,
+        /// Negotiated framerate denominator.
+        fps_den: u32,
+    },
     /// `PipeWire` allocated a buffer whose `fd` should be wrapped as a Wayland `wl_buffer`.
     BufferAdded {
         /// Identifier of the local stream.
@@ -138,6 +153,7 @@ struct FwPwCursorMeta {
 struct FwPwCallbacks {
     on_node_ready: extern "C" fn(*mut c_void, u32, u64),
     on_streaming: extern "C" fn(*mut c_void, bool),
+    on_format_changed: extern "C" fn(*mut c_void, bool, u32, u32, u32, u32),
     on_buffer_added: extern "C" fn(*mut c_void, u64, bool, c_int, u32, u32, u32, u32, u32, u64),
     on_buffer_removed: extern "C" fn(*mut c_void, u64),
     on_process: extern "C" fn(*mut c_void),
@@ -212,6 +228,26 @@ extern "C" fn cb_streaming(userdata: *mut c_void, streaming: bool) {
     ctx.emit(PwEvent::Streaming {
         stream_id: ctx.stream_id,
         streaming,
+    });
+}
+
+extern "C" fn cb_format_changed(
+    userdata: *mut c_void,
+    is_dmabuf: bool,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+) {
+    // SAFETY: same lifetime guarantee as `cb_node_ready`.
+    let ctx = unsafe { &*(userdata.cast::<CallbackContext>()) };
+    ctx.emit(PwEvent::FormatChanged {
+        stream_id: ctx.stream_id,
+        is_dmabuf,
+        width,
+        height,
+        fps_num,
+        fps_den,
     });
 }
 
@@ -326,6 +362,7 @@ impl PwStream {
         let callbacks = FwPwCallbacks {
             on_node_ready: cb_node_ready,
             on_streaming: cb_streaming,
+            on_format_changed: cb_format_changed,
             on_buffer_added: cb_buffer_added,
             on_buffer_removed: cb_buffer_removed,
             on_process: cb_process,

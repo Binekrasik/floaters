@@ -60,6 +60,7 @@ pub(crate) fn watch_sync(
                         output.schedule.capacity_available();
                     }
                 }
+                state.capture.capacity_available();
                 Ok(PostAction::Remove)
             },
         )
@@ -197,7 +198,7 @@ fn run_native_loop(
         if !state.running {
             break;
         }
-        state.poll_configuration();
+        state.poll_configuration_if_due();
         state.popups.cleanup();
         display
             .flush_clients()
@@ -219,11 +220,12 @@ fn run_native_loop(
                     .into_iter()
                     .chain(output.schedule.deadline(now))
             })
+            .chain(state.capture.next_deadline(now))
             .min();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop
             .dispatch(
-                if clients_pending || state.input_pending || state.capture.has_ready_work() {
+                if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
                     Some(Duration::ZERO)
                 } else {
                     timeout
@@ -257,8 +259,11 @@ impl State {
         };
         let result = input.dispatch_new_events(|event, ()| self.process_input(event));
         self.native_input = Some(input);
-        self.input_pending = result.context("dispatch ready libinput events")? >= 256;
-        self.display.flush_clients().context("flush input batch")?;
+        let count = result.context("dispatch ready libinput events")?;
+        self.input_pending = count >= 256;
+        if count > 0 {
+            self.display.flush_clients().context("flush input batch")?;
+        }
         Ok(())
     }
 }

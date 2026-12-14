@@ -419,6 +419,10 @@ impl Probe {
     pub(super) fn lane(&self) -> usize {
         self.lane
     }
+    /// Whether a probe submission is still in flight on the GPU.
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
     /// Submits the probe unless one is still pending.
     pub(super) fn submit(
         &mut self,

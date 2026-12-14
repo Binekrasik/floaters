@@ -245,12 +245,18 @@ static const struct spa_pod *build_format_pod(
     struct spa_rectangle size = SPA_RECTANGLE(width, height);
     struct spa_fraction def_fps = SPA_FRACTION(0, 1);
     struct spa_fraction min_fps = SPA_FRACTION(0, 1);
-    struct spa_fraction max_fps = SPA_FRACTION(fps_num > 0 ? fps_num : 60, fps_den > 0 ? fps_den : 1);
+    uint32_t eff_num = fps_num > 0 ? fps_num : 60;
+    uint32_t eff_den = fps_den > 0 ? fps_den : 1;
+    struct spa_fraction max_fps = SPA_FRACTION(eff_num, eff_den);
+    /* Default maxFramerate to min(monitor_hz, 60fps) so consumers that accept the default do not
+     * hammer the compositor at 165-240Hz unless they explicitly negotiate a higher cap. */
+    struct spa_fraction pref_max_fps =
+        ((uint64_t)eff_num > (uint64_t)eff_den * 60u) ? SPA_FRACTION(60, 1) : max_fps;
     spa_pod_builder_add(
         b,
         SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&def_fps),
-        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&max_fps, &min_fps, &max_fps),
+        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&pref_max_fps, &min_fps, &max_fps),
         0
     );
     return (const struct spa_pod *)spa_pod_builder_pop(b, &obj);
@@ -327,6 +333,10 @@ static bool test_gbm_allocation(
         bo = gbm_bo_create_with_modifiers(s->gbm, s->width, s->height, fourcc, mods, count);
     }
     if (!bo) {
+        return false;
+    }
+    if (gbm_bo_get_plane_count(bo) != 1) {
+        gbm_bo_destroy(bo);
         return false;
     }
     *chosen_mod = gbm_bo_get_modifier(bo);
@@ -443,6 +453,29 @@ static void on_stream_param_changed(void *data, uint32_t id, const struct spa_po
     s->negotiated_dmabuf = use_dmabuf;
     s->negotiated_modifier = chosen_mod;
 
+    uint32_t neg_fps_num = 60;
+    uint32_t neg_fps_den = 1;
+    if (s->video_info.framerate.num > 0 && s->video_info.framerate.denom > 0) {
+        neg_fps_num = s->video_info.framerate.num;
+        neg_fps_den = s->video_info.framerate.denom;
+    } else if (s->video_info.max_framerate.num > 0 && s->video_info.max_framerate.denom > 0) {
+        neg_fps_num = s->video_info.max_framerate.num;
+        neg_fps_den = s->video_info.max_framerate.denom;
+    } else if (s->fps_num > 0 && s->fps_den > 0) {
+        neg_fps_num = s->fps_num;
+        neg_fps_den = s->fps_den;
+    }
+    if (s->callbacks.on_format_changed) {
+        s->callbacks.on_format_changed(
+            s->userdata,
+            use_dmabuf,
+            s->video_info.size.width,
+            s->video_info.size.height,
+            neg_fps_num,
+            neg_fps_den
+        );
+    }
+
     uint32_t stride = s->video_info.size.width * 4;
     uint32_t size = stride * s->video_info.size.height;
     int32_t data_types = use_dmabuf ? (1 << SPA_DATA_DmaBuf) : (1 << SPA_DATA_MemFd);
@@ -533,6 +566,10 @@ static void on_stream_add_buffer(void *data, struct pw_buffer *buffer) {
             bo = gbm_bo_create_with_modifiers(
                 s->gbm, width, height, s->negotiated_fourcc, &s->negotiated_modifier, 1
             );
+        }
+        if (bo && gbm_bo_get_plane_count(bo) != 1) {
+            gbm_bo_destroy(bo);
+            bo = NULL;
         }
         if (bo) {
             fd = gbm_bo_get_fd(bo);

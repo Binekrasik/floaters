@@ -202,6 +202,15 @@ pub(crate) enum SurfaceTarget {
     Decoration(WindowId, crate::decorations::Hit),
 }
 
+fn caption_hover_from(target: Option<&SurfaceTarget>) -> Option<(WindowId, Action)> {
+    match target {
+        Some(SurfaceTarget::Decoration(id, crate::decorations::Hit::Caption(action))) => {
+            Some((*id, *action))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn resize_edge(edge: xdg_toplevel::ResizeEdge) -> Option<ResizeEdge> {
     match edge {
         xdg_toplevel::ResizeEdge::Top => Some(ResizeEdge::Top),
@@ -738,12 +747,7 @@ impl State {
         self.shortcut_keys.clear();
     }
     pub(crate) fn caption_hover(&self) -> Option<(WindowId, Action)> {
-        match self.pointer_target() {
-            Some(SurfaceTarget::Decoration(id, crate::decorations::Hit::Caption(action))) => {
-                Some((id, action))
-            }
-            _ => None,
-        }
+        caption_hover_from(self.pointer_target().as_ref())
     }
     pub(crate) fn pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self.pointer_target()? {
@@ -780,6 +784,7 @@ impl State {
             });
         }
         let dragged_toplevel = self.dragged_toplevel();
+        let now = std::time::Instant::now();
         for window in self
             .policy
             .windows()
@@ -796,7 +801,6 @@ impl State {
                     window: Some(window.id()),
                 });
             }
-            let now = std::time::Instant::now();
             let viewport = window_content_viewport(&self.animations, managed, window, now);
             let (rect, window_point) =
                 self.animations
@@ -1001,6 +1005,10 @@ impl State {
     }
 
     pub(crate) fn update_pointer_cursor(&mut self) {
+        self.update_pointer_cursor_with(None);
+    }
+
+    fn update_pointer_cursor_with(&mut self, known_target: Option<Option<&SurfaceTarget>>) {
         if self
             .popup_grab
             .as_ref()
@@ -1031,7 +1039,7 @@ impl State {
         {
             self.title_bar_click = None;
         }
-        self.cursor_override = self.compositor_cursor();
+        self.cursor_override = self.compositor_cursor_with(known_target);
         self.update_cursor();
     }
 
@@ -1259,7 +1267,10 @@ impl State {
         }
     }
 
-    fn compositor_cursor(&self) -> Option<CursorIcon> {
+    fn compositor_cursor_with(
+        &self,
+        known_target: Option<Option<&SurfaceTarget>>,
+    ) -> Option<CursorIcon> {
         if self.screenshot.is_some() {
             return Some(CursorIcon::Crosshair);
         }
@@ -1283,7 +1294,15 @@ impl State {
         {
             return None;
         }
-        match self.pointer_target() {
+        let computed;
+        let target = match known_target {
+            Some(target) => target,
+            None => {
+                computed = self.pointer_target();
+                computed.as_ref()
+            }
+        };
+        match target {
             Some(SurfaceTarget::Decoration(_, hit)) => Some(hit.cursor()),
             Some(SurfaceTarget::Surface { .. }) => None,
             None => Some(CursorIcon::Default),
@@ -1310,7 +1329,7 @@ impl State {
         let Some(position) = self.clamp_pointer_position(position) else {
             return;
         };
-        let old_caption = self.caption_hover();
+        let old_caption = self.last_caption_hover;
         let old_cursor =
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = position;
@@ -1326,8 +1345,18 @@ impl State {
         self.update_interaction();
         self.update_toplevel_drag();
         self.update_prompt_move();
+        // Resolve surface hit-testing once per motion event and share it across pointer focus,
+        // compositor cursor selection, and caption hover tracking.
+        let target = self.pointer_target();
         if let Some(pointer) = self.seat.get_pointer() {
-            let focus = self.pointer_motion_focus();
+            let focus = if self.is_window_operation_active() {
+                None
+            } else {
+                match &target {
+                    Some(SurfaceTarget::Surface { focus, .. }) => Some(focus.clone()),
+                    Some(SurfaceTarget::Decoration(..)) | None => None,
+                }
+            };
             pointer.motion(
                 self,
                 focus,
@@ -1340,9 +1369,11 @@ impl State {
             pointer.frame(self);
         }
         self.sync_pointer_constraint();
-        self.update_pointer_cursor();
+        self.update_pointer_cursor_with(Some(target.as_ref()));
         self.request_cursor_update(old_cursor);
-        if old_caption != self.caption_hover() {
+        let new_caption = caption_hover_from(target.as_ref());
+        self.last_caption_hover = new_caption;
+        if old_caption != new_caption {
             self.request_redraw();
         }
     }
@@ -1363,6 +1394,32 @@ impl State {
         }
     }
 
+    fn nearest_output_area(&self, position: Point<f64, Logical>) -> Option<Rect> {
+        #[cfg(test)]
+        if let Some((_, area)) = self.test_output_area {
+            return Some(area);
+        }
+        let mut best: Option<(f64, Rect)> = None;
+        let mut consider = |area: Rect| {
+            let dist = distance(position, area);
+            if best.is_none_or(|(best_dist, _)| dist.total_cmp(&best_dist).is_lt()) {
+                best = Some((dist, area));
+            }
+        };
+        if let Some(backend) = &self.backend {
+            for (_, area) in backend.areas() {
+                consider(area);
+            }
+        } else if let Some(headless) = &self.headless {
+            for (_, area) in headless.areas() {
+                consider(area);
+            }
+        } else if let Some(nested) = &self.nested {
+            consider(nested.area());
+        }
+        best.map(|(_, area)| area)
+    }
+
     pub(crate) fn clamp_pointer_position(
         &self,
         position: Point<f64, Logical>,
@@ -1370,10 +1427,7 @@ impl State {
         if !position.x.is_finite() || !position.y.is_finite() {
             return None;
         }
-        let areas = self.output_areas();
-        let (_, area) = areas
-            .into_iter()
-            .min_by(|(_, a), (_, b)| distance(position, *a).total_cmp(&distance(position, *b)))?;
+        let area = self.nearest_output_area(position)?;
         Some(
             (
                 position.x.clamp(

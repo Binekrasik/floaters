@@ -135,6 +135,7 @@ fn pump_connections(state: &mut State) {
         } else {
             if let (Some(owner), Some(config)) = (&connection.owner, &mut state.config) {
                 config.disconnected(owner, Instant::now());
+                state.config_poll_due = true;
             }
             state.ipc_clients = state.ipc_clients.saturating_sub(1);
         }
@@ -291,6 +292,7 @@ impl Connection {
         };
         let mut bytes = serde_json::to_vec(&config.response(result))
             .expect("bounded configuration response serializes");
+        state.config_poll_due = true;
         let limit = if self.owner.is_some() {
             65_536
         } else {

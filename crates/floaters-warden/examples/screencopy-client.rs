@@ -381,6 +381,9 @@ fn main() -> Result<()> {
     let mut mode = Mode::OutputShm;
     let mut title_filter: Option<String> = None;
     let mut save_path: Option<PathBuf> = None;
+    let mut duration_secs: Option<f64> = None;
+    let mut paint_cursors = false;
+    let mut shm_format = wl_shm::Format::Argb8888;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -395,6 +398,24 @@ fn main() -> Result<()> {
             "--title" => title_filter = Some(args.next().context("--title needs a value")?),
             "--save" => {
                 save_path = Some(PathBuf::from(args.next().context("--save needs a path")?));
+            }
+            "--duration" => {
+                duration_secs = Some(
+                    args.next()
+                        .context("--duration needs seconds")?
+                        .parse::<f64>()
+                        .context("invalid --duration")?,
+                );
+            }
+            "--paint-cursors" => paint_cursors = true,
+            "--shm-format" => {
+                shm_format = match args.next().as_deref() {
+                    Some("argb8888") => wl_shm::Format::Argb8888,
+                    Some("xrgb8888") => wl_shm::Format::Xrgb8888,
+                    Some("abgr8888") => wl_shm::Format::Abgr8888,
+                    Some("xbgr8888") => wl_shm::Format::Xbgr8888,
+                    other => bail!("unknown --shm-format {other:?}"),
+                };
             }
             other => bail!("unknown arg {other:?}"),
         }
@@ -475,7 +496,12 @@ fn main() -> Result<()> {
         }
     };
 
-    let session = capture_mgr.create_session(&source, CaptureOptions::empty(), &qh, ());
+    let options = if paint_cursors {
+        CaptureOptions::PaintCursors
+    } else {
+        CaptureOptions::empty()
+    };
+    let session = capture_mgr.create_session(&source, options, &qh, ());
     while !state.constraints.done && !state.constraints.stopped {
         queue.blocking_dispatch(&mut state)?;
     }
@@ -494,6 +520,10 @@ fn main() -> Result<()> {
         "missing dmabuf_format"
     );
 
+    let stream_duration = duration_secs.map(std::time::Duration::from_secs_f64);
+    let stream_start = std::time::Instant::now();
+    let mut frames_captured = 0u64;
+
     let pixels: Vec<u8> = match mode {
         Mode::OutputShm | Mode::WindowShm => {
             let stride = width * 4;
@@ -506,23 +536,31 @@ fn main() -> Result<()> {
                 i32::try_from(width)?,
                 i32::try_from(height)?,
                 i32::try_from(stride)?,
-                wl_shm::Format::Argb8888,
+                shm_format,
                 &qh,
                 (),
             );
-            let frame = session.create_frame(&qh, ());
-            frame.attach_buffer(&buffer);
-            frame.damage_buffer(0, 0, i32::try_from(width)?, i32::try_from(height)?);
-            frame.capture();
-            conn.flush()?;
-            while !state.frame.ready && state.frame.failed.is_none() {
-                queue.blocking_dispatch(&mut state)?;
+            loop {
+                state.frame = FrameResult::default();
+                let frame = session.create_frame(&qh, ());
+                frame.attach_buffer(&buffer);
+                frame.damage_buffer(0, 0, i32::try_from(width)?, i32::try_from(height)?);
+                frame.capture();
+                conn.flush()?;
+                while !state.frame.ready && state.frame.failed.is_none() {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                anyhow::ensure!(
+                    state.frame.ready,
+                    "SHM frame failed: {:?}",
+                    state.frame.failed
+                );
+                frames_captured += 1;
+                frame.destroy();
+                if stream_duration.is_none_or(|d| stream_start.elapsed() >= d) {
+                    break;
+                }
             }
-            anyhow::ensure!(
-                state.frame.ready,
-                "SHM frame failed: {:?}",
-                state.frame.failed
-            );
             let mut buf = vec![0u8; len];
             let mut offset = 0usize;
             while offset < len {
@@ -530,7 +568,6 @@ fn main() -> Result<()> {
                 anyhow::ensure!(n > 0, "short pread");
                 offset += n;
             }
-            frame.destroy();
             buffer.destroy();
             pool.destroy();
             buf
@@ -613,19 +650,27 @@ fn main() -> Result<()> {
                 (),
             );
             params.destroy();
-            let frame = session.create_frame(&qh, ());
-            frame.attach_buffer(&buffer);
-            frame.damage_buffer(0, 0, i32::try_from(width)?, i32::try_from(height)?);
-            frame.capture();
-            conn.flush()?;
-            while !state.frame.ready && state.frame.failed.is_none() {
-                queue.blocking_dispatch(&mut state)?;
+            loop {
+                state.frame = FrameResult::default();
+                let frame = session.create_frame(&qh, ());
+                frame.attach_buffer(&buffer);
+                frame.damage_buffer(0, 0, i32::try_from(width)?, i32::try_from(height)?);
+                frame.capture();
+                conn.flush()?;
+                while !state.frame.ready && state.frame.failed.is_none() {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                anyhow::ensure!(
+                    state.frame.ready,
+                    "DMA-BUF frame failed: {:?}",
+                    state.frame.failed
+                );
+                frames_captured += 1;
+                frame.destroy();
+                if stream_duration.is_none_or(|d| stream_start.elapsed() >= d) {
+                    break;
+                }
             }
-            anyhow::ensure!(
-                state.frame.ready,
-                "DMA-BUF frame failed: {:?}",
-                state.frame.failed
-            );
             let mut map_stride = 0u32;
             let mut map_data: *mut c_void = ptr::null_mut();
             // SAFETY: `bo` is linear and GPU rendering completed before `ready`.
@@ -661,11 +706,11 @@ fn main() -> Result<()> {
             unsafe { gbm_bo_destroy(bo) };
             // SAFETY: paired with `gbm_create_device`.
             unsafe { gbm_device_destroy(gbm) };
-            frame.destroy();
             buffer.destroy();
             out_bytes
         }
     };
+    let elapsed_s = stream_start.elapsed().as_secs_f64().max(1e-6);
 
     if let Some(path) = &save_path {
         save_ppm(path, width, height, &pixels)?;
@@ -701,6 +746,8 @@ fn main() -> Result<()> {
             "shm_formats": state.constraints.shm_formats.len(),
             "dmabuf_formats": state.constraints.dmabuf_formats.len(),
             "pts_ns": state.frame.pts_ns,
+            "frames_captured": frames_captured,
+            "capture_fps": f64::from(u32::try_from(frames_captured).unwrap_or(u32::MAX)) / elapsed_s,
             "magenta_pixels": magenta,
             "total_pixels": total,
         })

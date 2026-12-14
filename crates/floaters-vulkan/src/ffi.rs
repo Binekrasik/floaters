@@ -110,12 +110,25 @@ struct Lane {
     /// Value of this lane's latest timeline signal.
     signaled: Cell<u64>,
 }
+/// Dedicated async queue for capture transfers so screen capture does not contend with display
+/// composition on the GPU.
+struct CaptureQueue {
+    queue: vk::Queue,
+    family: u32,
+    /// Timeline semaphore tracking capture reads on device-local images so a display lane reusing
+    /// that image waits on the GPU if a capture copy is still in flight; null when unsupported.
+    timeline: vk::Semaphore,
+    signaled: Cell<u64>,
+}
+
 struct Device {
     instance: Rc<Instance>,
     raw: ash::Device,
     physical: vk::PhysicalDevice,
     /// One lane, or for [`Composition::Adaptive`] a compute lane followed by a graphics lane.
     lanes: Vec<Lane>,
+    /// Dedicated lower-priority queue for capture transfers (falls back to `lanes[0]` on single-queue GPUs).
+    capture: CaptureQueue,
     /// The configured composition after fallback.
     composition: Composition,
     /// Whether `VK_EXT_memory_priority` is enabled for compositor allocations.
@@ -153,6 +166,8 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         self.presenter.take();
+        // SAFETY: Engine drained every capture submission before dropping the device; null handles are permitted.
+        unsafe { self.raw.destroy_semaphore(self.capture.timeline, None) };
         for lane in &self.lanes {
             // SAFETY: Engine drained every submission that signals or waits on this semaphore; null handles are permitted.
             unsafe { self.raw.destroy_semaphore(lane.timeline, None) };
@@ -185,6 +200,8 @@ pub(super) struct Image {
     /// A render target graphics composition can copy a backdrop out of: a transfer source.
     /// Compute composition reads every render target in place; see [`Image::readable_by`].
     readable: bool,
+    /// Effective Vulkan image usage flags (`TRANSFER_SRC`, `TRANSFER_DST`, `SAMPLED`, etc.).
+    usage: vk::ImageUsageFlags,
     pixels: RefCell<Option<Vec<u8>>>,
     dirty: Cell<Option<Rectangle<i32, Buffer>>>,
     attachment: vk::ImageView,
@@ -192,6 +209,8 @@ pub(super) struct Image {
     /// Per lane, the timeline value of the latest submission that used this image. Only
     /// device-local images that no implicit DMA-BUF synchronization covers are tracked.
     uses: Cell<[u64; 2]>,
+    /// Latest capture-queue timeline value that read this device-local image.
+    capture_use: Cell<u64>,
 }
 impl std::fmt::Debug for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -211,6 +230,15 @@ impl Image {
     }
     pub(super) fn format(&self) -> Fourcc {
         self.format
+    }
+    pub(super) fn can_transfer_src(&self) -> bool {
+        self.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+    }
+    pub(super) fn can_transfer_dst(&self) -> bool {
+        self.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+    }
+    pub(super) fn can_sample(&self) -> bool {
+        self.usage.contains(vk::ImageUsageFlags::SAMPLED)
     }
     pub(super) fn aliases(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
@@ -242,14 +270,26 @@ impl Drop for Image {
     }
 }
 
-struct HostBuffer {
+pub(super) struct HostBuffer {
     device: Rc<Device>,
     raw: vk::Buffer,
     memory: vk::DeviceMemory,
     len: usize,
+    /// Persistently mapped pointer for readback buffers (`HOST_VISIBLE | HOST_COHERENT`),
+    /// avoiding per-frame `vkMapMemory`/`vkUnmapMemory` syscalls.
+    mapped: Option<std::ptr::NonNull<u8>>,
+}
+impl HostBuffer {
+    pub(super) fn mapped_ptr(&self) -> Option<(*const u8, usize)> {
+        self.mapped.map(|ptr| (ptr.as_ptr().cast_const(), self.len))
+    }
 }
 impl Drop for HostBuffer {
     fn drop(&mut self) {
+        if self.mapped.is_some() {
+            // SAFETY: Mapping is owned exclusively by this buffer and all GPU transfers retired before drop.
+            unsafe { self.device.raw.unmap_memory(self.memory) };
+        }
         // SAFETY: Submission owners retain this buffer until the transfer fence signals.
         unsafe { self.device.raw.destroy_buffer(self.raw, None) };
         // SAFETY: The uniquely owned buffer has been destroyed.
@@ -275,8 +315,12 @@ struct Flight {
     semaphores: Vec<vk::Semaphore>,
     images: Vec<Rc<Image>>,
     buffers: Vec<Rc<HostBuffer>>,
+    readbacks: Vec<Rc<HostBuffer>>,
     pixel_probe: Option<(Rc<HostBuffer>, Fourcc)>,
     blur: blur::Scratch,
+    /// True when this submission belongs to background capture work and must not affect
+    /// adaptive lane selection or display timing reports.
+    background: bool,
     submitted: bool,
     staging_used: usize,
     staging_bytes: usize,
@@ -301,8 +345,10 @@ impl Flight {
             semaphores: Vec::new(),
             images: Vec::new(),
             buffers: Vec::new(),
+            readbacks: Vec::new(),
             pixel_probe: None,
             blur: blur::Scratch::default(),
+            background: false,
             submitted: false,
             staging_used: 0,
             staging_bytes: 0,
@@ -364,6 +410,61 @@ impl Flight {
         }?;
         Ok(flight)
     }
+    /// Allocates a lightweight transfer-only flight bound to `device.capture.family`.
+    fn new_capture(device: Rc<Device>) -> Result<Self, Error> {
+        let family = device.capture.family;
+        let mut flight = Self {
+            device,
+            lane: 0,
+            composition: Composition::Graphics,
+            work: 0.0,
+            pool: vk::CommandPool::null(),
+            command: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            acquire_fence: vk::Fence::null(),
+            acquire_pending: false,
+            query: vk::QueryPool::null(),
+            submission: None,
+            descriptors: vk::DescriptorPool::null(),
+            semaphores: Vec::new(),
+            images: Vec::new(),
+            buffers: Vec::new(),
+            readbacks: Vec::new(),
+            pixel_probe: None,
+            blur: blur::Scratch::default(),
+            background: true,
+            submitted: false,
+            staging_used: 0,
+            staging_bytes: 0,
+            semaphore_used: 0,
+        };
+        // SAFETY: This thread owns the device and the capture queue family is valid.
+        flight.pool = unsafe {
+            flight.device.raw.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                None,
+            )
+        }?;
+        // SAFETY: The command pool is live and owned by this flight.
+        flight.command = unsafe {
+            flight.device.raw.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(flight.pool)
+                    .command_buffer_count(1),
+            )
+        }?
+        .into_iter()
+        .next()
+        .ok_or(Error::Invalid("Vulkan returned no command buffer"))?;
+        // SAFETY: The device is live and the fence has no initial payload.
+        flight.fence = unsafe {
+            flight
+                .device
+                .raw
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }?;
+        Ok(flight)
+    }
     fn start(&mut self) -> Result<(), Error> {
         // SAFETY: Only completed flights are reused, and no command buffer is pending.
         unsafe {
@@ -371,12 +472,14 @@ impl Flight {
                 .raw
                 .reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
         }?;
-        // SAFETY: Descriptor sets from the completed submission are no longer referenced.
-        unsafe {
-            self.device
-                .raw
-                .reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty())
-        }?;
+        if self.descriptors != vk::DescriptorPool::null() {
+            // SAFETY: Descriptor sets from the completed submission are no longer referenced.
+            unsafe {
+                self.device
+                    .raw
+                    .reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty())
+            }?;
+        }
         // SAFETY: The previous fence payload is complete and has no other host users.
         unsafe { self.device.raw.reset_fences(&[self.fence]) }?;
         self.staging_used = 0;
@@ -454,8 +557,10 @@ impl Flight {
     }
     fn recycle(&mut self) {
         self.submitted = false;
+        self.background = false;
         self.pixel_probe = None;
         self.images.clear();
+        self.readbacks.clear();
         self.buffers.truncate(self.staging_used);
         let mut retained = 0usize;
         self.buffers.retain(|buffer| {
@@ -687,15 +792,26 @@ impl Fence for SyncFile {
     }
 }
 
+const CAPTURE_SLOTS: usize = 8;
+
 pub(super) struct Engine {
-    /// Submitted flights of every lane.
+    /// Submitted flights of every display lane.
     flights: Vec<Flight>,
+    /// Submitted transfer flights on the dedicated capture queue (dropped before `device`).
+    capture_flights: Vec<Flight>,
     /// Per lane, completed flights ready for reuse.
     idle: Vec<Vec<Flight>>,
+    /// Completed capture transfer flights ready for reuse.
+    capture_idle: Vec<Flight>,
     /// Per lane, flights created so far.
     created: Vec<usize>,
+    /// Capture transfer flights created so far.
+    capture_created: usize,
     /// Flights each lane may create.
     slots: usize,
+    /// When set, the next [`Self::draw`] call is background capture work and does not feed
+    /// display timings or adaptive lane selection.
+    background_next_draw: bool,
     selector: adaptive::Selector,
     /// Per lane, the probe the selector measures inactive lanes with; empty when the
     /// device does not adapt.
@@ -720,6 +836,10 @@ struct DmaFormat {
     renderable: bool,
     /// Render targets with this modifier can be read in place by the backdrop blur.
     readable: bool,
+    /// Usage flags supported when importing this modifier as a sampled texture.
+    texture_flags: vk::ImageUsageFlags,
+    /// Usage flags supported when importing this modifier as a render target.
+    target_flags: vk::ImageUsageFlags,
 }
 impl DmaFormat {
     fn supports(&self, target: bool) -> bool {
@@ -786,9 +906,13 @@ impl Engine {
         let initial = device.lane_of(Composition::Graphics).unwrap_or(0);
         Ok(Self {
             flights: Vec::new(),
+            capture_flights: Vec::new(),
             idle,
+            capture_idle: Vec::new(),
             created,
+            capture_created: 0,
             slots: 2,
+            background_next_draw: false,
             selector: adaptive::Selector::new(if probes.is_empty() { 1 } else { lanes }, initial),
             probes,
             failed: false,
@@ -854,8 +978,18 @@ impl Engine {
     /// Retires completed submissions and lets an adaptive device switch lanes, so a later
     /// [`Self::has_capacity`] answers for the lane the next frame uses.
     pub(super) fn reap(&mut self) -> Result<(), Error> {
+        if self.is_idle() {
+            return Ok(());
+        }
         self.retire()?;
         self.adapt()
+    }
+    /// Whether no display flights, capture flights, probes or retired swapchains need polling.
+    pub(super) fn is_idle(&self) -> bool {
+        self.flights.is_empty()
+            && self.capture_flights.is_empty()
+            && self.retired_windows.is_empty()
+            && self.probes.iter().all(|probe| !probe.is_pending())
     }
     /// Retires completed submissions without changing lanes.
     fn retire(&mut self) -> Result<(), Error> {
@@ -863,7 +997,9 @@ impl Engine {
         while i < self.flights.len() {
             if self.flights[i].complete()? {
                 let mut finished = self.flights.swap_remove(i);
-                if let Some(timing) = finished.timing()? {
+                if !finished.background
+                    && let Some(timing) = finished.timing()?
+                {
                     self.selector
                         .observe_frame(finished.lane, timing.readiness, finished.work);
                     if self.timings.len() == 64 {
@@ -871,7 +1007,9 @@ impl Engine {
                     }
                     self.timings.push_back(timing);
                 }
-                if let Some(sample) = finished.pixel_sample()? {
+                if !finished.background
+                    && let Some(sample) = finished.pixel_sample()?
+                {
                     if self.pixel_samples.len() == 64 {
                         self.pixel_samples.pop_front();
                     }
@@ -881,6 +1019,16 @@ impl Engine {
                 self.idle[finished.lane].push(finished);
             } else {
                 i += 1;
+            }
+        }
+        let mut c = 0;
+        while c < self.capture_flights.len() {
+            if self.capture_flights[c].complete()? {
+                let mut finished = self.capture_flights.swap_remove(c);
+                finished.recycle();
+                self.capture_idle.push(finished);
+            } else {
+                c += 1;
             }
         }
         self.images.retain(|image| image.strong_count() > 0);
@@ -901,7 +1049,7 @@ impl Engine {
         let pending = self
             .flights
             .iter()
-            .filter(|flight| flight.lane == active)
+            .filter(|flight| !flight.background && flight.lane == active)
             .filter_map(|flight| flight.submission.map(|(_, submitted)| submitted.elapsed()))
             .max();
         if let Some(lane) = self.selector.update(std::time::Instant::now(), pending) {
@@ -933,14 +1081,33 @@ impl Engine {
         probe.submit(self.device.calibrated.as_ref())
     }
     pub(super) fn has_capacity(&self) -> bool {
-        let lane = self.selector.active();
-        !self.failed
-            && (!self.idle[lane].is_empty() || self.created[lane] < self.slots)
-            && self
+        self.available_slots() > 0
+    }
+    pub(super) fn available_slots(&self) -> usize {
+        if self.failed
+            || self
                 .device
                 .presenter
                 .as_ref()
-                .is_none_or(|presenter| !presenter.busy())
+                .is_some_and(wsi::presenter::Presenter::busy)
+        {
+            return 0;
+        }
+        let lane = self.selector.active();
+        self.idle[lane]
+            .len()
+            .saturating_add(self.slots.saturating_sub(self.created[lane]))
+    }
+    pub(super) fn available_capture_slots(&self) -> usize {
+        if self.failed {
+            return 0;
+        }
+        self.capture_idle
+            .len()
+            .saturating_add(CAPTURE_SLOTS.saturating_sub(self.capture_created))
+    }
+    pub(super) fn mark_next_draw_background(&mut self) {
+        self.background_next_draw = true;
     }
     pub(super) fn submission_id(&self) -> u64 {
         self.submission_id
@@ -985,6 +1152,29 @@ impl Engine {
         }
         Ok(flight)
     }
+    fn capture_flight(&mut self) -> Result<Flight, Error> {
+        if self.failed {
+            return Err(Error::Unsupported(
+                "renderer requires recreation after submission failure",
+            ));
+        }
+        self.retire()?;
+        let mut flight = match self.capture_idle.pop() {
+            Some(flight) => flight,
+            None if self.capture_created < CAPTURE_SLOTS => {
+                let flight = Flight::new_capture(Rc::clone(&self.device))?;
+                self.capture_created += 1;
+                flight
+            }
+            None => return Err(Error::Busy),
+        };
+        if let Err(error) = flight.start() {
+            self.capture_idle.push(flight);
+            return Err(error);
+        }
+        flight.background = true;
+        Ok(flight)
+    }
     pub(super) fn wait(&mut self, sync: &SyncPoint) -> Result<(), Error> {
         if sync.is_reached() {
             return Ok(());
@@ -1010,7 +1200,7 @@ impl Engine {
         format: Fourcc,
         size: Size<i32, Buffer>,
     ) -> Result<Rc<Image>, Error> {
-        create_image(&self.device, format, size, None, Role::Target)
+        create_image(&self.device, format, size, None, Role::Target, None)
     }
     /// An image that [`Draw::Blur`] can capture a `width` by `height` region into and that
     /// quads can sample, on every lane.
@@ -1022,15 +1212,19 @@ impl Engine {
         blur::create_capture(&self.device, width, height)
     }
     pub(super) fn import_dma(&mut self, dma: &Dmabuf, target: bool) -> Result<Rc<Image>, Error> {
-        let role = match self
+        let Some(format) = self
             .formats
             .iter()
             .find(|format| format.format == dma.format() && format.supports(target))
-        {
-            None => return Err(Error::Unsupported("DMA-BUF format/modifier or usage")),
-            Some(_) if !target => Role::Texture,
-            Some(format) if format.readable => Role::Target,
-            Some(_) => Role::UnreadableTarget,
+        else {
+            return Err(Error::Unsupported("DMA-BUF format/modifier or usage"));
+        };
+        let (role, dma_usage) = if !target {
+            (Role::Texture, Some(format.texture_flags))
+        } else if format.readable {
+            (Role::Target, Some(format.target_flags))
+        } else {
+            (Role::UnreadableTarget, Some(format.target_flags))
         };
         if dma.num_planes() != 1 {
             return Err(Error::Unsupported(
@@ -1048,7 +1242,14 @@ impl Engine {
                 return Err(Error::Invalid("too many live DMA-BUF images"));
             }
         }
-        let image = create_image(&self.device, dma.format().code, dma.size(), Some(dma), role)?;
+        let image = create_image(
+            &self.device,
+            dma.format().code,
+            dma.size(),
+            Some(dma),
+            role,
+            dma_usage,
+        )?;
         self.images.push(Rc::downgrade(&image));
         Ok(image)
     }
@@ -1215,7 +1416,11 @@ impl Engine {
         } else {
             self.flight()?
         };
+        let background = std::mem::take(&mut self.background_next_draw);
         let mut reservation = Some(flight);
+        if let Some(flight) = reservation.as_mut() {
+            flight.background = background;
+        }
         let result = self.draw_reserved(target, draws, waits, &mut reservation, acquired.as_ref());
         if let Some(mut flight) = reservation {
             flight.recycle();
@@ -1824,6 +2029,7 @@ impl Engine {
         let mut signal_values = vec![0; signals.len()];
         let lane = &self.device.lanes[flight.lane];
         let timeline_value = lane.signaled.get() + 1;
+        let mut use_timeline = false;
         if lane.timeline != vk::Semaphore::null() {
             for (other, value) in cross_lane_waits(&self.device, flight)? {
                 waits.push(self.device.lanes[other].timeline);
@@ -1831,6 +2037,27 @@ impl Engine {
             }
             signals.push(lane.timeline);
             signal_values.push(timeline_value);
+            use_timeline = true;
+        }
+        if self.device.capture.timeline != vk::Semaphore::null()
+            && let Some(target) = flight.images.first()
+            && target.dma.is_none()
+            && target.swapchain.is_none()
+        {
+            let needed = target.capture_use.get();
+            if needed > 0 {
+                // SAFETY: The capture timeline semaphore is live on this device.
+                let completed = unsafe {
+                    self.device
+                        .raw
+                        .get_semaphore_counter_value(self.device.capture.timeline)
+                }?;
+                if needed > completed {
+                    waits.push(self.device.capture.timeline);
+                    wait_values.push(needed);
+                    use_timeline = true;
+                }
+            }
         }
         if flight.query != vk::QueryPool::null() {
             // SAFETY: Slot one is reset and all recorded commands precede this bottom-of-pipe timestamp.
@@ -1855,7 +2082,7 @@ impl Engine {
             .wait_dst_stage_mask(&stages)
             .command_buffers(&commands)
             .signal_semaphores(&signals);
-        if lane.timeline != vk::Semaphore::null() {
+        if use_timeline {
             info = info.push_next(&mut values);
         }
         // SAFETY: Queue access is exclusive; all referenced resources are owned by flight.
@@ -1938,22 +2165,491 @@ impl Engine {
         }
         result
     }
-    fn readback_reserved(
+    /// Submits a non-blocking GPU copy from `image` (device-local offscreen buffer or
+    /// transfer-capable DMA-BUF) into a persistently-mapped `HOST_CACHED` readback buffer on the
+    /// dedicated capture transfer queue. Returns `(sync, byte_len)`.
+    pub(super) fn start_readback(
         &mut self,
         image: &Rc<Image>,
-        len: usize,
+        target: &mut Option<Rc<HostBuffer>>,
+        wait: Option<&SyncPoint>,
+    ) -> Result<(SyncPoint, usize), Error> {
+        self.check_image(image)?;
+        if image.swapchain.is_some() || !image.can_transfer_src() {
+            return Err(Error::Unsupported("image cannot be read back via transfer"));
+        }
+        let len = pixel_len(image.width, image.height)?;
+        if image.dma.is_none()
+            && image.layout.get() == vk::ImageLayout::UNDEFINED
+            && image.dirty.get().is_none()
+        {
+            return Err(Error::Invalid("readback of uninitialized image"));
+        }
+        let reusable = target.as_ref().is_some_and(|buf| {
+            Rc::ptr_eq(&buf.device, &self.device)
+                && buf.len >= len
+                && buf.len <= len.saturating_mul(2)
+                && Rc::strong_count(buf) == 1
+        });
+        let buffer = if reusable {
+            Rc::clone(target.as_ref().expect("checked reusable readback buffer"))
+        } else {
+            let fresh = Rc::new(host_readback_buffer(&self.device, len)?);
+            *target = Some(Rc::clone(&fresh));
+            fresh
+        };
+        let mut dependencies = Vec::new();
+        if let Some(sync) = wait
+            && !sync.is_reached()
+        {
+            dependencies.push(sync.export().ok_or(Error::Unsupported(
+                "GPU wait requires an exportable sync-file",
+            ))?);
+        }
+        if let Some(dma) = &image.dma {
+            for fd in dma.handles() {
+                dependencies.push(export_dma_sync(fd.as_raw_fd(), false)?);
+            }
+        }
+        let mut reservation = Some(self.capture_flight()?);
+        let result = self.record_capture_readback_submit(
+            image,
+            &buffer,
+            dependencies,
+            self.device.external.is_some(),
+            &mut reservation,
+        );
+        if let Some(mut flight) = reservation {
+            flight.recycle();
+            self.capture_idle.push(flight);
+        }
+        result.map(|sync| (sync, len))
+    }
+    /// Submits a non-blocking GPU image-to-image copy on the dedicated capture queue from
+    /// `source` (offscreen swapchain image or DMA-BUF) directly into `target` (DMA-BUF), with zero
+    /// scene re-composition or shader execution.
+    pub(super) fn start_copy_image(
+        &mut self,
+        source: &Rc<Image>,
+        target: &Rc<Image>,
+        wait: Option<&SyncPoint>,
+    ) -> Result<SyncPoint, Error> {
+        self.check_image(source)?;
+        self.check_image(target)?;
+        if source.aliases(target) {
+            return Err(Error::Invalid("capture copy source aliases target"));
+        }
+        if source.swapchain.is_some()
+            || target.swapchain.is_some()
+            || !source.can_transfer_src()
+            || !target.can_transfer_dst()
+        {
+            return Err(Error::Unsupported(
+                "capture copy requires transfer-capable images",
+            ));
+        }
+        if source.width != target.width || source.height != target.height {
+            return Err(Error::Invalid("capture copy dimensions differ"));
+        }
+        if vk_format(source.format)? != vk_format(target.format)?
+            || (opaque_format(source.format) && !opaque_format(target.format))
+        {
+            return Err(Error::Unsupported(
+                "capture copy requires compatible pixel format",
+            ));
+        }
+        if source.dma.is_none()
+            && source.layout.get() == vk::ImageLayout::UNDEFINED
+            && source.dirty.get().is_none()
+        {
+            return Err(Error::Invalid("capture copy of uninitialized image"));
+        }
+        let mut dependencies = Vec::new();
+        if let Some(sync) = wait
+            && !sync.is_reached()
+        {
+            dependencies.push(sync.export().ok_or(Error::Unsupported(
+                "GPU wait requires an exportable sync-file",
+            ))?);
+        }
+        if let Some(dma) = &source.dma {
+            for fd in dma.handles() {
+                dependencies.push(export_dma_sync(fd.as_raw_fd(), false)?);
+            }
+        }
+        if let Some(dma) = &target.dma {
+            for fd in dma.handles() {
+                dependencies.push(export_dma_sync(fd.as_raw_fd(), true)?);
+            }
+        }
+        let mut reservation = Some(self.capture_flight()?);
+        let result = self.record_capture_copy_submit(
+            source,
+            target,
+            dependencies,
+            self.device.external.is_some(),
+            &mut reservation,
+        );
+        if let Some(mut flight) = reservation {
+            flight.recycle();
+            self.capture_idle.push(flight);
+        }
+        result
+    }
+    fn record_capture_readback_submit(
+        &mut self,
+        image: &Rc<Image>,
+        buffer: &Rc<HostBuffer>,
+        dependencies: Vec<OwnedFd>,
+        export: bool,
         reservation: &mut Option<Flight>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<SyncPoint, Error> {
+        let flight = reservation.as_mut().expect("reserved capture readback");
+        flight.images.push(Rc::clone(image));
+        flight.readbacks.push(Rc::clone(buffer));
+        let uploads = self.record_uploads(flight)?;
+        let family = self.device.capture.family;
+        let old_layout = if image.dirty.get().is_some() {
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+        } else {
+            image.layout.get()
+        };
+        capture_barrier(
+            &self.device.raw,
+            flight.command,
+            image.raw,
+            family,
+            old_layout,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_READ,
+            image.dma.is_some(),
+            false,
+        );
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(color_layers())
+            .image_extent(vk::Extent3D {
+                width: image.width,
+                height: image.height,
+                depth: 1,
+            })];
+        // SAFETY: Source and destination sizes match, and flight retains both allocations.
+        unsafe {
+            self.device.raw.cmd_copy_image_to_buffer(
+                flight.command,
+                image.raw,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer.raw,
+                &region,
+            );
+        };
+        if image.dma.is_some() {
+            capture_barrier(
+                &self.device.raw,
+                flight.command,
+                image.raw,
+                family,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::empty(),
+                false,
+                true,
+            );
+        }
+        let sync = self.submit_capture(reservation, dependencies, export)?;
+        for uploaded in uploads {
+            uploaded.dirty.set(None);
+        }
+        image.layout.set(if image.dma.is_some() {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        });
+        if let Some(dma) = &image.dma {
+            let fd = sync
+                .export()
+                .ok_or(Error::Unsupported("capture readback sync-file export"))?;
+            for handle in dma.handles() {
+                import_dma_sync(handle.as_raw_fd(), fd.as_raw_fd(), false)?;
+            }
+        }
+        Ok(sync)
+    }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "source/destination barriers, image copy, submission and DMA-BUF sync import stay together"
+    )]
+    fn record_capture_copy_submit(
+        &mut self,
+        source: &Rc<Image>,
+        target: &Rc<Image>,
+        dependencies: Vec<OwnedFd>,
+        export: bool,
+        reservation: &mut Option<Flight>,
+    ) -> Result<SyncPoint, Error> {
+        let flight = reservation.as_mut().expect("reserved capture copy");
+        flight.images.push(Rc::clone(source));
+        flight.images.push(Rc::clone(target));
+        let uploads = self.record_uploads(flight)?;
+        let family = self.device.capture.family;
+        let src_old = if source.dirty.get().is_some() {
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+        } else {
+            source.layout.get()
+        };
+        capture_barrier(
+            &self.device.raw,
+            flight.command,
+            source.raw,
+            family,
+            src_old,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_READ,
+            source.dma.is_some(),
+            false,
+        );
+        capture_barrier(
+            &self.device.raw,
+            flight.command,
+            target.raw,
+            family,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            target.dma.is_some(),
+            false,
+        );
+        let region = [vk::ImageCopy::default()
+            .src_subresource(color_layers())
+            .dst_subresource(color_layers())
+            .extent(vk::Extent3D {
+                width: source.width,
+                height: source.height,
+                depth: 1,
+            })];
+        // SAFETY: Both images match in extent and compatible format, and flight retains both.
+        unsafe {
+            self.device.raw.cmd_copy_image(
+                flight.command,
+                source.raw,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target.raw,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+            );
+        };
+        if source.dma.is_some() {
+            capture_barrier(
+                &self.device.raw,
+                flight.command,
+                source.raw,
+                family,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::empty(),
+                false,
+                true,
+            );
+        }
+        if target.dma.is_some() {
+            capture_barrier(
+                &self.device.raw,
+                flight.command,
+                target.raw,
+                family,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::empty(),
+                false,
+                true,
+            );
+        }
+        let sync = self.submit_capture(reservation, dependencies, export)?;
+        for uploaded in uploads {
+            uploaded.dirty.set(None);
+        }
+        source.layout.set(if source.dma.is_some() {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        });
+        target.layout.set(if target.dma.is_some() {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+        });
+        let publication = (|| -> Result<SyncPoint, Error> {
+            for (img, is_write) in [(source, false), (target, true)] {
+                if let Some(dma) = &img.dma {
+                    let fd = sync
+                        .export()
+                        .ok_or(Error::Unsupported("capture copy sync-file export"))?;
+                    for handle in dma.handles() {
+                        import_dma_sync(handle.as_raw_fd(), fd.as_raw_fd(), is_write)?;
+                    }
+                }
+            }
+            Ok(sync)
+        })();
+        if publication.is_err() {
+            self.failed = true;
+        }
+        publication
+    }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Capture queue waits, timeline signaling, submission and sync-file export stay atomic"
+    )]
+    fn submit_capture(
+        &mut self,
+        reservation: &mut Option<Flight>,
+        dependencies: Vec<OwnedFd>,
+        export: bool,
+    ) -> Result<SyncPoint, Error> {
+        let flight = reservation.as_mut().expect("reserved capture submission");
+        let mut waits = Vec::with_capacity(dependencies.len());
+        for fd in dependencies {
+            let external = self
+                .device
+                .external
+                .as_ref()
+                .ok_or(Error::Unsupported("external semaphore sync-file import"))?;
+            let semaphore = flight.semaphore()?;
+            let info = vk::ImportSemaphoreFdInfoKHR::default()
+                .semaphore(semaphore)
+                .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                .fd(fd.as_raw_fd());
+            // SAFETY: Valid owned sync-file transfers to Vulkan only on success.
+            unsafe { external.import_semaphore_fd(&info) }?;
+            let _transferred = fd.into_raw_fd();
+            waits.push(semaphore);
+        }
+        let mut signals = Vec::new();
+        if export && self.device.external.is_some() {
+            signals.push(flight.semaphore()?);
+        }
+        let mut wait_values = vec![0u64; waits.len()];
+        let mut signal_values = vec![0u64; signals.len()];
+        let mut use_timeline = false;
+        // Synchronize against any display lane's timeline that wrote a device-local image we read.
+        for (lane_idx, lane) in self.device.lanes.iter().enumerate() {
+            if lane.timeline == vk::Semaphore::null() {
+                continue;
+            }
+            let needed = flight
+                .images
+                .iter()
+                .filter(|image| image.dma.is_none() && image.swapchain.is_none())
+                .map(|image| image.uses.get().get(lane_idx).copied().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            if needed == 0 {
+                continue;
+            }
+            // SAFETY: The display lane timeline semaphore is live on this device.
+            let completed = unsafe { self.device.raw.get_semaphore_counter_value(lane.timeline) }?;
+            if needed > completed {
+                waits.push(lane.timeline);
+                wait_values.push(needed);
+                use_timeline = true;
+            }
+        }
+        let capture_timeline = self.device.capture.timeline;
+        let next_capture_value = self.device.capture.signaled.get() + 1;
+        if capture_timeline != vk::Semaphore::null() {
+            signals.push(capture_timeline);
+            signal_values.push(next_capture_value);
+            use_timeline = true;
+        }
+        // SAFETY: Command recording is complete.
+        unsafe { self.device.raw.end_command_buffer(flight.command) }?;
+        let stages = vec![vk::PipelineStageFlags::TRANSFER; waits.len()];
+        let commands = [flight.command];
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
+        let mut info = vk::SubmitInfo::default()
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&stages)
+            .command_buffers(&commands)
+            .signal_semaphores(&signals);
+        if use_timeline {
+            info = info.push_next(&mut values);
+        }
+        // SAFETY: Capture queue access is confined to this engine; all referenced resources are retained by flight.
+        unsafe {
+            self.device
+                .raw
+                .queue_submit(self.device.capture.queue, &[info], flight.fence)
+        }?;
+        flight.submitted = true;
+        if capture_timeline != vk::Semaphore::null() {
+            self.device.capture.signaled.set(next_capture_value);
+            for image in &flight.images {
+                if image.dma.is_none() && image.swapchain.is_none() {
+                    image.capture_use.set(next_capture_value);
+                }
+            }
+        }
+        self.capture_flights
+            .push(reservation.take().expect("submitted capture flight"));
+        let exported = (|| -> Result<SyncPoint, Error> {
+            if let Some(semaphore) = signals
+                .first()
+                .filter(|_| export && self.device.external.is_some())
+            {
+                let external = self
+                    .device
+                    .external
+                    .as_ref()
+                    .ok_or(Error::Unsupported("external semaphore export"))?;
+                // SAFETY: Signal operation is submitted, and the semaphore was created for SYNC_FD export.
+                let raw = unsafe {
+                    external.get_semaphore_fd(
+                        &vk::SemaphoreGetFdInfoKHR::default()
+                            .semaphore(*semaphore)
+                            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD),
+                    )
+                }?;
+                if raw < 0 {
+                    Ok(SyncPoint::signaled())
+                } else {
+                    // SAFETY: Vulkan returns a new owned descriptor on successful export.
+                    Ok(SyncPoint::from(SyncFile(unsafe {
+                        OwnedFd::from_raw_fd(raw)
+                    })))
+                }
+            } else if export {
+                Err(Error::Unsupported(
+                    "device has no exportable completion fence",
+                ))
+            } else {
+                Ok(SyncPoint::signaled())
+            }
+        })();
+        if exported.is_err() {
+            self.failed = true;
+        }
+        exported
+    }
+    fn record_readback_submit(
+        &mut self,
+        image: &Rc<Image>,
+        buffer: &Rc<HostBuffer>,
+        dependencies: Vec<OwnedFd>,
+        export: bool,
+        reservation: &mut Option<Flight>,
+    ) -> Result<SyncPoint, Error> {
         let flight = reservation.as_mut().expect("reserved readback submission");
         flight.images.push(Rc::clone(image));
+        flight.readbacks.push(Rc::clone(buffer));
         let uploads = self.record_uploads(flight)?;
-        let raw = flight.stage(&vec![0; len])?;
-        let buffer = Rc::clone(
-            flight
-                .buffers
-                .get(flight.staging_used - 1)
-                .ok_or(Error::Invalid("readback staging slot"))?,
-        );
         let final_layout = if image.layout.get() == vk::ImageLayout::UNDEFINED {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         } else {
@@ -1984,7 +2680,7 @@ impl Engine {
                 flight.command,
                 image.raw,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                raw,
+                buffer.raw,
                 &region,
             );
         };
@@ -1996,11 +2692,22 @@ impl Engine {
             false,
             false,
         );
-        let _completion = self.submit(reservation, Vec::new(), false, None)?;
+        let sync = self.submit(reservation, dependencies, export, None)?;
         image.layout.set(final_layout);
         for image in uploads {
             image.dirty.set(None);
         }
+        Ok(sync)
+    }
+    fn readback_reserved(
+        &mut self,
+        image: &Rc<Image>,
+        len: usize,
+        reservation: &mut Option<Flight>,
+    ) -> Result<Vec<u8>, Error> {
+        let buffer = Rc::new(host_readback_buffer(&self.device, len)?);
+        let _completion =
+            self.record_readback_submit(image, &buffer, Vec::new(), false, reservation)?;
         let last = self
             .flights
             .last()
@@ -2225,6 +2932,85 @@ fn barrier(
                 vk::PipelineStageFlags::ALL_COMMANDS
             } else {
                 destination_stage
+            },
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barrier,
+        );
+    };
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records one transfer-queue image layout/ownership barrier with explicit stage and access masks"
+)]
+fn capture_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+    family: u32,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+    dst_stage: vk::PipelineStageFlags,
+    dst_access: vk::AccessFlags,
+    acquire: bool,
+    release: bool,
+) {
+    let external = acquire || release;
+    let src_stage = if old == vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        || old == vk::ImageLayout::TRANSFER_DST_OPTIMAL
+    {
+        vk::PipelineStageFlags::TRANSFER
+    } else {
+        vk::PipelineStageFlags::ALL_COMMANDS
+    };
+    let src_access = if acquire {
+        vk::AccessFlags::empty()
+    } else if old == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+        vk::AccessFlags::TRANSFER_READ
+    } else if old == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
+        vk::AccessFlags::TRANSFER_WRITE
+    } else {
+        vk::AccessFlags::empty()
+    };
+    let barrier = [vk::ImageMemoryBarrier::default()
+        .old_layout(old)
+        .new_layout(new)
+        .image(image)
+        .subresource_range(color_range())
+        .src_access_mask(src_access)
+        .dst_access_mask(if release {
+            vk::AccessFlags::empty()
+        } else {
+            dst_access
+        })
+        .src_queue_family_index(if acquire {
+            vk::QUEUE_FAMILY_FOREIGN_EXT
+        } else if release {
+            family
+        } else {
+            vk::QUEUE_FAMILY_IGNORED
+        })
+        .dst_queue_family_index(if release {
+            vk::QUEUE_FAMILY_FOREIGN_EXT
+        } else if acquire {
+            family
+        } else {
+            vk::QUEUE_FAMILY_IGNORED
+        })];
+    // SAFETY: Caller retains `image` through the capture flight; masks match transfer-capable queues.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            if external {
+                vk::PipelineStageFlags::ALL_COMMANDS
+            } else {
+                src_stage
+            },
+            if external {
+                vk::PipelineStageFlags::ALL_COMMANDS
+            } else {
+                dst_stage
             },
             vk::DependencyFlags::empty(),
             &[],
@@ -2553,25 +3339,72 @@ fn create_device(
                 .enabled_features(&compute_features)
                 .push_next(&mut enabled_indexing);
         }
-        if selected == Composition::Adaptive {
+        let use_timeline = timeline.timeline_semaphore != 0;
+        if use_timeline {
             info = info.push_next(&mut enabled_timeline);
         }
         if memory_priority {
             info = info.push_next(&mut enabled_priority);
         }
-        let queue_families: Vec<u32> = lane_families.iter().map(|(family, _)| *family).collect();
+        // Pick a dedicated lower-priority queue for async capture transfers so screen capture
+        // never contends with display composition queues on the GPU.
+        let transfer_only_family = families
+            .iter()
+            .enumerate()
+            .find(|(_, family)| {
+                family.queue_count > 0
+                    && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    && (family.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        || family.queue_flags.contains(vk::QueueFlags::TRANSFER))
+            })
+            .and_then(|(index, _)| u32::try_from(index).ok());
+        let mut queue_requests: Vec<priority::QueueRequest> = Vec::new();
+        let mut capture_spec: Option<(u32, u32, bool)> = None;
+        for (family, _) in &lane_families {
+            if let Some(tf) = transfer_only_family
+                && tf == *family
+                && family_flags(*family).is_some_and(|props| props.queue_count >= 2)
+                && capture_spec.is_none()
+            {
+                queue_requests.push(priority::QueueRequest {
+                    family: *family,
+                    priorities: &[1.0, 0.25],
+                    high_global: true,
+                });
+                capture_spec = Some((*family, 1, true));
+            } else {
+                queue_requests.push(priority::QueueRequest {
+                    family: *family,
+                    priorities: &[1.0],
+                    high_global: true,
+                });
+            }
+        }
+        if capture_spec.is_none()
+            && let Some(tf) = transfer_only_family
+            && !lane_families.iter().any(|(family, _)| *family == tf)
+        {
+            queue_requests.push(priority::QueueRequest {
+                family: tf,
+                priorities: &[0.25],
+                high_global: false,
+            });
+            capture_spec = Some((tf, 0, true));
+        }
+        let (capture_family, capture_index, capture_dedicated) =
+            capture_spec.unwrap_or((lane_families[0].0, 0, false));
         let raw = priority::create(
             &instance.raw,
             physical,
             &info,
-            &queue_families,
+            &queue_requests,
             priority,
             priority_extension,
         )?;
         let mut lanes = Vec::with_capacity(lane_families.len());
         for (family, lane_composition) in &lane_families {
             let properties = family_flags(*family);
-            let timeline = if selected == Composition::Adaptive {
+            let timeline = if selected == Composition::Adaptive && use_timeline {
                 let mut kind = vk::SemaphoreTypeCreateInfo::default()
                     .semaphore_type(vk::SemaphoreType::TIMELINE)
                     .initial_value(0);
@@ -2609,6 +3442,46 @@ fn create_device(
                 signaled: Cell::new(0),
             });
         }
+        let capture_timeline = if use_timeline {
+            let mut kind = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(0);
+            // SAFETY: Timeline semaphores are enabled; Device::drop destroys this one.
+            match unsafe {
+                raw.create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                    None,
+                )
+            } {
+                Ok(semaphore) => semaphore,
+                Err(error) => {
+                    for lane in &lanes {
+                        // SAFETY: No submission used the lane semaphores.
+                        unsafe { raw.destroy_semaphore(lane.timeline, None) };
+                    }
+                    // SAFETY: Nothing else was created on the new device.
+                    unsafe { raw.destroy_device(None) };
+                    return Err(error.into());
+                }
+            }
+        } else {
+            vk::Semaphore::null()
+        };
+        let capture = CaptureQueue {
+            // SAFETY: `(capture_family, capture_index)` was requested in `queue_requests`.
+            queue: unsafe { raw.get_device_queue(capture_family, capture_index) },
+            family: capture_family,
+            timeline: capture_timeline,
+            signaled: Cell::new(0),
+        };
+        if surface.is_none() {
+            tracing::info!(
+                capture_family,
+                capture_index,
+                dedicated = capture_dedicated,
+                "Vulkan async capture queue"
+            );
+        }
         // SAFETY: Physical device memory properties are immutable.
         let memory = unsafe { instance.raw.get_physical_device_memory_properties(physical) };
         // SAFETY: Vulkan device_name is a NUL-terminated fixed-size C array.
@@ -2626,6 +3499,7 @@ fn create_device(
             raw,
             physical,
             lanes,
+            capture,
             composition: selected,
             memory_priority,
             calibrated,
@@ -2713,6 +3587,7 @@ fn create_image(
     size: Size<i32, Buffer>,
     dma: Option<&Dmabuf>,
     role: Role,
+    dma_usage: Option<vk::ImageUsageFlags>,
 ) -> Result<Rc<Image>, Error> {
     let (width, height) = dimensions(device, size)?;
     let renderable = role != Role::Texture;
@@ -2745,20 +3620,26 @@ fn create_image(
         age: Cell::new(0),
         renderable,
         readable: false,
+        usage: vk::ImageUsageFlags::empty(),
         pixels: RefCell::new(None),
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
         swapchain: None,
         uses: Cell::new([0; 2]),
+        capture_use: Cell::new(0),
     };
     let target_usage = target_usage(device.composition);
     let usage = if dma.is_some() {
-        match role {
-            Role::Texture => vk::ImageUsageFlags::SAMPLED,
-            Role::Target if device.supports(Composition::Graphics) => {
-                target_usage | vk::ImageUsageFlags::TRANSFER_SRC
+        if let Some(flags) = dma_usage {
+            flags
+        } else {
+            match role {
+                Role::Texture => vk::ImageUsageFlags::SAMPLED,
+                Role::Target if device.supports(Composition::Graphics) => {
+                    target_usage | vk::ImageUsageFlags::TRANSFER_SRC
+                }
+                Role::Target | Role::UnreadableTarget => target_usage,
             }
-            Role::Target | Role::UnreadableTarget => target_usage,
         }
     } else {
         target_usage
@@ -2767,9 +3648,13 @@ fn create_image(
             | vk::ImageUsageFlags::TRANSFER_DST
     };
     image.readable = renderable && usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-    // Device-local images move between the lanes of an adaptive device without ownership
-    // transfers; timeline waits order their use.
-    let families: Vec<u32> = device.lanes.iter().map(|lane| lane.family).collect();
+    image.usage = usage;
+    // Device-local images move between display lanes and the async capture queue without
+    // queue-family ownership transfers; timeline semaphores order their use.
+    let mut families: Vec<u32> = device.lanes.iter().map(|lane| lane.family).collect();
+    if !families.contains(&device.capture.family) {
+        families.push(device.capture.family);
+    }
     let concurrent = dma.is_none() && families.len() > 1;
     let mut info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -2942,34 +3827,72 @@ fn target_layout(composition: Composition) -> vk::ImageLayout {
     }
 }
 fn host_buffer(device: &Rc<Device>, len: usize) -> Result<HostBuffer, Error> {
+    host_buffer_with_flags(
+        device,
+        len,
+        vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::STORAGE_BUFFER,
+        false,
+    )
+}
+/// Allocates a persistently-mapped host-coherent readback buffer preferring `HOST_CACHED` system
+/// RAM over uncached write-combined memory, so CPU reads after `cmd_copy_image_to_buffer` run at
+/// RAM bandwidth without per-frame `vkMapMemory`/`vkUnmapMemory`.
+fn host_readback_buffer(device: &Rc<Device>, len: usize) -> Result<HostBuffer, Error> {
+    let mut buffer = host_buffer_with_flags(device, len, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+    // SAFETY: The host-coherent allocation is exclusively owned and unmapped in `HostBuffer::drop`.
+    let pointer = unsafe {
+        device.raw.map_memory(
+            buffer.memory,
+            0,
+            vk::WHOLE_SIZE,
+            vk::MemoryMapFlags::empty(),
+        )
+    }?;
+    buffer.mapped = Some(
+        std::ptr::NonNull::new(pointer.cast::<u8>())
+            .ok_or(Error::Invalid("Vulkan returned null mapped pointer"))?,
+    );
+    Ok(buffer)
+}
+fn host_buffer_with_flags(
+    device: &Rc<Device>,
+    len: usize,
+    usage: vk::BufferUsageFlags,
+    prefer_cached: bool,
+) -> Result<HostBuffer, Error> {
     let size = u64::try_from(len).map_err(|_| Error::Invalid("host buffer size"))?;
     let mut buffer = HostBuffer {
         device: Rc::clone(device),
         raw: vk::Buffer::null(),
         memory: vk::DeviceMemory::null(),
         len,
+        mapped: None,
     };
     // SAFETY: Size has been bounded by the image allocation limit.
     buffer.raw = unsafe {
         device.raw.create_buffer(
             &vk::BufferCreateInfo::default()
                 .size(size)
-                .usage(
-                    vk::BufferUsageFlags::TRANSFER_SRC
-                        | vk::BufferUsageFlags::TRANSFER_DST
-                        | vk::BufferUsageFlags::STORAGE_BUFFER,
-                )
+                .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE),
             None,
         )
     }?;
     // SAFETY: Buffer is live and unbound.
     let requirements = unsafe { device.raw.get_buffer_memory_requirements(buffer.raw) };
-    let index = memory_type(
-        device,
-        requirements.memory_type_bits,
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-    )?;
+    let base = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let index = if prefer_cached {
+        memory_type(
+            device,
+            requirements.memory_type_bits,
+            base | vk::MemoryPropertyFlags::HOST_CACHED,
+        )
+        .or_else(|_| memory_type(device, requirements.memory_type_bits, base))?
+    } else {
+        memory_type(device, requirements.memory_type_bits, base)?
+    };
     // SAFETY: Allocation uses a supported host-coherent memory type and sufficient size.
     buffer.memory = unsafe {
         device.raw.allocate_memory(
@@ -3019,9 +3942,21 @@ fn write_host_rows(
     unsafe { buffer.device.raw.unmap_memory(buffer.memory) };
     Ok(())
 }
-fn read_host(buffer: &HostBuffer) -> Result<Vec<u8>, Error> {
-    let mut bytes = vec![0; buffer.len];
-    // SAFETY: The host-visible coherent allocation is no longer pending GPU writes.
+pub(super) fn with_host_bytes<R>(
+    buffer: &HostBuffer,
+    len: usize,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<R, Error> {
+    if len > buffer.len {
+        return Err(Error::Invalid("readback length exceeds buffer capacity"));
+    }
+    if let Some(mapped) = buffer.mapped {
+        // SAFETY: The persistently mapped host-coherent allocation covers `len` bytes and GPU
+        // transfers completed before the caller invokes `with_host_bytes`.
+        let slice = unsafe { std::slice::from_raw_parts(mapped.as_ptr().cast_const(), len) };
+        return Ok(f(slice));
+    }
+    // SAFETY: The host-visible coherent allocation is no longer pending GPU writes once its sync signaled.
     let pointer = unsafe {
         buffer.device.raw.map_memory(
             buffer.memory,
@@ -3030,11 +3965,15 @@ fn read_host(buffer: &HostBuffer) -> Result<Vec<u8>, Error> {
             vk::MemoryMapFlags::empty(),
         )
     }?;
-    // SAFETY: Both pointers cover buffer.len initialized bytes and cannot overlap.
-    unsafe { std::ptr::copy_nonoverlapping(pointer.cast(), bytes.as_mut_ptr(), buffer.len) };
-    // SAFETY: Mapping is live and no Rust reference to it escapes.
+    // SAFETY: The mapped allocation covers `len` initialized bytes and is unmapped before returning.
+    let slice = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), len) };
+    let result = f(slice);
+    // SAFETY: Mapping is live and `slice` is no longer borrowed.
     unsafe { buffer.device.raw.unmap_memory(buffer.memory) };
-    Ok(bytes)
+    Ok(result)
+}
+fn read_host(buffer: &HostBuffer) -> Result<Vec<u8>, Error> {
+    with_host_bytes(buffer, buffer.len, <[u8]>::to_vec)
 }
 fn read_host_pixel(buffer: &HostBuffer) -> Result<[u8; 4], Error> {
     if buffer.len < 4 {
@@ -3056,6 +3995,10 @@ fn read_host_pixel(buffer: &HostBuffer) -> Result<[u8; 4], Error> {
     unsafe { buffer.device.raw.unmap_memory(buffer.memory) };
     Ok(bytes)
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "queries every supported DRM modifier's sampled, renderable and transfer flags in one pass"
+)]
 fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
     let mut formats = Vec::new();
     for code in FORMATS {
@@ -3136,6 +4079,57 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                             )
                     }
                 };
+            let mut texture_flags = vk::ImageUsageFlags::SAMPLED;
+            if sampled
+                && modifier
+                    .drm_format_modifier_tiling_features
+                    .contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+                && supports_dma_usage(
+                    device,
+                    native,
+                    modifier.drm_format_modifier,
+                    texture_flags | vk::ImageUsageFlags::TRANSFER_SRC,
+                )
+            {
+                texture_flags |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
+            let mut target_flags = target_usage(device.composition);
+            if render {
+                if modifier
+                    .drm_format_modifier_tiling_features
+                    .contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+                    && supports_dma_usage(
+                        device,
+                        native,
+                        modifier.drm_format_modifier,
+                        target_flags | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )
+                {
+                    target_flags |= vk::ImageUsageFlags::TRANSFER_SRC;
+                }
+                if modifier
+                    .drm_format_modifier_tiling_features
+                    .contains(vk::FormatFeatureFlags::TRANSFER_DST)
+                    && supports_dma_usage(
+                        device,
+                        native,
+                        modifier.drm_format_modifier,
+                        target_flags | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                {
+                    target_flags |= vk::ImageUsageFlags::TRANSFER_DST;
+                }
+                if sampled
+                    && supports_dma_usage(
+                        device,
+                        native,
+                        modifier.drm_format_modifier,
+                        target_flags | vk::ImageUsageFlags::SAMPLED,
+                    )
+                {
+                    target_flags |= vk::ImageUsageFlags::SAMPLED;
+                }
+            }
             if sampled || render {
                 formats.push(DmaFormat {
                     format: Format {
@@ -3145,6 +4139,8 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                     sampled,
                     renderable: render,
                     readable,
+                    texture_flags,
+                    target_flags,
                 });
             }
         }

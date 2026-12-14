@@ -137,6 +137,12 @@ fn device() -> Rc<Device> {
             timeline: vk::Semaphore::null(),
             signaled: Cell::new(0),
         }],
+        capture: CaptureQueue {
+            queue: vk::Queue::null(),
+            family: 0,
+            timeline: vk::Semaphore::null(),
+            signaled: Cell::new(0),
+        },
         composition: Composition::Graphics,
         memory_priority: false,
         calibrated: None,
@@ -181,8 +187,10 @@ fn flight(device: &Rc<Device>) -> Flight {
         semaphores: Vec::new(),
         images: Vec::new(),
         buffers: Vec::new(),
+        readbacks: Vec::new(),
         pixel_probe: None,
         blur: blur::Scratch::default(),
+        background: false,
         submitted: false,
         staging_used: 0,
         staging_bytes: 0,
@@ -192,9 +200,13 @@ fn flight(device: &Rc<Device>) -> Flight {
 fn engine(device: &Rc<Device>) -> Engine {
     Engine {
         flights: Vec::new(),
+        capture_flights: Vec::new(),
         idle: vec![vec![flight(device), flight(device)]],
+        capture_idle: vec![flight(device), flight(device)],
         created: vec![2],
+        capture_created: 2,
         slots: 2,
+        background_next_draw: false,
         selector: adaptive::Selector::new(1, 0),
         probes: Vec::new(),
         failed: false,
@@ -240,11 +252,16 @@ fn image(device: &Rc<Device>) -> Rc<Image> {
         age: Cell::new(0),
         renderable: true,
         readable: true,
+        usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED,
         pixels: RefCell::new(None),
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
         swapchain: None,
         uses: Cell::new([0; 2]),
+        capture_use: Cell::new(0),
     })
 }
 #[derive(Debug)]
@@ -495,6 +512,8 @@ fn texture_and_target_capabilities_are_independent() {
                 sampled,
                 renderable,
                 readable: renderable,
+                texture_flags: vk::ImageUsageFlags::SAMPLED,
+                target_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
             assert_eq!(format.supports(false), sampled);
             assert_eq!(format.supports(true), renderable);

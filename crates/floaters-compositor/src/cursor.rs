@@ -21,7 +21,17 @@ use smithay::{
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
     wayland::compositor::with_states,
 };
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+/// Immutable premultiplied ARGB8888 cursor bitmap shared cheaply with the background SHM capture
+/// worker thread when hardware cursor planes are active.
+#[derive(Clone)]
+pub(crate) struct CursorBitmap {
+    pub(crate) pixels: Arc<[u8]>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) hotspot: (i32, i32),
+}
 
 pub(crate) struct ThemedCursor {
     pub(crate) settings: Settings,
@@ -31,6 +41,7 @@ pub(crate) struct ThemedCursor {
 }
 struct CursorFrame {
     pixels: MemoryBuffer,
+    bitmap: Arc<[u8]>,
     texture: Option<TextureBuffer<VulkanTexture>>,
     size: smithay::utils::Size<i32, Buffer>,
     hotspot: Point<i32, Logical>,
@@ -180,6 +191,20 @@ impl ThemedCursor {
         )
     }
 
+    /// Cheap `Arc`-cloned ARGB8888 bitmap of the active themed cursor frame for off-thread SHM
+    /// cursor compositing.
+    pub(crate) fn current_bitmap(&self) -> Option<CursorBitmap> {
+        let frame = self.frame();
+        let width = u32::try_from(frame.size.w).ok().filter(|&w| w > 0)?;
+        let height = u32::try_from(frame.size.h).ok().filter(|&h| h > 0)?;
+        Some(CursorBitmap {
+            pixels: Arc::clone(&frame.bitmap),
+            width,
+            height,
+            hotspot: (frame.hotspot.x, frame.hotspot.y),
+        })
+    }
+
     fn bounds(&self, position: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
         let frame = self.frame();
         let location = (
@@ -248,8 +273,10 @@ impl CursorFrame {
         for pixel in pixels.as_chunks_mut::<4>().0 {
             *pixel = u32::from_le_bytes(*pixel).to_ne_bytes();
         }
+        let bitmap: Arc<[u8]> = Arc::from(pixels.as_slice());
         Self {
             pixels: MemoryBuffer::from_slice(&pixels, Fourcc::Argb8888, size),
+            bitmap,
             texture: None,
             size,
             hotspot: (
@@ -274,8 +301,10 @@ impl CursorFrame {
                     .copy_from_slice(&color.to_ne_bytes());
             }
         }
+        let bitmap: Arc<[u8]> = Arc::from(pixels.as_slice());
         Self {
             pixels: MemoryBuffer::from_slice(&pixels, Fourcc::Argb8888, (16, 24)),
+            bitmap,
             texture: None,
             size: (16, 24).into(),
             hotspot: (0, 0).into(),

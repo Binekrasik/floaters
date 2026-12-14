@@ -374,7 +374,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .as_mut()
             .expect("nested state initialized");
         state.popups.cleanup();
-        state.poll_configuration();
+        state.poll_configuration_if_due();
         display.flush_clients().context("flush nested input")?;
         state.render_nested()?;
         state.service_captures();
@@ -383,14 +383,19 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .flush_clients()
             .context("flush nested frame events")?;
         let now = Duration::from_micros(state.clock.now().as_micros());
-        let timeout = state
+        let nested_deadline = state
             .nested
             .as_ref()
             .filter(|nested| nested.dirty && nested.callback_deadline > now)
-            .map(|nested| nested.callback_deadline.saturating_sub(now));
+            .map(|nested| nested.callback_deadline);
+        let timeout = nested_deadline
+            .into_iter()
+            .chain(state.capture.next_deadline(now))
+            .min()
+            .map(|deadline| deadline.saturating_sub(now));
         compositor_loop
             .dispatch(
-                if clients_pending || state.capture.has_ready_work() {
+                if clients_pending || state.capture.has_ready_work(now) {
                     Some(Duration::ZERO)
                 } else {
                     timeout

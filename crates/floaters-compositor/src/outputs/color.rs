@@ -176,21 +176,49 @@ fn scan(directories: &[PathBuf]) -> Vec<ColorProfile> {
     profiles
 }
 
-static INSTALLED: Mutex<Option<(Instant, Vec<ColorProfile>)>> = Mutex::new(None);
+struct InstalledCache {
+    scanned: Option<Instant>,
+    profiles: Vec<ColorProfile>,
+    scanning: bool,
+}
 
-/// Installed profiles, rescanned at most every [`SCAN_LIFETIME`].
+static INSTALLED: Mutex<InstalledCache> = Mutex::new(InstalledCache {
+    scanned: None,
+    profiles: Vec::new(),
+    scanning: false,
+});
+
+/// Installed profiles, populated once on first call and refreshed asynchronously off the
+/// compositor main thread at most every [`SCAN_LIFETIME`] so disk I/O and `lcms2` parsing never
+/// stall frame pacing.
 pub(crate) fn installed() -> Vec<ColorProfile> {
     let Ok(mut cache) = INSTALLED.lock() else {
         return Vec::new();
     };
-    if let Some((scanned, profiles)) = cache.as_ref()
-        && scanned.elapsed() < SCAN_LIFETIME
-    {
-        return profiles.clone();
+    let Some(scanned) = cache.scanned else {
+        let profiles = scan(&profile_directories());
+        cache.profiles.clone_from(&profiles);
+        cache.scanned = Some(Instant::now());
+        return profiles;
+    };
+    if scanned.elapsed() >= SCAN_LIFETIME && !cache.scanning {
+        cache.scanning = true;
+        let directories = profile_directories();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("floaters-icc-scan"))
+            .spawn(move || {
+                let profiles = scan(&directories);
+                if let Ok(mut cache) = INSTALLED.lock() {
+                    cache.profiles = profiles;
+                    cache.scanned = Some(Instant::now());
+                    cache.scanning = false;
+                }
+            });
+        if spawned.is_err() {
+            cache.scanning = false;
+        }
     }
-    let profiles = scan(&profile_directories());
-    *cache = Some((Instant::now(), profiles.clone()));
-    profiles
+    cache.profiles.clone()
 }
 
 #[cfg(test)]

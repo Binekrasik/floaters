@@ -1314,7 +1314,8 @@ impl crate::protocol::State {
         self.handle
             .insert_source(
                 smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(8)),
-                |_, (), _| {
+                |_, (), state| {
+                    state.config_poll_due = true;
                     smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
                         Duration::from_millis(8),
                     )
@@ -1323,6 +1324,13 @@ impl crate::protocol::State {
             .map_err(|e| e.error)?;
         self.poll_configuration();
         Ok(())
+    }
+    /// Runs [`Self::poll_configuration`] only when the 8 ms configuration timer or an IPC/output
+    /// change marked it due, avoiding per-input-event JSON serialization at 2000-8000 Hz.
+    pub(crate) fn poll_configuration_if_due(&mut self) {
+        if std::mem::take(&mut self.config_poll_due) {
+            self.poll_configuration();
+        }
     }
     /// Session outputs and seat activity, as `config.get` reports them.
     pub(crate) fn topology_value(&self) -> Value {

@@ -62,7 +62,7 @@ use std::{
 /// Maximum line length accepted on the private simulated-input socket.
 const MAX_INPUT_LINE: usize = 4096;
 /// Maximum input messages drained per epoll readiness callback to keep dispatch bounded.
-const MAX_INPUT_BATCH: usize = 64;
+const MAX_INPUT_BATCH: usize = 256;
 /// Maximum concurrent simulated-input clients.
 const MAX_INPUT_CLIENTS: usize = 4;
 
@@ -74,6 +74,7 @@ pub(crate) struct HeadlessSwapchain {
     displayed: Option<usize>,
     queued: Option<usize>,
     prepared: Option<usize>,
+    last_rendered: Option<usize>,
 }
 
 impl HeadlessSwapchain {
@@ -90,6 +91,7 @@ impl HeadlessSwapchain {
             displayed: None,
             queued: None,
             prepared: None,
+            last_rendered: None,
         })
     }
 
@@ -106,6 +108,12 @@ impl HeadlessSwapchain {
 
     fn mark_prepared(&mut self, slot: usize) {
         self.prepared = Some(slot);
+        self.last_rendered = Some(slot);
+    }
+
+    fn latest_buffer(&self) -> Option<&OffscreenBuffer> {
+        let slot = self.last_rendered.or(self.displayed)?;
+        self.buffers.get(slot)
     }
 
     fn discard_prepared(&mut self) {
@@ -176,6 +184,8 @@ pub(crate) struct HeadlessOutput {
     displayed_buffers: Vec<Buffer>,
     last_rendered: Duration,
     last_submission_id: u64,
+    last_capture_sync: Option<SyncPoint>,
+    last_capture_eligible: bool,
     pixel_probe: Option<(u32, u32)>,
     /// Presented frames that showed the display confirmation card.
     pub(crate) card_frames: u64,
@@ -218,6 +228,15 @@ impl HeadlessOutput {
     fn render_origin(&self) -> (i32, i32) {
         self.mapping()
             .map_or(self.origin, |mapping| mapping.render_origin)
+    }
+
+    /// Most recently rendered offscreen framebuffer for zero-recomposition async output capture.
+    pub(crate) fn last_captured_buffer(&self) -> Option<(&OffscreenBuffer, Option<&SyncPoint>)> {
+        if !self.enabled || !self.last_capture_eligible {
+            return None;
+        }
+        let buffer = self.swapchain.latest_buffer()?;
+        Some((buffer, self.last_capture_sync.as_ref()))
     }
 
     fn shown_cursor(&self, pointer: Point<f64, Logical>) -> Option<(f64, f64)> {
@@ -463,6 +482,10 @@ impl HeadlessOutput {
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
+        let capture_eligible = self.transform == crate::config::schema::Transform::Normal
+            && self.overscan == 0
+            && scene.overlay.is_none()
+            && scene.secure.is_none();
         self.backdrops
             .begin(self.effects.suspended(), Instant::now());
         let (elements, surfaces, guards) =
@@ -533,6 +556,8 @@ impl HeadlessOutput {
             feedback.discarded();
         } else {
             self.swapchain.mark_prepared(slot);
+            self.last_capture_sync.clone_from(&sync);
+            self.last_capture_eligible = capture_eligible;
             self.schedule.render_started(now);
             self.latency.record(
                 Metric::SubmitCpu,
@@ -705,6 +730,8 @@ impl HeadlessBackend {
                 displayed_buffers: Vec::new(),
                 last_rendered: Duration::ZERO,
                 last_submission_id: 0,
+                last_capture_sync: None,
+                last_capture_eligible: false,
                 pixel_probe: None,
                 card_frames: 0,
                 spec: spec.clone(),
@@ -717,8 +744,8 @@ impl HeadlessBackend {
             });
             x = x.saturating_add(i32::try_from(width)?);
         }
-        // Each output holds at most one prepared and one queued frame.
-        renderer.set_submission_slots(outputs.len().saturating_mul(2));
+        // Each output holds at most one prepared and one queued frame, plus headroom for async captures.
+        renderer.set_submission_slots(outputs.len().saturating_mul(2).saturating_add(4));
         Ok((
             Self {
                 renderer,
@@ -1061,7 +1088,7 @@ fn drain_input_client(
     pending: &mut Vec<u8>,
     state: &mut State,
 ) -> PostAction {
-    let mut scratch = [0u8; 4096];
+    let mut scratch = [0u8; 16384];
     let mut eof = false;
     loop {
         match stream.read(&mut scratch) {
@@ -1071,7 +1098,7 @@ fn drain_input_client(
             }
             Ok(count) => {
                 pending.extend_from_slice(&scratch[..count]);
-                if pending.len() > MAX_INPUT_LINE * 8 {
+                if pending.len() > MAX_INPUT_LINE * 32 {
                     tracing::warn!("headless input client exceeded buffer bound; disconnecting");
                     return PostAction::Remove;
                 }
@@ -1084,16 +1111,21 @@ fn drain_input_client(
         }
     }
     let mut processed = 0usize;
+    let mut offset = 0usize;
+    let mut disconnect = false;
     while processed < MAX_INPUT_BATCH {
-        let Some(newline) = pending.iter().position(|&byte| byte == b'\n') else {
+        let Some(rel_newline) = pending[offset..].iter().position(|&byte| byte == b'\n') else {
             break;
         };
-        let line: Vec<u8> = pending.drain(..=newline).collect();
-        if line.len() > MAX_INPUT_LINE {
+        let line_end = offset + rel_newline;
+        let line_len = rel_newline + 1;
+        if line_len > MAX_INPUT_LINE {
             tracing::warn!("headless input line exceeds bound; disconnecting");
-            return PostAction::Remove;
+            disconnect = true;
+            break;
         }
-        let trimmed = &line[..line.len().saturating_sub(1)];
+        let trimmed = &pending[offset..line_end];
+        offset = line_end + 1;
         if trimmed.is_empty() {
             continue;
         }
@@ -1107,6 +1139,13 @@ fn drain_input_client(
             }
         }
     }
+    if offset > 0 {
+        pending.drain(..offset);
+    }
+    if disconnect {
+        return PostAction::Remove;
+    }
+    state.input_pending = pending.contains(&b'\n');
     if processed > 0
         && let Err(error) = state.display.flush_clients()
     {
@@ -1238,7 +1277,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         if !state.running {
             break;
         }
-        state.poll_configuration();
+        state.poll_configuration_if_due();
         state.popups.cleanup();
         display
             .flush_clients()
@@ -1256,11 +1295,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .into_iter()
             .flat_map(|backend| &backend.outputs)
             .filter_map(|output| output.next_wakeup(now))
+            .chain(state.capture.next_deadline(now))
             .min();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop
             .dispatch(
-                if clients_pending || state.capture.has_ready_work() {
+                if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
                     Some(Duration::ZERO)
                 } else {
                     timeout
@@ -1274,27 +1314,35 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 
 impl State {
     pub(crate) fn render_headless(&mut self) -> Result<()> {
-        let caption_hover = self.caption_hover();
         let Some(backend) = &mut self.headless else {
             return Ok(());
         };
         backend.retire_submissions()?;
         let now = Duration::from_micros(self.clock.now().as_micros());
+        let mut has_pixel_probe = false;
         for output in &mut backend.outputs {
             output.retire_buffers_and_timing(now);
+            has_pixel_probe |= output.pixel_probe.is_some();
         }
-        // Reap once more if any output's fence just signaled so inline pixel samples arrive before vblank.
-        backend.retire_submissions()?;
+        // Reap once more only when a pixel probe is active and GPU work is still pending.
+        if has_pixel_probe && !backend.renderer.is_idle() {
+            backend.retire_submissions()?;
+        }
         for output in &mut backend.outputs {
             output.advance_vblanks(now);
             output.latency.report(now, &output.output.name());
             output.advance_prepared(self.pointer_sample, now);
         }
-        let order =
+        let output_count = backend.outputs.len();
+        let multi_order = (output_count > 1).then(|| {
             admission_order(backend.outputs.iter().enumerate().map(|(index, output)| {
                 (index, output.last_rendered, output.schedule.deadline(now))
-            }));
-        for index in order {
+            }))
+        });
+        let mut caption_hover: Option<Option<(floaters_core::WindowId, crate::actions::Action)>> =
+            None;
+        for step in 0..output_count {
+            let index = multi_order.as_ref().map_or(step, |order| order[step]);
             let now = Duration::from_micros(self.clock.now().as_micros());
             let Some(backend) = &mut self.headless else {
                 break;
@@ -1314,6 +1362,13 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
+            let hover = *caption_hover.get_or_insert_with(|| self.caption_hover());
+            let Some(backend) = &mut self.headless else {
+                break;
+            };
+            let Some(output) = backend.outputs.get_mut(index) else {
+                continue;
+            };
             output.last_rendered = now;
             let render_started = Instant::now();
             let overlay = match self.overlay.as_mut() {
@@ -1335,7 +1390,7 @@ impl State {
                     recovery_prompt: self.recovery_prompt.as_mut(),
                     confirm: self.confirm.as_mut(),
                     title_font: self.title_font.as_ref(),
-                    caption_hover,
+                    caption_hover: hover,
                     layers: &self.layers,
                     effects_suspended: output.effects.suspended(),
                     layer_blur: self
@@ -1468,6 +1523,8 @@ impl HeadlessOutput {
         let (width, height, refresh_hz) = mode;
         self.discard_frames();
         self.swapchain = swapchain;
+        self.last_capture_sync = None;
+        self.last_capture_eligible = false;
         self.output.change_current_state(
             Some(output_mode(width, height, refresh_hz)?),
             None,
@@ -1668,6 +1725,8 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
                 );
                 output.damage = OutputDamageTracker::from_output(&output.output);
                 output.backdrops = crate::scene::blur::Backdrops::default();
+                output.last_capture_sync = None;
+                output.last_capture_eligible = false;
                 output.swapchain.reset_ages();
             }
             output.schedule.request_damage();

@@ -351,11 +351,17 @@ impl WindowState {
                 age: Cell::new(0),
                 renderable: true,
                 readable,
+                usage: if readable {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                },
                 pixels: RefCell::new(None),
                 dirty: Cell::new(None),
                 attachment: vk::ImageView::null(),
                 swapchain: Some(Rc::clone(&chain)),
                 uses: Cell::new([0; 2]),
+                capture_use: Cell::new(0),
             };
             // SAFETY: The view references a retained swapchain image using its declared format and color range.
             image.attachment = unsafe {

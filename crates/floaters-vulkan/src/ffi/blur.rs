@@ -915,6 +915,7 @@ fn ensure_scene(flight: &mut Flight, target: &Image) -> Result<Rc<Image>, Error>
         size.into(),
         None,
         Role::Target,
+        None,
     )?;
     flight
         .images
@@ -1001,11 +1002,13 @@ fn create_scratch(
         age: Cell::new(0),
         renderable: false,
         readable: false,
+        usage: vk::ImageUsageFlags::SAMPLED,
         pixels: RefCell::new(None),
         dirty: Cell::new(None),
         attachment: vk::ImageView::null(),
         swapchain: None,
         uses: Cell::new([0; 2]),
+        capture_use: Cell::new(0),
     };
     let mut families: Vec<u32> = device.lanes.iter().map(|lane| lane.family).collect();
     families.sort_unstable();

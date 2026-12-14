@@ -14,6 +14,7 @@ pub(crate) enum Metric {
     ClientDispatch,
     SceneCpu,
     SubmitCpu,
+    CaptureCpu,
     PointerAge,
     GpuExecution,
     FenceReady,
@@ -21,11 +22,12 @@ pub(crate) enum Metric {
     CursorInterval,
 }
 impl Metric {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::InputDispatch,
         Self::ClientDispatch,
         Self::SceneCpu,
         Self::SubmitCpu,
+        Self::CaptureCpu,
         Self::PointerAge,
         Self::GpuExecution,
         Self::FenceReady,
@@ -38,6 +40,7 @@ impl Metric {
             Self::ClientDispatch => "client_dispatch",
             Self::SceneCpu => "scene_cpu",
             Self::SubmitCpu => "submit_cpu",
+            Self::CaptureCpu => "capture_cpu",
             Self::PointerAge => "pointer_age",
             Self::GpuExecution => "gpu_execution",
             Self::FenceReady => "fence_ready",
@@ -83,7 +86,7 @@ pub(crate) struct Diagnostics {
     pub(crate) enabled: bool,
     /// Log every completed flip; independent of the rolling reports.
     pub(crate) frames: bool,
-    samples: [Samples; 9],
+    samples: [Samples; 10],
     last_report: Duration,
     hardware: u64,
     fallback: u64,

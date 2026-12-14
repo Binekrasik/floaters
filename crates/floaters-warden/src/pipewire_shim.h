@@ -33,6 +33,14 @@ struct fw_pw_cursor_meta {
 struct fw_pw_callbacks {
     void (*on_node_ready)(void *userdata, uint32_t node_id, uint64_t object_serial);
     void (*on_streaming)(void *userdata, bool streaming);
+    void (*on_format_changed)(
+        void *userdata,
+        bool is_dmabuf,
+        uint32_t width,
+        uint32_t height,
+        uint32_t fps_num,
+        uint32_t fps_den
+    );
     void (*on_buffer_added)(
         void *userdata,
         uint64_t buf_id,
