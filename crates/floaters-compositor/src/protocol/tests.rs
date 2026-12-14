@@ -17,6 +17,7 @@ type Globals = HashMap<Vec<u8>, u32>;
 mod decorations;
 mod interaction_isolation;
 mod pointer_constraints;
+mod popups;
 mod resizing;
 mod responsiveness;
 mod shell_surface;

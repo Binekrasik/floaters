@@ -4,7 +4,7 @@ use crate::{
     protocol::State,
     scene::{
         content_origin, content_size_matches, surface_geometry, title_height,
-        window_content_viewport,
+        window_content_viewport, window_geometry_origin,
     },
 };
 use floaters_core::Snap;
@@ -966,11 +966,14 @@ impl State {
             if managed.surface.wl_surface() == &root {
                 return Some((origin + offset).to_f64());
             }
+            let popup_origin = window_geometry_origin(managed, rect, window.placement());
             for (popup, popup_offset) in
                 PopupManager::popups_for_surface(managed.surface.wl_surface())
             {
                 if popup.wl_surface() == &root {
-                    return Some((origin + popup_offset - popup.geometry().loc + offset).to_f64());
+                    return Some(
+                        (popup_origin + popup_offset - popup.geometry().loc + offset).to_f64(),
+                    );
                 }
             }
         }
@@ -1928,7 +1931,7 @@ fn window_popup_at(
     window: &floaters_core::Window,
     position: Point<f64, Logical>,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
-    let origin = content_origin(managed, window.geometry(), window.placement());
+    let origin = window_geometry_origin(managed, window.geometry(), window.placement());
     PopupManager::popups_for_surface(managed.surface.wl_surface()).find_map(|(popup, offset)| {
         under_from_surface_tree(
             popup.wl_surface(),

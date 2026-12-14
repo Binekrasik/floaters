@@ -348,17 +348,29 @@ pub(crate) fn surface_geometry(surface: &WlSurface) -> Rectangle<i32, Logical> {
     })
     .unwrap_or_else(|| smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0)))
 }
+/// Global origin of `window`'s XDG window geometry, from which its popups are positioned.
+pub(crate) fn window_geometry_origin(
+    window: &ManagedWindow,
+    rect: Rect,
+    placement: Placement,
+) -> Point<i32, Logical> {
+    (
+        rect.x(),
+        rect.y()
+            .saturating_add(title_height(&window.surface, placement)),
+    )
+        .into()
+}
 pub(crate) fn content_origin(
     window: &ManagedWindow,
     rect: Rect,
     placement: Placement,
 ) -> Point<i32, Logical> {
     let geometry = surface_geometry(window.surface.wl_surface());
+    let origin = window_geometry_origin(window, rect, placement);
     (
-        rect.x().saturating_sub(geometry.loc.x),
-        rect.y()
-            .saturating_add(title_height(&window.surface, placement))
-            .saturating_sub(geometry.loc.y),
+        origin.x.saturating_sub(geometry.loc.x),
+        origin.y.saturating_sub(geometry.loc.y),
     )
         .into()
 }
@@ -1143,12 +1155,13 @@ impl Scene<'_> {
             let Some(managed) = self.windows.get_mut(&window.id()) else {
                 continue;
             };
-            let position = content_origin(managed, rect, window.placement()) - Point::from(origin);
+            let popup_origin =
+                window_geometry_origin(managed, rect, window.placement()) - Point::from(origin);
             for (popup, offset) in PopupManager::popups_for_surface(managed.surface.wl_surface()) {
                 elements.extend(surface_elements(
                     renderer,
                     popup.wl_surface(),
-                    position + offset - popup.geometry().loc,
+                    popup_origin + offset - popup.geometry().loc,
                     (1.0, 1.0),
                     Kind::Unspecified,
                 ));
