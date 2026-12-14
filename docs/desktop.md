@@ -1,0 +1,163 @@
+# Desktop, shell, and X11
+
+This document covers day-to-day behavior of the Floaters compositor, its companion shell, secure prompts, display settings utility, X11 support, and private IPC.
+
+## Running Floaters
+
+Floaters has three backends:
+
+- **Native DRM (`--backend drm`, default).** Runs on a local virtual terminal using libseat, libinput, DRM/KMS, GBM, and Vulkan. Requires an active local seat and `XDG_RUNTIME_DIR`.
+- **Nested Wayland (`--backend wayland` or `--wayland`).** Presents a Vulkan Wayland swapchain inside another compositor. Requires `VK_EXT_surface_maintenance1` and `VK_EXT_swapchain_maintenance1`. Presentation timing depends on the parent compositor.
+- **Headless (`--backend headless`).** Simulates up to 16 outputs on a DRM render node without KMS. Configure outputs with repeatable `--headless-output WxH@HZ[,WxH@HZ...][;vrr][;hdr][;edid=MAKE:MODEL[:SERIAL]]`.
+
+Useful launch options:
+
+- `--check`: Probes DRM connectors (EDID make, model, serial, physical size, refresh range, HDR, VRR) and Vulkan capabilities without modesetting.
+- `--device /dev/dri/cardN`: Selects a primary or render DRM device.
+- `--max-refresh-rate`: Picks each monitor's highest advertised refresh rate at its preferred resolution and scan type (DRM only, applies on hotplug too).
+- `--composition adaptive|compute|graphics`: Selects the Vulkan composition queue (default `adaptive`; see [input-latency.md](../input-latency.md)).
+- `--perf-overlay`: Draws a 216x112 frame-time and GPU-busy overlay in the top-left corner of the primary output (DRM and headless).
+- `--config PATH` / `--safe-mode`: Overrides the TOML config path or boots with compiled safe defaults.
+- `--no-xwayland`: Disables the private Xwayland server.
+
+### Session managers and kmscon
+
+- **uwsm.** Run `uwsm start -- floaters --backend drm --shell`. Floaters exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=Floaters`, and `XDG_SESSION_TYPE=wayland` to the systemd and D-Bus activation environment. When running inside `wayland-wm@*.service`, `Ctrl+Alt+Delete` invokes `uwsm stop` so session units shut down cleanly.
+- **kmscon.** Floaters detects kmscon among its parent processes, asks it to release the display before opening DRM, and hands it back on exit. Under `tmux` on kmscon, launch via `kmscon-launch-gui floaters ...`.
+
+## Window management
+
+### Placement, decorations, and snapping
+
+- New windows open centered on the primary output, shrunk to fit its work area, and cascade 32 px down and right past existing windows there.
+- Floating windows can move and resize past output edges and behind panels while the pointer stays inside the outputs. Windows spanning two outputs render on both.
+- XDG decoration negotiation respects the client's preference and defaults to server-side decorations when unset. Server decorations draw cached title text, caption buttons with hover highlights, focused/unfocused colors, and soft drop shadows. GTK/libadwaita client decorations keep their own resize regions and hover cursors, including input margins outside visible geometry.
+- Dragging a maximized or snapped title bar restores it under the pointer after 8 logical pixels of travel. Clicks or shorter movements keep its placement.
+- Dragging a window to an output edge or corner shows a frosted tiling indicator beneath the window (10 px rounded corners, 200 ms morph/retract, using `[layer_blur]` settings). Snapped windows report all four edges as tiled so CSD clients drop rounded corners.
+- Interactive move/resize cancels on session pause, nested focus loss, or window unmap, releasing buttons, popups, and drag-and-drop transfers.
+
+### Window animations
+
+Default transitions use `cubic-bezier(0.143, 0.737, 0.397, 1)` on a monotonic clock:
+
+- Minimize: 167 ms toward the window's taskbar button.
+- Restore from minimized: 250 ms from the taskbar button.
+- Maximize / restore from maximized: 300 ms / 250 ms, requesting the final client size immediately and cropping or edge-extending native-size content while the client redraws.
+- Open / close: 167 ms scale-up from 90% (83 ms fade-in) / 120 ms shrink to 90% with fade-out.
+- Snapping and fullscreen: 200 ms.
+
+Interrupted transitions continue from their current visual state, and hit testing follows animated geometry. See [window-animations.md](window-animations.md) for reference measurements and [configuration-usage.md](configuration-usage.md) for animation preferences.
+
+### Cursors, touchpads, and pointer lock
+
+- **Cursor themes.** Resolved from `XCURSOR_THEME` and `XCURSOR_SIZE`, then GTK 4 / GTK 3 preferences, then `default` at size 24. The shell, launched apps, and Xwayland inherit these defaults. Named cursors support `cursor-shape-v1`, hotspots, and animation.
+- **Touchpads (DRM).** Tap-to-click (1/2/3 fingers for left/right/middle) and two-finger natural scrolling enable automatically, including on hotplug.
+- **Pointer constraints.** Games can lock or confine the pointer via `pointer-constraints-unstable-v1` and read accelerated/unaccelerated deltas via `zwp_relative_pointer_manager_v1`. Xwayland translates both for X11 games.
+- **Surface limits.** Clients are capped at 1,024 surfaces each, 8,192 total, and 64 subsurface ancestors.
+
+### Responsiveness and open-file warnings
+
+- Floaters probes Wayland shell clients and EWMH-ping-capable X11 windows. If a probe goes unanswered for 5 seconds, focusing that app opens a recovery prompt with **Wait** (dismisses for 15 seconds; `Enter`/`Escape` also choose Wait) and **Force quit** (disconnects the client). A pong dismisses the prompt immediately.
+- At startup, Floaters raises its soft `RLIMIT_NOFILE` to the hard limit and restores the original limit for child processes. If open file descriptors come within 32 of the limit, a warning prompt appears once until usage drops below 90% and climbs back.
+
+### Screenshots
+
+`Super+Shift+S` freezes and dims all outputs. Drag a rectangle to capture a region, click without dragging to capture the whole output under the pointer, or press `Escape` / another mouse button to cancel. Captures exclude the cursor, save as a timestamped PNG in `~/Pictures/Screenshots`, and copy `image/png` to both Wayland and X11 clipboards. Open popups (including Start and Alt+Tab) remain visible in the capture.
+
+### Keyboard layouts
+
+Layouts load from `XKB_DEFAULT_*`, then `/etc/vconsole.conf`, then `/etc/X11/xorg.conf.d/00-keyboard.conf`, and can be overridden live in `[keyboard]` in `config.toml`. `Super+Space` and `Super+Shift+Space` cycle layouts in most-recently-used order, showing a centered popup while `Super` is held when `--shell` is active. With a single layout, `Super+Space` passes through to the focused app.
+
+## Companion shell (`floaters-shell`)
+
+Pass `--shell` to start `floaters-shell` alongside the compositor. Without `--shell`, Floaters starts `floaters-shell --switcher-only` so `Alt+Tab` still renders themed chrome without mapping a taskbar or reserving screen space. You can also launch or restart the shell manually against a running compositor:
+
+```sh
+WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
+```
+
+### Taskbar and window actions
+
+The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact taskbar** is enabled from the taskbar's right-click menu). It contains Start and Search on the left, centered application buttons (grouped by desktop entry), the notification area, clock, and a Show desktop strip on the right. Overflowed buttons collapse behind an overflow menu.
+
+| Input on an app button | Result |
+| --- | --- |
+| Click (no windows) | Launch application |
+| Click (one window) | Activate/restore, or minimize if already focused |
+| Click (multiple windows) | Open live-preview window picker |
+| Hover (350 ms) | Open preview panel |
+| Middle-click | Launch a new instance if the desktop entry allows it |
+| Right-click / `Shift+F10` | Open context menu |
+| Drag pinned button (8+ px) | Reorder pins |
+
+Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_window_menu`) opens a window menu at the pointer, including an **Always on top** toggle. `Super+T` focuses the taskbar for keyboard navigation; `Super+1`..`Super+9` activate the corresponding taskbar button.
+
+### System tray
+
+The shell serves `org.kde.StatusNotifierWatcher` on the session D-Bus (or registers as a host with an existing watcher) for `StatusNotifierItem` icons (Steam, Discord, network/Bluetooth applets). Icons live in a drawer above a chevron next to the clock, and can be pinned onto the taskbar via their right-click menu or by dragging between the drawer and taskbar. Order and pins persist in `shell.toml`.
+
+### Start menu
+
+Click **Start** or tap `Super` to open Start. Typing anywhere searches installed desktop entries by name and keyword (`Enter` launches, `Escape` clears the query then closes). On wide outputs, the left column lists apps alphabetically and the right column shows named groups of resizable tiles; narrow outputs switch to Apps and Pinned tabs. Desktop entries launch via `gio launch`.
+
+### Alt+Tab switcher
+
+`Alt+Tab` and `Alt+Shift+Tab` open a centered live-preview grid on the output under the pointer, covering all windows on the current workspace (including minimized windows and other outputs). Per-window icons resolve from `xdg_toplevel_icon_v1`, desktop entries, and icon themes.
+
+Selection and input handling stay inside the compositor so switching never waits on the shell. The shell paints the rounded acrylic panel, titles, icons, and close buttons on hidden pre-warmed `floaters-switcher` layer surfaces; if the shell exits or stalls for 150 ms, the compositor falls back to live previews with a plain selection tint.
+
+### Styling, blur, and accessibility
+
+The shell renders with `thornyui` over `wgpu` (Vulkan first, OpenGL ES and CPU fallbacks). Taskbar, Start, and pickers use acrylic fills with grain over compositor `[layer_blur]`; menus and tooltips use near-solid fills with soft shadows. `shell.toml` controls transparency, high contrast, reduced motion, text scaling (100% to 200%), accent color, clock, wallpaper, and language (English, Czech, German, French, Arabic, and Hebrew, with RTL mirroring for Arabic and Hebrew). See [shell-settings.md](shell-settings.md).
+
+The shell exports roles, names, selection, and actions over AT-SPI via AccessKit.
+
+## Secure prompts and portals (`floaters-warden`)
+
+Floaters starts `floaters-warden` next to the shell and gives it a private Wayland socket exposing `floaters_prompt_manager_v1`. While a prompt is active, the compositor enters secure mode: every output displays a heavily blurred, darkened snapshot of the desktop, the compositor cursor, and the prompt card. Client output is hidden and all input goes to the prompt (only VT and keyboard layout switching remain active).
+
+Supported prompt sources:
+
+- **Polkit.** Registers as the session's polkit authentication agent via `/run/polkit/agent-helper.socket`.
+- **Keyring.** Answers `oo7-daemon`'s `org.gnome.keyring.SystemPrompter` requests.
+- **Askpass and pinentry.** Listens on `$XDG_RUNTIME_DIR/floaters/prompter.sock` for `floaters-askpass` (use with `SSH_ASKPASS`) and `pinentry-floaters` (use as `pinentry-program` in `gpg-agent.conf`).
+- **Portals.** Implements `org.freedesktop.impl.portal.Access` and `org.freedesktop.impl.portal.ScreenCast` on `org.freedesktop.impl.portal.desktop.floaters`.
+
+In nested sessions, the warden registers only the portal and askpass sources so it does not conflict with the host desktop's polkit or keyring agent.
+
+### Installing portal files
+
+To route `xdg-desktop-portal` requests to Floaters:
+
+```sh
+sudo ./scripts/install-portal.sh
+```
+
+This installs `data/floaters.portal` and `data/floaters-portals.conf` under `/usr/share/xdg-desktop-portal/` (honoring `PREFIX` and `DESTDIR`) and restarts `xdg-desktop-portal.service`. Remove them with `sudo ./scripts/uninstall-portal.sh`.
+
+ScreenCast opens its monitor/window picker as an always-on-top popup on the normal desktop (without entering secure mode) and streams to PipeWire via `ext-image-copy-capture-v1`, `ext-image-capture-source-v1`, `ext-foreign-toplevel-list-v1`, `wl_output` v4, and DMA-BUF or SHM buffers.
+
+## Display settings (`floaters-display-settings`)
+
+`floaters-display-settings` is a standalone window for arranging monitors and changing resolution, refresh rate, scale, orientation, overscan, VRR, and ICC color profiles. Staged changes apply together on **Apply** or **OK** via `config.apply` over the private IPC socket. Risky changes trigger the compositor's 15-second confirmation card (see [configuration-usage.md](configuration-usage.md#outputs)).
+
+## X11 applications
+
+When `Xwayland` is on `PATH`, Floaters starts a private rootless X server by default and logs `Xwayland ready display=:N`. Apps launched from the shell inherit this `DISPLAY`; external terminals need it set explicitly.
+
+- **Acceleration.** DMA-BUF v4 feedback advertises the Vulkan GPU and formats so Xwayland uses accelerated Glamor and direct-rendering GLX. X11 buffers follow the same sync, Vulkan import, and native scanout paths as Wayland buffers.
+- **Desktop integration.** Supports focus, taskbar titles/classes, caption controls, interactive move/resize, size limits, maximize, fullscreen, minimize, workspaces, close, and override-redirect menus.
+- **Work areas.** Publishes per-output work areas in `_GTK_WORKAREAS_D0` and the primary work area in `_NET_WORKAREA`, nudging RandR on work-area changes so clients such as Steam re-read them.
+- **Clipboard.** Bidirectional clipboard transfer between X11 and Wayland works. Primary-selection bridging and cross-protocol drag-and-drop are not yet implemented.
+- **Isolation.** If Xwayland exits unexpectedly, its windows are cleaned up while Wayland clients continue running. Restoring X11 support requires restarting Floaters.
+
+## Private IPC (`floatersctl`)
+
+Floaters creates an owner-only Unix socket beside its Wayland socket (`$XDG_RUNTIME_DIR/<WAYLAND_DISPLAY>.floaters-ipc`). Version 1 handles desktop queries and window actions; version 2 handles live configuration (see [configuration-usage.md](configuration-usage.md#command-line-client)).
+
+```sh
+./target/release/floatersctl --socket "$XDG_RUNTIME_DIR/wayland-floaters.floaters-ipc" snapshot
+./target/release/floatersctl --socket "$XDG_RUNTIME_DIR/wayland-floaters.floaters-ipc" maximize 1
+```
+
+Window IDs are opaque and session-scoped. Connections have bounded buffers and a 2-second timeout.

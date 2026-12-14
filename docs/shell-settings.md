@@ -1,6 +1,10 @@
 # Shell settings
 
-`floaters-shell` stores its settings in `$XDG_CONFIG_HOME/floaters/shell.toml`, or `~/.config/floaters/shell.toml` when `XDG_CONFIG_HOME` is unset. The shell writes this file atomically when you change pins or tiles, and picks up valid outside edits while it runs. A file that cannot be read or fails validation is ignored, and the last valid settings stay in effect. Compositor blur tuning lives in the [compositor configuration](configuration-usage.md).
+`floaters-shell` reads `$XDG_CONFIG_HOME/floaters/shell.toml` (or `~/.config/floaters/shell.toml`). It writes changes atomically when you edit pins, tiles, or taskbar options, and reloads valid external edits live. Unreadable or invalid files are ignored while keeping the last valid settings.
+
+For compositor-side blur tuning, see [configuration-usage.md](configuration-usage.md#layer-blur).
+
+## Example
 
 ```toml
 schema_version = 1
@@ -15,7 +19,10 @@ order = ["nm-applet"]
 
 [[start.groups]]
 name = "Tools"
-tiles = [{ desktop_id = "firefox", size = "wide" }, { desktop_id = "org.gnome.Calculator", size = "small" }]
+tiles = [
+  { desktop_id = "firefox", size = "wide" },
+  { desktop_id = "org.gnome.Calculator", size = "small" },
+]
 
 [appearance]
 transparency = "translucent"
@@ -42,31 +49,34 @@ color = "#203040"
 compact_taskbar = false
 ```
 
+## Reference
+
 | Key | Values | Meaning |
 | --- | --- | --- |
 | `schema_version` | `1` | Required. Other versions are rejected. |
-| `taskbar.pins` | Desktop-entry IDs, at most 128 | Pinned applications in order. |
+| `taskbar.pins` | Up to 128 desktop-entry IDs | Pinned applications in order. |
 | `taskbar.scope` | `output`, `all` | Show windows from this output or all outputs. Pins appear on every taskbar. |
-| `tray.pins` | Tray keys, at most 128 | Tray icons shown on the taskbar beside the drawer's chevron, in order. The shell sets it when you pin, unpin or drag icons. |
-| `tray.order` | Tray keys, at most 128 | The order of icons in the tray drawer. Icons not listed follow in the order they appeared. |
-| `start.groups` | At most 32 groups of at most 128 tiles | Named tile groups. Tile sizes are `small`, `medium` and `wide`. |
-| `appearance.transparency` | `translucent`, `strong`, `opaque` | Panel material. `opaque` also turns off compositor blur for shell panels. |
-| `appearance.high_contrast` | Boolean | Opaque fills and clear outlines. |
-| `appearance.reduced_motion` | Boolean | Popups appear and disappear immediately, and taskbar icon animations snap. |
-| `appearance.large_targets` | Boolean | Taller controls and rows for touch. |
-| `appearance.text_percent` | 100 to 200 | Text scale. Controls and rows grow to fit. Above about 120% the clock shows only the time, with the date in its tooltip and accessible name. |
-| `appearance.accent` | `#rrggbb` | Active indicators and selected emphasis. |
-| `appearance.language` | `auto` or a tag such as `cs`, `ar_EG` | Shell language and reading direction. `auto` follows `LC_MESSAGES`, and dates follow `LC_TIME`. Bundled translations are English, Czech, German, French, Arabic and Hebrew; other languages show English. Arabic and Hebrew mirror the taskbar, Start and menus. |
-| `clock.format` | `locale`, `twelve`, `twenty_four` | Hour cycle. `locale` follows `LC_TIME` in automatic language mode, or the selected language's locale. |
-| `clock.seconds` | Boolean | Show seconds and update every second. |
-| `wallpaper.color` | `#rrggbb` | Solid background, and the fallback when an image is missing. |
-| `wallpaper.image` | Absolute path | Static PNG or JPEG image. |
-| `wallpaper.fit` | `fill`, `fit` | Cover the output, cropping, or fit inside it over the solid color. |
-| `wallpaper.outputs.<connector>` | Same keys as `wallpaper` | Per-output override, by connector name. |
-| `experimental.compact_taskbar` | Boolean | Shortens the taskbar to 32 px with 22 px icons and a single-line locale date and time (`date, time`). The **Compact taskbar** switch in the taskbar's right-click menu sets it. |
+| `tray.pins` | Up to 128 tray keys | Tray icons pinned to the taskbar beside the drawer chevron, in order. |
+| `tray.order` | Up to 128 tray keys | Display order inside the tray drawer; unlisted icons follow in arrival order. |
+| `start.groups` | Up to 32 groups, 128 tiles each | Named Start tile groups. Tile sizes: `small`, `medium`, `wide`. |
+| `appearance.transparency` | `translucent`, `strong`, `opaque` | Panel material. `opaque` disables compositor blur for shell panels. |
+| `appearance.high_contrast` | Boolean | Opaque fills and high-contrast outlines. |
+| `appearance.reduced_motion` | Boolean | Removes popup transitions and snaps taskbar icon animations. |
+| `appearance.large_targets` | Boolean | Taller controls and rows for touch input. |
+| `appearance.text_percent` | `100`..`200` | Text scale. Above ~120%, the clock shows time only (date moves to tooltip and accessible name). |
+| `appearance.accent` | `#rrggbb` | Accent color for active indicators and selection highlights. |
+| `appearance.language` | `auto` or locale tag (`cs`, `ar_EG`) | UI language and reading direction. Bundled: English, Czech, German, French, Arabic (RTL), Hebrew (RTL). `auto` follows `LC_MESSAGES`. |
+| `clock.format` | `locale`, `twelve`, `twenty_four` | Hour cycle. `locale` follows `LC_TIME` (or the selected language's locale). |
+| `clock.seconds` | Boolean | Show seconds and redraw every second. |
+| `wallpaper.color` | `#rrggbb` | Solid background and fallback when `image` is missing. |
+| `wallpaper.image` | Absolute path | Static PNG or JPEG wallpaper. |
+| `wallpaper.fit` | `fill`, `fit` | Crop to cover the output (`fill`) or letterbox over `color` (`fit`). |
+| `wallpaper.outputs.<connector>` | Same keys as `wallpaper` | Per-output wallpaper override by connector name (`DP-1`, `HDMI-A-1`). |
+| `experimental.compact_taskbar` | Boolean | 32 px taskbar with 22 px icons and single-line locale date/time. Also toggled via the taskbar context menu. |
 
-A tray key is the icon's `StatusNotifierItem` `Id`. Chromium and Electron applications number their icons (`chrome_status_icon_1`), so those, and icons without an `Id`, use their title instead.
+## Notes
 
-Files are limited to 256 KiB. Unknown keys are rejected. Translucent and strong materials use an opaque fallback while blur is unavailable on a panel's output or namespace. A configuration reload or load recovery restores the chosen material.
-
-The accessibility bridge publishes control names, roles, selection and actions through AT-SPI. It uses the session's accessibility bus. The automated accessibility smoke checks libatspi tree inspection and actions; pronunciation and navigation in a particular screen reader need testing with that screen reader.
+- **Limits.** Files are capped at 256 KiB. Unknown keys reject the document.
+- **Tray keys.** Uses the icon's `StatusNotifierItem` `Id`. Chromium/Electron icons (`chrome_status_icon_*`) and icons without an `Id` use their title instead.
+- **Blur fallback.** `translucent` and `strong` materials fall back to opaque fills whenever blur is disabled or excluded on an output, and restore automatically once blur is available again.
+- **Accessibility.** Control roles, names, selection, and actions are exported over AT-SPI on the session accessibility bus.
