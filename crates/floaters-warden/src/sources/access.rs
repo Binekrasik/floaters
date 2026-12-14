@@ -16,8 +16,10 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
-const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.floaters";
-const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+/// Shared portal backend bus name on the session bus.
+pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.floaters";
+/// Shared portal backend object path.
+pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 
 /// `Request::Response` codes.
 const GRANTED: u32 = 0;
@@ -30,6 +32,13 @@ type PortalChoice = (String, String, Vec<(String, String)>, String);
 /// The backend object.
 pub struct Access {
     hub: Hub,
+}
+
+impl Access {
+    /// Creates an Access portal backend backed by `hub`.
+    pub fn new(hub: Hub) -> Self {
+        Self { hub }
+    }
 }
 
 /// The `Request` object that lets the frontend close one dialog.

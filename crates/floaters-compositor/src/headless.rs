@@ -1197,6 +1197,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         x11_display.as_deref(),
         &state.cursor_theme.settings,
     )?);
+    if options.warden {
+        state.start_warden(crate::warden::Warden::new(
+            "access,screencast,askpass",
+            options.test_prompt,
+        )?)?;
+    }
     tracing::info!(
         socket = ?listener.socket_name(),
         outputs = specs.len(),
@@ -1238,6 +1244,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .flush_clients()
             .context("flush client events before headless rendering")?;
         state.render_headless()?;
+        state.service_captures();
         state.follow_switcher_chrome();
         display
             .flush_clients()
@@ -1253,7 +1260,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop
             .dispatch(
-                if clients_pending {
+                if clients_pending || state.capture.has_ready_work() {
                     Some(Duration::ZERO)
                 } else {
                     timeout

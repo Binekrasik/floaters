@@ -194,6 +194,7 @@ fn all_toplevels_of_a_hung_wayland_shell_client_offer_recovery() -> anyhow::Resu
             decoration: Decoration::new(None),
             snapshot: crate::animations::Snapshot::default(),
             probe: crate::responsiveness::Probe::default(),
+            foreign_toplevel: None,
         },
     );
     let now = Instant::now() + Duration::from_secs(5);

@@ -81,6 +81,7 @@ fn pointer_client(
             decoration: Decoration::new(None),
             snapshot: crate::animations::Snapshot::default(),
             probe: crate::responsiveness::Probe::default(),
+            foreign_toplevel: None,
         },
     );
     state.focus(id);

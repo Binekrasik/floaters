@@ -72,6 +72,8 @@ pub(crate) struct Options {
     pub(crate) safe_mode: bool,
     /// Ask floaters-warden to show a test prompt at startup.
     pub(crate) test_prompt: bool,
+    /// Start floaters-warden in headless mode.
+    pub(crate) warden: bool,
 }
 impl Options {
     pub(crate) fn parse() -> Result<Option<Self>> {
@@ -102,12 +104,13 @@ impl Options {
             config: None,
             safe_mode: false,
             test_prompt: false,
+            warden: false,
         };
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n--warden           Start floaters-warden in headless mode\n\nCtrl+Alt+Delete exits; Ctrl+Alt+Escape is also accepted. Ctrl+Alt+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
@@ -137,6 +140,7 @@ impl Options {
                 }
                 "--test-input" => result.test_input = true,
                 "--test-prompt" => result.test_prompt = true,
+                "--warden" => result.warden = true,
                 "--wayland" => result.backend = BackendKind::Wayland,
                 "--headless-output" => {
                     if result.headless_outputs.len() >= 16 {

@@ -34,6 +34,7 @@ floaters-protocols = { workspace = true, features = ["client"] }
 futures-lite = "2"
 getrandom = "0.3"
 hkdf = "0.12"
+libc = "0.2"
 num-bigint = "0.4"
 rustix = { version = "1.1", features = ["fs", "mm", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
@@ -44,9 +45,13 @@ thornyui-app = { git = "https://github.com/Binekrasik/thornyui.git", rev = "e04a
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 xkbcommon = { version = "0.8", default-features = false }
 zbus = "5"
 zeroize = "1"
+
+[build-dependencies]
+cc = "1"
 
 [lints]
 workspace = true

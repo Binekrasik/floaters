@@ -415,6 +415,7 @@ fn a_titlebar_subsurface_can_move_its_toplevel_only_with_the_active_press_serial
             decoration: Decoration::new(None),
             snapshot: crate::animations::Snapshot::default(),
             probe: crate::responsiveness::Probe::default(),
+            foreign_toplevel: None,
         },
     );
     let pointer = state.seat.get_pointer().expect("test pointer");

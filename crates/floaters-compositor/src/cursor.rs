@@ -168,6 +168,18 @@ impl ThemedCursor {
         self.frame = (self.frame + 1) % self.frames().len();
     }
 
+    /// The current cursor frame's pixel dimensions and hotspot offset.
+    pub(crate) fn current_size_and_hotspot(&self) -> ((u32, u32), (i32, i32)) {
+        let frame = self.frame();
+        (
+            (
+                u32::try_from(frame.size.w).unwrap_or(1).max(1),
+                u32::try_from(frame.size.h).unwrap_or(1).max(1),
+            ),
+            (frame.hotspot.x, frame.hotspot.y),
+        )
+    }
+
     fn bounds(&self, position: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
         let frame = self.frame();
         let location = (

@@ -14,6 +14,7 @@ pub mod askpass;
 pub mod hub;
 pub mod prompt;
 pub mod requester;
+pub mod screencast;
 pub mod secret;
 pub mod sources;
 pub mod ui;

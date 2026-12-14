@@ -3,6 +3,7 @@ mod actions;
 mod activation;
 mod animations;
 mod backend;
+mod capture;
 mod cli;
 mod companion;
 mod config;

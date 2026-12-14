@@ -8,10 +8,12 @@ pub mod askpass;
 pub mod credential;
 pub mod keyring;
 pub mod polkit;
+pub mod screencast;
 
 use crate::{
     hub::{Hub, Source},
     prompt::{Action, Choice, Kind, Outcome, Prompt, Requester, Step},
+    screencast::ScreencastHub,
 };
 use async_executor::Executor;
 use std::{fmt, str::FromStr, sync::Arc};
@@ -29,6 +31,8 @@ pub struct Sources {
     pub keyring: bool,
     /// The portal Access backend.
     pub access: bool,
+    /// The portal `ScreenCast` backend.
+    pub screencast: bool,
     /// The askpass socket.
     pub askpass: bool,
 }
@@ -39,6 +43,7 @@ impl Sources {
         polkit: true,
         keyring: true,
         access: true,
+        screencast: true,
         askpass: true,
     };
 }
@@ -51,7 +56,7 @@ impl fmt::Display for UnknownSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown source {:?}; use all or a list of polkit, keyring, access and askpass",
+            "unknown source {:?}; use all or a list of polkit, keyring, access, screencast and askpass",
             self.0
         )
     }
@@ -62,7 +67,7 @@ impl std::error::Error for UnknownSource {}
 impl FromStr for Sources {
     type Err = UnknownSource;
 
-    /// `all`, or a comma-separated list of `polkit`, `keyring`, `access` and `askpass`.
+    /// `all`, or a comma-separated list of `polkit`, `keyring`, `access`, `screencast` and `askpass`.
     fn from_str(list: &str) -> Result<Self, Self::Err> {
         if list == "all" {
             return Ok(Self::ALL);
@@ -71,6 +76,7 @@ impl FromStr for Sources {
             polkit: false,
             keyring: false,
             access: false,
+            screencast: false,
             askpass: false,
         };
         for name in list
@@ -82,6 +88,7 @@ impl FromStr for Sources {
                 "polkit" => sources.polkit = true,
                 "keyring" => sources.keyring = true,
                 "access" => sources.access = true,
+                "screencast" => sources.screencast = true,
                 "askpass" => sources.askpass = true,
                 other => return Err(UnknownSource(other.to_owned())),
             }
@@ -91,7 +98,12 @@ impl FromStr for Sources {
 }
 
 /// Starts `sources` and serves them until the process exits.
-pub async fn run(hub: Hub, executor: Arc<Executor<'static>>, sources: Sources) {
+pub async fn run(
+    hub: Hub,
+    screencast_hub: ScreencastHub,
+    executor: Arc<Executor<'static>>,
+    sources: Sources,
+) {
     let mut connections = Vec::new();
     if sources.polkit {
         match polkit::run(hub.clone()).await {
@@ -105,10 +117,18 @@ pub async fn run(hub: Hub, executor: Arc<Executor<'static>>, sources: Sources) {
             Err(error) => tracing::error!("keyring prompter unavailable: {error:#}"),
         }
     }
-    if sources.access {
-        match access::run(hub.clone()).await {
+    if sources.access || sources.screencast {
+        match run_portal(
+            hub.clone(),
+            screencast_hub,
+            Arc::clone(&executor),
+            sources.access,
+            sources.screencast,
+        )
+        .await
+        {
             Ok(connection) => connections.push(connection),
-            Err(error) => tracing::error!("portal Access backend unavailable: {error:#}"),
+            Err(error) => tracing::error!("portal backend unavailable: {error:#}"),
         }
     }
     if sources.askpass {
@@ -125,6 +145,37 @@ pub async fn run(hub: Hub, executor: Arc<Executor<'static>>, sources: Sources) {
     // The connections serve their objects for as long as they live.
     futures_lite::future::pending::<()>().await;
     drop(connections);
+}
+
+async fn run_portal(
+    hub: Hub,
+    screencast_hub: ScreencastHub,
+    executor: Arc<Executor<'static>>,
+    enable_access: bool,
+    enable_screencast: bool,
+) -> anyhow::Result<zbus::Connection> {
+    use anyhow::Context as _;
+    let mut builder = zbus::connection::Builder::session()?.name(access::BUS_NAME)?;
+    if enable_access {
+        builder = builder.serve_at(access::OBJECT_PATH, access::Access::new(hub))?;
+    }
+    if enable_screencast {
+        builder = builder.serve_at(
+            access::OBJECT_PATH,
+            screencast::ScreenCast::new(screencast_hub, executor),
+        )?;
+    }
+    let connection = builder
+        .build()
+        .await
+        .context("serve the portal desktop backend")?;
+    tracing::info!(
+        access = enable_access,
+        screencast = enable_screencast,
+        "portal backend registered on {}",
+        access::BUS_NAME
+    );
+    Ok(connection)
 }
 
 /// Shows a password step, then a confirmation, for `--test-prompt`. The password step offers the

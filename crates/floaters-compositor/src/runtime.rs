@@ -203,6 +203,7 @@ fn run_native_loop(
             .flush_clients()
             .context("flush client events before rendering")?;
         state.render()?;
+        state.service_captures();
         state.follow_switcher_chrome();
         display.flush_clients().context("flush frame events")?;
         let now = std::time::Duration::from_micros(state.clock.now().as_micros());
@@ -222,7 +223,7 @@ fn run_native_loop(
         let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
         event_loop
             .dispatch(
-                if clients_pending || state.input_pending {
+                if clients_pending || state.input_pending || state.capture.has_ready_work() {
                     Some(Duration::ZERO)
                 } else {
                     timeout
@@ -439,6 +440,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|backend| !backend.outputs.iter().any(|output| output.id == id))
             {
+                self.capture.output_removed(id);
                 self.policy.remove_output(id)?;
             }
         }

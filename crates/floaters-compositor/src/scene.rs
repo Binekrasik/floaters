@@ -638,12 +638,13 @@ fn blur_region(
     Some((region, radius))
 }
 
-/// Renders front-to-back `elements` into a new `size` buffer and waits for the GPU, so the
-/// clients' buffers they read are free again afterwards.
-fn render_offscreen(
+/// Renders front-to-back `elements` into a new `size` buffer with `clear` background and waits
+/// for the GPU, so the clients' buffers they read are free again afterwards.
+pub(crate) fn render_offscreen_clear(
     renderer: &mut VulkanRenderer,
     size: smithay::utils::Size<i32, smithay::utils::Physical>,
     elements: &[SceneElement],
+    clear: Color32F,
 ) -> Result<floaters_vulkan::OffscreenBuffer> {
     use smithay::backend::renderer::{
         Bind as _, Offscreen as _, Renderer as _, damage::OutputDamageTracker,
@@ -657,18 +658,27 @@ fn render_offscreen(
         let mut tracker =
             OutputDamageTracker::new((size.w, size.h), 1.0, smithay::utils::Transform::Normal);
         tracker
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                0,
-                elements,
-                Color32F::new(0.035, 0.045, 0.065, 1.0),
-            )
+            .render_output(renderer, &mut framebuffer, 0, elements, clear)
             .map_err(|error| anyhow::anyhow!("render offscreen: {error:?}"))?
             .sync
     };
     renderer.wait(&sync)?;
     Ok(target)
+}
+
+/// Renders front-to-back `elements` into a new `size` buffer and waits for the GPU, so the
+/// clients' buffers they read are free again afterwards.
+fn render_offscreen(
+    renderer: &mut VulkanRenderer,
+    size: smithay::utils::Size<i32, smithay::utils::Physical>,
+    elements: &[SceneElement],
+) -> Result<floaters_vulkan::OffscreenBuffer> {
+    render_offscreen_clear(
+        renderer,
+        size,
+        elements,
+        Color32F::new(0.035, 0.045, 0.065, 1.0),
+    )
 }
 
 pub(crate) struct Scene<'a> {
@@ -931,7 +941,7 @@ impl Scene<'_> {
     /// The desktop: windows, layers, popups, the switcher and, with `pointer`, the cursors, the
     /// drag icon and the performance overlay. The caller applies backdrops with
     /// [`blur::Backdrops::finish`].
-    fn desktop_elements(
+    pub(crate) fn desktop_elements(
         &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,

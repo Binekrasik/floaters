@@ -46,6 +46,9 @@ use smithay::{
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
+        foreign_toplevel_list::{
+            ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState,
+        },
         output::OutputHandler,
         pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
@@ -85,6 +88,7 @@ pub(crate) struct ManagedWindow {
     pub(crate) decoration: Decoration,
     pub(crate) snapshot: crate::animations::Snapshot,
     pub(crate) probe: crate::responsiveness::Probe,
+    pub(crate) foreign_toplevel: Option<ForeignToplevelHandle>,
 }
 #[derive(PartialEq)]
 struct PolicyScene {
@@ -136,6 +140,8 @@ pub(crate) struct State {
     data_device: DataDeviceState,
     dmabuf: DmabufState,
     activation: XdgActivationState,
+    pub(crate) foreign_toplevel_list: ForeignToplevelListState,
+    pub(crate) capture: crate::capture::CaptureState,
     pub(crate) syncobj: Option<DrmSyncobjState>,
     pub(crate) seat: Seat<Self>,
     pub(crate) cursor: CursorImageStatus,
@@ -261,6 +267,7 @@ impl State {
         crate::switcher::content::init(&display);
         crate::shell_surface::init(&display);
         crate::secure::init(&display);
+        crate::capture::init(&display);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -279,10 +286,18 @@ impl State {
                 &display,
             ),
             layers: Vec::new(),
-            shm: ShmState::new::<Self>(&display, vec![]),
+            shm: ShmState::new::<Self>(
+                &display,
+                vec![
+                    smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888,
+                    smithay::reexports::wayland_server::protocol::wl_shm::Format::Xbgr8888,
+                ],
+            ),
             data_device: DataDeviceState::new::<Self>(&display),
             dmabuf: DmabufState::new(),
             activation: XdgActivationState::new::<Self>(&display),
+            foreign_toplevel_list: ForeignToplevelListState::new::<Self>(&display),
+            capture: crate::capture::CaptureState::default(),
             display,
             handle,
             seats: seat_state,
@@ -380,6 +395,7 @@ impl State {
         }
     }
     pub(crate) fn request_redraw(&mut self) {
+        self.capture.mark_all_dirty();
         if let Some(nested) = &mut self.nested {
             nested.dirty = true;
             nested.window.request_redraw();
@@ -454,6 +470,7 @@ impl State {
         }
         self.cursor_bounds = new;
         self.drag_bounds = drag;
+        self.sync_capture_cursors(false);
         if let Some(nested) = &mut self.nested {
             nested.dirty = true;
             nested.window.request_redraw();
@@ -506,6 +523,7 @@ impl State {
         self.cursor = image;
         self.arm_cursor_animation();
         self.request_cursor_update(old);
+        self.sync_capture_cursors(true);
     }
     /// Shows the pointer's cursor again after the stylus hid it; called on mouse input.
     pub(crate) fn reveal_pointer(&mut self) {
@@ -518,6 +536,9 @@ impl State {
         self.request_output_frame(id, false);
     }
     fn request_output_frame(&mut self, id: floaters_core::OutputId, damage_known: bool) {
+        if damage_known {
+            self.capture.mark_output_dirty(id);
+        }
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
                 if output.id == id {
@@ -761,6 +782,7 @@ impl State {
                 }
                 self.cancel_window_touch(id);
                 self.cancel_surface_stylus(surface);
+                self.remove_foreign_toplevel(id);
                 self.retire_window(id);
                 let window = self.windows.remove(&id).expect("mapped window");
                 if let Err(error) = self.policy.remove_window(window.id) {
@@ -819,8 +841,10 @@ impl State {
                         decoration: Decoration::new(self.title_font.clone()),
                         snapshot: crate::animations::Snapshot::default(),
                         probe: crate::responsiveness::Probe::default(),
+                        foreign_toplevel: None,
                     },
                 );
+                self.register_foreign_toplevel(id);
                 self.update_constraints(id);
                 self.update_toplevel_drag();
                 self.focus(id);
@@ -829,6 +853,47 @@ impl State {
                 tracing::warn!(?error, "cannot manage toplevel");
                 surface.send_close();
             }
+        }
+    }
+    pub(crate) fn register_foreign_toplevel(&mut self, id: WindowId) {
+        let Some((title, app_id)) = self
+            .windows
+            .get(&id)
+            .map(|managed| managed.surface.metadata())
+        else {
+            return;
+        };
+        let handle = self
+            .foreign_toplevel_list
+            .new_toplevel::<Self>(title, app_id);
+        handle.user_data().insert_if_missing(|| id);
+        if let Some(managed) = self.windows.get_mut(&id) {
+            managed.foreign_toplevel = Some(handle);
+        }
+    }
+    pub(crate) fn sync_foreign_toplevel(&self, id: WindowId) {
+        let Some(managed) = self.windows.get(&id) else {
+            return;
+        };
+        let Some(handle) = &managed.foreign_toplevel else {
+            return;
+        };
+        let (title, app_id) = managed.surface.metadata();
+        let changed = handle.title() != title || handle.app_id() != app_id;
+        if changed {
+            handle.send_title(&title);
+            handle.send_app_id(&app_id);
+            handle.send_done();
+        }
+    }
+    pub(crate) fn remove_foreign_toplevel(&mut self, id: WindowId) {
+        self.capture.window_removed(id);
+        if let Some(handle) = self
+            .windows
+            .get_mut(&id)
+            .and_then(|managed| managed.foreign_toplevel.take())
+        {
+            self.foreign_toplevel_list.remove_toplevel(&handle);
         }
     }
     pub(crate) fn update_constraints(&mut self, id: WindowId) {
@@ -1159,6 +1224,9 @@ impl CompositorHandler for State {
         }
         self.commit_x11(surface);
         if let Some(id) = self.window_id(surface) {
+            if buffer_changed {
+                self.capture.mark_window_dirty(id);
+            }
             self.update_constraints(id);
             self.sync_committed_geometry(id);
         }
@@ -1509,6 +1577,16 @@ impl XdgShellHandler for State {
             self.start_client_interaction(surface.wl_surface(), serial, Some(edge));
         }
     }
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            self.sync_foreign_toplevel(id);
+        }
+    }
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            self.sync_foreign_toplevel(id);
+        }
+    }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.toplevel_drags.detach(surface.wl_surface());
         self.pending_windows.retain(|pending| pending != &surface);
@@ -1518,6 +1596,7 @@ impl XdgShellHandler for State {
             }
             self.cancel_window_touch(id);
             self.cancel_surface_stylus(surface.wl_surface());
+            self.remove_foreign_toplevel(id);
             self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
@@ -1525,6 +1604,11 @@ impl XdgShellHandler for State {
             }
             self.configure_windows();
         }
+    }
+}
+impl ForeignToplevelListHandler for State {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list
     }
 }
 impl XdgDecorationHandler for State {
@@ -1626,6 +1710,7 @@ smithay::delegate_drm_syncobj!(State);
 smithay::delegate_relative_pointer!(State);
 smithay::delegate_pointer_constraints!(State);
 smithay::delegate_xdg_activation!(State);
+smithay::delegate_foreign_toplevel_list!(State);
 smithay::delegate_presentation!(State);
 smithay::delegate_tablet_manager!(State);
 

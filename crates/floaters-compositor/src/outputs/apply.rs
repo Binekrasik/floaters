@@ -77,6 +77,7 @@ impl State {
         }
         for id in registered {
             if !areas.iter().any(|(area_id, _)| *area_id == id) {
+                self.capture.output_removed(id);
                 self.policy.remove_output(id)?;
             }
         }

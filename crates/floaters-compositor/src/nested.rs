@@ -327,7 +327,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     )?);
     // The host desktop's polkit agent and keyring prompter already hold their registrations.
     state.start_warden(crate::warden::Warden::new(
-        "access,askpass",
+        "access,screencast,askpass",
         options.test_prompt,
     )?)?;
     tracing::info!(socket = ?listener.socket_name(), device = state.nested.as_ref().map(|nested| nested.renderer.device_name()), "nested compositor ready; Ctrl+Alt+Delete exits");
@@ -377,6 +377,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         state.poll_configuration();
         display.flush_clients().context("flush nested input")?;
         state.render_nested()?;
+        state.service_captures();
         state.follow_switcher_chrome();
         display
             .flush_clients()
@@ -389,7 +390,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .map(|nested| nested.callback_deadline.saturating_sub(now));
         compositor_loop
             .dispatch(
-                if clients_pending {
+                if clients_pending || state.capture.has_ready_work() {
                     Some(Duration::ZERO)
                 } else {
                     timeout

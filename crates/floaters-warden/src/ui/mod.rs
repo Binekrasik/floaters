@@ -17,11 +17,21 @@
 pub mod dialog;
 mod keys;
 pub mod password;
+pub mod picker;
 mod widgets;
 
-use self::dialog::{CARD, Dialog, Layout, Message, Outbox, WIDTH};
-use crate::hub::{Hub, PromptId, Snapshot};
-use crate::prompt::Action;
+use self::{
+    dialog::{CARD, Dialog, Layout, Message, Outbox, WIDTH},
+    picker::{PICKER_CARD, PICKER_WIDTH, PickerApp, PickerConfig, PickerMessage, PickerOutbox},
+};
+use crate::{
+    hub::{Hub, PromptId, Snapshot},
+    prompt::Action,
+    screencast::{
+        PickerAnswer, PickerRequest, ScreencastCommand, ScreencastHub,
+        capture::{CaptureFrameTag, CaptureManager, CaptureSessionTag, ToplevelTag},
+    },
+};
 use anyhow::{Context as _, Result};
 use floaters_protocols::client::{
     floaters_prompt_manager_v1::FloatersPromptManagerV1,
@@ -59,7 +69,7 @@ use smithay_client_toolkit::{
 use std::{
     collections::HashSet,
     rc::Rc,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use thornyui_app::{
@@ -73,24 +83,48 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::registry_queue_init,
     protocol::{
-        wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_seat::WlSeat,
-        wl_shm, wl_surface::WlSurface, wl_touch::WlTouch,
+        wl_buffer::WlBuffer, wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer,
+        wl_seat::WlSeat, wl_shm, wl_shm_pool::WlShmPool, wl_surface::WlSurface, wl_touch::WlTouch,
+    },
+};
+use wayland_protocols::{
+    ext::{
+        foreign_toplevel_list::v1::client::{
+            ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+            ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+        },
+        image_capture_source::v1::client::{
+            ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+            ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+        },
+        image_copy_capture::v1::client::{
+            ext_image_copy_capture_cursor_session_v1::{self, ExtImageCopyCaptureCursorSessionV1},
+            ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+            ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+            ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+        },
+    },
+    wp::linux_dmabuf::zv1::client::{
+        zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     },
 };
 
 /// The surface height before the first layout measured the card.
 const INITIAL_HEIGHT: u32 = 360;
 const NAMESPACE: &str = "floaters-warden";
+/// Namespace of the regular-desktop `ScreenCast` picker overlay (never enters secure mode).
+const PICKER_NAMESPACE: &str = "floaters-portal-picker";
 /// How often animations redraw while something moves.
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
-/// Runs the dialogs for `hub` until the compositor connection ends, which returns its error.
+/// Runs the dialogs and screencast capture loop until the compositor connection ends.
 ///
 /// # Errors
 /// Returns an error when the compositor can't be reached, lacks the layer shell or goes away.
-pub fn run(hub: &Hub) -> Result<std::convert::Infallible> {
+pub fn run(hub: &Hub, screencast: &ScreencastHub) -> Result<std::convert::Infallible> {
     let connection = Connection::connect_to_env().context("connect to the compositor")?;
-    let (globals, queue) = registry_queue_init::<Runtime>(&connection)?;
+    let (globals, mut queue) = registry_queue_init::<Runtime>(&connection)?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<'static, Runtime> = EventLoop::try_new()?;
     let prompt_manager = globals
@@ -107,7 +141,22 @@ pub fn run(hub: &Hub) -> Result<std::convert::Infallible> {
             );
         }
     }
+    let (wake, woken) = channel::channel::<()>();
+    let wake = Arc::new(Mutex::new(wake));
+    let make_waker = {
+        let wake = Arc::clone(&wake);
+        move || {
+            let wake = Arc::clone(&wake);
+            Arc::new(move || {
+                if let Ok(wake) = wake.lock() {
+                    let _ = wake.send(());
+                }
+            })
+        }
+    };
+    let capture = CaptureManager::bind(&globals, &qh, make_waker());
     let mut runtime = Runtime {
+        connection: connection.clone(),
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),
         outputs: OutputState::new(&globals, &qh),
@@ -115,34 +164,52 @@ pub fn run(hub: &Hub) -> Result<std::convert::Infallible> {
         layer_shell: LayerShell::bind(&globals, &qh).context("zwlr_layer_shell_v1")?,
         shm: Shm::bind(&globals, &qh).context("wl_shm")?,
         prompt_manager,
+        capture,
+        screencast: screencast.clone(),
         qh: qh.clone(),
         hub: hub.clone(),
         keyboard: None,
         pointer: None,
         touch: None,
         touches: HashSet::new(),
+        picker_touches: HashSet::new(),
         modifiers: thornyui_app::Modifiers::default(),
         caps_lock: false,
         layouts: Vec::new(),
         layout: 0,
         press_serial: None,
         active: None,
+        picker: None,
     };
+    // Two roundtrips before handing `queue` to `WaylandSource` so wl_output v4, zxdg_output_v1,
+    // and ext_foreign_toplevel_list_v1 populate the initial catalog right away.
+    queue
+        .roundtrip(&mut runtime)
+        .context("initial compositor roundtrip")?;
+    queue
+        .roundtrip(&mut runtime)
+        .context("second compositor roundtrip")?;
+    runtime.publish_catalog();
     WaylandSource::new(connection, queue)
         .insert(event_loop.handle())
         .map_err(|error| anyhow::anyhow!("watch the compositor connection: {error}"))?;
-    let (wake, woken) = channel::channel::<()>();
-    let wake = Mutex::new(wake);
-    hub.set_waker(move || {
-        if let Ok(wake) = wake.lock() {
-            let _ = wake.send(());
-        }
-    });
+    {
+        let waker = make_waker();
+        hub.set_waker(move || waker());
+    }
+    {
+        let waker = make_waker();
+        screencast.set_waker(move || waker());
+    }
     event_loop
         .handle()
-        .insert_source(woken, |_, (), runtime: &mut Runtime| runtime.sync())
-        .map_err(|error| anyhow::anyhow!("watch the prompt queue: {error}"))?;
+        .insert_source(woken, |_, (), runtime: &mut Runtime| {
+            runtime.sync();
+            runtime.drain_screencast();
+        })
+        .map_err(|error| anyhow::anyhow!("watch the prompt and screencast queues: {error}"))?;
     runtime.sync();
+    runtime.drain_screencast();
     // A lost compositor connection ends the loop with an error from the Wayland source.
     loop {
         let timeout = runtime.timeout();
@@ -170,7 +237,22 @@ struct Active {
     presented: bool,
 }
 
+/// The regular-desktop `ScreenCast` source picker popup on screen.
+struct ActivePicker {
+    host: AppHost<PickerApp>,
+    outbox: PickerOutbox,
+    reply: Option<async_channel::Sender<PickerAnswer>>,
+    layer: LayerSurface,
+    size: Option<(u32, u32)>,
+    requested: (u32, u32),
+    scale: i32,
+    pool: Option<SlotPool>,
+    frame_pending: bool,
+    needs_draw: bool,
+}
+
 struct Runtime {
+    connection: Connection,
     registry: RegistryState,
     seats: SeatState,
     outputs: OutputState,
@@ -178,6 +260,8 @@ struct Runtime {
     layer_shell: LayerShell,
     shm: Shm,
     prompt_manager: Option<FloatersPromptManagerV1>,
+    capture: CaptureManager,
+    screencast: ScreencastHub,
     qh: QueueHandle<Self>,
     hub: Hub,
     keyboard: Option<WlKeyboard>,
@@ -185,6 +269,8 @@ struct Runtime {
     touch: Option<WlTouch>,
     /// The touch points that went down on the prompt and haven't lifted.
     touches: HashSet<i32>,
+    /// The touch points that went down on the screencast picker and haven't lifted.
+    picker_touches: HashSet<i32>,
     modifiers: thornyui_app::Modifiers,
     caps_lock: bool,
     layouts: Vec<Layout>,
@@ -193,6 +279,7 @@ struct Runtime {
     /// needs.
     press_serial: Option<u32>,
     active: Option<Active>,
+    picker: Option<ActivePicker>,
 }
 
 impl Runtime {
@@ -295,56 +382,188 @@ impl Runtime {
         }
     }
 
-    /// How long the event loop may sleep.
-    fn timeout(&self) -> Option<Duration> {
-        let active = self.active.as_ref()?;
-        if active.host.is_animating(WindowId::MAIN) {
-            return Some(ANIMATION_FRAME);
+    /// Publishes the live outputs and foreign toplevels to [`ScreencastHub`] and any open picker.
+    fn publish_catalog(&mut self) {
+        self.capture.catalog_dirty = false;
+        let catalog = self.capture.build_catalog(&self.outputs);
+        self.screencast.set_catalog(catalog.clone());
+        if let Some(picker) = &mut self.picker {
+            let _ = picker.host.proxy().send(PickerMessage::Catalog(catalog));
+            picker.needs_draw = true;
         }
-        let now = Instant::now();
-        active
-            .host
-            .next_wake(now)
-            .map(|wake| wake.saturating_duration_since(now))
     }
 
-    /// Runs after every wake: timers, answers to the hub, layout and drawing.
-    fn service(&mut self) {
-        let Some(active) = &mut self.active else {
-            return;
-        };
-        let now = Instant::now();
-        active.host.tick(now);
-        if active.host.wake(WindowId::MAIN, now) {
-            active.needs_draw = true;
-        }
-        if active.host.is_animating(WindowId::MAIN) {
-            active.host.animate(WindowId::MAIN, now);
-        }
-        for request in active.host.take_requests() {
-            // The header is the dialog's only drag area; other window actions mean nothing to
-            // a prompt.
-            if let HostRequest::Action(_, WindowAction::Drag) = request
-                && let (Some(prompt), Some(serial)) = (&active.prompt, self.press_serial)
-            {
-                prompt._move(serial);
+    /// Processes commands from the `ScreenCast` portal backend and events from `PipeWire` streams.
+    fn drain_screencast(&mut self) {
+        for command in self.screencast.drain_commands() {
+            match command {
+                ScreencastCommand::OpenPicker(request) => self.open_picker(request),
+                ScreencastCommand::CancelPicker => self.close_picker(PickerAnswer::Cancelled),
+                ScreencastCommand::StartStream {
+                    source,
+                    cursor_mode,
+                    reply,
+                    closed,
+                } => {
+                    self.capture.start_stream(
+                        &source,
+                        cursor_mode,
+                        &self.outputs,
+                        self.pointer.as_ref(),
+                        &self.qh,
+                        reply,
+                        closed,
+                    );
+                }
+                ScreencastCommand::StopStream(stream_id) => {
+                    self.capture.stop_stream(stream_id);
+                }
             }
         }
-        let (answers, layout) = {
-            let mut outgoing = active.outbox.borrow_mut();
-            (
-                std::mem::take(&mut outgoing.actions),
-                outgoing.layout.take(),
-            )
-        };
-        if let (Some(prompt), Some(layout)) = (&active.prompt, layout) {
-            prompt.set_keyboard_layout(layout);
+        self.capture
+            .drain_pipewire_events(self.shm.wl_shm(), &self.qh);
+    }
+
+    fn open_picker(&mut self, request: PickerRequest) {
+        self.close_picker(PickerAnswer::Cancelled);
+        self.publish_catalog();
+        let catalog = self.screencast.catalog();
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some(PICKER_NAMESPACE),
+            None,
+        );
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        let width = logical(PICKER_WIDTH);
+        layer.set_size(width, INITIAL_HEIGHT);
+        layer.commit();
+        let outbox = PickerOutbox::default();
+        let mut host = AppHost::new(
+            PickerApp::new(
+                PickerConfig {
+                    requester_name: request.requester_name,
+                    allow_monitors: request.allow_monitors,
+                    allow_windows: request.allow_windows,
+                    multiple: request.multiple,
+                    persist_requested: request.persist_requested,
+                },
+                catalog,
+                Rc::clone(&outbox),
+            ),
+            HostOptions::new(TextSystem::new()),
+        );
+        host.start(LayerSettings::default());
+        let _ = host.take_requests();
+        self.picker = Some(ActivePicker {
+            host,
+            outbox,
+            reply: Some(request.reply),
+            layer,
+            size: None,
+            requested: (width, INITIAL_HEIGHT),
+            scale: 1,
+            pool: None,
+            frame_pending: false,
+            needs_draw: true,
+        });
+    }
+
+    fn close_picker(&mut self, answer: PickerAnswer) {
+        self.picker_touches.clear();
+        if let Some(mut picker) = self.picker.take() {
+            picker.host.shutdown();
+            if let Some(reply) = picker.reply.take() {
+                let _ = reply.try_send(answer);
+            }
         }
-        let id = active.id;
-        for (revision, action) in answers {
-            self.hub.act(id, revision, action);
+    }
+
+    /// How long the event loop may sleep.
+    fn timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let prompt_timeout = self.active.as_ref().and_then(|active| {
+            if active.host.is_animating(WindowId::MAIN) {
+                return Some(ANIMATION_FRAME);
+            }
+            active
+                .host
+                .next_wake(now)
+                .map(|wake| wake.saturating_duration_since(now))
+        });
+        let picker_timeout = self.picker.as_ref().and_then(|picker| {
+            if picker.host.is_animating(WindowId::MAIN) {
+                return Some(ANIMATION_FRAME);
+            }
+            picker
+                .host
+                .next_wake(now)
+                .map(|wake| wake.saturating_duration_since(now))
+        });
+        match (prompt_timeout, picker_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Runs after every wake: screencast events, timers, answers, layout and drawing.
+    fn service(&mut self) {
+        if self.capture.catalog_dirty {
+            self.publish_catalog();
+        }
+        self.drain_screencast();
+        let now = Instant::now();
+        if let Some(active) = &mut self.active {
+            active.host.tick(now);
+            if active.host.wake(WindowId::MAIN, now) {
+                active.needs_draw = true;
+            }
+            if active.host.is_animating(WindowId::MAIN) {
+                active.host.animate(WindowId::MAIN, now);
+            }
+            for request in active.host.take_requests() {
+                // The header is the dialog's only drag area; other window actions mean nothing to
+                // a prompt.
+                if let HostRequest::Action(_, WindowAction::Drag) = request
+                    && let (Some(prompt), Some(serial)) = (&active.prompt, self.press_serial)
+                {
+                    prompt._move(serial);
+                }
+            }
+            let (answers, layout) = {
+                let mut outgoing = active.outbox.borrow_mut();
+                (
+                    std::mem::take(&mut outgoing.actions),
+                    outgoing.layout.take(),
+                )
+            };
+            if let (Some(prompt), Some(layout)) = (&active.prompt, layout) {
+                prompt.set_keyboard_layout(layout);
+            }
+            let id = active.id;
+            for (revision, action) in answers {
+                self.hub.act(id, revision, action);
+            }
+        }
+        if let Some(picker) = &mut self.picker {
+            picker.host.tick(now);
+            if picker.host.wake(WindowId::MAIN, now) {
+                picker.needs_draw = true;
+            }
+            if picker.host.is_animating(WindowId::MAIN) {
+                picker.host.animate(WindowId::MAIN, now);
+            }
+            let _ = picker.host.take_requests();
+            let answer = picker.outbox.borrow_mut().take();
+            if let Some(answer) = answer {
+                self.close_picker(answer);
+            }
         }
         self.draw();
+        self.draw_picker();
+        let _ = self.connection.flush();
     }
 
     fn draw(&mut self) {
@@ -402,9 +621,79 @@ impl Runtime {
         }
     }
 
+    fn draw_picker(&mut self) {
+        let qh = self.qh.clone();
+        let shm = &self.shm;
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        picker.host.layout(WindowId::MAIN);
+        if let Some((_, card)) = picker
+            .host
+            .named(WindowId::MAIN)
+            .into_iter()
+            .find(|(name, _)| name == PICKER_CARD)
+        {
+            let height = logical(card.height);
+            if height > 0 && height != picker.requested.1 {
+                picker.requested.1 = height;
+                picker.layer.set_size(picker.requested.0, height);
+                picker.layer.commit();
+            }
+        }
+        let Some((width, height)) = picker.size else {
+            return;
+        };
+        if picker.frame_pending || !(picker.needs_draw || picker.host.needs_paint(WindowId::MAIN)) {
+            return;
+        }
+        let scale = picker.scale.max(1);
+        let Some((pixel_width, pixel_height)) = width
+            .checked_mul(scale.unsigned_abs())
+            .zip(height.checked_mul(scale.unsigned_abs()))
+        else {
+            return;
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "output scales are small integers"
+        )]
+        let mut scene = Scene::new(scale as f32);
+        picker.host.paint(WindowId::MAIN, &mut scene);
+        picker.host.end_frame();
+        if !commit_layer_frame(
+            shm,
+            &qh,
+            &picker.layer,
+            &mut picker.pool,
+            &scene,
+            (pixel_width, pixel_height),
+            scale,
+        ) {
+            picker.needs_draw = false;
+            return;
+        }
+        picker.frame_pending = true;
+        picker.needs_draw = false;
+    }
+
     fn input(&mut self, input: Input) {
         if let Some(active) = &mut self.active {
             active.host.input(WindowId::MAIN, input);
+        } else if let Some(picker) = &mut self.picker {
+            picker.host.input(WindowId::MAIN, input);
+        }
+    }
+
+    fn input_for(&mut self, surface: &WlSurface, input: Input) {
+        if self.is_active_surface(surface) {
+            if let Some(active) = &mut self.active {
+                active.host.input(WindowId::MAIN, input);
+            }
+        } else if self.is_picker_surface(surface)
+            && let Some(picker) = &mut self.picker
+        {
+            picker.host.input(WindowId::MAIN, input);
         }
     }
 
@@ -413,14 +702,21 @@ impl Runtime {
             .as_ref()
             .is_some_and(|active| active.layer.wl_surface() == surface)
     }
+
+    fn is_picker_surface(&self, surface: &WlSurface) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.layer.wl_surface() == surface)
+    }
 }
 
 /// Draws `scene` into a shared memory buffer of `pixel_width` by `pixel_height` and commits it to
-/// the prompt surface. Returns whether a frame went out.
-fn commit_frame(
+/// `layer`. Returns whether a frame went out.
+fn commit_layer_frame(
     shm: &Shm,
     qh: &QueueHandle<Runtime>,
-    active: &mut Active,
+    layer: &LayerSurface,
+    pool_slot: &mut Option<SlotPool>,
     scene: &Scene,
     (pixel_width, pixel_height): (u32, u32),
     scale: i32,
@@ -435,10 +731,10 @@ fn commit_frame(
     else {
         return false;
     };
-    let pool = match &mut active.pool {
+    let pool = match pool_slot {
         Some(pool) => pool,
         None => match SlotPool::new(len, shm) {
-            Ok(pool) => active.pool.insert(pool),
+            Ok(pool) => pool_slot.insert(pool),
             Err(error) => {
                 tracing::warn!(%error, "create a shared memory pool");
                 return false;
@@ -476,7 +772,7 @@ fn commit_frame(
         tracing::warn!(pixel_width, pixel_height, "draw the dialog");
         return false;
     }
-    let surface = active.layer.wl_surface();
+    let surface = layer.wl_surface();
     surface.set_buffer_scale(scale);
     surface.damage_buffer(0, 0, width_i32, height_i32);
     surface.frame(qh, surface.clone());
@@ -484,8 +780,19 @@ fn commit_frame(
         tracing::warn!(%error, "attach the dialog buffer");
         return false;
     }
-    active.layer.commit();
+    layer.commit();
     true
+}
+
+fn commit_frame(
+    shm: &Shm,
+    qh: &QueueHandle<Runtime>,
+    active: &mut Active,
+    scene: &Scene,
+    size: (u32, u32),
+    scale: i32,
+) -> bool {
+    commit_layer_frame(shm, qh, &active.layer, &mut active.pool, scene, size, scale)
 }
 
 fn dialog_width() -> u32 {
@@ -524,6 +831,21 @@ impl CompositorHandler for Runtime {
                     active.scale as f32,
                 );
             }
+        } else if let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.layer.wl_surface() == surface)
+        {
+            picker.scale = factor.max(1);
+            picker.needs_draw = true;
+            if let Some((width, height)) = picker.size {
+                #[expect(clippy::cast_precision_loss, reason = "small integers")]
+                picker.host.resized(
+                    WindowId::MAIN,
+                    Size::new(width as f32, height as f32),
+                    picker.scale as f32,
+                );
+            }
         }
     }
 
@@ -543,6 +865,12 @@ impl CompositorHandler for Runtime {
             .filter(|active| active.layer.wl_surface() == surface)
         {
             active.frame_pending = false;
+        } else if let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.layer.wl_surface() == surface)
+        {
+            picker.frame_pending = false;
         }
     }
 
@@ -570,6 +898,12 @@ impl LayerShellHandler for Runtime {
         if let Some(active) = self.active.as_ref().filter(|active| active.layer == *layer) {
             tracing::warn!("the compositor closed the prompt surface");
             self.hub.act(active.id, active.revision, Action::Cancel);
+        } else if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.layer == *layer)
+        {
+            self.close_picker(PickerAnswer::Cancelled);
         }
     }
 
@@ -581,30 +915,51 @@ impl LayerShellHandler for Runtime {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        let Some(active) = self.active.as_mut().filter(|active| active.layer == *layer) else {
-            return;
-        };
-        let (width, height) = configure.new_size;
-        let size = (
-            if width == 0 {
-                active.requested.0
-            } else {
-                width
-            },
-            if height == 0 {
-                active.requested.1
-            } else {
-                height
-            },
-        );
-        active.size = Some(size);
-        active.needs_draw = true;
-        #[expect(clippy::cast_precision_loss, reason = "small integers")]
-        active.host.resized(
-            WindowId::MAIN,
-            Size::new(size.0 as f32, size.1 as f32),
-            active.scale as f32,
-        );
+        if let Some(active) = self.active.as_mut().filter(|active| active.layer == *layer) {
+            let (width, height) = configure.new_size;
+            let size = (
+                if width == 0 {
+                    active.requested.0
+                } else {
+                    width
+                },
+                if height == 0 {
+                    active.requested.1
+                } else {
+                    height
+                },
+            );
+            active.size = Some(size);
+            active.needs_draw = true;
+            #[expect(clippy::cast_precision_loss, reason = "small integers")]
+            active.host.resized(
+                WindowId::MAIN,
+                Size::new(size.0 as f32, size.1 as f32),
+                active.scale as f32,
+            );
+        } else if let Some(picker) = self.picker.as_mut().filter(|picker| picker.layer == *layer) {
+            let (width, height) = configure.new_size;
+            let size = (
+                if width == 0 {
+                    picker.requested.0
+                } else {
+                    width
+                },
+                if height == 0 {
+                    picker.requested.1
+                } else {
+                    height
+                },
+            );
+            picker.size = Some(size);
+            picker.needs_draw = true;
+            #[expect(clippy::cast_precision_loss, reason = "small integers")]
+            picker.host.resized(
+                WindowId::MAIN,
+                Size::new(size.0 as f32, size.1 as f32),
+                picker.scale as f32,
+            );
+        }
     }
 }
 
@@ -692,6 +1047,10 @@ impl KeyboardHandler for Runtime {
             && let Some(active) = &mut self.active
         {
             active.host.focus(WindowId::MAIN, true);
+        } else if self.is_picker_surface(surface)
+            && let Some(picker) = &mut self.picker
+        {
+            picker.host.focus(WindowId::MAIN, true);
         }
     }
 
@@ -707,6 +1066,10 @@ impl KeyboardHandler for Runtime {
             && let Some(active) = &mut self.active
         {
             active.host.focus(WindowId::MAIN, false);
+        } else if self.is_picker_surface(surface)
+            && let Some(picker) = &mut self.picker
+        {
+            picker.host.focus(WindowId::MAIN, false);
         }
     }
 
@@ -805,7 +1168,7 @@ impl PointerHandler for Runtime {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if !self.is_active_surface(&event.surface) {
+            if !self.is_active_surface(&event.surface) && !self.is_picker_surface(&event.surface) {
                 continue;
             }
             #[expect(
@@ -815,22 +1178,47 @@ impl PointerHandler for Runtime {
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    self.input(Input::PointerMoved { x, y });
+                    self.input_for(&event.surface, Input::PointerMoved { x, y });
                 }
-                PointerEventKind::Leave { .. } => self.input(Input::PointerLeft),
+                PointerEventKind::Leave { .. } => {
+                    self.input_for(&event.surface, Input::PointerLeft);
+                }
                 PointerEventKind::Press { button, .. }
                 | PointerEventKind::Release { button, .. } => {
                     let pressed = matches!(event.kind, PointerEventKind::Press { .. });
                     if let PointerEventKind::Press { serial, .. } = event.kind {
                         self.press_serial = Some(serial);
                     }
-                    self.input(Input::PointerMoved { x, y });
-                    self.input(Input::PointerButton {
-                        button: keys::pointer_button(button),
-                        pressed,
-                    });
+                    self.input_for(&event.surface, Input::PointerMoved { x, y });
+                    self.input_for(
+                        &event.surface,
+                        Input::PointerButton {
+                            button: keys::pointer_button(button),
+                            pressed,
+                        },
+                    );
                 }
-                PointerEventKind::Axis { .. } => {}
+                PointerEventKind::Axis {
+                    time,
+                    horizontal,
+                    vertical,
+                    ..
+                } => {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "scroll deltas are small logical values"
+                    )]
+                    let scroll = Input::Scroll {
+                        delta_x: horizontal.absolute as f32,
+                        delta_y: vertical.absolute as f32,
+                        unit: thornyui_app::ScrollUnit::Pixels,
+                        source: thornyui_app::ScrollSource::Wheel,
+                        stop_x: horizontal.stop,
+                        stop_y: vertical.stop,
+                        time_ms: time,
+                    };
+                    self.input_for(&event.surface, scroll);
+                }
             }
         }
     }
@@ -852,17 +1240,34 @@ impl TouchHandler for Runtime {
         id: i32,
         position: (f64, f64),
     ) {
-        if !self.is_active_surface(&surface) {
-            return;
+        if self.is_active_surface(&surface) {
+            self.touches.insert(id);
+            self.press_serial = Some(serial);
+            if let Some(active) = &mut self.active {
+                active.host.input(
+                    WindowId::MAIN,
+                    Input::TouchDown {
+                        id,
+                        x: position.0 as f32,
+                        y: position.1 as f32,
+                        time_ms: time,
+                    },
+                );
+            }
+        } else if self.is_picker_surface(&surface) {
+            self.picker_touches.insert(id);
+            if let Some(picker) = &mut self.picker {
+                picker.host.input(
+                    WindowId::MAIN,
+                    Input::TouchDown {
+                        id,
+                        x: position.0 as f32,
+                        y: position.1 as f32,
+                        time_ms: time,
+                    },
+                );
+            }
         }
-        self.touches.insert(id);
-        self.press_serial = Some(serial);
-        self.input(Input::TouchDown {
-            id,
-            x: position.0 as f32,
-            y: position.1 as f32,
-            time_ms: time,
-        });
     }
 
     fn up(
@@ -874,8 +1279,18 @@ impl TouchHandler for Runtime {
         time: u32,
         id: i32,
     ) {
-        if self.touches.remove(&id) {
-            self.input(Input::TouchUp { id, time_ms: time });
+        if self.touches.remove(&id)
+            && let Some(active) = &mut self.active
+        {
+            active
+                .host
+                .input(WindowId::MAIN, Input::TouchUp { id, time_ms: time });
+        } else if self.picker_touches.remove(&id)
+            && let Some(picker) = &mut self.picker
+        {
+            picker
+                .host
+                .input(WindowId::MAIN, Input::TouchUp { id, time_ms: time });
         }
     }
 
@@ -888,13 +1303,30 @@ impl TouchHandler for Runtime {
         id: i32,
         position: (f64, f64),
     ) {
-        if self.touches.contains(&id) {
-            self.input(Input::TouchMotion {
-                id,
-                x: position.0 as f32,
-                y: position.1 as f32,
-                time_ms: time,
-            });
+        if self.touches.contains(&id)
+            && let Some(active) = &mut self.active
+        {
+            active.host.input(
+                WindowId::MAIN,
+                Input::TouchMotion {
+                    id,
+                    x: position.0 as f32,
+                    y: position.1 as f32,
+                    time_ms: time,
+                },
+            );
+        } else if self.picker_touches.contains(&id)
+            && let Some(picker) = &mut self.picker
+        {
+            picker.host.input(
+                WindowId::MAIN,
+                Input::TouchMotion {
+                    id,
+                    x: position.0 as f32,
+                    y: position.1 as f32,
+                    time_ms: time,
+                },
+            );
         }
     }
 
@@ -924,11 +1356,17 @@ impl OutputHandler for Runtime {
         &mut self.outputs
     }
 
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
+        self.capture.catalog_dirty = true;
+    }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
+        self.capture.catalog_dirty = true;
+    }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
+        self.capture.catalog_dirty = true;
+    }
 }
 
 impl ShmHandler for Runtime {
@@ -989,6 +1427,182 @@ impl Dispatch<FloatersPromptV1, ()> for Runtime {
             floaters_prompt_v1::Event::Ping { serial } => prompt.pong(serial),
             _ => {}
         }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for Runtime {
+    fn event(
+        runtime: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        runtime.capture.handle_toplevel_list_event(event);
+    }
+
+    wayland_client::event_created_child!(Runtime, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, {
+            // Wayland requires a unique tag for each server-created toplevel handle; the macro
+            // cannot access `runtime`, so we use a process-wide monotonic counter.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            ToplevelTag(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        })
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ToplevelTag> for Runtime {
+    fn event(
+        runtime: &mut Self,
+        _: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        tag: &ToplevelTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        runtime.capture.handle_toplevel_event(*tag, event);
+    }
+}
+
+impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &ExtOutputImageCaptureSourceManagerV1,
+        _: <ExtOutputImageCaptureSourceManagerV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &ExtForeignToplevelImageCaptureSourceManagerV1,
+        _: <ExtForeignToplevelImageCaptureSourceManagerV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCaptureSourceV1, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &ExtImageCaptureSourceV1,
+        _: <ExtImageCaptureSourceV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &ExtImageCopyCaptureManagerV1,
+        _: <ExtImageCopyCaptureManagerV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, CaptureSessionTag> for Runtime {
+    fn event(
+        runtime: &mut Self,
+        _: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        tag: &CaptureSessionTag,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        runtime
+            .capture
+            .handle_session_event(*tag, event, runtime.shm.wl_shm(), qh);
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Runtime {
+    fn event(
+        runtime: &mut Self,
+        _: &ExtImageCopyCaptureCursorSessionV1,
+        event: ext_image_copy_capture_cursor_session_v1::Event,
+        stream_id: &u64,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        runtime
+            .capture
+            .handle_cursor_session_event(*stream_id, &event, runtime.shm.wl_shm(), qh);
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, CaptureFrameTag> for Runtime {
+    fn event(
+        runtime: &mut Self,
+        _: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        tag: &CaptureFrameTag,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        runtime
+            .capture
+            .handle_frame_event(*tag, &event, runtime.shm.wl_shm(), qh);
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxDmabufV1,
+        _: <ZwpLinuxDmabufV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        _: <ZwpLinuxBufferParamsV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShmPool, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &WlShmPool,
+        _: <WlShmPool as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for Runtime {
+    fn event(
+        _: &mut Self,
+        _: &WlBuffer,
+        _: <WlBuffer as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 

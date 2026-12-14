@@ -115,6 +115,7 @@ impl State {
             }
         }
         self.xdg_outputs.instances = instances;
+        self.refresh_capture_constraints();
     }
 }
 

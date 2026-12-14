@@ -172,6 +172,7 @@ impl State {
             .collect();
         for id in windows {
             self.cancel_window_pointer_input(id);
+            self.remove_foreign_toplevel(id);
             self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
@@ -340,8 +341,10 @@ impl State {
                 decoration: Decoration::new(self.title_font.clone()),
                 snapshot: crate::animations::Snapshot::default(),
                 probe: crate::responsiveness::Probe::default(),
+                foreign_toplevel: None,
             },
         );
+        self.register_foreign_toplevel(id);
         self.update_x11_constraints(id, &window);
         if window.is_fullscreen() {
             if let Err(error) = self.policy.set_fullscreen(id, true) {
@@ -450,6 +453,7 @@ impl State {
         self.xwayland.popups.retain(|popup| &popup.window != window);
         if let Some(id) = self.x11_id(window) {
             self.cancel_window_pointer_input(id);
+            self.remove_foreign_toplevel(id);
             self.retire_window(id);
             self.windows.remove(&id);
             if let Err(error) = self.policy.remove_window(id) {
@@ -625,6 +629,7 @@ impl XwmHandler for State {
     }
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, _property: WmWindowProperty) {
         if let Some(id) = self.x11_id(&window) {
+            self.sync_foreign_toplevel(id);
             self.update_x11_constraints(id, &window);
             self.configure_windows();
             self.request_redraw();

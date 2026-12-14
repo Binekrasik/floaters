@@ -10,7 +10,7 @@
 //! and for visual tests.
 use anyhow::{Context as _, Result, bail};
 use async_executor::Executor;
-use floaters_warden::{hub::Hub, secret, sources};
+use floaters_warden::{hub::Hub, screencast::ScreencastHub, secret, sources};
 use std::sync::Arc;
 
 struct Options {
@@ -33,7 +33,7 @@ fn parse(arguments: impl Iterator<Item = String>) -> Result<Options> {
             "--test-prompt" => options.test_prompt = true,
             "--help" | "-h" => {
                 println!(
-                    "floaters-warden [--sources all|polkit,keyring,access,askpass] [--test-prompt]"
+                    "floaters-warden [--sources all|polkit,keyring,access,screencast,askpass] [--test-prompt]"
                 );
                 std::process::exit(0);
             }
@@ -57,14 +57,21 @@ fn main() -> Result<()> {
         .init();
     let options = parse(std::env::args().skip(1))?;
     let hub = Hub::new();
+    let screencast = ScreencastHub::new();
     let executor = Arc::new(Executor::new());
     {
         let hub = hub.clone();
+        let screencast = screencast.clone();
         let executor = Arc::clone(&executor);
         std::thread::Builder::new()
             .name(String::from("warden-sources"))
             .spawn(move || {
-                let sources = sources::run(hub.clone(), Arc::clone(&executor), options.sources);
+                let sources = sources::run(
+                    hub.clone(),
+                    screencast,
+                    Arc::clone(&executor),
+                    options.sources,
+                );
                 if options.test_prompt {
                     executor.spawn(sources::test_prompt(hub)).detach();
                 }
@@ -72,7 +79,7 @@ fn main() -> Result<()> {
             })
             .context("start the source thread")?;
     }
-    match floaters_warden::ui::run(&hub) {
+    match floaters_warden::ui::run(&hub, &screencast) {
         Ok(never) => match never {},
         Err(error) => Err(error.context("the compositor connection ended")),
     }
