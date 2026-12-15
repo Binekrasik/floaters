@@ -77,7 +77,7 @@ render_elements! {
     Scaled=scaled::ScaledElement,
 }
 
-pub(crate) const TITLE_HEIGHT: i32 = 32;
+pub(crate) const TITLE_HEIGHT: i32 = 34;
 
 /// How far a window's shadow reaches past its rectangle, in logical pixels.
 const SHADOW_REACH: f64 = decoration::SHADOW_REACH as f64;

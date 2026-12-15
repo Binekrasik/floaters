@@ -27,7 +27,7 @@ def check_geometry(session, log, name):
     session.capture(name)
     window = session.window()
     client = client_geometry(log, window['title'])
-    assert window['geometry'][2:] == [client[2], client[3] + 32], (window, client)
+    assert window['geometry'][2:] == [client[2], client[3] + 34], (window, client)
     print(json.dumps(dict(stage=name, client=client, window=window['geometry'])), flush=True)
 
 

@@ -329,9 +329,9 @@ fn floating_clients_resize_themselves_without_moving_the_visible_origin() -> any
         let mut state = State::new(display.handle(), "test", event_loop.handle())?;
         let (mut wire, _, id) = window_client(&mut display, &mut state, decorated)?;
         for (x, y, geometry) in [
-            (100, 100, [30, 40, 160, 150]),
+            (100, 100, [30, 40, 190, 150]),
             (100, 100, [10, 5, 220, 200]),
-            (-80, -70, [30, 40, 160, 150]),
+            (-80, -70, [30, 40, 190, 150]),
             (1200, 740, [10, 5, 220, 200]),
         ] {
             let window = state.policy.window(id).expect("test window");
@@ -383,7 +383,7 @@ fn pending_resizes_keep_input_native_and_clip_old_content() -> anyhow::Result<()
             &state.windows[&id].surface,
             floaters_core::Placement::Floating,
         );
-        for (width, height) in [(320, 300), (120, 100), (320, 100), (120, 300)] {
+        for (width, height) in [(320, 300), (190, 100), (320, 100), (190, 300)] {
             let rect = Rect::new(80, 90, width, height + u32::try_from(title)?)?;
             state
                 .policy
@@ -418,7 +418,7 @@ fn pending_resizes_keep_input_native_and_clip_old_content() -> anyhow::Result<()
             &mut state,
             &mut wire,
             serial,
-            [20, 20, 120, 220],
+            [20, 20, 190, 220],
         )?;
         let rect = state.policy.window(id).expect("test window").geometry();
         assert!(crate::scene::content_size_matches(
@@ -521,11 +521,11 @@ fn delayed_client_commits_cannot_undo_a_resize_after_button_release() -> anyhow:
         &mut state,
         &mut wire,
         next,
-        [20, 20, 160, 150],
+        [20, 20, 190, 150],
     )?;
     assert_eq!(
         state.policy.window(id).expect("test window").geometry(),
-        Rect::new(80, 90, 160, 150)?
+        Rect::new(80, 90, 190, 150)?
     );
     Ok(())
 }
@@ -555,7 +555,7 @@ fn client_size_changes_preserve_maximized_snapped_and_fullscreen_placement() -> 
             &mut state,
             &mut wire,
             serial,
-            [20, 20, 160, 150],
+            [20, 20, 190, 150],
         )?;
         let window = state.policy.window(id).expect("test window");
         assert_eq!(window.geometry(), expected);
@@ -1241,16 +1241,16 @@ fn frames_for_a_superseded_configure_keep_the_newest_floating_size() -> anyhow::
         &mut state,
         &mut wire,
         serial,
-        [0, 0, 160, 150],
+        [0, 0, 190, 150],
     )?;
     let output = state.policy.window(id).expect("test window").output();
-    // A 220x200 configure the client never draws is replaced by one back to 160x150, such as a
+    // A 220x200 configure the client never draws is replaced by one back to 190x150, such as a
     // snap followed at once by a restore.
     state
         .policy
         .move_resize(id, output, Rect::new(100, 100, 220, 200)?)?;
     state.configure_window(id);
-    let restored = Rect::new(100, 100, 160, 150)?;
+    let restored = Rect::new(100, 100, 190, 150)?;
     state.policy.move_resize(id, output, restored)?;
     state.configure_window(id);
     // The client acknowledges the newest configure, then its rendering thread commits the frame
@@ -1268,7 +1268,7 @@ fn frames_for_a_superseded_configure_keep_the_newest_floating_size() -> anyhow::
         restored
     );
     // Once the client draws the newest size, a size it picks itself is adopted again.
-    commit_geometry(&mut display, &mut state, &mut wire, None, [0, 0, 160, 150])?;
+    commit_geometry(&mut display, &mut state, &mut wire, None, [0, 0, 190, 150])?;
     commit_geometry(&mut display, &mut state, &mut wire, None, [0, 0, 220, 200])?;
     assert_eq!(
         state.policy.window(id).expect("test window").geometry(),

@@ -192,7 +192,7 @@ def main():
         def client_click(window_id, x, y):
             activate(window_id)
             geometry = next(window["geometry"] for window in session.snapshot()["windows"] if window["id"] == window_id)
-            session.click(geometry[0] + x, geometry[1] + 32 + y)
+            session.click(geometry[0] + x, geometry[1] + 34 + y)
         client_click(x11["id"], 50, 36)
         session.combination(30)
         session.wait_for(lambda: "entry a" in log_path.read_text(), "X11 keyboard input")

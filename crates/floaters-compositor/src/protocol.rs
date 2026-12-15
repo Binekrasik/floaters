@@ -1422,18 +1422,16 @@ impl State {
                 .placement(),
         ))
         .expect("nonnegative title height");
-        let constraints = SizeConstraints::new(
-            u32::try_from(cached.min_size.w).unwrap_or(0),
-            u32::try_from(cached.min_size.h)
-                .unwrap_or(0)
-                .saturating_add(title),
-            u32::try_from(cached.max_size.w)
-                .ok()
-                .filter(|size| *size > 0),
-            u32::try_from(cached.max_size.h)
-                .ok()
-                .filter(|size| *size > 0)
-                .map(|height| height.saturating_add(title)),
+        let constraints = window_constraints(
+            (
+                u32::try_from(cached.min_size.w).unwrap_or(0),
+                u32::try_from(cached.min_size.h).unwrap_or(0),
+            ),
+            (
+                u32::try_from(cached.max_size.w).unwrap_or(0),
+                u32::try_from(cached.max_size.h).unwrap_or(0),
+            ),
+            title,
         );
         match constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
         {
@@ -2338,9 +2336,57 @@ smithay::delegate_foreign_toplevel_list!(State);
 smithay::delegate_presentation!(State);
 smithay::delegate_tablet_manager!(State);
 
+/// Smallest window, title bar included, for a client that sets no minimum of its own: room for
+/// the icon and the three title bar buttons, and a strip of content.
+pub(crate) const DEFAULT_MIN_SIZE: (u32, u32) = (180, 74);
+
+/// The policy constraints for a client's content minimum `min` and maximum `max`, where 0 means
+/// unset, under a title bar `title` pixels high. An unset minimum falls back to
+/// [`DEFAULT_MIN_SIZE`], lowered to the client's maximum when that is smaller.
+pub(crate) fn window_constraints(
+    min: (u32, u32),
+    max: (u32, u32),
+    title: u32,
+) -> Result<SizeConstraints, floaters_core::PolicyError> {
+    let max_width = Some(max.0).filter(|size| *size > 0);
+    let max_height = Some(max.1)
+        .filter(|size| *size > 0)
+        .map(|size| size.saturating_add(title));
+    let minimum = |client: u32, fallback: u32, max: Option<u32>| {
+        if client > 0 {
+            client
+        } else {
+            max.map_or(fallback, |max| fallback.min(max))
+        }
+    };
+    let min_height = if min.1 > 0 {
+        min.1.saturating_add(title)
+    } else {
+        0
+    };
+    SizeConstraints::new(
+        minimum(min.0, DEFAULT_MIN_SIZE.0, max_width),
+        minimum(min_height, DEFAULT_MIN_SIZE.1, max_height),
+        max_width,
+        max_height,
+    )
+}
+
 #[cfg(test)]
 mod policy_scene_tests {
     use super::*;
+    #[test]
+    fn windows_without_a_client_minimum_get_the_default_one() {
+        let unset = window_constraints((0, 0), (0, 0), 34).unwrap();
+        assert_eq!(unset, SizeConstraints::new(180, 74, None, None).unwrap());
+        let client = window_constraints((300, 0), (0, 0), 34).unwrap();
+        assert_eq!(client, SizeConstraints::new(300, 74, None, None).unwrap());
+        let fixed = window_constraints((0, 20), (100, 20), 34).unwrap();
+        assert_eq!(
+            fixed,
+            SizeConstraints::new(100, 54, Some(100), Some(54)).unwrap()
+        );
+    }
     #[test]
     fn policy_mutations_only_change_the_outputs_that_display_the_windows() {
         let mut policy = WindowManager::new(512);

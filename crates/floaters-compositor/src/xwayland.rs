@@ -14,7 +14,7 @@ use crate::{
     window::WindowSurface,
 };
 use anyhow::{Context, Result};
-use floaters_core::{Placement, Rect, SizeConstraints, WindowId};
+use floaters_core::{Placement, Rect, WindowId};
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
     reexports::{
@@ -439,16 +439,10 @@ impl State {
             u32::try_from(crate::scene::TITLE_HEIGHT).expect("positive caption height")
         };
         let min = window.min_size().unwrap_or_default();
-        let max = window.max_size();
-        let constraints = SizeConstraints::new(
-            u32::try_from(min.w).unwrap_or(0),
-            u32::try_from(min.h).unwrap_or(0).saturating_add(title),
-            max.and_then(|size| u32::try_from(size.w).ok())
-                .filter(|size| *size > 0),
-            max.and_then(|size| u32::try_from(size.h).ok())
-                .filter(|size| *size > 0)
-                .map(|size| size.saturating_add(title)),
-        );
+        let max = window.max_size().unwrap_or_default();
+        let size = |w: i32, h: i32| (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0));
+        let constraints =
+            crate::protocol::window_constraints(size(min.w, min.h), size(max.w, max.h), title);
         if let Err(error) =
             constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
         {

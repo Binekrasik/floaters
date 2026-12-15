@@ -3,8 +3,7 @@
 //! A title bar is a `ThornyUI` scene rendered on the CPU by its software renderer, so the type,
 //! glyphs and anti-aliasing match what a `ThornyUI` application draws for itself: the window's
 //! icon and title from the left edge, minimize, maximize and close buttons 46 logical pixels
-//! wide at the right, and a hairline along the bottom. A floating window's title bar has rounded
-//! top corners. Colors come from the dark `ThornyUI` theme, except the fill, which the
+//! wide at the right. A floating window's title bar has rounded top corners. Colors come from the dark `ThornyUI` theme, except the fill, which the
 //! `[decorations]` settings choose.
 //!
 //! Window icons load on a worker thread; until one arrives the title bar draws without it.
@@ -33,8 +32,6 @@ const GAP: f32 = 8.0;
 const ICON: u32 = 16;
 /// Side of a button glyph.
 const GLYPH: u32 = 20;
-/// The line along the bottom of the bar, which the buttons stop above.
-const HAIRLINE: f32 = 1.0;
 
 /// Everything a title bar shows.
 #[derive(Clone, Debug)]
@@ -228,10 +225,6 @@ impl Painter {
                 alpha,
             },
         );
-        scene.fill(
-            Bounds::new(0.0, height - HAIRLINE, width, HAIRLINE),
-            theme.control_border,
-        );
 
         let foreground = |active: bool| {
             if active {
@@ -255,12 +248,7 @@ impl Painter {
         ];
         let first = width - button * 3.0;
         for (index, (action, glyph)) in buttons.into_iter().enumerate() {
-            let cell = Bounds::new(
-                first + button * index as f32,
-                0.0,
-                button,
-                (height - HAIRLINE).max(0.0),
-            );
+            let cell = Bounds::new(first + button * index as f32, 0.0, button, height);
             let hovered = bar.hover == Some(action);
             let close = action == Action::Close;
             if hovered {
@@ -346,12 +334,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hovered_close_button_fills_its_cell_red_down_to_the_hairline() {
+    fn a_hovered_close_button_fills_its_cell_red_to_the_bottom_edge() {
         let (width, height) = physical_size(300, 32, 1.5);
         let pixels = pixels(&bar(false, Some(Action::Close)));
         // BGRA: the destructive fill is pure red.
         assert_eq!(pixel(&pixels, width, width - 5, 3), [0, 0, 255, 255]);
-        assert_ne!(
+        assert_eq!(
             pixel(&pixels, width, width - 5, height - 1),
             [0, 0, 255, 255]
         );

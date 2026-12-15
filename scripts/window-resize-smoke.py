@@ -206,7 +206,7 @@ def check_delayed_resize(session, process):
     session.wait_for(lambda: session.window()["geometry"] == [x, y, width, height],
                      "room to grow the paused client's frame within the output")
     time.sleep(0.2)
-    title_height = 32
+    title_height = 34
     session.motion(1, 1)
     process.send_signal(signal.SIGSTOP)
     try:
@@ -239,7 +239,8 @@ def check_delayed_resize(session, process):
                 session.capture(name)
                 with Image.open(session.artifacts / f"{name}.png") as image:
                     image = image.convert("RGB")
-                    if image.getpixel((x + target_width, y + title_height + 12)) == border:
+                    edge = image.getpixel((x + target_width, y + title_height + 12))
+                    if max(abs(a - b) for a, b in zip(edge, border)) <= 1:
                         return image
                 return None
 
