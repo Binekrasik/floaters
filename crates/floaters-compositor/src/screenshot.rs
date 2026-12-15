@@ -16,7 +16,7 @@ use smithay::{
     backend::renderer::element::{
         Kind,
         solid::{SolidColorBuffer, SolidColorRenderElement},
-        texture::{TextureBuffer, TextureRenderElement},
+        texture::TextureBuffer,
     },
     reexports::calloop::channel,
     utils::{Logical, Point},
@@ -56,6 +56,8 @@ pub(crate) struct Frozen {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    /// The output's logical size, which the picture's `width` by `height` pixels cover.
+    logical: (i32, i32),
     /// The dimmed bands around the selection: above, below, left and right.
     dims: [SolidColorBuffer; 4],
     /// The selection's outline: top, bottom, left and right.
@@ -68,12 +70,14 @@ impl Frozen {
         pixels: Vec<u8>,
         width: u32,
         height: u32,
+        logical: (i32, i32),
     ) -> Self {
         Self {
             texture,
             pixels,
             width,
             height,
+            logical,
             dims: Default::default(),
             borders: Default::default(),
         }
@@ -191,15 +195,17 @@ impl Screenshot {
             return (elements, false);
         };
         elements.push(
-            TextureRenderElement::from_texture_buffer(
+            crate::scene::texture_in(
                 (
                     f64::from(bounds.x() - origin.0),
                     f64::from(bounds.y() - origin.1),
                 ),
                 texture,
-                None,
-                None,
-                None,
+                (
+                    i32::try_from(frozen.width).unwrap_or(i32::MAX),
+                    i32::try_from(frozen.height).unwrap_or(i32::MAX),
+                ),
+                frozen.logical,
                 Kind::Unspecified,
             )
             .into(),
@@ -207,13 +213,34 @@ impl Screenshot {
         (elements, true)
     }
 
-    /// The selected pixels of `output` as straight RGBA rows, `rect` being output-local.
+    /// The selected pixels of `output` as straight RGBA rows, `rect` being output-local in
+    /// logical pixels. A scaled output's picture has more pixels than logical ones, and the
+    /// crop keeps them all.
     fn crop(&self, output: OutputId, rect: Rect) -> Option<(Vec<u8>, u32, u32)> {
         let frozen = self.frozen.get(&output)?;
-        let x = u32::try_from(rect.x()).ok()?;
-        let y = u32::try_from(rect.y()).ok()?;
-        let width = rect.width().min(frozen.width.checked_sub(x)?);
-        let height = rect.height().min(frozen.height.checked_sub(y)?);
+        // Logical edge `edge` of a side `logical` long, in a picture `pixels` wide.
+        let physical = |edge: i64, pixels: u32, logical: i32| -> Option<u32> {
+            let logical = i64::from(logical);
+            if logical <= 0 {
+                return None;
+            }
+            u32::try_from(edge * i64::from(pixels) / logical).ok()
+        };
+        let left = physical(i64::from(rect.x()), frozen.width, frozen.logical.0)?;
+        let top = physical(i64::from(rect.y()), frozen.height, frozen.logical.1)?;
+        let right = physical(
+            i64::from(rect.x()) + i64::from(rect.width()),
+            frozen.width,
+            frozen.logical.0,
+        )?;
+        let bottom = physical(
+            i64::from(rect.y()) + i64::from(rect.height()),
+            frozen.height,
+            frozen.logical.1,
+        )?;
+        let (x, y) = (left, top);
+        let width = right.checked_sub(left)?.min(frozen.width.checked_sub(x)?);
+        let height = bottom.checked_sub(top)?.min(frozen.height.checked_sub(y)?);
         if width == 0 || height == 0 {
             return None;
         }
@@ -491,7 +518,7 @@ mod tests {
         let pixels = (0..2u8)
             .flat_map(|row| (0..3u8).flat_map(move |column| [column, row, 9, 255]))
             .collect();
-        shot.freeze(OutputId(1), Frozen::new(None, pixels, 3, 2));
+        shot.freeze(OutputId(1), Frozen::new(None, pixels, 3, 2, (3, 2)));
         let (rgba, width, height) = shot
             .crop(OutputId(1), Rect::new(1, 1, 5, 5).unwrap())
             .unwrap();
@@ -501,6 +528,16 @@ mod tests {
             shot.crop(OutputId(2), Rect::new(0, 0, 1, 1).unwrap())
                 .is_none()
         );
+        // At scale 2 a logical pixel holds two by two picture pixels.
+        let pixels = (0..4u8)
+            .flat_map(|row| (0..4u8).flat_map(move |column| [column, row, 9, 255]))
+            .collect();
+        shot.freeze(OutputId(3), Frozen::new(None, pixels, 4, 4, (2, 2)));
+        let (rgba, width, height) = shot
+            .crop(OutputId(3), Rect::new(1, 0, 1, 1).unwrap())
+            .unwrap();
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(&rgba[..4], [9, 0, 2, 255]);
     }
 
     #[test]

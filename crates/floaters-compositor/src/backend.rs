@@ -155,6 +155,8 @@ pub(crate) struct NativeOutput {
     pub(crate) transform: crate::config::schema::Transform,
     /// Overscan inset in percent of the mode on every edge.
     pub(crate) overscan: u8,
+    /// Physical pixels per logical pixel.
+    pub(crate) scale: crate::config::schema::Scale,
     /// ICC profile whose calibration curves are on the CRTC's gamma table.
     pub(crate) color_profile: Option<String>,
     /// Entries in the CRTC's gamma table; zero when it has none.
@@ -209,13 +211,16 @@ impl NativeOutput {
             (u32::from(width), u32::from(height)),
             self.overscan,
             self.transform,
+            self.scale,
         )
     }
 
-    /// Desktop point drawn at the top-left corner of the rotated mode.
-    pub(crate) fn render_origin(&self) -> (i32, i32) {
-        self.mapping()
-            .map_or(self.origin, |mapping| mapping.render_origin)
+    /// How the output's scene maps onto its rotated mode.
+    pub(crate) fn placement(&self) -> crate::outputs::layout::ScenePlacement {
+        self.mapping().map_or(
+            crate::outputs::layout::ScenePlacement::unscaled(self.origin),
+            |mapping| mapping.placement(),
+        )
     }
 }
 
@@ -243,6 +248,7 @@ struct KeptSettings {
     position: (i32, i32),
     transform: crate::config::schema::Transform,
     overscan: u8,
+    scale: crate::config::schema::Scale,
     vrr: bool,
     color_profile: Option<String>,
 }
@@ -252,6 +258,7 @@ impl KeptSettings {
             position: planned.position,
             transform: planned.transform,
             overscan: planned.overscan,
+            scale: planned.scale,
             vrr: planned.vrr,
             color_profile: planned.color_profile.clone(),
         }
@@ -272,6 +279,7 @@ impl DisabledOutput {
         );
         description.current.transform = self.kept.transform;
         description.current.overscan = self.kept.overscan;
+        description.current.scale = self.kept.scale.factor();
         description.current.vrr = self.kept.vrr;
         description
             .current
@@ -584,6 +592,7 @@ impl NativeBackend {
                 modeset_pending: false,
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
+                scale: crate::config::schema::Scale::ONE,
                 color_profile: None,
                 vrr: false,
                 vrr_hold: VrrHold::Released,
@@ -674,7 +683,7 @@ fn drm_supports(
         crate::outputs::unsupported_all("Floaters can't change this on a running display yet");
     supports.enable = Support::Confirm;
     supports.position = Support::Live;
-    supports.scale = crate::outputs::unsupported("Floaters can't scale displays yet");
+    supports.scale = Support::Confirm;
     supports.transform = Support::Confirm;
     supports.overscan = Support::Confirm;
     supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
@@ -765,6 +774,7 @@ impl NativeBackend {
                 position: output.origin,
                 transform: output.transform,
                 overscan: output.overscan,
+                scale: output.scale,
                 vrr: output.vrr,
                 color_profile: output.color_profile.clone(),
             },
@@ -798,6 +808,7 @@ impl crate::outputs::OutputBackend for NativeBackend {
                 .clone_from(&output.color_profile);
             description.current.transform = output.transform;
             description.current.overscan = output.overscan;
+            description.current.scale = output.scale.factor();
             description.current.vrr = output.vrr;
             description
         });
@@ -1079,14 +1090,18 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     output.vrr = output.scanout.vrr_enabled();
                 }
             }
-            if output.transform != planned.transform || output.overscan != planned.overscan {
+            if output.transform != planned.transform
+                || output.overscan != planned.overscan
+                || output.scale != planned.scale
+            {
                 output.cancel_prepared();
                 output.transform = planned.transform;
                 output.overscan = planned.overscan;
+                output.scale = planned.scale;
                 output.output.change_current_state(
                     None,
                     Some(crate::outputs::layout::smithay_transform(planned.transform)),
-                    None,
+                    Some(crate::outputs::layout::smithay_scale(planned.scale)),
                     None,
                 );
                 output.backdrops = crate::scene::blur::Backdrops::default();

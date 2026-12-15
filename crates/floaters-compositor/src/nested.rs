@@ -529,6 +529,10 @@ impl State {
         if !nested.dirty || nested.pending.len() >= 2 || now < nested.callback_deadline {
             return Ok(());
         }
+        self.sync_surface_outputs();
+        let Some(nested) = &mut self.nested else {
+            return Ok(());
+        };
         let Some(mut target) = nested.renderer.acquire_window()? else {
             return Ok(());
         };
@@ -564,7 +568,7 @@ impl State {
         let (elements, surfaces, guards) = scene.elements(
             &mut nested.renderer,
             nested.id,
-            (0, 0),
+            crate::outputs::layout::ScenePlacement::unscaled((0, 0)),
             &mut nested.backdrops,
         )?;
         let mut age = target.age();

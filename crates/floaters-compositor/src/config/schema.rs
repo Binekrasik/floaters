@@ -326,13 +326,13 @@ pub(crate) const MAX_PROFILE_PATH: usize = 4096;
 
 /// An output scale factor in 1/120 steps, the unit of `wp_fractional_scale_v1`.
 ///
-/// Only [`Scale::STEPS`] parse, so every value is exact and comparisons need no tolerance.
+/// Every multiple of 1/120 from 1 to 3 parses, so values are exact and comparisons need no
+/// tolerance. Whether a scale suits an output depends on its mode: [`crate::outputs::resolve`]
+/// accepts only scales that divide the drawn area into whole logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
 pub(crate) struct Scale(u16);
 impl Scale {
-    /// Accepted scales in 1/120 units: 1, 1.25, 1.5, 1.75, 2, 2.5 and 3.
-    pub(crate) const STEPS: [u16; 7] = [120, 150, 180, 210, 240, 300, 360];
     pub(crate) const ONE: Self = Self(120);
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -346,7 +346,9 @@ impl Scale {
         self.0
     }
     pub(crate) fn from_units(units: u16) -> Option<Self> {
-        Self::STEPS.contains(&units).then_some(Self(units))
+        (floaters_ipc::outputs::MIN_SCALE_UNITS..=floaters_ipc::outputs::MAX_SCALE_UNITS)
+            .contains(&units)
+            .then_some(Self(units))
     }
     pub(crate) fn factor(self) -> f64 {
         f64::from(self.0) / 120.0
@@ -366,7 +368,7 @@ impl TryFrom<f64> for Scale {
         reason = "the value is finite and checked to lie in 1..=3 before conversion"
     )]
     fn try_from(value: f64) -> Result<Self, Self::Error> {
-        let message = || "scale must be 1, 1.25, 1.5, 1.75, 2, 2.5 or 3".to_owned();
+        let message = || "scale must be a multiple of 1/120 from 1 to 3".to_owned();
         if !value.is_finite() || !(1.0..=3.0).contains(&value) {
             return Err(message());
         }

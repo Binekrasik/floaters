@@ -329,7 +329,7 @@ fn implicit_primary(outputs: &[Planned]) -> Option<String> {
 ///
 /// # Errors
 /// `ambiguous_output` when two rules match one output, `unknown_mode` for a mode the output
-/// doesn't advertise, `invalid_primary` for a disabled or misplaced explicit primary, and the
+/// doesn't advertise, `out_of_range` for a scale that leaves fractional logical pixels, `invalid_primary` for a disabled or misplaced explicit primary, and the
 /// layout errors of [`layout::validate`].
 pub(crate) fn resolve(outputs: &schema::Outputs, topology: &Topology) -> Result<Plan, Diagnostic> {
     let mut planned = Vec::with_capacity(topology.outputs.len());
@@ -370,6 +370,27 @@ pub(crate) fn resolve(outputs: &schema::Outputs, topology: &Topology) -> Result<
         });
     }
     place_unruled(&mut planned, &unplaced);
+    for (output, plan) in topology.outputs.iter().zip(&planned) {
+        if !plan.enabled || plan.scale == Scale::ONE {
+            continue;
+        }
+        let fits = plan.mode.as_ref().is_some_and(|mode| {
+            layout::drawn_size((mode.width, mode.height), plan.overscan, plan.transform)
+                .is_some_and(|(width, height)| {
+                    floaters_ipc::outputs::scale_fits(width, height, plan.scale.units())
+                })
+        });
+        if !fits {
+            return Err(error(
+                "out_of_range",
+                "outputs.rules.scale",
+                format!(
+                    "That scale doesn't divide {} into whole pixels",
+                    output.label
+                ),
+            ));
+        }
+    }
     let primary = resolve_primary(outputs.primary.as_ref(), &planned, topology)?;
     layout::validate(&planned)?;
     Ok(Plan {
@@ -507,18 +528,6 @@ pub(crate) fn classify(
         if before.scale != after.scale {
             raise(require(&supports.scale, "outputs.rules.scale")?);
         }
-        if !supports
-            .scales
-            .iter()
-            .any(|scale| Scale::try_from(*scale).ok() == Some(after.scale))
-            && after.scale != Scale::ONE
-        {
-            return Err(error(
-                "unsupported",
-                "outputs.rules.scale",
-                format!("{} doesn't offer that scale", output.label),
-            ));
-        }
         if before.transform != after.transform {
             raise(require(&supports.transform, "outputs.rules.transform")?);
         }
@@ -558,14 +567,13 @@ pub(crate) fn unsupported(reason: &str) -> Support {
     }
 }
 
-/// Support with every setting unsupported for `reason`, and nothing beyond scale 1.
+/// Support with every setting unsupported for `reason`.
 pub(crate) fn unsupported_all(reason: &str) -> OutputSupport {
     OutputSupport {
         enable: unsupported(reason),
         mode: unsupported(reason),
         position: unsupported(reason),
         scale: unsupported(reason),
-        scales: vec![1.0],
         transform: unsupported(reason),
         overscan: unsupported(reason),
         overscan_max: 0,

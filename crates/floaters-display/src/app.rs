@@ -84,8 +84,6 @@ pub enum Field {
     Resolution,
     /// Rotation.
     Orientation,
-    /// Scale factor.
-    Scale,
     /// ICC profile.
     ColorProfile,
 }
@@ -95,7 +93,6 @@ impl Field {
         match self {
             Self::Resolution => "resolution",
             Self::Orientation => "orientation",
-            Self::Scale => "scale",
             Self::ColorProfile => "colour-profile",
         }
     }
@@ -124,6 +121,8 @@ pub enum Message {
     Overscan(f32),
     /// The refresh rate slider moved to this rate's index.
     Refresh(f32),
+    /// The scale slider moved to this index of [`crate::model::Display::scales`].
+    Scale(f32),
     /// The variable refresh rate switch was flipped.
     Vrr(bool),
     /// The HDR switch was flipped.
@@ -363,11 +362,6 @@ impl DisplaySettings {
                     model.set_transform(selected, *transform);
                 }
             }
-            Field::Scale => {
-                if let Some(scale) = display.description.supports.scales.get(index).copied() {
-                    model.set_scale(selected, scale);
-                }
-            }
             Field::ColorProfile => {
                 let profile = index.checked_sub(1).and_then(|index| {
                     display
@@ -494,6 +488,14 @@ impl App for DisplaySettings {
                 });
                 if let Some(id) = id {
                     m.set_mode(i, &id);
+                }
+            }),
+            Message::Scale(value) => self.edit(|m, i| {
+                let scale = m
+                    .selected()
+                    .and_then(|d| d.scales().get(usize::from(to_u8(value))).copied());
+                if let Some(scale) = scale {
+                    m.set_scale(i, scale);
                 }
             }),
             Message::Vrr(on) => self.edit(|m, i| m.set_vrr(i, on)),
@@ -730,7 +732,15 @@ impl DisplaySettings {
             .iter()
             .find(|(t, _)| *t == display.staged.transform)
             .map_or("Landscape", |(_, label)| label);
-        let scale_label = percent(display.staged.scale);
+        let scales = display.scales();
+        let mut scale = slider(
+            0.0..=index_f32(scales.len().saturating_sub(1).max(1)),
+            index_f32(display.scale_index()),
+        )
+        .step(1.0);
+        if editable && scales.len() > 1 && supported(&supports.scale) {
+            scale = scale.on_change(Message::Scale);
+        }
         let overscan_max = supports.overscan_max.min(40);
         let mut overscan = slider(
             0.0..=f32::from(overscan_max.max(1)),
@@ -763,10 +773,9 @@ impl DisplaySettings {
                 ),
                 row(
                     "Scale",
-                    field(
-                        Field::Scale,
-                        scale_label,
-                        editable && !supports.scales.is_empty() && supported(&supports.scale),
+                    with_value(
+                        Element::from(scale).name("scale"),
+                        percent(display.staged.scale),
                     ),
                     reason(&supports.scale),
                 ),
@@ -973,19 +982,6 @@ fn choices(field: Field, display: &Display) -> (Vec<String>, Option<usize>) {
                 .iter()
                 .position(|(t, _)| *t == display.staged.transform),
         ),
-        Field::Scale => {
-            let scales = &display.description.supports.scales;
-            let current = scales
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (*a - display.staged.scale)
-                        .abs()
-                        .total_cmp(&(*b - display.staged.scale).abs())
-                })
-                .map(|(index, _)| index);
-            (scales.iter().map(|s| percent(*s)).collect(), current)
-        }
         Field::ColorProfile => {
             let profiles = &display.description.supports.color_profiles;
             let current = match &display.staged.color_profile {
@@ -1002,9 +998,14 @@ fn choices(field: Field, display: &Display) -> (Vec<String>, Option<usize>) {
     }
 }
 
-/// "125 %" for a scale of 1.25.
+/// "125 %" for a scale of 1.25, "133.3 %" for 4/3.
 fn percent(scale: f64) -> String {
-    format!("{:.0} %", scale * 100.0)
+    let percent = scale * 100.0;
+    if (percent - percent.round()).abs() < 0.05 {
+        format!("{percent:.0} %")
+    } else {
+        format!("{percent:.1} %")
+    }
 }
 
 /// A slider value as a whole number from 0 to 255.

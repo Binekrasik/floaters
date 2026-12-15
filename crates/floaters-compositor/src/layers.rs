@@ -187,7 +187,7 @@ impl State {
             .collect()
     }
 
-    fn layer_outputs(&self) -> Vec<(OutputId, Rect, Output)> {
+    pub(crate) fn layer_outputs(&self) -> Vec<(OutputId, Rect, Output)> {
         #[cfg(test)]
         if let Some(output) = &self.test_layer_output {
             return vec![output.clone()];

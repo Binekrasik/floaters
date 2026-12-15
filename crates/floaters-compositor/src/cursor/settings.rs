@@ -8,6 +8,14 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    /// The same theme at `size` pixels.
+    pub(super) fn with_size(&self, size: u32) -> Self {
+        Self {
+            name: self.name.clone(),
+            size,
+            search_path: self.search_path.clone(),
+        }
+    }
     pub(super) fn builtin() -> Self {
         Self {
             name: "default".into(),

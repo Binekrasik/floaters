@@ -16,9 +16,26 @@ pub(crate) fn load_font() -> Option<FontArc> {
     tracing::warn!("no supported title font found");
     None
 }
+/// Rows of a [`title_pixels`] raster at `scale`.
+pub(crate) fn title_rows(scale: f32) -> usize {
+    scaled(32.0, scale).max(1)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    reason = "scaled layout lengths are small and non-negative"
+)]
+fn scaled(length: f32, scale: f32) -> usize {
+    (length * scale).round().max(0.0) as usize
+}
+
+/// Premultiplied title glyphs and caption icons, `width` pixels wide and [`title_rows`] high,
+/// laid out for a 32-pixel title bar drawn at `scale` physical pixels per logical one.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
     reason = "Glyph positions round to raster pixels; coverage from ab_glyph is in 0..=1"
 )]
 pub(crate) fn title_pixels(
@@ -26,27 +43,25 @@ pub(crate) fn title_pixels(
     text: &str,
     width: usize,
     focused: bool,
+    scale: f32,
 ) -> Vec<u8> {
-    let mut pixels = vec![0; width * 32 * 4];
+    let rows = title_rows(scale);
+    let mut pixels = vec![0; width * rows * 4];
     if let Some(font) = font {
-        let scale = PxScale::from(14.0);
-        let scaled = font.as_scaled(scale);
-        let mut position = 12.0;
+        let px = PxScale::from(14.0 * scale);
+        let scaled_font = font.as_scaled(px);
+        let mut position = 12.0 * scale;
+        let limit = width.saturating_sub(scaled(132.0, scale)).min(4096) as f32;
         for character in text
             .chars()
             .filter(|character| !character.is_control())
             .take(128)
         {
             let id = font.glyph_id(character);
-            if position + scaled.h_advance(id)
-                > f32::from(
-                    u16::try_from(width.saturating_sub(132))
-                        .expect("title textures are bounded to 4096 pixels"),
-                )
-            {
+            if position + scaled_font.h_advance(id) > limit {
                 break;
             }
-            let glyph = id.with_scale_and_position(scale, point(position, 21.0));
+            let glyph = id.with_scale_and_position(px, point(position, 21.0 * scale));
             if let Some(outline) = font.outline_glyph(glyph) {
                 let bounds = outline.px_bounds();
                 outline.draw(|x, y, coverage| {
@@ -54,7 +69,7 @@ pub(crate) fn title_pixels(
                     let py = i64::from(y) + bounds.min.y as i64;
                     if let (Ok(px), Ok(py)) = (usize::try_from(px), usize::try_from(py))
                         && px < width
-                        && py < 32
+                        && py < rows
                     {
                         let offset = (py * width + px) * 4;
                         let alpha = (coverage * 255.0).round() as u8;
@@ -68,7 +83,7 @@ pub(crate) fn title_pixels(
                     }
                 });
             }
-            position += scaled.h_advance(id);
+            position += scaled_font.h_advance(id);
         }
     }
     let ink = if focused {
@@ -76,31 +91,46 @@ pub(crate) fn title_pixels(
     } else {
         [158, 158, 158, 255]
     };
+    // Icon strokes are one logical pixel thick.
+    let thickness = scaled(1.0, scale).max(1);
     let mut plot = |x: usize, y: usize| {
-        if x < width && y < 32 {
-            let offset = (y * width + x) * 4;
-            pixels[offset..offset + 4].copy_from_slice(&ink);
+        for dy in 0..thickness {
+            for dx in 0..thickness {
+                let (x, y) = (x + dx, y + dy);
+                if x < width && y < rows {
+                    let offset = (y * width + x) * 4;
+                    pixels[offset..offset + 4].copy_from_slice(&ink);
+                }
+            }
         }
     };
-    if width >= 120 {
-        let start = width - 120;
-        for x in start + 15..start + 25 {
-            plot(x, 18);
-        }
-        for d in 0..10 {
-            plot(start + 55 + d, 11);
-            plot(start + 55 + d, 20);
-            plot(start + 55, 11 + d);
-            plot(start + 64, 11 + d);
-            plot(start + 95 + d, 11 + d);
-            plot(start + 104 - d, 11 + d);
+    let controls = scaled(120.0, scale);
+    if width >= controls {
+        let start = width - controls;
+        let at = |length: f32| scaled(length, scale);
+        // Logical icon strokes, sampled once per physical pixel along their length.
+        let steps = scaled(10.0, scale).max(1);
+        for step in 0..steps {
+            let t = step as f32 / scale;
+            plot(start + at(15.0 + t), at(18.0));
+            plot(start + at(55.0 + t), at(11.0));
+            plot(start + at(55.0 + t), at(20.0));
+            plot(start + at(55.0), at(11.0 + t));
+            plot(start + at(64.0), at(11.0 + t));
+            plot(start + at(95.0 + t), at(11.0 + t));
+            plot(start + at(104.0 - t), at(11.0 + t));
         }
     }
     pixels
 }
 
 /// Opaque BGRA pixels for a server-side title bar: background color, optional hovered button
-/// fill, title glyphs, and minimize/maximize/close icons.
+/// fill, title glyphs, and minimize/maximize/close icons, `width` by `height` physical pixels of
+/// a bar drawn at `scale`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "everything a title bar shows, and the scale it is drawn at"
+)]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -114,6 +144,7 @@ pub(crate) fn title_bar_pixels(
     focused: bool,
     background: [f32; 4],
     hover: Option<crate::actions::Action>,
+    scale: f32,
 ) -> Vec<u8> {
     let to_bgra = |c: [f32; 4]| -> [u8; 4] {
         [
@@ -141,8 +172,10 @@ pub(crate) fn title_bar_pixels(
             } else {
                 [0.29, 0.35, 0.45, 1.0]
             });
-            let bx0 = width.saturating_sub(120).saturating_add(index * 40);
-            let bx1 = bx0.saturating_add(40).min(width);
+            let bx0 = width
+                .saturating_sub(scaled(120.0, scale))
+                .saturating_add(scaled(40.0, scale) * index);
+            let bx1 = bx0.saturating_add(scaled(40.0, scale)).min(width);
             for y in 0..height {
                 let row = y * width;
                 for x in bx0..bx1 {
@@ -152,8 +185,8 @@ pub(crate) fn title_bar_pixels(
             }
         }
     }
-    let overlay = title_pixels(font, text, width, focused);
-    let rows = height.min(32);
+    let overlay = title_pixels(font, text, width, focused, scale);
+    let rows = height.min(title_rows(scale));
     for y in 0..rows {
         let row = y * width;
         for x in 0..width {
@@ -226,7 +259,7 @@ pub(crate) fn dialog_pixels(
     });
     for (text, x, y, width) in lines.into_iter().chain(labels) {
         // The title raster reserves 132 pixels for caption controls; the extra width leaves this line untruncated.
-        let line = title_pixels(font, text, width + 132, true);
+        let line = title_pixels(font, text, width + 132, true, 1.0);
         for row in 0..32 {
             for column in 0..width.min(440 - x) {
                 let source = (row * (width + 132) + column) * 4;
@@ -280,7 +313,7 @@ pub(crate) fn confirm_pixels(font: Option<&FontArc>, seconds: u64) -> Vec<u8> {
         ("Revert", 264, 104, 76),
         ("Keep changes", 366, 104, 100),
     ] {
-        let line = title_pixels(font, text, width + 132, true);
+        let line = title_pixels(font, text, width + 132, true, 1.0);
         for row in 0..32 {
             for column in 0..width.min(W - x) {
                 let source = (row * (width + 132) + column) * 4;

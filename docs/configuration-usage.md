@@ -86,7 +86,7 @@ hdr = false
 - `policy`: `preferred` (each monitor's preferred mode) or `max_refresh_rate` (fastest refresh at preferred size and scan type). Omit `mode` on a rule to use `policy`.
 - `mode`: Mode ID from `floatersctl config outputs` (timing digest on DRM, `WIDTHxHEIGHT@MILLIHERTZ` on headless).
 - `position`: `[x, y]` in logical pixels (`-32768`..`32767`). Outputs without rules are placed to the right of the rightmost enabled output, top-aligned.
-- `scale`: `1`, `1.25`, `1.5`, `1.75`, `2`, `2.5`, or `3` (currently `1` on all backends).
+- `scale`: A multiple of 1/120 from `1` to `3` that divides the mode, less its overscan, into whole logical pixels (`out_of_range` otherwise). A 1920x1080 mode takes `1.2`, `1.25`, `4/3`, `1.5`, `1.6`, `5/3`, `1.875`, `2`, `2.4`, `2.5`, `8/3` or `3`; 2560x1440 takes `1.25` or `1.6` but not `1.5`. Clients get the exact scale through `wp_fractional_scale_v1` and the rounded-up one through `wl_output.scale` and `wl_surface.preferred_buffer_scale`. Scaled outputs draw the cursor with the scene instead of on the cursor plane.
 - `transform`: `normal`, `90`, `180`, or `270` (counter-clockwise). Rotated DRM outputs composite every frame without direct scanout, overlay planes, or the cursor plane.
 - `overscan`: `0`..`10` percent inset on every edge. Shrinks the desktop area and keeps the pointer inside it.
 - `vrr`: Enables CRTC `VRR_ENABLED` on VRR-capable connectors (frame scheduling keeps fixed-refresh deadlines so VRR waits for late frames). Temporarily disabled during modesets and re-enabled 1 second after the first frame.
@@ -98,7 +98,7 @@ hdr = false
 `config.outputs` classifies each setting per backend as `live`, `confirm`, or `unsupported`:
 
 - **Live (DRM and headless):** `position` and `primary`. Windows on a moved output move with it; grabs cancel and the pointer clamps to the nearest valid point.
-- **Confirm (DRM and headless):** `enabled`, `mode`, `transform`, `overscan`, `vrr`, and `color_profile`.
+- **Confirm (DRM and headless):** `enabled`, `mode`, `scale`, `transform`, `overscan`, `vrr`, and `color_profile`.
 - **Nested backend:** All output settings are `unsupported`.
 
 Risky (`confirm`) changes write a recovery marker, apply the new plan (running `TEST_ONLY` atomic commits per changed output on DRM first), and start a 15-second trial with a compositor-drawn **"Keep these display settings?"** card on every enabled output.

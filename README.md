@@ -6,6 +6,7 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 
 - **Backends.** Native DRM/KMS + GBM + Vulkan on a local VT, nested Wayland WSI inside another compositor, and headless Vulkan for testing.
 - **Vulkan composition.** Adaptive compute and graphics composition, explicit synchronization (`linux-drm-syncobj-v1`), `fifo-v1`, `commit-timing-v1`, `wp_tearing_control_v1`, `wp_viewporter`, hardware cursor fast path, VRR, and per-output ICC gamma calibration.
+- **Fractional scaling.** Per-output scales in 1/120 steps from 1 to 3 that divide the mode into whole logical pixels, `wp_fractional_scale_v1` with `wl_surface` output enter/leave and preferred buffer scale, so clients draw 1:1 at 1.25, 1.5 or 4/3.
 - **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, workspaces, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
 - **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
@@ -117,6 +118,6 @@ sudo ./scripts/install-portal.sh
 
 ## Current gaps
 
-- **Window management.** Snap Assist, Task View, Aero Shake, rounded shadow masks, fractional output scaling, and primary-selection / cross-protocol X11 drag-and-drop.
-- **Planned Wayland protocols.** `wp_fractional_scale_manager_v1`, `zwp_text_input_manager_v3`, `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`, `wp_color_manager_v1`, `xdg_toplevel_tag_manager_v1`, and `wp_content_type_manager_v1`.
+- **Window management.** Snap Assist, Task View, Aero Shake, rounded shadow masks, and primary-selection / cross-protocol X11 drag-and-drop. X11 windows on a scaled output are drawn at scale 1 and stretched.
+- **Planned Wayland protocols.** `zwp_text_input_manager_v3`, `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`, `wp_color_manager_v1`, `xdg_toplevel_tag_manager_v1`, and `wp_content_type_manager_v1`. The experimental `xx_fractional_scale_v2` isn't offered: it moves every coordinate of a surface into its own scaled space (input regions, window geometry, configures, pointer events), which Smithay's surface handling doesn't support, and no toolkit implements it yet.
 - **Hardware validation.** Physical input-to-photon measurements, multi-display hotplug and suspend/resume acceptance across more GPUs, and long-run Vulkan resource stress testing.

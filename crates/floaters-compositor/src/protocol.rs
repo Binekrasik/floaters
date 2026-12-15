@@ -254,6 +254,8 @@ pub(crate) struct State {
     pub(crate) cursor_override: Option<CursorIcon>,
     pub(crate) cursor_theme: crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
+    /// What each surface tree was last told about its outputs and scale.
+    pub(crate) surface_outputs: crate::surface_scale::SurfaceOutputs,
     /// A client drag-and-drop grab is in progress; the compositor shows the grabbing cursor.
     pub(crate) dnd_active: bool,
     pub(crate) toplevel_drags: crate::toplevel_drag::ToplevelDrags,
@@ -375,6 +377,7 @@ impl State {
         TabletManagerState::new::<Self>(&display);
         XdgDecorationState::new::<Self>(&display);
         ViewporterState::new::<Self>(&display);
+        crate::surface_scale::init(&display);
         RelativePointerManagerState::new::<Self>(&display);
         PointerConstraintsState::new::<Self>(&display);
         CursorShapeManagerState::new::<Self>(&display);
@@ -401,7 +404,7 @@ impl State {
             config_poll_due: false,
             config_topology_dirty: true,
             config_fast_timer: None,
-            compositor: CompositorState::new::<Self>(&display),
+            compositor: CompositorState::new_v6::<Self>(&display),
             shell: XdgShellState::new::<Self>(&display),
             xwayland: crate::xwayland::XwaylandState::new(&display),
             layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(
@@ -429,6 +432,7 @@ impl State {
             cursor_override: None,
             cursor_theme,
             drag_icon: None,
+            surface_outputs: crate::surface_scale::SurfaceOutputs::default(),
             dnd_active: false,
             toplevel_drags: crate::toplevel_drag::ToplevelDrags::default(),
             toplevel_icons: crate::toplevel_icon::ToplevelIconCache::default(),
@@ -816,7 +820,7 @@ impl State {
         }
     }
     /// The outputs showing the window that owns `surface`: its own and any it overlaps.
-    fn committed_outputs(&self, surface: &WlSurface) -> Vec<floaters_core::OutputId> {
+    pub(crate) fn committed_outputs(&self, surface: &WlSurface) -> Vec<floaters_core::OutputId> {
         let mut root = surface.clone();
         while let Some(parent) = compositor::get_parent(&root) {
             root = parent;
@@ -1752,6 +1756,7 @@ impl CompositorHandler for State {
                 .is_some()
         });
         on_commit_buffer_handler::<Self>(surface);
+        self.sync_committed_surface(surface);
         self.fifo
             .on_commit(surface, Duration::from(self.clock.now()));
         if self.commit_layer(surface) {

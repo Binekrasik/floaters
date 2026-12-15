@@ -124,6 +124,8 @@ pub(crate) struct Backdrops {
     now: Option<Instant>,
     /// When the pending refresh timer fires.
     timer: Option<Instant>,
+    /// How the scene's logical regions map to the output's physical pixels; `None` is 1:1.
+    placement: Option<crate::outputs::layout::ScenePlacement>,
 }
 
 #[derive(Debug)]
@@ -364,6 +366,12 @@ impl Backdrops {
         self.now = Some(now);
     }
 
+    /// Maps regions requested from now on through `placement`, so backdrops of a scaled
+    /// output blur its physical pixels.
+    pub(crate) fn place(&mut self, placement: crate::outputs::layout::ScenePlacement) {
+        self.placement = (!placement.is_identity()).then_some(placement);
+    }
+
     /// When the output should draw again for a backdrop's fade or capture, if it should.
     pub(crate) fn next_frame(&self, now: Instant) -> Option<Instant> {
         self.entries
@@ -401,8 +409,9 @@ impl Backdrops {
         }
     }
 
-    /// A backdrop that blurs `region` with corners of `radius` physical pixels (zero for a
+    /// A backdrop that blurs `region` with corners of `radius` scene pixels (zero for a
     /// rectangle) using `settings` at `strength` from 0 to 1, with the stable [`Id`] of `key`.
+    /// [`Self::place`] decides how scene pixels map to physical ones.
     ///
     /// Returns `None`, and logs, when `key` was already requested in this frame.
     pub(crate) fn element(
@@ -413,6 +422,10 @@ impl Backdrops {
         settings: BlurSettings,
         strength: f32,
     ) -> Option<BackdropElement> {
+        let (region, radius) = match self.placement {
+            Some(placement) => (placement.rect(region), placement.length(radius)),
+            None => (region, radius),
+        };
         let frame = self.frame;
         let (suspended, now) = (self.suspended, self.now.unwrap_or_else(Instant::now));
         let index = if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {

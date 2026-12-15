@@ -440,7 +440,14 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
     let image = CursorImageStatus::Named(CursorIcon::Default);
     let origin = (1920, 0);
     let initial = (2000.0, 100.0).into();
-    let (before, _) = cursor_elements(&mut renderer, &image, &mut theme, initial, origin)?;
+    let (before, _) = cursor_elements(
+        &mut renderer,
+        &image,
+        &mut theme,
+        initial,
+        origin,
+        crate::config::schema::Scale::ONE,
+    )?;
     let mut schedule = crate::scheduling::Schedule::default();
     schedule.set_cursor_plane(true);
     schedule.request();
@@ -454,7 +461,14 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         assert!(!schedule.desktop_due(now));
     }
     let latest = (2260.0, 250.0).into();
-    let (at_submission, _) = cursor_elements(&mut renderer, &image, &mut theme, latest, origin)?;
+    let (at_submission, _) = cursor_elements(
+        &mut renderer,
+        &image,
+        &mut theme,
+        latest,
+        origin,
+        crate::config::schema::Scale::ONE,
+    )?;
     assert_eq!(before.len(), 1);
     assert_eq!(at_submission.len(), 1);
     assert_eq!(before[0].id(), at_submission[0].id());
@@ -464,7 +478,14 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
     );
     let delta = at_submission[0].location(1.0.into()) - before[0].location(1.0.into());
     assert_eq!(delta, (260, 150).into());
-    let (on_first_output, _) = cursor_elements(&mut renderer, &image, &mut theme, latest, (0, 0))?;
+    let (on_first_output, _) = cursor_elements(
+        &mut renderer,
+        &image,
+        &mut theme,
+        latest,
+        (0, 0),
+        crate::config::schema::Scale::ONE,
+    )?;
     assert_eq!(
         on_first_output[0].location(1.0.into()) - at_submission[0].location(1.0.into()),
         (1920, 0).into()
@@ -475,6 +496,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         &mut theme,
         latest,
         origin,
+        crate::config::schema::Scale::ONE,
     )?;
     assert!(hidden.is_empty());
     assert!(guards.is_empty());
@@ -1077,7 +1099,11 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
             let mut backdrops = Backdrops::default();
             let mut theme = crate::cursor::ThemedCursor::default();
             let cursor: SceneElement = theme
-                .element(&mut renderer, (10.0, 10.0).into())
+                .element(
+                    &mut renderer,
+                    (10.0, 10.0).into(),
+                    crate::config::schema::Scale::ONE,
+                )
                 .unwrap()
                 .into();
             let id = cursor.id().clone();

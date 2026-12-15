@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::outputs::layout::ScenePlacement;
 use crate::{
     backend::NativeOutput,
     protocol::{ManagedWindow, State},
@@ -49,6 +50,7 @@ use std::time::Duration;
 pub(crate) mod blur;
 mod edges;
 pub(crate) mod effects;
+pub(crate) mod scaled;
 pub(crate) mod scanout;
 
 render_elements! {
@@ -68,6 +70,7 @@ render_elements! {
     Unoccluded=blur::UnoccludedElement,
     Border=BorderElement,
     Shadow=ShadowElement,
+    Scaled=scaled::ScaledElement,
 }
 
 /// Draws a 1 px window border (four edge strips) as a single render element.
@@ -433,6 +436,12 @@ pub(crate) struct Decoration {
     cached_focus: bool,
     cached_hover: Option<crate::actions::Action>,
     cached_title_bg: [f32; 4],
+    /// Physical pixels per logical pixel of the window's output, which the title bar is
+    /// rasterized at.
+    scale: crate::config::schema::Scale,
+    cached_scale: crate::config::schema::Scale,
+    /// Size of the title texture in pixels.
+    cached_pixels: (i32, i32),
     border_id: smithay::backend::renderer::element::Id,
     border_commit: smithay::backend::renderer::utils::CommitCounter,
     cached_border: (i32, i32, [f32; 4]),
@@ -455,6 +464,9 @@ impl Decoration {
             cached_focus: false,
             cached_hover: None,
             cached_title_bg: [0.0; 4],
+            scale: crate::config::schema::Scale::ONE,
+            cached_scale: crate::config::schema::Scale::ONE,
+            cached_pixels: (0, 0),
             border_id: smithay::backend::renderer::element::Id::new(),
             border_commit: smithay::backend::renderer::utils::CommitCounter::default(),
             cached_border: (0, 0, [0.0; 4]),
@@ -465,6 +477,10 @@ impl Decoration {
             cached_rc: None,
             title_generation: 0,
         }
+    }
+    /// Rasterizes the title bar for an output of `scale` from the next frame on.
+    pub(crate) fn set_scale(&mut self, scale: crate::config::schema::Scale) {
+        self.scale = scale;
     }
     pub(crate) fn configure(&mut self, settings: crate::config::schema::Decorations) {
         if self.settings != settings {
@@ -526,12 +542,11 @@ impl Decoration {
         let y = rect.y();
         if let Some(texture) = &self.title_texture {
             built.push(std::rc::Rc::new(
-                TextureRenderElement::from_texture_buffer(
+                texture_in(
                     (f64::from(x), f64::from(y)),
                     texture,
-                    None,
-                    None,
-                    None,
+                    self.cached_pixels,
+                    (self.cached_width_logical(), self.cached_height_logical()),
                     Kind::Unspecified,
                 )
                 .into(),
@@ -629,12 +644,11 @@ impl Decoration {
         );
         if let Some(texture) = &self.title_texture {
             elements.push(
-                TextureRenderElement::from_texture_buffer(
+                texture_in(
                     (f64::from(x), f64::from(y)),
                     texture,
-                    None,
-                    None,
-                    None,
+                    self.cached_pixels,
+                    (self.cached_width_logical(), self.cached_height_logical()),
                     Kind::Unspecified,
                 )
                 .into(),
@@ -667,6 +681,12 @@ impl Decoration {
         }
         elements
     }
+    fn cached_width_logical(&self) -> i32 {
+        i32::try_from(self.cached_width).unwrap_or(i32::MAX)
+    }
+    fn cached_height_logical(&self) -> i32 {
+        i32::try_from(self.cached_height).unwrap_or(i32::MAX)
+    }
     fn upload_title(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -683,23 +703,48 @@ impl Decoration {
             || self.cached_focus != focused
             || self.cached_hover != hover
             || self.cached_title_bg.map(f32::to_bits) != bg.map(f32::to_bits)
+            || self.cached_scale != self.scale
         {
+            let placement = ScenePlacement {
+                origin: (0, 0),
+                scale: self.scale,
+                offset: (0, 0),
+            };
+            let physical = placement.rect(Rectangle::<i32, smithay::utils::Logical>::from_size(
+                (
+                    i32::try_from(width).expect("bounded title width"),
+                    i32::try_from(height).expect("bounded title height"),
+                )
+                    .into(),
+            ));
+            let (physical_width, physical_height) = (
+                usize::try_from(physical.size.w)
+                    .unwrap_or(1)
+                    .clamp(1, 4096 * 3),
+                usize::try_from(physical.size.h).unwrap_or(1).max(1),
+            );
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "output scales are at most 3"
+            )]
+            let factor = self.scale.factor() as f32;
             let pixels = crate::text::title_bar_pixels(
                 self.font.as_ref(),
                 title,
-                width,
-                height,
+                physical_width,
+                physical_height,
                 focused,
                 bg,
                 hover,
+                factor,
             );
             match TextureBuffer::from_memory(
                 renderer,
                 &pixels,
                 smithay::backend::allocator::Fourcc::Xrgb8888,
                 (
-                    i32::try_from(width).expect("bounded title width"),
-                    i32::try_from(height).expect("bounded title height"),
+                    i32::try_from(physical_width).expect("bounded title width"),
+                    i32::try_from(physical_height).expect("bounded title height"),
                 ),
                 false,
                 1,
@@ -714,6 +759,11 @@ impl Decoration {
                     self.cached_focus = focused;
                     self.cached_hover = hover;
                     self.cached_title_bg = bg;
+                    self.cached_scale = self.scale;
+                    self.cached_pixels = (
+                        i32::try_from(physical_width).expect("bounded title width"),
+                        i32::try_from(physical_height).expect("bounded title height"),
+                    );
                     self.title_generation = self.title_generation.wrapping_add(1);
                 }
                 Err(error) => tracing::warn!(?error, "upload title glyphs"),
@@ -992,6 +1042,7 @@ pub(crate) fn cursor_elements(
     cursor_theme: &mut crate::cursor::ThemedCursor,
     pointer_location: Point<f64, Logical>,
     origin: (i32, i32),
+    scale: crate::config::schema::Scale,
 ) -> Result<(Vec<SceneElement>, Vec<SurfaceBuffer>)> {
     let mut elements = Vec::new();
     let mut guards = Vec::new();
@@ -1034,11 +1085,32 @@ pub(crate) fn cursor_elements(
                         pointer_location.y - f64::from(origin.1),
                     )
                         .into(),
+                    scale,
                 )?
                 .into(),
         );
     }
     Ok((elements, guards))
+}
+/// An element at `location` that shows all of a `buffer` of `pixels` in `size` logical pixels,
+/// so a texture rasterized at an output's scale lands 1:1 on its physical pixels.
+pub(crate) fn texture_in(
+    location: impl Into<Point<f64, smithay::utils::Physical>>,
+    buffer: &TextureBuffer<floaters_vulkan::VulkanTexture>,
+    pixels: (i32, i32),
+    size: (i32, i32),
+    kind: Kind,
+) -> TextureRenderElement<floaters_vulkan::VulkanTexture> {
+    TextureRenderElement::from_texture_buffer(
+        location,
+        buffer,
+        None,
+        Some(Rectangle::from_size(
+            (f64::from(pixels.0), f64::from(pixels.1)).into(),
+        )),
+        Some(size.into()),
+        kind,
+    )
 }
 /// Elements of a surface tree at `alpha`, for layers mid transition.
 fn transitioned_surface_elements(
@@ -1188,28 +1260,30 @@ impl Scene<'_> {
         mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         backdrops: &mut blur::Backdrops,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        backdrops.place(placement);
         if let Some(mut secure) = self.secure.take() {
             if secure.needs_backdrop(output_id) {
-                let snapshot = self.secure_snapshot(renderer, output_id, origin);
+                let snapshot = self.secure_snapshot(renderer, output_id, placement);
                 secure.set_snapshot(output_id, snapshot);
             }
-            return self.secure_elements(renderer, output_id, origin, backdrops, secure);
+            return self.secure_elements(renderer, output_id, placement, backdrops, secure);
         }
         if let Some(shot) = self.screenshot.take() {
-            return self.screenshot_elements(renderer, output_id, origin, backdrops, shot);
+            return self.screenshot_elements(renderer, output_id, placement, backdrops, shot);
         }
         let (elements, surfaces, guards) =
-            self.desktop_elements(renderer, output_id, origin, backdrops, true)?;
-        let output = self.output_rect(output_id);
+            self.desktop_elements(renderer, output_id, placement, backdrops, true)?;
+        let elements = scaled::wrap(elements, placement);
+        let output = self.output_rect(output_id, placement);
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
 
-    /// The size of `output_id`, at the origin.
-    fn output_rect(
+    /// The scene-local rectangle of `output_id`: its logical size at the origin.
+    fn output_local(
         &self,
         output_id: floaters_core::OutputId,
     ) -> Option<Rectangle<i32, smithay::utils::Physical>> {
@@ -1224,35 +1298,51 @@ impl Scene<'_> {
         })
     }
 
+    /// The desktop area of `output_id` in the physical pixels of a frame drawn with `placement`.
+    fn output_rect(
+        &self,
+        output_id: floaters_core::OutputId,
+        placement: ScenePlacement,
+    ) -> Option<Rectangle<i32, smithay::utils::Physical>> {
+        let local = self.output_local(output_id)?;
+        Some(if placement.is_identity() {
+            local
+        } else {
+            placement.rect(local)
+        })
+    }
+
     /// The screenshot overlay of `output_id` above its frozen picture, freezing it first when this
     /// is the output's first frame since the shortcut.
     fn screenshot_elements(
         mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         backdrops: &mut blur::Backdrops,
         shot: &mut crate::screenshot::Screenshot,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let origin = placement.origin;
         if shot.needs_frame(output_id) {
-            let frozen = self.screenshot_freeze(renderer, output_id, origin);
+            let frozen = self.screenshot_freeze(renderer, output_id, placement);
             shot.freeze(output_id, frozen);
         }
         let bounds = self
             .policy
             .output_bounds(output_id)
             .context("the output has no bounds")?;
-        let (mut elements, mut surfaces, mut guards) = self.cursors(renderer, origin)?;
+        let (mut elements, mut surfaces, mut guards) = self.cursors(renderer, placement)?;
         let (overlay, frozen) = shot.elements(output_id, bounds, self.pointer_location, origin);
         elements.extend(overlay);
         if !frozen {
             let (desktop, desktop_surfaces, desktop_guards) =
-                self.desktop_elements(renderer, output_id, origin, backdrops, false)?;
+                self.desktop_elements(renderer, output_id, placement, backdrops, false)?;
             elements.extend(desktop);
             surfaces.extend(desktop_surfaces);
             guards.extend(desktop_guards);
         }
-        let output = self.output_rect(output_id);
+        let elements = scaled::wrap(elements, placement);
+        let output = self.output_rect(output_id, placement);
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
@@ -1263,15 +1353,26 @@ impl Scene<'_> {
         &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
     ) -> crate::screenshot::Frozen {
         let result = (|| -> Result<crate::screenshot::Frozen> {
+            // The picture starts at the desktop area's corner, whatever the overscan.
+            let placement = ScenePlacement {
+                offset: (0, 0),
+                ..placement
+            };
             let output = self
-                .output_rect(output_id)
+                .output_rect(output_id, placement)
                 .context("the output has no bounds")?;
+            let logical = self
+                .output_local(output_id)
+                .context("the output has no bounds")?
+                .size;
             let mut backdrops = blur::Backdrops::default();
+            backdrops.place(placement);
             let (desktop, _surfaces, guards) =
-                self.desktop_elements(renderer, output_id, origin, &mut backdrops, false)?;
+                self.desktop_elements(renderer, output_id, placement, &mut backdrops, false)?;
+            let desktop = scaled::wrap(desktop, placement);
             let elements = backdrops.finish(desktop, blur::BackdropMode::FullDamage, Some(output));
             let target = render_offscreen(renderer, output.size, &elements)?;
             drop(guards);
@@ -1289,11 +1390,12 @@ impl Scene<'_> {
                 pixels,
                 u32::try_from(output.size.w)?,
                 u32::try_from(output.size.h)?,
+                (logical.w, logical.h),
             ))
         })();
         result.unwrap_or_else(|error| {
             tracing::warn!(%error, "screenshot: freeze the output");
-            crate::screenshot::Frozen::new(None, Vec::new(), 0, 0)
+            crate::screenshot::Frozen::new(None, Vec::new(), 0, 0, (0, 0))
         })
     }
 
@@ -1306,16 +1408,25 @@ impl Scene<'_> {
         &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
-    ) -> Option<TextureBuffer<floaters_vulkan::VulkanTexture>> {
-        let result = (|| -> Result<TextureBuffer<floaters_vulkan::VulkanTexture>> {
+        placement: ScenePlacement,
+    ) -> Option<(TextureBuffer<floaters_vulkan::VulkanTexture>, (i32, i32))> {
+        let result = (|| -> Result<(TextureBuffer<floaters_vulkan::VulkanTexture>, (i32, i32))> {
+            // The snapshot starts at the desktop area's corner, whatever the overscan.
+            let placement = ScenePlacement {
+                offset: (0, 0),
+                ..placement
+            };
             let output = self
-                .output_rect(output_id)
+                .output_rect(output_id, placement)
                 .context("the output has no bounds")?;
             let size = output.size;
             let mut backdrops = blur::Backdrops::default();
+            backdrops.place(placement);
             let (desktop, _surfaces, guards) =
-                self.desktop_elements(renderer, output_id, origin, &mut backdrops, false)?;
+                self.desktop_elements(renderer, output_id, placement, &mut backdrops, false)?;
+            let desktop = scaled::wrap(desktop, placement);
+            // The snapshot's own backdrop is already in physical pixels.
+            backdrops.place(ScenePlacement::unscaled(placement.origin));
             let dim = SolidColorBuffer::new(
                 (size.w, size.h),
                 [0.0, 0.0, 0.0, crate::secure::SNAPSHOT_DIM],
@@ -1347,12 +1458,15 @@ impl Scene<'_> {
             let elements = backdrops.finish(elements, blur::BackdropMode::FullDamage, Some(output));
             let target = render_offscreen(renderer, size, &elements)?;
             drop(guards);
-            Ok(TextureBuffer::from_texture(
-                renderer,
-                target.texture(),
-                1,
-                smithay::utils::Transform::Normal,
-                Some(vec![Rectangle::from_size((size.w, size.h).into())]),
+            Ok((
+                TextureBuffer::from_texture(
+                    renderer,
+                    target.texture(),
+                    1,
+                    smithay::utils::Transform::Normal,
+                    Some(vec![Rectangle::from_size((size.w, size.h).into())]),
+                ),
+                (size.w, size.h),
             ))
         })();
         match result {
@@ -1370,8 +1484,9 @@ impl Scene<'_> {
     fn cursors(
         &mut self,
         renderer: &mut VulkanRenderer,
-        origin: (i32, i32),
+        placement: ScenePlacement,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let origin = placement.origin;
         let mut surfaces = Vec::new();
         let (mut elements, mut guards) = cursor_elements(
             renderer,
@@ -1379,6 +1494,7 @@ impl Scene<'_> {
             self.cursor_theme,
             self.pointer_location,
             origin,
+            placement.scale,
         )?;
         if !elements.is_empty()
             && let smithay::input::pointer::CursorImageStatus::Surface(surface) = self.cursor
@@ -1420,13 +1536,14 @@ impl Scene<'_> {
         &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         backdrops: &mut blur::Backdrops,
         pointer: bool,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let origin = placement.origin;
         let scene = self;
         let (mut elements, mut surfaces, mut guards) = if pointer {
-            scene.cursors(renderer, origin)?
+            scene.cursors(renderer, placement)?
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
@@ -1539,10 +1656,11 @@ impl Scene<'_> {
         self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         backdrops: &mut blur::Backdrops,
         mut secure: crate::secure::SecureScene<'_>,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let origin = placement.origin;
         let mut surfaces = Vec::new();
         let (mut elements, mut guards) = cursor_elements(
             renderer,
@@ -1550,6 +1668,7 @@ impl Scene<'_> {
             self.cursor_theme,
             self.pointer_location,
             origin,
+            placement.scale,
         )?;
         if let Some(prompt) = &secure.prompt
             && let Some(entry) = self.layers.iter().find(|entry| {
@@ -1567,10 +1686,11 @@ impl Scene<'_> {
             retain_buffers(prompt, &mut guards);
             surfaces.push(prompt.clone());
         }
-        let output = self.output_rect(output_id);
-        if let Some(output) = output {
+        if let Some(output) = self.output_local(output_id) {
             elements.push(secure.backdrop(output_id, (output.size.w, output.size.h)));
         }
+        let elements = scaled::wrap(elements, placement);
+        let output = self.output_rect(output_id, placement);
         let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
         Ok((elements, surfaces, guards))
     }
@@ -1880,6 +2000,10 @@ impl State {
             self.fifo.prune();
             return Ok(false);
         }
+        self.sync_surface_outputs();
+        let Some(backend) = &self.backend else {
+            return Ok(false);
+        };
         let mut did_work = false;
         let multi_order = (output_count > 1).then(|| {
             crate::scheduling::admission_order(backend.outputs.iter().enumerate().map(
@@ -2357,7 +2481,8 @@ impl NativeOutput {
                     cursor,
                     cursor_theme,
                     pointer.0,
-                    self.render_origin(),
+                    self.placement().origin,
+                    crate::config::schema::Scale::ONE,
                 )?;
                 let refreshed = !drag_icon
                     && elements.len() == 1
@@ -2480,12 +2605,15 @@ impl NativeOutput {
             cursor,
             cursor_theme,
             pointer_location,
-            self.render_origin(),
+            self.placement().origin,
+            crate::config::schema::Scale::ONE,
         )?;
-        // Rotated outputs draw the cursor with the scene rather than on the cursor plane.
+        // Rotated and scaled outputs draw the cursor with the scene rather than on the cursor
+        // plane.
         let update = if elements.len() == 1
             && !self.cursor_plane_disabled
             && self.transform == crate::config::schema::Transform::Normal
+            && self.scale == crate::config::schema::Scale::ONE
         {
             match self.scanout.queue_cursor_position(
                 renderer,
@@ -2593,7 +2721,7 @@ impl NativeOutput {
         self.backdrops
             .begin(self.effects.suspended(), std::time::Instant::now());
         let (elements, surfaces, guards) =
-            scene.elements(renderer, self.id, self.render_origin(), &mut self.backdrops)?;
+            scene.elements(renderer, self.id, self.placement(), &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
         self.latency
             .record(crate::latency::Metric::SceneCpu, scene_cpu);

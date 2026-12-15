@@ -37,6 +37,7 @@ mod screenshot;
 mod secure;
 mod shell_surface;
 mod stylus;
+mod surface_scale;
 mod switcher;
 mod tearing;
 mod text;

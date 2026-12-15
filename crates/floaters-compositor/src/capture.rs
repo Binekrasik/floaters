@@ -6,6 +6,7 @@
 //!
 //! Security: while secure mode is active, output captures draw the blurred desktop snapshot (or
 //! clear color) without the prompt surface so passwords are never leaked into a stream.
+use crate::outputs::layout::ScenePlacement;
 use crate::{
     cursor::CursorBitmap,
     protocol::State,
@@ -871,8 +872,19 @@ impl State {
     fn capture_target_size(&self, target: CaptureTarget) -> Option<(u32, u32)> {
         match target {
             CaptureTarget::Output(id) => {
-                let bounds = self.policy.output_bounds(id)?;
-                Some((bounds.width(), bounds.height()))
+                let size =
+                    self.output_capture_placement(id)?
+                        .rect(Rectangle::<i32, Physical>::from_size(
+                            (
+                                i32::try_from(self.policy.output_bounds(id)?.width()).ok()?,
+                                i32::try_from(self.policy.output_bounds(id)?.height()).ok()?,
+                            )
+                                .into(),
+                        ));
+                Some((
+                    u32::try_from(size.size.w).ok()?,
+                    u32::try_from(size.size.h).ok()?,
+                ))
             }
             CaptureTarget::Toplevel(id) => {
                 if !self.windows.contains_key(&id) {
@@ -1747,6 +1759,17 @@ impl State {
         )
     }
 
+    /// How a capture of the output `id` maps the scene: at the output's scale, with the
+    /// desktop area's corner at the frame's corner.
+    fn output_capture_placement(&self, id: OutputId) -> Option<ScenePlacement> {
+        let bounds = self.policy.output_bounds(id)?;
+        Some(ScenePlacement {
+            origin: (bounds.x(), bounds.y()),
+            scale: self.output_scale(id),
+            offset: (0, 0),
+        })
+    }
+
     fn primary_blit_elements(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -1756,15 +1779,16 @@ impl State {
     ) -> Result<(Vec<SceneElement>, Vec<SurfaceBuffer>)> {
         let mut elements = Vec::with_capacity(4);
         let mut guards = Vec::new();
-        if overlay_cursor && let Some(bounds) = self.policy.output_bounds(output_id) {
+        if overlay_cursor && let Some(placement) = self.output_capture_placement(output_id) {
             let (cursor_elems, cursor_guards) = crate::scene::cursor_elements(
                 renderer,
                 &self.cursor,
                 &mut self.cursor_theme,
                 self.pointer_location,
-                (bounds.x(), bounds.y()),
+                placement.origin,
+                placement.scale,
             )?;
-            elements.extend(cursor_elems);
+            elements.extend(crate::scene::scaled::wrap(cursor_elems, placement));
             guards.extend(cursor_guards);
         }
         let tex_buf =
@@ -2146,15 +2170,27 @@ impl State {
             .policy
             .output_bounds(output_id)
             .context("capture output has no bounds")?;
-        let origin = (bounds.x(), bounds.y());
+        let placement = self
+            .output_capture_placement(output_id)
+            .context("capture output has no bounds")?;
         if self.secure.is_active() {
             // Never expose the security prompt in a screencast; show the blurred desktop
             // backdrop alone without the prompt surface.
             let mut elements = Vec::new();
             if let Some(mut secure) = self.secure.scene() {
-                elements.push(secure.backdrop(output_id, (physical.w, physical.h)));
+                elements.push(secure.backdrop(
+                    output_id,
+                    (
+                        i32::try_from(bounds.width()).unwrap_or(i32::MAX),
+                        i32::try_from(bounds.height()).unwrap_or(i32::MAX),
+                    ),
+                ));
             }
-            return Ok((elements, Vec::new(), DESKTOP_CLEAR));
+            return Ok((
+                crate::scene::scaled::wrap(elements, placement),
+                Vec::new(),
+                DESKTOP_CLEAR,
+            ));
         }
         let caption_hover = self.caption_hover();
         let layer_blur: &crate::config::schema::LayerBlur = self
@@ -2193,9 +2229,16 @@ impl State {
             secure: None,
             screenshot: None,
         };
-        let result =
-            scene.desktop_elements(renderer, output_id, origin, &mut backdrops, paint_cursors);
+        backdrops.place(placement);
+        let result = scene.desktop_elements(
+            renderer,
+            output_id,
+            placement,
+            &mut backdrops,
+            paint_cursors,
+        );
         let elements_result = result.map(|(desktop, _surfaces, guards)| {
+            let desktop = crate::scene::scaled::wrap(desktop, placement);
             let elements = backdrops.finish(
                 desktop,
                 blur::BackdropMode::FullDamage,
@@ -2247,6 +2290,7 @@ impl State {
                 &mut self.cursor_theme,
                 self.pointer_location,
                 (rect.x(), rect.y()),
+                crate::config::schema::Scale::ONE,
             )?;
             elements.extend(cursor_elems);
             guards.extend(cursor_guards);
@@ -2280,6 +2324,7 @@ impl State {
             &mut self.cursor_theme,
             location,
             (0, 0),
+            crate::config::schema::Scale::ONE,
         )?;
         Ok((elements, guards, TRANSPARENT_CLEAR))
     }

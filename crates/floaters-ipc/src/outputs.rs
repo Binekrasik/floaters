@@ -11,6 +11,40 @@ pub const MAX_MODES: usize = 256;
 pub const MAX_OUTPUTS: usize = 16;
 /// Most colour profiles listed for one output.
 pub const MAX_COLOR_PROFILES: usize = 64;
+/// Smallest output scale in 1/120 steps, the unit of `wp_fractional_scale_v1`.
+pub const MIN_SCALE_UNITS: u16 = 120;
+/// Largest output scale in 1/120 steps.
+pub const MAX_SCALE_UNITS: u16 = 360;
+
+/// Pixels an overscan of `overscan` percent removes from each edge of a `side` pixels long.
+pub fn overscan_inset(side: u32, overscan: u8) -> u32 {
+    u32::try_from(u64::from(side) * u64::from(overscan) / 100).unwrap_or(0)
+}
+
+/// The pixels a `width` x `height` mode draws the desktop in: the mode less the overscan inset
+/// on every edge, before rotation.
+pub fn drawn_size(width: u32, height: u32, overscan: u8) -> (u32, u32) {
+    let side = |side: u32| side.saturating_sub(overscan_inset(side, overscan).saturating_mul(2));
+    (side(width), side(height))
+}
+
+/// Whether `units`/120 divides a `width` x `height` area into whole logical pixels.
+pub fn scale_fits(width: u32, height: u32, units: u16) -> bool {
+    let units = u64::from(units);
+    units != 0
+        && (u64::from(width) * 120).is_multiple_of(units)
+        && (u64::from(height) * 120).is_multiple_of(units)
+}
+
+/// Scales in 1/120 steps, from [`MIN_SCALE_UNITS`] to [`MAX_SCALE_UNITS`], that divide a
+/// `width` x `height` area into whole logical pixels, in ascending order.
+///
+/// A 1920x1080 area offers 1, 1.2, 1.25, 4/3, 1.5, 1.6, 5/3, 1.875, 2, 2.4, 2.5, 8/3 and 3.
+pub fn fitting_scales(width: u32, height: u32) -> Vec<u16> {
+    (MIN_SCALE_UNITS..=MAX_SCALE_UNITS)
+        .filter(|units| scale_fits(width, height, *units))
+        .collect()
+}
 
 /// Every connected output, in natural connector order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,10 +177,8 @@ pub struct OutputSupport {
     pub mode: Support,
     /// Position and primary.
     pub position: Support,
-    /// Scale factor.
+    /// Scale factor; [`fitting_scales`] of the mode's drawn area lists the accepted values.
     pub scale: Support,
-    /// Scale factors the output accepts.
-    pub scales: Vec<f64>,
     /// Rotation.
     pub transform: Support,
     /// Overscan inset.
@@ -176,6 +208,39 @@ pub struct ColorProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_scales_leave_whole_logical_pixels() {
+        let to_units = |scales: &[f64]| -> Vec<u16> {
+            scales
+                .iter()
+                .map(|scale| u16::try_from((scale * 120.0).round() as i64).expect("small"))
+                .collect()
+        };
+        assert_eq!(
+            fitting_scales(1920, 1080),
+            to_units(&[
+                1.0,
+                1.2,
+                1.25,
+                4.0 / 3.0,
+                1.5,
+                1.6,
+                5.0 / 3.0,
+                1.875,
+                2.0,
+                2.4,
+                2.5,
+                8.0 / 3.0,
+                3.0
+            ])
+        );
+        let qhd = fitting_scales(2560, 1440);
+        assert!(qhd.contains(&150) && qhd.contains(&160) && qhd.contains(&240));
+        assert!(!qhd.contains(&180), "2560 / 1.5 is not whole");
+        assert!(!scale_fits(1920, 1080, 156), "1.3 leaves fractions");
+        assert!(!scale_fits(1920, 1080, 0));
+    }
 
     #[test]
     fn transforms_use_config_names() {

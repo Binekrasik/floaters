@@ -133,6 +133,34 @@ impl Display {
         modes
     }
 
+    /// Scales that divide the staged mode, less its overscan, into whole logical pixels,
+    /// smallest first. A scale such as 1.3 that would leave fractions of a pixel isn't offered.
+    pub fn scales(&self) -> Vec<f64> {
+        let (width, height) = self
+            .mode()
+            .map_or(FALLBACK_SIZE, |mode| (mode.width, mode.height));
+        let (width, height) =
+            floaters_ipc::outputs::drawn_size(width, height, self.staged.overscan);
+        let scales: Vec<f64> = floaters_ipc::outputs::fitting_scales(width, height)
+            .into_iter()
+            .map(|units| f64::from(units) / 120.0)
+            .collect();
+        if scales.is_empty() { vec![1.0] } else { scales }
+    }
+
+    /// The position of the staged scale among [`Self::scales`], or of the nearest one.
+    pub fn scale_index(&self) -> usize {
+        nearest(&self.scales(), self.staged.scale)
+    }
+
+    /// Moves the staged scale to the nearest of [`Self::scales`].
+    fn fit_scale(&mut self) {
+        let scales = self.scales();
+        if let Some(scale) = scales.get(nearest(&scales, self.staged.scale)) {
+            self.staged.scale = *scale;
+        }
+    }
+
     fn edited(&self) -> bool {
         self.staged != self.description.current
     }
@@ -168,6 +196,15 @@ impl Display {
         }
         rule
     }
+}
+
+/// The index of the value in `values` nearest `target`; 0 for an empty list.
+fn nearest(values: &[f64], target: f64) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
+        .map_or(0, |(index, _)| index)
 }
 
 /// Whether `scale` is 1 to within the compositor's 1/120 precision.
@@ -449,6 +486,7 @@ impl Model {
         };
         if display.description.modes.iter().any(|m| m.id == id) {
             display.staged.mode = Some(id.to_owned());
+            display.fit_scale();
             self.repair();
         }
     }
@@ -477,16 +515,27 @@ impl Model {
         self.edit(index, |s| s.transform = transform);
     }
 
-    /// Sets output `index`'s scale; values that aren't finite and positive change nothing.
+    /// Sets output `index` to the scale among [`Display::scales`] nearest `scale`; values that
+    /// aren't finite and positive change nothing.
     pub fn set_scale(&mut self, index: usize, scale: f64) {
-        if scale.is_finite() && scale > 0.0 {
-            self.edit(index, |s| s.scale = scale);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        if let Some(display) = self.displays.get_mut(index) {
+            display.staged.scale = scale;
+            display.fit_scale();
+            self.repair();
         }
     }
 
-    /// Sets output `index`'s overscan percentage.
+    /// Sets output `index`'s overscan percentage, moving its scale to the nearest one that still
+    /// leaves whole logical pixels.
     pub fn set_overscan(&mut self, index: usize, overscan: u8) {
-        self.edit(index, |s| s.overscan = overscan);
+        if let Some(display) = self.displays.get_mut(index) {
+            display.staged.overscan = overscan;
+            display.fit_scale();
+            self.repair();
+        }
     }
 
     /// Turns variable refresh rate on output `index` on or off.
@@ -667,7 +716,6 @@ pub(crate) mod tests {
             mode: Support::Confirm,
             position: Support::Live,
             scale: Support::Confirm,
-            scales: vec![1.0, 1.25, 1.5, 2.0],
             transform: Support::Confirm,
             overscan: Support::Confirm,
             overscan_max: 10,
@@ -760,6 +808,29 @@ pub(crate) mod tests {
         assert_eq!(model.staged_primary(), 1);
         assert!(!model.is_dirty());
         assert_eq!(model.displays()[0].title(), "1. Model DP-1 (DP-1)");
+    }
+
+    #[test]
+    fn scales_leave_whole_logical_pixels_and_follow_the_mode() {
+        let mut model = Model::new(topology());
+        // Output 1 shows 2560x1440, where 1.5 would leave 1706.67 pixels.
+        let scales = model.displays()[0].scales();
+        assert!(scales.contains(&1.25) && scales.contains(&1.6));
+        assert!(!scales.contains(&1.5) && !scales.iter().any(|s| (s - 1.3).abs() < 1e-9));
+        model.set_scale(0, 1.3);
+        assert!((model.displays()[0].staged.scale - 4.0 / 3.0).abs() < 1e-9);
+        assert_eq!(model.displays()[0].rect().width, 1920);
+        // 1920x1080 offers 1.5; going back to 2560x1440 moves it to the nearest fitting scale.
+        model.set_mode(0, "dp1-d");
+        model.set_scale(0, 1.5);
+        assert!((model.displays()[0].staged.scale - 1.5).abs() < 1e-9);
+        model.set_mode(0, "dp1-a");
+        assert!((model.displays()[0].staged.scale - 1.6).abs() < 1e-9);
+        assert_eq!(model.displays()[0].rect().width, 1600);
+        assert_eq!(
+            model.displays()[0].scales()[model.displays()[0].scale_index()],
+            model.displays()[0].staged.scale
+        );
     }
 
     #[test]

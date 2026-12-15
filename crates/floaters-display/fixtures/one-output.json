@@ -53,7 +53,6 @@
           "kind": "unsupported",
           "reason": "Floaters can't change this yet"
         },
-        "scales": [],
         "transform": {
           "kind": "unsupported",
           "reason": "Floaters can't change this yet"

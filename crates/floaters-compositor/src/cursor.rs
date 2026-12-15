@@ -38,6 +38,11 @@ pub(crate) struct ThemedCursor {
     cursors: HashMap<CursorIcon, Vec<CursorFrame>>,
     current: CursorIcon,
     frame: usize,
+    /// The theme at the sizes scaled outputs need, by scale in 1/120 units.
+    scaled_themes: HashMap<u16, theme::Theme>,
+    /// Cursors loaded from [`Self::scaled_themes`] on first use; an empty list draws the
+    /// unscaled frames stretched.
+    scaled: HashMap<(u16, CursorIcon), Vec<CursorFrame>>,
 }
 struct CursorFrame {
     pixels: MemoryBuffer,
@@ -116,6 +121,8 @@ impl Default for ThemedCursor {
             cursors,
             current: CursorIcon::Default,
             frame: 0,
+            scaled_themes: HashMap::new(),
+            scaled: HashMap::new(),
         }
     }
 }
@@ -126,6 +133,8 @@ impl ThemedCursor {
             cursors: HashMap::from([(CursorIcon::Default, vec![CursorFrame::fallback()])]),
             current: CursorIcon::Default,
             frame: 0,
+            scaled_themes: HashMap::new(),
+            scaled: HashMap::new(),
         }
     }
     pub(crate) fn set_x11_cursor(&self, wm: &mut smithay::xwayland::X11Wm) -> anyhow::Result<()> {
@@ -217,10 +226,13 @@ impl ThemedCursor {
         ))
     }
 
+    /// The current frame with its hotspot at `location`, in logical pixels of an output of
+    /// `scale`. A scaled output draws the theme's larger image in the same logical size.
     pub(crate) fn element(
         &mut self,
         renderer: &mut VulkanRenderer,
         location: Point<f64, Physical>,
+        scale: crate::config::schema::Scale,
     ) -> Result<MemoryCursorElement, floaters_vulkan::Error> {
         let key = if self
             .cursors
@@ -231,6 +243,11 @@ impl ThemedCursor {
         } else {
             CursorIcon::Default
         };
+        if scale != crate::config::schema::Scale::ONE
+            && let Some(element) = self.scaled_element(renderer, key, location, scale)?
+        {
+            return Ok(element);
+        }
         let frame = self
             .cursors
             .get_mut(&key)
@@ -259,6 +276,73 @@ impl ThemedCursor {
             ),
             pixels: frame.pixels.clone(),
         })
+    }
+}
+
+impl ThemedCursor {
+    fn scaled_element(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        key: CursorIcon,
+        location: Point<f64, Physical>,
+        scale: crate::config::schema::Scale,
+    ) -> Result<Option<MemoryCursorElement>, floaters_vulkan::Error> {
+        let Some(base) = self
+            .cursors
+            .get(&key)
+            .and_then(|frames| frames.get(self.frame))
+        else {
+            return Ok(None);
+        };
+        let (size, hotspot) = (base.size, base.hotspot);
+        let units = scale.units();
+        if !self.scaled.contains_key(&(units, key)) {
+            let settings = &self.settings;
+            let theme = self.scaled_themes.entry(units).or_insert_with(|| {
+                let size = u32::try_from(u64::from(settings.size) * u64::from(units) / 120)
+                    .unwrap_or(settings.size);
+                theme::Theme::new(&settings.with_size(size))
+            });
+            let frames = theme
+                .load(key)
+                .unwrap_or_default()
+                .into_iter()
+                .map(CursorFrame::from_image)
+                .collect();
+            self.scaled.insert((units, key), frames);
+        }
+        let frame_index = self.frame;
+        let Some(frames) = self
+            .scaled
+            .get_mut(&(units, key))
+            .filter(|frames| !frames.is_empty())
+        else {
+            return Ok(None);
+        };
+        let index = frame_index % frames.len();
+        let frame = &mut frames[index];
+        if frame.texture.is_none() {
+            frame.texture = Some(TextureBuffer::from_memory(
+                renderer,
+                &frame.pixels,
+                Fourcc::Argb8888,
+                frame.size,
+                false,
+                1,
+                Transform::Normal,
+                None,
+            )?);
+        }
+        Ok(Some(MemoryCursorElement {
+            texture: crate::scene::texture_in(
+                location - hotspot.to_f64().to_physical(1.0),
+                frame.texture.as_ref().expect("cursor texture initialized"),
+                (frame.size.w, frame.size.h),
+                (size.w, size.h),
+                Kind::Cursor,
+            ),
+            pixels: frame.pixels.clone(),
+        }))
     }
 }
 
@@ -519,8 +603,16 @@ mod gpu_tests {
     {
         let mut renderer = VulkanRenderer::new_offscreen()?;
         let mut cursor = ThemedCursor::default();
-        let first = cursor.element(&mut renderer, (10.0, 20.0).into())?;
-        let moved = cursor.element(&mut renderer, (40.0, 50.0).into())?;
+        let first = cursor.element(
+            &mut renderer,
+            (10.0, 20.0).into(),
+            crate::config::schema::Scale::ONE,
+        )?;
+        let moved = cursor.element(
+            &mut renderer,
+            (40.0, 50.0).into(),
+            crate::config::schema::Scale::ONE,
+        )?;
         assert_eq!(first.id(), moved.id());
         assert_eq!(first.current_commit(), moved.current_commit());
         assert_eq!(

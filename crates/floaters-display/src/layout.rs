@@ -91,12 +91,8 @@ pub fn logical_size(
     } else {
         1.0
     };
-    let overscan = f64::from(overscan.min(MAX_OVERSCAN)) / 100.0;
-    let shrink = |side: u32| {
-        let side = f64::from(side);
-        side - 2.0 * (side * overscan).round()
-    };
-    let (w, h) = (shrink(width), shrink(height));
+    let (w, h) = floaters_ipc::outputs::drawn_size(width, height, overscan.min(MAX_OVERSCAN));
+    let (w, h) = (f64::from(w), f64::from(h));
     let (w, h) = match transform {
         Transform::Normal | Transform::Rotate180 => (w, h),
         Transform::Rotate90 | Transform::Rotate270 => (h, w),

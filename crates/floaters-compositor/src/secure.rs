@@ -29,7 +29,7 @@ use smithay::{
     backend::renderer::element::{
         Kind,
         solid::{SolidColorBuffer, SolidColorRenderElement},
-        texture::{TextureBuffer, TextureRenderElement},
+        texture::TextureBuffer,
     },
     reexports::{
         calloop::{
@@ -88,8 +88,8 @@ struct Active {
 
 /// What an output shows behind the prompt.
 pub(crate) enum Backdrop {
-    /// The blurred desktop snapshot.
-    Snapshot(TextureBuffer<floaters_vulkan::VulkanTexture>),
+    /// The blurred desktop snapshot and its size in pixels.
+    Snapshot(TextureBuffer<floaters_vulkan::VulkanTexture>, (i32, i32)),
     /// The opaque fallback, kept across frames so damage tracking sees one unchanging element.
     Solid(SolidColorBuffer),
 }
@@ -222,16 +222,16 @@ impl SecureScene<'_> {
     pub(crate) fn set_snapshot(
         &mut self,
         output: OutputId,
-        snapshot: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
+        snapshot: Option<(TextureBuffer<floaters_vulkan::VulkanTexture>, (i32, i32))>,
     ) {
         let backdrop = snapshot.map_or_else(
             || Backdrop::Solid(SolidColorBuffer::new((1, 1), BACKDROP)),
-            Backdrop::Snapshot,
+            |(texture, pixels)| Backdrop::Snapshot(texture, pixels),
         );
         self.backdrops.insert(output, backdrop);
     }
 
-    /// The backdrop of an output of `size`, at its top left corner.
+    /// The backdrop of `output`, covering `size` scene pixels from the scene origin.
     pub(crate) fn backdrop(
         &mut self,
         output: OutputId,
@@ -242,15 +242,10 @@ impl SecureScene<'_> {
             .entry(output)
             .or_insert_with(|| Backdrop::Solid(SolidColorBuffer::new(size, BACKDROP)));
         match backdrop {
-            Backdrop::Snapshot(texture) => TextureRenderElement::from_texture_buffer(
-                (0.0, 0.0),
-                texture,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            )
-            .into(),
+            Backdrop::Snapshot(texture, pixels) => {
+                crate::scene::texture_in((0.0, 0.0), texture, *pixels, size, Kind::Unspecified)
+                    .into()
+            }
             Backdrop::Solid(buffer) => {
                 buffer.update(size, BACKDROP);
                 SolidColorRenderElement::from_buffer(buffer, (0, 0), 1.0, 1.0, Kind::Unspecified)

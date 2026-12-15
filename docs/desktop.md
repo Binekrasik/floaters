@@ -139,7 +139,7 @@ ScreenCast opens its monitor/window picker as an ordinary window that draws its 
 
 ## Display settings (`floaters-display-settings`)
 
-`floaters-display-settings` is a standalone window for arranging monitors and changing resolution, refresh rate, scale, orientation, overscan, VRR, and ICC color profiles. Staged changes apply together on **Apply** or **OK** via `config.apply` over the private IPC socket. Risky changes trigger the compositor's 15-second confirmation card (see [configuration-usage.md](configuration-usage.md#outputs)).
+`floaters-display-settings` is a standalone window for arranging monitors and changing resolution, refresh rate, scale, orientation, overscan, VRR, and ICC color profiles. Staged changes apply together on **Apply** or **OK** via `config.apply` over the private IPC socket. Risky changes trigger the compositor's 15-second confirmation card (see [configuration-usage.md](configuration-usage.md#outputs)). The scale slider stops only at scales that divide the staged mode into whole logical pixels, so a value such as 130 % can't be picked; changing the resolution or overscan moves the scale to the nearest one that still fits.
 
 ## X11 applications
 

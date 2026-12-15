@@ -13,19 +13,15 @@ const COORDINATE_LIMIT: i64 = 32_767;
 
 /// Pixels the overscan inset removes from each edge of a `size`-pixel side.
 pub(crate) fn inset(size: u32, overscan: u8) -> u32 {
-    u32::try_from(u64::from(size) * u64::from(overscan) / 100).unwrap_or(0)
+    floaters_ipc::outputs::overscan_inset(size, overscan)
 }
 
-/// The logical size of a mode after overscan, rotation and scale.
-///
-/// Overscan shrinks the drawn area by `overscan` percent of the mode on every edge; the desktop
-/// is drawn 1:1 inside it. A fractional result rounds to the nearest pixel. `None` when nothing
+/// The size of a mode after overscan and rotation, in physical pixels. `None` when nothing
 /// would remain to draw.
-pub(crate) fn logical_size(
+pub(crate) fn drawn_size(
     mode: (u32, u32),
     overscan: u8,
     transform: Transform,
-    scale: Scale,
 ) -> Option<(u32, u32)> {
     let width = mode
         .0
@@ -33,10 +29,25 @@ pub(crate) fn logical_size(
     let height = mode
         .1
         .checked_sub(inset(mode.1, overscan).checked_mul(2)?)?;
-    let (width, height) = match transform {
+    Some(match transform {
         Transform::Normal | Transform::Rotate180 => (width, height),
         Transform::Rotate90 | Transform::Rotate270 => (height, width),
-    };
+    })
+}
+
+/// The logical size of a mode after overscan, rotation and scale.
+///
+/// Overscan shrinks the drawn area by `overscan` percent of the mode on every edge; the desktop
+/// is drawn inside it at `scale`. A fractional result rounds to the nearest pixel, though
+/// [`super::resolve`] accepts only scales that leave whole pixels. `None` when nothing would
+/// remain to draw.
+pub(crate) fn logical_size(
+    mode: (u32, u32),
+    overscan: u8,
+    transform: Transform,
+    scale: Scale,
+) -> Option<(u32, u32)> {
+    let (width, height) = drawn_size(mode, overscan, transform)?;
     let units = u64::from(scale.units());
     let scaled = |side: u32| {
         u32::try_from((u64::from(side) * 120 + units / 2) / units)
@@ -48,38 +59,44 @@ pub(crate) fn logical_size(
 
 /// Where an output's desktop area sits in its mode.
 ///
-/// Scene elements are positioned relative to [`Mapping::render_origin`] in the output's
-/// rotated space; the backend's transform then maps that space onto the mode. Overscan moves
-/// the render origin so the desktop starts inside the inset, and the inset itself shows the
-/// clear colour.
+/// The backend's transform maps the output's rotated space onto the mode. Overscan insets the
+/// desktop inside that space, and the inset itself shows the clear colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mapping {
     /// The logical desktop rectangle the output shows.
     pub(crate) area: Rect,
-    /// Desktop point drawn at the top-left corner of the rotated mode.
+    /// Desktop point drawn at the top-left corner of the rotated mode at scale 1.
     pub(crate) render_origin: (i32, i32),
+    /// Physical pixels per logical pixel.
+    pub(crate) scale: Scale,
+    /// Physical position of the desktop area's top-left corner in the rotated mode.
+    pub(crate) inset: (i32, i32),
 }
 
-/// The mapping of an output at `origin` showing `mode` with `overscan` and `transform`, at
-/// scale 1. `None` when nothing would remain to draw.
+/// The mapping of an output at `origin` showing `mode` with `overscan`, `transform` and
+/// `scale`. `None` when nothing would remain to draw.
 pub(crate) fn mapping(
     origin: (i32, i32),
     mode: (u32, u32),
     overscan: u8,
     transform: Transform,
+    scale: Scale,
 ) -> Option<Mapping> {
-    let (width, height) = logical_size(mode, overscan, transform, Scale::default())?;
+    let (width, height) = logical_size(mode, overscan, transform, scale)?;
     let (inset_x, inset_y) = (inset(mode.0, overscan), inset(mode.1, overscan));
     let (inset_x, inset_y) = match transform {
         Transform::Normal | Transform::Rotate180 => (inset_x, inset_y),
         Transform::Rotate90 | Transform::Rotate270 => (inset_y, inset_x),
     };
+    let inset = (i32::try_from(inset_x).ok()?, i32::try_from(inset_y).ok()?);
     Some(Mapping {
         area: Rect::new(origin.0, origin.1, width, height).ok()?,
         render_origin: (
-            origin.0.checked_sub(i32::try_from(inset_x).ok()?)?,
-            origin.1.checked_sub(i32::try_from(inset_y).ok()?)?,
+            origin.0.checked_sub(inset.0)?,
+            origin.1.checked_sub(inset.1)?,
         ),
+        scale,
+        inset,
     })
 }
 
@@ -94,6 +111,139 @@ impl Mapping {
             )
                 .into(),
         )
+    }
+
+    /// How the scene of this output maps onto its rotated physical pixels.
+    pub(crate) fn placement(&self) -> ScenePlacement {
+        if self.scale == Scale::ONE {
+            ScenePlacement::unscaled(self.render_origin)
+        } else {
+            ScenePlacement {
+                origin: (self.area.x(), self.area.y()),
+                scale: self.scale,
+                offset: self.inset,
+            }
+        }
+    }
+}
+
+/// How scene-local coordinates map to an output's rotated physical pixels.
+///
+/// The scene builds elements in logical pixels relative to `origin`; a scaled output's frame
+/// then multiplies them by `scale` and moves them by `offset`. An edge at logical `x` always
+/// lands on the physical column `round(x * scale) + offset.0`, so neighbouring elements meet
+/// without gaps or overlaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScenePlacement {
+    /// Desktop point that scene-local coordinates count from.
+    pub(crate) origin: (i32, i32),
+    /// Physical pixels per logical pixel.
+    pub(crate) scale: Scale,
+    /// Physical position of `origin`.
+    pub(crate) offset: (i32, i32),
+}
+
+impl ScenePlacement {
+    /// Scene-local coordinates are physical pixels.
+    pub(crate) fn unscaled(origin: (i32, i32)) -> Self {
+        Self {
+            origin,
+            scale: Scale::ONE,
+            offset: (0, 0),
+        }
+    }
+
+    /// Whether scene-local coordinates are already physical pixels.
+    pub(crate) fn is_identity(&self) -> bool {
+        self.scale == Scale::ONE && self.offset == (0, 0)
+    }
+
+    /// `value` logical pixels in physical pixels, rounded by `round` from an exact fraction
+    /// with denominator 240.
+    fn convert(&self, value: i32, round: Round) -> i32 {
+        let numerator = i64::from(value) * i64::from(self.scale.units()) * 2;
+        let physical = match round {
+            Round::Nearest => (numerator + 120).div_euclid(240),
+            Round::Down => numerator.div_euclid(240),
+            Round::Up => (numerator + 239).div_euclid(240),
+        };
+        i32::try_from(physical).unwrap_or(if physical < 0 { i32::MIN } else { i32::MAX })
+    }
+
+    /// A scene-local rectangle in physical pixels, its edges rounded to the nearest pixel.
+    pub(crate) fn rect<K>(
+        &self,
+        rect: smithay::utils::Rectangle<i32, K>,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+        self.rect_rounded(rect, Round::Nearest, Round::Nearest)
+    }
+
+    /// The physical pixels a scene-local rectangle touches, for damage.
+    pub(crate) fn rect_out<K>(
+        &self,
+        rect: smithay::utils::Rectangle<i32, K>,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+        self.rect_rounded(rect, Round::Down, Round::Up)
+    }
+
+    /// The physical pixels a scene-local rectangle covers completely, for opaque regions.
+    pub(crate) fn rect_in<K>(
+        &self,
+        rect: smithay::utils::Rectangle<i32, K>,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+        self.rect_rounded(rect, Round::Up, Round::Down)
+    }
+
+    fn rect_rounded<K>(
+        &self,
+        rect: smithay::utils::Rectangle<i32, K>,
+        start: Round,
+        end: Round,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+        let left = self.convert(rect.loc.x, start);
+        let top = self.convert(rect.loc.y, start);
+        let right = self.convert(rect.loc.x.saturating_add(rect.size.w), end);
+        let bottom = self.convert(rect.loc.y.saturating_add(rect.size.h), end);
+        smithay::utils::Rectangle::new(
+            (
+                left.saturating_add(self.offset.0),
+                top.saturating_add(self.offset.1),
+            )
+                .into(),
+            (
+                right.saturating_sub(left).max(0),
+                bottom.saturating_sub(top).max(0),
+            )
+                .into(),
+        )
+    }
+
+    /// A length such as a corner radius, in physical pixels.
+    pub(crate) fn length(&self, length: f32) -> f32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scales are at most 3, so the product stays in f32 range"
+        )]
+        let factor = self.scale.factor() as f32;
+        length * factor
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Round {
+    Nearest,
+    Down,
+    Up,
+}
+
+/// Smithay's output scale for a configured scale: whole numbers stay integers, so
+/// `wl_output.scale` reports them exactly.
+pub(crate) fn smithay_scale(scale: Scale) -> smithay::output::Scale {
+    let units = scale.units();
+    if units.is_multiple_of(120) {
+        smithay::output::Scale::Integer(i32::from(units / 120))
+    } else {
+        smithay::output::Scale::Fractional(scale.factor())
     }
 }
 

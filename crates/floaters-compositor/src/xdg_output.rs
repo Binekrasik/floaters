@@ -77,6 +77,41 @@ fn side(length: u32) -> i32 {
 }
 
 impl State {
+    /// How the scene of the output `id` maps onto its rotated physical pixels, or `None` while
+    /// it shows no desktop.
+    pub(crate) fn output_placement(
+        &self,
+        id: floaters_core::OutputId,
+    ) -> Option<crate::outputs::layout::ScenePlacement> {
+        if let Some(backend) = &self.backend {
+            return backend
+                .outputs
+                .iter()
+                .find(|native| native.id == id)
+                .and_then(|native| Some(native.mapping()?.placement()));
+        }
+        if let Some(headless) = &self.headless {
+            return headless
+                .outputs
+                .iter()
+                .find(|headless| headless.id == id && headless.area().is_some())
+                .and_then(|headless| Some(headless.mapping()?.placement()));
+        }
+        let bounds = self.policy.output_bounds(id)?;
+        Some(crate::outputs::layout::ScenePlacement::unscaled((
+            bounds.x(),
+            bounds.y(),
+        )))
+    }
+
+    /// The scale of the output `id`, 1 when it is unknown.
+    pub(crate) fn output_scale(&self, id: floaters_core::OutputId) -> crate::config::schema::Scale {
+        self.output_placement(id)
+            .map_or(crate::config::schema::Scale::ONE, |placement| {
+                placement.scale
+            })
+    }
+
     /// The desktop area `output` shows, or `None` while it shows none.
     pub(crate) fn output_desktop_area(&self, output: &Output) -> Option<Rect> {
         if let Some(backend) = &self.backend {

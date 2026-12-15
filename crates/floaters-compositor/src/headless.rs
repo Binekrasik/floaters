@@ -200,6 +200,8 @@ pub(crate) struct HeadlessOutput {
     transform: crate::config::schema::Transform,
     /// Overscan inset in percent of the mode on every edge.
     overscan: u8,
+    /// Physical pixels per logical pixel.
+    scale: crate::config::schema::Scale,
     /// Simulated variable refresh; frames keep their fixed pacing.
     vrr: bool,
     /// Recorded colour profile; headless outputs have no gamma table.
@@ -217,6 +219,7 @@ impl HeadlessOutput {
             ),
             self.overscan,
             self.transform,
+            self.scale,
         )
     }
 
@@ -227,9 +230,11 @@ impl HeadlessOutput {
         self.mapping().map(|mapping| mapping.area)
     }
 
-    fn render_origin(&self) -> (i32, i32) {
-        self.mapping()
-            .map_or(self.origin, |mapping| mapping.render_origin)
+    pub(crate) fn placement(&self) -> crate::outputs::layout::ScenePlacement {
+        self.mapping().map_or(
+            crate::outputs::layout::ScenePlacement::unscaled(self.origin),
+            |mapping| mapping.placement(),
+        )
     }
 
     /// Most recently rendered offscreen framebuffer for zero-recomposition async output capture.
@@ -519,7 +524,7 @@ impl HeadlessOutput {
         self.backdrops
             .begin(self.effects.suspended(), Instant::now());
         let (elements, surfaces, guards) =
-            scene.elements(renderer, self.id, self.render_origin(), &mut self.backdrops)?;
+            scene.elements(renderer, self.id, self.placement(), &mut self.backdrops)?;
         let scene_cpu = render_started.elapsed();
         self.latency.record(Metric::SceneCpu, scene_cpu);
         let submission_before = renderer.submission_id();
@@ -784,6 +789,7 @@ impl HeadlessBackend {
                 global: Some(global),
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
+                scale: crate::config::schema::Scale::ONE,
                 vrr: false,
                 color_profile: None,
             });
@@ -1547,6 +1553,10 @@ impl State {
             self.fifo.prune();
             return Ok(did_work);
         }
+        self.sync_surface_outputs();
+        let Some(backend) = &self.headless else {
+            return Ok(did_work);
+        };
         let output_count = backend.outputs.len();
         let multi_order = (output_count > 1).then(|| {
             admission_order(backend.outputs.iter().enumerate().map(|(index, output)| {
@@ -1704,7 +1714,7 @@ impl HeadlessOutput {
         supports.enable = Support::Confirm;
         supports.mode = Support::Confirm;
         supports.position = Support::Live;
-        supports.scale = crate::outputs::unsupported("Floaters can't scale displays yet");
+        supports.scale = Support::Confirm;
         supports.transform = Support::Confirm;
         supports.overscan = Support::Confirm;
         supports.overscan_max = crate::config::schema::MAX_OVERSCAN;
@@ -1742,6 +1752,7 @@ impl HeadlessOutput {
             current: floaters_ipc::outputs::OutputSettings {
                 transform: self.transform,
                 overscan: self.overscan,
+                scale: self.scale.factor(),
                 vrr: self.vrr,
                 color_profile: self.color_profile.clone(),
                 ..crate::outputs::plain_settings(self.enabled, current, self.origin)
@@ -1955,14 +1966,18 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
                 output.vrr = planned.vrr;
                 tracing::info!(output = %planned.connector, vrr = planned.vrr, "simulated variable refresh rate changed");
             }
-            if output.transform != planned.transform || output.overscan != planned.overscan {
+            if output.transform != planned.transform
+                || output.overscan != planned.overscan
+                || output.scale != planned.scale
+            {
                 output.discard_frames();
                 output.transform = planned.transform;
                 output.overscan = planned.overscan;
+                output.scale = planned.scale;
                 output.output.change_current_state(
                     None,
                     Some(crate::outputs::layout::smithay_transform(planned.transform)),
-                    None,
+                    Some(crate::outputs::layout::smithay_scale(planned.scale)),
                     None,
                 );
                 output.damage = OutputDamageTracker::from_output(&output.output);
