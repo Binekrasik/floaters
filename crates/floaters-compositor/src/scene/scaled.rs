@@ -4,8 +4,14 @@
 //! output whose [`ScenePlacement`] is not the identity, [`wrap`] puts each element in a
 //! [`ScaledElement`] that reports its geometry, damage and opaque regions in the output's
 //! physical pixels and draws the inner element into that physical rectangle. Inner elements
-//! are always queried at scale 1, whatever scale the damage tracker passes, so a client buffer
-//! rendered at the output's scale samples 1:1.
+//! are always queried at scale 1, whatever scale the damage tracker passes.
+//!
+//! An element's left and top edges round to the nearest physical pixel. Its size depends on
+//! what it draws: a buffer whose pixel count is within one pixel of the scaled size (a client
+//! buffer rendered at the output's scale, a title bar rasterized at it) keeps exactly that
+//! pixel count wherever it sits, so it samples 1:1 and stays sharp. Anything else, such as solid
+//! fills or stretched content, rounds its right and bottom edges too, so neighbours meet without
+//! gaps.
 //!
 //! Backdrops are created in physical pixels by [`super::blur::Backdrops`] and stay unwrapped,
 //! as do themed cursors, which [`crate::cursor::ThemedCursor::element`] places in physical
@@ -23,6 +29,20 @@ use smithay::{
 
 fn unscaled() -> Scale<f64> {
     1.0.into()
+}
+
+/// `pixels` as a whole physical size when a buffer that many pixels wide is meant to cover
+/// `scaled` physical pixels one to one.
+fn native_pixels(pixels: f64, scaled: f64) -> Option<i32> {
+    let whole = pixels.round();
+    if (pixels - whole).abs() > 1e-6 || (whole - scaled).abs() >= 1.0 || whole < 1.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "within a pixel of an i32 physical size"
+    )]
+    Some(whole as i32)
 }
 
 /// Puts every element of a frame on an output with `placement` into physical pixels.
@@ -61,7 +81,18 @@ impl Element for ScaledElement {
         self.inner.src()
     }
     fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.placement.rect(self.inner.geometry(unscaled()))
+        let logical = self.inner.geometry(unscaled());
+        let mut physical = self.placement.rect(logical);
+        let src = self.inner.transform().transform_size(self.inner.src().size);
+        let (src_w, src_h) = (src.w, src.h);
+        let factor = self.placement.scale.factor();
+        if let Some(w) = native_pixels(src_w, f64::from(logical.size.w) * factor) {
+            physical.size.w = w;
+        }
+        if let Some(h) = native_pixels(src_h, f64::from(logical.size.h) * factor) {
+            physical.size.h = h;
+        }
+        physical
     }
     fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
         self.geometry(scale).loc
@@ -85,6 +116,9 @@ impl Element for ScaledElement {
                     .placement
                     .rect_out(Rectangle::new(rect.loc + inner.loc, rect.size));
                 physical.loc -= outer.loc;
+                // A buffer kept at its own size can end a pixel past its rounded edge.
+                physical.size.w = physical.size.w.saturating_add(1);
+                physical.size.h = physical.size.h.saturating_add(1);
                 physical.intersection(bounds)
             })
             .collect()
@@ -138,6 +172,7 @@ mod tests {
     use super::*;
     use crate::config::schema::Scale as OutputScale;
     use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+    use smithay::utils::Transform;
 
     fn placement(units: u16, offset: (i32, i32)) -> ScenePlacement {
         ScenePlacement {
@@ -190,6 +225,51 @@ mod tests {
         assert_eq!(&*damage, &[Rectangle::from_size((20, 40).into())]);
         let opaque = wrapped.opaque_regions(Scale::from(2.0));
         assert_eq!(&*opaque, &[Rectangle::from_size((20, 40).into())]);
+    }
+
+    #[test]
+    fn only_whole_buffers_within_a_pixel_keep_their_size() {
+        assert_eq!(native_pixels(151.0, 150.5), Some(151));
+        assert_eq!(native_pixels(150.0, 150.5), Some(150));
+        assert_eq!(native_pixels(100.0, 150.0), None);
+        assert_eq!(native_pixels(150.5, 150.5), None);
+        assert_eq!(native_pixels(0.0, 0.5), None);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan device"]
+    fn a_scaled_buffer_keeps_its_pixel_size_at_every_position() -> Result<(), Error> {
+        use smithay::backend::renderer::element::texture::{
+            TextureBuffer, TextureRenderElement,
+        };
+        let mut renderer = VulkanRenderer::new_offscreen()?;
+        // 101 logical pixels at 1.5 are 151.5 physical; the buffer has 152.
+        let pixels = vec![255_u8; 152 * 48 * 4];
+        let buffer = TextureBuffer::from_memory(
+            &mut renderer,
+            &pixels,
+            smithay::backend::allocator::Fourcc::Argb8888,
+            (152, 48),
+            false,
+            1,
+            Transform::Normal,
+            None,
+        )?;
+        for x in 0..4 {
+            let element: SceneElement = super::super::texture_in(
+                (f64::from(x), 0.0),
+                &buffer,
+                (152, 48),
+                (101, 32),
+                Kind::Unspecified,
+            )
+            .into();
+            let wrapped = wrap(vec![element], placement(180, (0, 0)));
+            let geometry = wrapped[0].geometry(Scale::from(1.5));
+            assert_eq!(geometry.size, (152, 48).into(), "at x {x}");
+            assert_eq!(geometry.loc.x, (x * 3 + 1) / 2, "at x {x}");
+        }
+        Ok(())
     }
 
     #[test]

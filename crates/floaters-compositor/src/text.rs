@@ -61,7 +61,7 @@ pub(crate) fn title_pixels(
             if position + scaled_font.h_advance(id) > limit {
                 break;
             }
-            let glyph = id.with_scale_and_position(px, point(position, 21.0 * scale));
+            let glyph = id.with_scale_and_position(px, point(position, (21.0 * scale).round()));
             if let Some(outline) = font.outline_glyph(glyph) {
                 let bounds = outline.px_bounds();
                 outline.draw(|x, y, coverage| {
