@@ -4,7 +4,8 @@
 //! area also leaves out the overscan inset. This reports [`State::output_desktop_area`], the
 //! rectangle that windows, the pointer and absolute input devices use. Tablet drivers such as
 //! `OpenTabletDriver` build their monitor layout from these events, and Xwayland its `RandR`
-//! outputs.
+//! outputs. A client with a client scale (Xwayland, see [`crate::xwayland`]) gets the area in its
+//! own coordinates.
 use crate::protocol::State;
 use floaters_core::Rect;
 use smithay::{
@@ -48,7 +49,8 @@ struct Instance {
 
 impl Instance {
     /// Sends what changed since the last update, then the event that closes the update.
-    fn update(&mut self, area: Rect) {
+    fn update(&mut self, area: Rect, client_scale: f64) {
+        let area = client_rect(area, client_scale);
         let previous = self.sent.replace(area);
         if previous == Some(area) {
             return;
@@ -74,6 +76,35 @@ impl Instance {
 
 fn side(length: u32) -> i32 {
     i32::try_from(length).unwrap_or(i32::MAX)
+}
+
+/// `area` in the coordinates of a client with `client_scale`. Both edges are scaled and
+/// rounded, so neighbouring areas still meet.
+pub(crate) fn client_rect(area: Rect, client_scale: f64) -> Rect {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the result is clamped to the i32 range first"
+    )]
+    let edge = |value: i64| {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "desktop coordinates are far below 2^52"
+        )]
+        let scaled = (value as f64 * client_scale).round();
+        scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    };
+    let (x, y) = (i64::from(area.x()), i64::from(area.y()));
+    let left = edge(x);
+    let top = edge(y);
+    let right = edge(x + i64::from(area.width()));
+    let bottom = edge(y + i64::from(area.height()));
+    Rect::new(
+        left,
+        top,
+        right.abs_diff(left).max(1),
+        bottom.abs_diff(top).max(1),
+    )
+    .unwrap_or(area)
 }
 
 impl State {
@@ -138,6 +169,14 @@ impl State {
         None
     }
 
+    /// The client scale of the client that owns `resource`.
+    fn client_scale_of(&self, resource: &ZxdgOutputV1) -> f64 {
+        use smithay::wayland::compositor::CompositorHandler as _;
+        resource.client().map_or(1.0, |client| {
+            self.client_compositor_state(&client).client_scale()
+        })
+    }
+
     /// Tells every `zxdg_output_v1` its output's desktop area where that changed.
     pub(crate) fn update_xdg_outputs(&mut self) {
         let mut instances = std::mem::take(&mut self.xdg_outputs.instances);
@@ -146,7 +185,8 @@ impl State {
             if let Some(area) = Output::from_resource(&instance.output)
                 .and_then(|output| self.output_desktop_area(&output))
             {
-                instance.update(area);
+                let scale = self.client_scale_of(&instance.resource);
+                instance.update(area, scale);
             }
         }
         self.xdg_outputs.instances = instances;
@@ -195,8 +235,9 @@ impl Dispatch<ZxdgOutputManagerV1, ManagerData> for State {
                 output: wl_output,
                 sent: None,
             };
+            let scale = state.client_scale_of(&instance.resource);
             match output.and_then(|output| state.output_desktop_area(&output)) {
-                Some(area) => instance.update(area),
+                Some(area) => instance.update(area, scale),
                 // A disabled or removed output has no area; close the update anyway.
                 None => instance.done(),
             }

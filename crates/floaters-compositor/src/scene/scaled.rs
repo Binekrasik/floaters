@@ -241,31 +241,38 @@ mod tests {
     fn a_scaled_buffer_keeps_its_pixel_size_at_every_position() -> Result<(), Error> {
         use smithay::backend::renderer::element::texture::TextureBuffer;
         let mut renderer = VulkanRenderer::new_offscreen()?;
-        // 101 logical pixels at 1.5 are 151.5 physical; the buffer has 152.
-        let pixels = vec![255_u8; 152 * 48 * 4];
-        let buffer = TextureBuffer::from_memory(
-            &mut renderer,
-            &pixels,
-            smithay::backend::allocator::Fourcc::Argb8888,
-            (152, 48),
-            false,
-            1,
-            Transform::Normal,
-            None,
-        )?;
-        for x in 0..4 {
-            let element: SceneElement = super::super::texture_in(
-                (f64::from(x), 0.0),
-                &buffer,
-                (152, 48),
-                (101, 32),
-                Kind::Unspecified,
-            )
-            .into();
-            let wrapped = wrap(vec![element], placement(180, (0, 0)));
-            let geometry = wrapped[0].geometry(Scale::from(1.5));
-            assert_eq!(geometry.size, (152, 48).into(), "at x {x}");
-            assert_eq!(geometry.loc.x, (x * 3 + 1) / 2, "at x {x}");
+        // 101x32 logical pixels are 151.5x48 physical at 1.5 and 121.2x38.4 at 1.2; the
+        // buffers round to whole pixels.
+        for (units, size) in [(180_u16, (152, 48)), (144, (121, 38))] {
+            let pixels = vec![255_u8; 152 * 48 * 4];
+            let buffer = TextureBuffer::from_memory(
+                &mut renderer,
+                &pixels[..usize::try_from(size.0 * size.1 * 4).expect("small buffer")],
+                smithay::backend::allocator::Fourcc::Argb8888,
+                size,
+                false,
+                1,
+                Transform::Normal,
+                None,
+            )?;
+            for x in 0..6 {
+                let element: SceneElement = super::super::texture_in(
+                    (f64::from(x), 0.0),
+                    &buffer,
+                    size,
+                    (101, 32),
+                    Kind::Unspecified,
+                )
+                .into();
+                let wrapped = wrap(vec![element], placement(units, (0, 0)));
+                let geometry = wrapped[0].geometry(Scale::from(1.0));
+                assert_eq!(geometry.size, size.into(), "at x {x}, scale {units}");
+                assert_eq!(
+                    geometry.loc.x,
+                    (x * i32::from(units) + 60) / 120,
+                    "at x {x}, scale {units}"
+                );
+            }
         }
         Ok(())
     }

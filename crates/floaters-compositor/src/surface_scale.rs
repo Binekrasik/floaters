@@ -5,7 +5,8 @@
 //! `wp_fractional_scale_v1.preferred_scale`, and the scale rounded up through
 //! `wl_surface.preferred_buffer_scale`. A window belongs to its policy output, a layer to the
 //! output it was created for, a popup to its parent window, and cursor and drag icon surfaces to
-//! the output under the pointer.
+//! the output under the pointer. Xwayland surfaces are told scale 1: Xwayland draws in X11
+//! coordinates, which [`crate::xwayland`] already scales.
 //!
 //! A commit updates its own tree, which covers new subsurfaces and popups. Once per frame,
 //! [`State::sync_surface_outputs`] compares every window, layer, cursor and drag icon with what
@@ -92,6 +93,13 @@ impl State {
         {
             (vec![layer.output], layer.output)
         } else if let Some(window) = self.window_of_root(root) {
+            if self.is_x11_surface(root) {
+                // Xwayland draws at the X11 scale, which the client scale already accounts for.
+                return Some(Target {
+                    shown: self.committed_outputs(root),
+                    scale: Scale::ONE,
+                });
+            }
             (self.committed_outputs(root), window)
         } else if self.is_pointer_surface(root) {
             let output = self.pointer_output()?;

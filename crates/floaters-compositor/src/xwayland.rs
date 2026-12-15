@@ -1,5 +1,12 @@
 //! Rootless Xwayland and its XWM share the compositor event loop and Vulkan buffer path.
 //! Only buffered windows enter desktop policy. Menus retain their X11 coordinates and stacking.
+//!
+//! X11 has one coordinate space for every output, so X11 clients see the desktop at the largest
+//! output scale: X11 coordinates are logical coordinates times that scale, and smithay converts
+//! between the two for the Xwayland client. A window's buffer then has the physical size it
+//! covers on an output of that scale and is drawn 1:1. Clients that scale their content follow
+//! `Xft.dpi`; the rest draw at 1x and look smaller, but sharp.
+use crate::config::schema::Scale;
 use crate::screenshot::SelectionOwner;
 use crate::{
     protocol::{ClientState, ManagedWindow, State},
@@ -12,11 +19,11 @@ use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
     reexports::{
         calloop::RegistrationToken,
-        wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+        wayland_server::{Client, DisplayHandle, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Rectangle},
     wayland::{
-        compositor::with_states,
+        compositor::{CompositorHandler as _, with_states},
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
@@ -26,7 +33,7 @@ use smithay::{
 };
 use std::process::Stdio;
 
-mod cursor;
+mod defaults;
 mod screen_change;
 mod work_area;
 
@@ -40,6 +47,11 @@ pub(crate) struct XwaylandState {
     pub(crate) popups: Vec<X11Popup>,
     root: Option<work_area::RootProperties>,
     source: Option<RegistrationToken>,
+    /// The Xwayland client, while it runs.
+    client: Option<Client>,
+    display_number: Option<u32>,
+    /// The scale of X11 coordinates over logical ones; see the module documentation.
+    scale: Scale,
 }
 
 /// An override-redirect window: a menu, tooltip or notification that its client places itself.
@@ -80,6 +92,9 @@ impl XwaylandState {
             popups: Vec::new(),
             root: None,
             source: None,
+            client: None,
+            display_number: None,
+            scale: Scale::ONE,
         }
     }
 }
@@ -114,15 +129,17 @@ impl State {
             Err(error) => return Err(error).context("start Xwayland"),
         };
         let display = format!(":{}", server.display_number());
+        self.xwayland.client = Some(client.clone());
+        self.xwayland.display_number = Some(server.display_number());
+        self.xwayland.scale = Scale::ONE;
+        self.sync_x11_scale();
         let source = self.handle.insert_source(server, move |event, (), state| {
             match event {
                 XWaylandEvent::Ready { x11_socket, display_number } => {
                     match X11Wm::start_wm(state.handle.clone(), x11_socket, client.clone()) {
-                        Ok(mut wm) => {
-                            if let Err(error) = cursor::configure(&mut wm, display_number, &state.cursor_theme) {
-                                tracing::warn!(?error, "publish X11 cursor defaults");
-                            }
+                        Ok(wm) => {
                             state.xwayland.wm = Some(wm);
+                            state.publish_x11_defaults();
                             match work_area::RootProperties::connect(display_number) {
                                 Ok(root) => state.xwayland.root = Some(root),
                                 Err(error) => tracing::warn!(?error, "advertise X11 work areas"),
@@ -164,6 +181,8 @@ impl State {
         self.xwayland.pending.clear();
         self.xwayland.popups.clear();
         self.xwayland.root = None;
+        self.xwayland.client = None;
+        self.xwayland.display_number = None;
         let windows: Vec<_> = self
             .windows
             .values()
@@ -189,12 +208,69 @@ impl State {
         self.request_redraw();
     }
 
+    /// Keeps the X11 scale at the largest output scale. A change moves every X11 window to its
+    /// new X11 geometry and tells Xwayland the outputs' new X11 layout and the new DPI.
+    pub(crate) fn sync_x11_scale(&mut self) {
+        let Some(client) = self.xwayland.client.clone() else {
+            return;
+        };
+        let scale = self
+            .policy
+            .outputs()
+            .map(|output| self.output_scale(output))
+            .max()
+            .unwrap_or(Scale::ONE);
+        if scale == self.xwayland.scale {
+            return;
+        }
+        self.xwayland.scale = scale;
+        self.client_compositor_state(&client)
+            .set_client_scale(scale.factor());
+        // wl_output's integer scale follows the client scale; the X11 layout comes from
+        // xdg-output.
+        for (_, _, output) in self.layer_outputs() {
+            output.change_current_state(None, None, None, None);
+        }
+        self.update_xdg_outputs();
+        for managed in self.windows.values() {
+            if let WindowSurface::X11 { window, .. } = &managed.surface
+                && let Err(error) = window.configure(window.geometry())
+            {
+                tracing::debug!(?error, "move X11 window to the new X11 scale");
+            }
+        }
+        self.publish_x11_defaults();
+        self.publish_x11_work_areas();
+    }
+
+    /// Publishes cursor and DPI defaults on the X server.
+    fn publish_x11_defaults(&mut self) {
+        let Some(display_number) = self.xwayland.display_number else {
+            return;
+        };
+        let Some(wm) = &mut self.xwayland.wm else {
+            return;
+        };
+        if let Err(error) =
+            defaults::publish(wm, display_number, &self.cursor_theme, self.xwayland.scale)
+        {
+            tracing::warn!(?error, "publish X11 defaults");
+        }
+    }
+
+    /// `point` in X11 root coordinates.
+    pub(crate) fn x11_point(&self, point: smithay::utils::Point<f64, Logical>) -> (f64, f64) {
+        let factor = self.xwayland.scale.factor();
+        (point.x * factor, point.y * factor)
+    }
+
     /// Keeps the X root window's work areas in step with the outputs and their panels.
     pub(crate) fn publish_x11_work_areas(&mut self) {
+        let scale = self.xwayland.scale;
         let Some(root) = &mut self.xwayland.root else {
             return;
         };
-        let Some(areas) = work_area::WorkAreas::new(&self.policy) else {
+        let Some(areas) = work_area::WorkAreas::new(&self.policy, scale) else {
             return;
         };
         if let Err(error) = root.publish(areas) {
@@ -236,12 +312,10 @@ impl State {
                 .pointer_focus()
                 .is_some_and(|(surface, _)| self.is_x11_surface(&surface))
         {
-            crate::input::rounded_i32(self.pointer_location.x)
+            let (x, y) = self.x11_point(self.pointer_location);
+            crate::input::rounded_i32(x)
                 .and_then(|value| i16::try_from(value).ok())
-                .zip(
-                    crate::input::rounded_i32(self.pointer_location.y)
-                        .and_then(|value| i16::try_from(value).ok()),
-                )
+                .zip(crate::input::rounded_i32(y).and_then(|value| i16::try_from(value).ok()))
         } else {
             None
         };

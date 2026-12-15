@@ -49,7 +49,7 @@ def start_private_bus(artifacts, runtime, env):
 
 
 class Compositor:
-    def __init__(self, profile, artifacts, extra_arguments=()):
+    def __init__(self, profile, artifacts, extra_arguments=(), xwayland=False):
         self.artifacts = artifacts
         self.runtime = Path(tempfile.mkdtemp(prefix="fo-", dir=f"/run/user/{os.getuid()}"))
         os.chmod(self.runtime, 0o700)
@@ -72,7 +72,8 @@ class Compositor:
         binary = REPOSITORY / "target" / profile / "floaters"
         self.process = subprocess.Popen(
             [
-                str(binary), "--backend", "headless", "--socket", "wl-smoke", "--no-xwayland",
+                str(binary), "--backend", "headless", "--socket", "wl-smoke",
+                *(() if xwayland else ("--no-xwayland",)),
                 "--test-input", "--config", str(self.config),
                 "--headless-output", "1920x1080@60,1280x720@60;edid=MSI:G2712:SN-1",
                 "--headless-output", "1280x1024@75;vrr",
