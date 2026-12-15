@@ -1298,6 +1298,9 @@ impl State {
                     .map_or(CursorIcon::Grabbing, crate::decorations::resize_cursor),
             );
         }
+        if self.dnd_active {
+            return Some(CursorIcon::Grabbing);
+        }
         if self.caption_grab.is_some() {
             return Some(CursorIcon::Default);
         }

@@ -254,6 +254,8 @@ pub(crate) struct State {
     pub(crate) cursor_override: Option<CursorIcon>,
     pub(crate) cursor_theme: crate::cursor::ThemedCursor,
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
+    /// A client drag-and-drop grab is in progress; the compositor shows the grabbing cursor.
+    pub(crate) dnd_active: bool,
     pub(crate) toplevel_drags: crate::toplevel_drag::ToplevelDrags,
     pub(crate) toplevel_icons: crate::toplevel_icon::ToplevelIconCache,
     pub(crate) xdg_outputs: crate::xdg_output::XdgOutputs,
@@ -427,6 +429,7 @@ impl State {
             cursor_override: None,
             cursor_theme,
             drag_icon: None,
+            dnd_active: false,
             toplevel_drags: crate::toplevel_drag::ToplevelDrags::default(),
             toplevel_icons: crate::toplevel_icon::ToplevelIconCache::default(),
             xdg_outputs: crate::xdg_output::XdgOutputs::default(),
@@ -1918,12 +1921,21 @@ impl ClientDndGrabHandler for State {
             surface,
             offset: (0, 0).into(),
         });
+        // The source loses pointer focus for the whole drag, so no client can set a cursor.
+        self.dnd_active = true;
+        self.cursor_override = Some(CursorIcon::Grabbing);
+        self.update_cursor();
         self.request_cursor_update(self.cursor_bounds);
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.toplevel_drags.finish();
         self.drag_icon = None;
+        self.dnd_active = false;
+        // Smithay calls this from inside the pointer grab, so the hit test waits for the next
+        // motion; until a surface regains focus and sets its own cursor, show the default one.
+        self.cursor_override = Some(CursorIcon::Default);
+        self.update_cursor();
         self.request_cursor_update(self.cursor_bounds);
     }
 }

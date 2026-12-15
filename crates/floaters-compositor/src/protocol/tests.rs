@@ -253,6 +253,9 @@ fn drag_icon_offsets_commit_once_and_drop_or_destruction_clears_the_icon() -> an
     .unwrap();
     let seat = state.seat.clone();
     ClientDndGrabHandler::started(&mut state, None, Some(surface.clone()), seat.clone());
+    assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::Grabbing));
+    state.update_pointer_cursor();
+    assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::Grabbing));
     wire.write_all(&words(&[
         4,
         (16 << 16) | 0x000a,
@@ -276,6 +279,7 @@ fn drag_icon_offsets_commit_once_and_drop_or_destruction_clears_the_icon() -> an
     assert_eq!(state.drag_icon.as_ref().unwrap().offset, (-12, -18).into());
     ClientDndGrabHandler::dropped(&mut state, None, true, seat.clone());
     assert!(state.drag_icon.is_none());
+    assert_eq!(state.cursor, CursorImageStatus::Named(CursorIcon::Default));
     ClientDndGrabHandler::started(&mut state, None, Some(surface.clone()), seat.clone());
     ClientDndGrabHandler::dropped(&mut state, None, false, seat.clone());
     assert!(state.drag_icon.is_none());
