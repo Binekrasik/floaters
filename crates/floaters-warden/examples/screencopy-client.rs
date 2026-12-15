@@ -25,7 +25,9 @@ use wayland_client::{
     protocol::{
         wl_buffer::WlBuffer,
         wl_output::{self, WlOutput},
+        wl_pointer::WlPointer,
         wl_registry,
+        wl_seat::WlSeat,
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
     },
@@ -42,6 +44,7 @@ use wayland_protocols::{
             ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
         },
         image_copy_capture::v1::client::{
+            ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
             ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
             ext_image_copy_capture_manager_v1::{
                 ExtImageCopyCaptureManagerV1, Options as CaptureOptions,
@@ -64,6 +67,7 @@ enum Mode {
     OutputShm,
     OutputDmabuf,
     WindowShm,
+    Cursor,
 }
 
 struct OutputRecord {
@@ -303,6 +307,9 @@ noop_dispatch!(
     ExtImageCopyCaptureManagerV1,
     ZwpLinuxDmabufV1,
     ZwpLinuxBufferParamsV1,
+    WlSeat,
+    WlPointer,
+    ExtImageCopyCaptureCursorSessionV1,
 );
 
 // Minimal GBM/libdrm FFI for DMA-BUF capture verification.
@@ -373,6 +380,100 @@ fn save_ppm(path: &PathBuf, width: u32, height: u32, bgra: &[u8]) -> Result<()> 
     Ok(())
 }
 
+fn stream_duration(seconds: Option<f64>) -> Option<std::time::Duration> {
+    seconds.map(std::time::Duration::from_secs_f64)
+}
+
+/// Keeps one pointer-cursor frame queued, as the `ScreenCast` portal does in cursor metadata
+/// mode, and prints a JSON line with the size and a pixel hash of each completed frame until
+/// `duration` passes.
+fn stream_cursor(
+    conn: &Connection,
+    queue: &mut wayland_client::EventQueue<ClientState>,
+    state: &mut ClientState,
+    shm: &WlShm,
+    session: &ExtImageCopyCaptureSessionV1,
+    duration: Option<std::time::Duration>,
+) -> Result<()> {
+    use std::hash::{Hash as _, Hasher as _};
+    let qh = queue.handle();
+    let deadline = duration.map(|duration| std::time::Instant::now() + duration);
+    while !state.constraints.done && !state.constraints.stopped {
+        queue.blocking_dispatch(state)?;
+    }
+    loop {
+        anyhow::ensure!(!state.constraints.stopped, "cursor session stopped");
+        let (width, height) = state.constraints.size.context("missing buffer_size")?;
+        let stride = width * 4;
+        let len = usize::try_from(stride * height)?;
+        let fd = rustix::fs::memfd_create(c"cursor-test", rustix::fs::MemfdFlags::CLOEXEC)?;
+        rustix::fs::ftruncate(&fd, u64::try_from(len)?)?;
+        let pool = shm.create_pool(fd.as_fd(), i32::try_from(len)?, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            i32::try_from(width)?,
+            i32::try_from(height)?,
+            i32::try_from(stride)?,
+            wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        state.frame = FrameResult::default();
+        let frame = session.create_frame(&qh, ());
+        frame.attach_buffer(&buffer);
+        frame.damage_buffer(0, 0, i32::try_from(width)?, i32::try_from(height)?);
+        frame.capture();
+        while !state.frame.ready && state.frame.failed.is_none() {
+            conn.flush()?;
+            let timeout = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Ok(());
+                    }
+                    i32::try_from(left.as_millis()).unwrap_or(i32::MAX)
+                }
+                None => -1,
+            };
+            if let Some(guard) = queue.prepare_read() {
+                let mut readable = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `readable` is one initialized pollfd that outlives the call.
+                if unsafe { libc::poll(&raw mut readable, 1, timeout) } > 0 {
+                    guard.read()?;
+                }
+            }
+            queue.dispatch_pending(state)?;
+        }
+        frame.destroy();
+        // A new cursor size fails the frame with `buffer_constraints` (1); retry at the new size.
+        if let Some(reason) = state.frame.failed.filter(|&reason| reason != 1) {
+            bail!("cursor frame failed: {reason}");
+        }
+        if state.frame.ready {
+            let mut pixels = vec![0u8; len];
+            let mut offset = 0usize;
+            while offset < len {
+                let n = rustix::io::pread(&fd, &mut pixels[offset..], u64::try_from(offset)?)?;
+                anyhow::ensure!(n > 0, "short pread");
+                offset += n;
+            }
+            let mut hasher = std::hash::DefaultHasher::new();
+            pixels.hash(&mut hasher);
+            println!(
+                "{}",
+                serde_json::json!({"width": width, "height": height, "hash": hasher.finish()})
+            );
+            std::io::stdout().flush()?;
+        }
+        buffer.destroy();
+        pool.destroy();
+    }
+}
+
 /// Pixels of the probe's magenta (B, G, R, A byte order) in `pixels`.
 fn count_magenta(pixels: &[u8]) -> u64 {
     let count = pixels
@@ -417,6 +518,7 @@ fn main() -> Result<()> {
                     Some("output-shm") => Mode::OutputShm,
                     Some("output-dmabuf") => Mode::OutputDmabuf,
                     Some("window-shm") => Mode::WindowShm,
+                    Some("cursor") => Mode::Cursor,
                     other => bail!("unknown --mode {other:?}"),
                 };
             }
@@ -503,7 +605,7 @@ fn main() -> Result<()> {
     queue.roundtrip(&mut state)?;
 
     let source = match mode {
-        Mode::OutputShm | Mode::OutputDmabuf => {
+        Mode::OutputShm | Mode::OutputDmabuf | Mode::Cursor => {
             let first = *state.output_order.first().context("no wl_output found")?;
             let out = state.outputs.get(&first).context("primary output")?;
             anyhow::ensure!(!out.name.is_empty(), "wl_output v4 missing name");
@@ -520,6 +622,23 @@ fn main() -> Result<()> {
             toplevel_src_mgr.create_source(&rec.proxy, &qh, ())
         }
     };
+
+    if mode == Mode::Cursor {
+        let seat = globals
+            .bind::<WlSeat, _, _>(&qh, 1..=7, ())
+            .context("wl_seat")?;
+        let pointer = seat.get_pointer(&qh, ());
+        let cursor = capture_mgr.create_pointer_cursor_session(&source, &pointer, &qh, ());
+        let session = cursor.get_capture_session(&qh, ());
+        return stream_cursor(
+            &conn,
+            &mut queue,
+            &mut state,
+            &shm,
+            &session,
+            stream_duration(duration_secs),
+        );
+    }
 
     let options = if paint_cursors {
         CaptureOptions::PaintCursors
@@ -545,7 +664,7 @@ fn main() -> Result<()> {
         "missing dmabuf_format"
     );
 
-    let stream_duration = duration_secs.map(std::time::Duration::from_secs_f64);
+    let stream_duration = stream_duration(duration_secs);
     let stream_start = std::time::Instant::now();
     let mut frames_captured = 0u64;
     // Magenta pixel count and top-left corner of each streamed SHM frame, to spot frames that
@@ -553,6 +672,7 @@ fn main() -> Result<()> {
     let mut frame_magenta: Vec<[u64; 3]> = Vec::new();
 
     let pixels: Vec<u8> = match mode {
+        Mode::Cursor => bail!("cursor captures stream from stream_cursor"),
         Mode::OutputShm | Mode::WindowShm => {
             let stride = width * 4;
             let len = usize::try_from(stride * height)?;

@@ -114,6 +114,10 @@ struct CursorCaptureState {
     buffer_size: Option<(u32, u32)>,
     pending_size: Option<(u32, u32)>,
     meta: CursorMeta,
+    /// The last cursor image read, sent again when the cursor re-enters the source.
+    bitmap: Option<(u32, u32, Vec<u8>)>,
+    /// A cursor frame should be queued. One frame stays queued while the stream runs, and the
+    /// compositor completes it when the cursor image changes.
     dirty: bool,
     in_flight: Option<(ExtImageCopyCaptureFrameV1, CursorShmBuf)>,
 }
@@ -412,6 +416,7 @@ impl CaptureManager {
                 buffer_size: None,
                 pending_size: None,
                 meta: CursorMeta::default(),
+                bitmap: None,
                 dirty: true,
                 in_flight: None,
             })
@@ -691,6 +696,7 @@ impl CaptureManager {
             ext_image_copy_capture_cursor_session_v1::Event::Enter => {
                 cursor.meta.valid = true;
                 cursor.meta.visible = true;
+                cursor.meta.bitmap.clone_from(&cursor.bitmap);
                 cursor.dirty = true;
                 pump_cursor_capture(stream_id, cursor, shm, qh);
             }
@@ -827,10 +833,13 @@ impl CaptureManager {
                 if let Some((frame, buf)) = cursor.in_flight.take() {
                     frame.destroy();
                     if let Some(pixels) = read_fd_bytes(&buf.fd, buf.width, buf.height) {
+                        let bitmap = (buf.width, buf.height, pixels);
                         cursor.meta.valid = true;
-                        cursor.meta.bitmap = Some((buf.width, buf.height, pixels));
+                        cursor.meta.bitmap = Some(bitmap.clone());
+                        cursor.bitmap = Some(bitmap);
                     }
-                    cursor.dirty = false;
+                    // Queue the next frame at once; it completes on the next image change.
+                    pump_cursor_capture(stream_id, cursor, shm, qh);
                 }
             }
             ext_image_copy_capture_frame_v1::Event::Failed { .. } => {
