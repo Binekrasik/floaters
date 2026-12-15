@@ -211,29 +211,12 @@ mod tests {
 
     #[test]
     fn fitting_scales_leave_whole_logical_pixels() {
-        let to_units = |scales: &[f64]| -> Vec<u16> {
-            scales
-                .iter()
-                .map(|scale| u16::try_from((scale * 120.0).round() as i64).expect("small"))
-                .collect()
-        };
+        // 1, 1.2, 1.25, 4/3, 1.5, 1.6, 5/3, 1.875, 2, 2.4, 2.5, 8/3 and 3, in 1/120 units.
         assert_eq!(
             fitting_scales(1920, 1080),
-            to_units(&[
-                1.0,
-                1.2,
-                1.25,
-                4.0 / 3.0,
-                1.5,
-                1.6,
-                5.0 / 3.0,
-                1.875,
-                2.0,
-                2.4,
-                2.5,
-                8.0 / 3.0,
-                3.0
-            ])
+            [
+                120, 144, 150, 160, 180, 192, 200, 225, 240, 288, 300, 320, 360
+            ]
         );
         let qhd = fitting_scales(2560, 1440);
         assert!(qhd.contains(&150) && qhd.contains(&160) && qhd.contains(&240));

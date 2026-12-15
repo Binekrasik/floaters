@@ -479,13 +479,18 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
     schedule.set_cursor_plane(true);
     schedule.request();
     schedule.render_started(std::time::Duration::ZERO);
-    for refresh in 1..=8 {
+    // A render that blocks the output's capacity for many refreshes lets cursor-only flips run.
+    schedule.wait_for_capacity();
+    let mut clock = Duration::from_millis(17);
+    for _ in 1..=8 {
         schedule.request_cursor_damage();
-        let now = Duration::from_millis(refresh * 17);
+        let now = schedule.deadline(clock).expect("cursor deadline");
         assert!(schedule.cursor_due(now));
         schedule.cursor_submitted();
-        schedule.completed(Some(now), None);
-        assert!(!schedule.desktop_due(now));
+        schedule.flip_started(now);
+        clock = now + Duration::from_millis(1);
+        schedule.completed(Some(clock), None);
+        assert!(!schedule.desktop_due(clock));
     }
     let latest = (2260.0, 250.0).into();
     let (at_submission, _) = cursor_elements(
@@ -1245,6 +1250,68 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
     }
 }
 
+/// The panel, the window behind it and the two halves of the background.
+type BackdropContent = [SolidColorBuffer; 4];
+fn render_backdrop_scene(
+    renderer: &mut VulkanRenderer,
+    backdrops: &mut Backdrops,
+    tracker: &mut OutputDamageTracker,
+    target: &mut OffscreenBuffer,
+    age: usize,
+    [panel, window, left, right]: &BackdropContent,
+) -> (bool, Vec<u8>) {
+    let mode = BackdropMode::of(renderer);
+    let mut elements = vec![solid(panel, (20, 4), Kind::Unspecified)];
+    elements.extend(
+        backdrops
+            .element(
+                BackdropKey::TilingPreview,
+                rect(20, 4, 24, 12),
+                4.0,
+                blur_settings(),
+                1.0,
+            )
+            .map(SceneElement::from),
+    );
+    elements.extend([
+        solid(window, (30, 8), Kind::Unspecified),
+        solid(left, (0, 0), Kind::Unspecified),
+        solid(right, (32, 0), Kind::Unspecified),
+    ]);
+    let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 64, 48)));
+    let mut framebuffer = renderer.bind(target).unwrap();
+    let damaged = tracker
+        .render_output(
+            renderer,
+            &mut framebuffer,
+            age,
+            &elements,
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap()
+        .damage
+        .is_some();
+    drop(framebuffer);
+    (damaged, renderer.readback(target).unwrap())
+}
+/// The bytes of the suspended-backdrop test's region (20, 4, 24, 12) in a 64-pixel-wide image, without
+/// the 4-pixel corners, which show the live backdrop outside the rounded shape.
+fn backdrop_region(pixels: &[u8]) -> Vec<u8> {
+    let corner = |x: usize, y: usize| !(24..40).contains(&x) && !(8..12).contains(&y);
+    (4..16)
+        .flat_map(|y| (20..44).map(move |x| (x, y)))
+        .filter(|&(x, y)| !corner(x, y))
+        .flat_map(|(x, y)| {
+            pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4]
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+fn nearly_equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2)
+}
+
 /// While live blur is suspended, a backdrop shows its first capture like the live blur,
 /// keeps it while content behind changes until a refresh, and matches the live blur again
 /// once the refresh has blended in.
@@ -1252,67 +1319,6 @@ fn incremental_backdrop_frames_match_a_full_repaint() {
 #[ignore = "requires a Vulkan device with exportable synchronization"]
 fn suspended_backdrops_show_captures_that_catch_up_with_live_blur() {
     use std::time::Instant;
-    /// The panel, the window behind it and the two halves of the background.
-    type Content = [SolidColorBuffer; 4];
-    fn render(
-        renderer: &mut VulkanRenderer,
-        backdrops: &mut Backdrops,
-        tracker: &mut OutputDamageTracker,
-        target: &mut OffscreenBuffer,
-        age: usize,
-        [panel, window, left, right]: &Content,
-    ) -> (bool, Vec<u8>) {
-        let mode = BackdropMode::of(renderer);
-        let mut elements = vec![solid(panel, (20, 4), Kind::Unspecified)];
-        elements.extend(
-            backdrops
-                .element(
-                    BackdropKey::TilingPreview,
-                    rect(20, 4, 24, 12),
-                    4.0,
-                    blur_settings(),
-                    1.0,
-                )
-                .map(SceneElement::from),
-        );
-        elements.extend([
-            solid(window, (30, 8), Kind::Unspecified),
-            solid(left, (0, 0), Kind::Unspecified),
-            solid(right, (32, 0), Kind::Unspecified),
-        ]);
-        let elements = backdrops.finish(elements, mode, Some(rect(0, 0, 64, 48)));
-        let mut framebuffer = renderer.bind(target).unwrap();
-        let damaged = tracker
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                age,
-                &elements,
-                [0.0, 0.0, 0.0, 1.0],
-            )
-            .unwrap()
-            .damage
-            .is_some();
-        drop(framebuffer);
-        (damaged, renderer.readback(target).unwrap())
-    }
-    /// The bytes of the backdrop's region (20, 4, 24, 12) in a 64-pixel-wide image, without
-    /// the 4-pixel corners, which show the live backdrop outside the rounded shape.
-    fn region(pixels: &[u8]) -> Vec<u8> {
-        let corner = |x: usize, y: usize| (x < 24 || x >= 40) && (y < 8 || y >= 12);
-        (4..16)
-            .flat_map(|y| (20..44).map(move |x| (x, y)))
-            .filter(|&(x, y)| !corner(x, y))
-            .flat_map(|(x, y)| {
-                pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4]
-                    .iter()
-                    .copied()
-            })
-            .collect()
-    }
-    fn close(a: &[u8], b: &[u8]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2)
-    }
     for composition in [
         floaters_vulkan::Composition::Compute,
         floaters_vulkan::Composition::Graphics,
@@ -1330,14 +1336,14 @@ fn suspended_backdrops_show_captures_that_catch_up_with_live_blur() {
             SolidColorBuffer::new((32, 48), [1.0, 0.0, 0.0, 1.0]),
             SolidColorBuffer::new((32, 48), [1.0, 1.0, 1.0, 1.0]),
         ];
-        let live = |renderer: &mut VulkanRenderer, content: &Content| {
+        let live = |renderer: &mut VulkanRenderer, content: &BackdropContent| {
             let mut reference: OffscreenBuffer = renderer
                 .create_buffer(Fourcc::Argb8888, size.into())
                 .unwrap();
             let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
             let mut backdrops = Backdrops::default();
             backdrops.begin(false, Instant::now());
-            render(
+            render_backdrop_scene(
                 renderer,
                 &mut backdrops,
                 &mut tracker,
@@ -1348,9 +1354,9 @@ fn suspended_backdrops_show_captures_that_catch_up_with_live_blur() {
             .1
         };
         let start = Instant::now();
-        let mut frame = |renderer: &mut VulkanRenderer, content: &Content, at| {
+        let mut frame = |renderer: &mut VulkanRenderer, content: &BackdropContent, at| {
             backdrops.begin(true, at);
-            render(
+            render_backdrop_scene(
                 renderer,
                 &mut backdrops,
                 &mut tracker,
@@ -1361,34 +1367,38 @@ fn suspended_backdrops_show_captures_that_catch_up_with_live_blur() {
         };
         let (_, first) = frame(&mut renderer, &content, start);
         assert!(
-            close(&first, &live(&mut renderer, &content)),
+            nearly_equal(&first, &live(&mut renderer, &content)),
             "{composition:?}: the first capture looks like the live blur"
         );
         let (damaged, idle) = frame(&mut renderer, &content, start);
         assert!(!damaged, "{composition:?}: an unchanged scene stays idle");
-        assert_eq!(region(&idle), region(&first), "{composition:?}: idle");
+        assert_eq!(
+            backdrop_region(&idle),
+            backdrop_region(&first),
+            "{composition:?}: idle"
+        );
 
         content[1].update((16, 16), [0.0, 1.0, 0.0, 1.0]);
         let (_, changed) = frame(&mut renderer, &content, start + blur::REFRESH / 2);
         assert_eq!(
-            region(&changed),
-            region(&first),
+            backdrop_region(&changed),
+            backdrop_region(&first),
             "{composition:?}: the capture waits for its refresh"
         );
         let (_, refreshed) = frame(&mut renderer, &content, start + blur::REFRESH);
         assert_eq!(
-            region(&refreshed),
-            region(&first),
+            backdrop_region(&refreshed),
+            backdrop_region(&first),
             "{composition:?}: the refresh starts from the old capture"
         );
         let (_, blended) = frame(&mut renderer, &content, start + blur::REFRESH + blur::FADE);
         let expected = live(&mut renderer, &content);
         assert!(
-            !close(&region(&blended), &region(&first)),
+            !nearly_equal(&backdrop_region(&blended), &backdrop_region(&first)),
             "{composition:?}: the new content shows"
         );
         assert!(
-            close(&blended, &expected),
+            nearly_equal(&blended, &expected),
             "{composition:?}: the blended capture looks like the live blur"
         );
     }
@@ -1883,7 +1893,7 @@ fn previews_fill_their_slot_on_scaled_outputs() {
         let pixels = renderer.readback(&target).unwrap();
         let (left, top) = (geometry.loc.x, geometry.loc.y);
         let (right, bottom) = (left + geometry.size.w - 1, top + geometry.size.h - 1);
-        let (middle_x, middle_y) = ((left + right) / 2, (top + bottom) / 2);
+        let (middle_x, middle_y) = (i32::midpoint(left, right), i32::midpoint(top, bottom));
         for (x, y) in [
             (middle_x, top + 1),
             (left + 1, middle_y),
