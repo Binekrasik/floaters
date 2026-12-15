@@ -44,6 +44,7 @@ border_inactive = [0.22, 0.25, 0.31, 1.0]
 All animation and decoration color fields reload live:
 
 - **Colors** (`[decorations]`): Four floats in `[0.0, 1.0]` with opaque alpha `1.0`.
+  Maximized and fullscreen windows have no border, so it never shows on a neighbouring output.
 - **Animations** (`[animations]`): `duration_scale` is in `[0.0, 2.0]` (`0.0` disables transitions; effective duration caps at 600 ms). `curve` takes four cubic-bezier control points in `[0.0, 1.0]`. Changing animation settings finishes running transitions immediately.
 
 ## Layer blur

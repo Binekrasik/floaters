@@ -417,6 +417,12 @@ impl smithay::backend::renderer::element::RenderElement<VulkanRenderer> for Shad
 }
 
 pub(crate) const TITLE_HEIGHT: i32 = 32;
+
+/// Whether a window placed like this has a border. Maximized and fullscreen windows fill their
+/// output, where a border would only show on the neighbouring one.
+fn bordered(placement: Placement) -> bool {
+    !matches!(placement, Placement::Maximized | Placement::Fullscreen)
+}
 type DecorationCacheKey = (
     Rect,
     bool,
@@ -562,18 +568,20 @@ impl Decoration {
             self.cached_border = border_key;
             self.border_commit.increment();
         }
-        built.push(std::rc::Rc::new(
-            BorderElement {
-                id: self.border_id.clone(),
-                commit: self.border_commit,
-                rect: Rectangle::new(
-                    (x.saturating_sub(1), y.saturating_sub(1)).into(),
-                    (width.saturating_add(2), height.saturating_add(2)).into(),
-                ),
-                color: border_color.into(),
-            }
-            .into(),
-        ));
+        if bordered(placement) {
+            built.push(std::rc::Rc::new(
+                BorderElement {
+                    id: self.border_id.clone(),
+                    commit: self.border_commit,
+                    rect: Rectangle::new(
+                        (x.saturating_sub(1), y.saturating_sub(1)).into(),
+                        (width.saturating_add(2), height.saturating_add(2)).into(),
+                    ),
+                    color: border_color.into(),
+                }
+                .into(),
+            ));
+        }
         if shadows && placement == Placement::Floating {
             let shadow_key = (width, height, focused);
             if self.cached_shadow != shadow_key {
@@ -664,18 +672,20 @@ impl Decoration {
             self.cached_border = border_key;
             self.border_commit.increment();
         }
-        elements.push(
-            BorderElement {
-                id: self.border_id.clone(),
-                commit: self.border_commit,
-                rect: Rectangle::new(
-                    (x.saturating_sub(1), y.saturating_sub(1)).into(),
-                    (width.saturating_add(2), height.saturating_add(2)).into(),
-                ),
-                color: border_color.into(),
-            }
-            .into(),
-        );
+        if bordered(placement) {
+            elements.push(
+                BorderElement {
+                    id: self.border_id.clone(),
+                    commit: self.border_commit,
+                    rect: Rectangle::new(
+                        (x.saturating_sub(1), y.saturating_sub(1)).into(),
+                        (width.saturating_add(2), height.saturating_add(2)).into(),
+                    ),
+                    color: border_color.into(),
+                }
+                .into(),
+            );
+        }
         if shadows && placement == Placement::Floating {
             elements.extend(self.shadow_elements(rect, focused));
         }

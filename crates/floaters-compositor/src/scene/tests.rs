@@ -267,6 +267,26 @@ fn fading_decorations_leave_the_client_background_transparent() {
     }
 }
 
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn windows_filling_their_output_have_no_border() {
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let bounds = Rect::new(0, 0, 40, 48).unwrap();
+    let mut decoration = Decoration::new(None);
+    for (placement, bordered) in [
+        (Placement::Floating, true),
+        (Placement::Maximized, false),
+        (Placement::Fullscreen, false),
+    ] {
+        let elements = decoration.elements(&mut renderer, "", bounds, true, placement, None, false);
+        let borders = elements
+            .iter()
+            .filter(|element| matches!(element, SceneElement::Border(_)))
+            .count();
+        assert_eq!(borders, usize::from(bordered), "{placement:?}");
+    }
+}
+
 fn edge_pattern(renderer: &mut VulkanRenderer, location: (i32, i32)) -> SceneElement {
     let mut pixels = Vec::new();
     for y in 0..8_u8 {
