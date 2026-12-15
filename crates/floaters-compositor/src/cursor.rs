@@ -226,13 +226,15 @@ impl ThemedCursor {
         ))
     }
 
-    /// The current frame with its hotspot at `location`, in logical pixels of an output of
-    /// `scale`. A scaled output draws the theme's larger image in the same logical size.
+    /// The current frame with its hotspot at the scene-local `location` of an output with
+    /// `placement`. A scaled output draws the theme's image for its scale at the image's own
+    /// pixel size, with the hotspot on a whole physical pixel, as a [`MemoryCursorElement`]
+    /// already in physical pixels.
     pub(crate) fn element(
         &mut self,
         renderer: &mut VulkanRenderer,
         location: Point<f64, Physical>,
-        scale: crate::config::schema::Scale,
+        placement: crate::outputs::layout::ScenePlacement,
     ) -> Result<MemoryCursorElement, floaters_vulkan::Error> {
         let key = if self
             .cursors
@@ -243,8 +245,8 @@ impl ThemedCursor {
         } else {
             CursorIcon::Default
         };
-        if scale != crate::config::schema::Scale::ONE
-            && let Some(element) = self.scaled_element(renderer, key, location, scale)?
+        if placement.scale != crate::config::schema::Scale::ONE
+            && let Some(element) = self.scaled_element(renderer, key, location, placement)?
         {
             return Ok(element);
         }
@@ -275,6 +277,7 @@ impl ThemedCursor {
                 Kind::Cursor,
             ),
             pixels: frame.pixels.clone(),
+            physical: false,
         })
     }
 }
@@ -285,17 +288,9 @@ impl ThemedCursor {
         renderer: &mut VulkanRenderer,
         key: CursorIcon,
         location: Point<f64, Physical>,
-        scale: crate::config::schema::Scale,
+        placement: crate::outputs::layout::ScenePlacement,
     ) -> Result<Option<MemoryCursorElement>, floaters_vulkan::Error> {
-        let Some(base) = self
-            .cursors
-            .get(&key)
-            .and_then(|frames| frames.get(self.frame))
-        else {
-            return Ok(None);
-        };
-        let (size, hotspot) = (base.size, base.hotspot);
-        let units = scale.units();
+        let units = placement.scale.units();
         if !self.scaled.contains_key(&(units, key)) {
             let settings = &self.settings;
             let theme = self.scaled_themes.entry(units).or_insert_with(|| {
@@ -333,15 +328,22 @@ impl ThemedCursor {
                 None,
             )?);
         }
+        let factor = placement.scale.factor();
+        let (x, y) = (
+            (location.x * factor).round() + f64::from(placement.offset.0),
+            (location.y * factor).round() + f64::from(placement.offset.1),
+        );
         Ok(Some(MemoryCursorElement {
-            texture: crate::scene::texture_in(
-                location - hotspot.to_f64().to_physical(1.0),
+            texture: TextureRenderElement::from_texture_buffer(
+                Point::<f64, Physical>::from((x, y)) - frame.hotspot.to_f64().to_physical(1.0),
                 frame.texture.as_ref().expect("cursor texture initialized"),
-                (frame.size.w, frame.size.h),
-                (size.w, size.h),
+                None,
+                None,
+                None,
                 Kind::Cursor,
             ),
             pixels: frame.pixels.clone(),
+            physical: true,
         }))
     }
 }
@@ -445,6 +447,15 @@ fn surface_bounds(
 pub(crate) struct MemoryCursorElement {
     texture: TextureRenderElement<VulkanTexture>,
     pixels: MemoryBuffer,
+    /// Whether the element is placed in an output's physical pixels and draws 1:1 whatever
+    /// scale the damage tracker passes; [`crate::scene::scaled::wrap`] leaves it alone.
+    physical: bool,
+}
+
+impl MemoryCursorElement {
+    pub(crate) const fn is_physical(&self) -> bool {
+        self.physical
+    }
 }
 impl Element for MemoryCursorElement {
     fn id(&self) -> &Id {
@@ -457,10 +468,16 @@ impl Element for MemoryCursorElement {
         self.texture.src()
     }
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.texture.geometry(scale)
+        self.texture
+            .geometry(if self.physical { 1.0.into() } else { scale })
     }
     fn kind(&self) -> Kind {
-        Kind::Cursor
+        // The cursor plane path runs only on unscaled outputs and builds its own element.
+        if self.physical {
+            Kind::Unspecified
+        } else {
+            Kind::Cursor
+        }
     }
 }
 impl RenderElement<VulkanRenderer> for MemoryCursorElement {
@@ -606,12 +623,12 @@ mod gpu_tests {
         let first = cursor.element(
             &mut renderer,
             (10.0, 20.0).into(),
-            crate::config::schema::Scale::ONE,
+            crate::outputs::layout::ScenePlacement::unscaled((0, 0)),
         )?;
         let moved = cursor.element(
             &mut renderer,
             (40.0, 50.0).into(),
-            crate::config::schema::Scale::ONE,
+            crate::outputs::layout::ScenePlacement::unscaled((0, 0)),
         )?;
         assert_eq!(first.id(), moved.id());
         assert_eq!(first.current_commit(), moved.current_commit());
@@ -627,6 +644,36 @@ mod gpu_tests {
             matches!(moved.underlying_storage(&mut renderer), Some(UnderlyingStorage::Memory(buffer))
             if buffer.format() == Fourcc::Argb8888 && !buffer.is_empty())
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device with exportable synchronization"]
+    fn scaled_theme_cursor_draws_its_image_one_to_one_on_a_whole_pixel()
+    -> Result<(), floaters_vulkan::Error> {
+        let mut renderer = VulkanRenderer::new_offscreen()?;
+        let mut cursor = ThemedCursor::default();
+        let placement = crate::outputs::layout::ScenePlacement {
+            origin: (0, 0),
+            scale: crate::config::schema::Scale::from_units(180).expect("valid scale"),
+            offset: (5, 7),
+        };
+        let element = cursor.element(&mut renderer, (10.3, 20.6).into(), placement)?;
+        if !element.is_physical() {
+            // The theme has no image for the scale; the stretched cursor is wrapped instead.
+            return Ok(());
+        }
+        let frame = &cursor.scaled[&(180, CursorIcon::Default)][0];
+        for scale in [1.0, 1.5, 2.0] {
+            let geometry = element.geometry(scale.into());
+            assert_eq!(geometry.size, frame.size.to_logical(1, Transform::Normal).to_physical(1));
+            assert_eq!(
+                geometry.loc,
+                Point::from((15 + 5 - frame.hotspot.x, 31 + 7 - frame.hotspot.y))
+            );
+        }
+        let wrapped = crate::scene::scaled::wrap(vec![element.into()], placement);
+        assert!(matches!(wrapped[..], [crate::scene::SceneElement::Cursor(_)]));
         Ok(())
     }
 }

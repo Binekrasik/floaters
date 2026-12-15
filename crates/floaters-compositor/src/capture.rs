@@ -1785,8 +1785,7 @@ impl State {
                 &self.cursor,
                 &mut self.cursor_theme,
                 self.pointer_location,
-                placement.origin,
-                placement.scale,
+                placement,
             )?;
             elements.extend(crate::scene::scaled::wrap(cursor_elems, placement));
             guards.extend(cursor_guards);
@@ -2289,8 +2288,7 @@ impl State {
                 &self.cursor,
                 &mut self.cursor_theme,
                 self.pointer_location,
-                (rect.x(), rect.y()),
-                crate::config::schema::Scale::ONE,
+                crate::outputs::layout::ScenePlacement::unscaled((rect.x(), rect.y())),
             )?;
             elements.extend(cursor_elems);
             guards.extend(cursor_guards);
@@ -2323,8 +2321,7 @@ impl State {
             &self.cursor,
             &mut self.cursor_theme,
             location,
-            (0, 0),
-            crate::config::schema::Scale::ONE,
+            crate::outputs::layout::ScenePlacement::unscaled((0, 0)),
         )?;
         Ok((elements, guards, TRANSPARENT_CLEAR))
     }

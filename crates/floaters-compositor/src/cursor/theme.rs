@@ -102,9 +102,10 @@ fn decode(bytes: &[u8], size: u32) -> Option<Vec<Image>> {
         }
     }
     let mut images = xcursor::parser::parse_xcursor(bytes)?;
+    // Between two equally near sizes the larger one keeps the cursor from shrinking.
     let nearest = images
         .iter()
-        .min_by_key(|image| image.size.abs_diff(size))?
+        .min_by_key(|image| (image.size.abs_diff(size), std::cmp::Reverse(image.size)))?
         .size;
     images.retain(|image| image.size == nearest);
     Some(images)

@@ -7,7 +7,9 @@
 //! are always queried at scale 1, whatever scale the damage tracker passes, so a client buffer
 //! rendered at the output's scale samples 1:1.
 //!
-//! Backdrops are created in physical pixels by [`super::blur::Backdrops`] and stay unwrapped.
+//! Backdrops are created in physical pixels by [`super::blur::Backdrops`] and stay unwrapped,
+//! as do themed cursors, which [`crate::cursor::ThemedCursor::element`] places in physical
+//! pixels so the theme's image lands 1:1.
 use super::SceneElement;
 use crate::outputs::layout::ScenePlacement;
 use floaters_vulkan::{Error, VulkanFrame, VulkanRenderer};
@@ -32,6 +34,7 @@ pub(crate) fn wrap(elements: Vec<SceneElement>, placement: ScenePlacement) -> Ve
         .into_iter()
         .map(|element| match element {
             SceneElement::Backdrop(_) => element,
+            SceneElement::Cursor(ref cursor) if cursor.is_physical() => element,
             inner => SceneElement::Scaled(ScaledElement {
                 inner: Box::new(inner),
                 placement,

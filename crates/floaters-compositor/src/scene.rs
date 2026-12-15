@@ -1041,9 +1041,9 @@ pub(crate) fn cursor_elements(
     image: &smithay::input::pointer::CursorImageStatus,
     cursor_theme: &mut crate::cursor::ThemedCursor,
     pointer_location: Point<f64, Logical>,
-    origin: (i32, i32),
-    scale: crate::config::schema::Scale,
+    placement: ScenePlacement,
 ) -> Result<(Vec<SceneElement>, Vec<SurfaceBuffer>)> {
+    let origin = placement.origin;
     let mut elements = Vec::new();
     let mut guards = Vec::new();
     if let smithay::input::pointer::CursorImageStatus::Surface(surface) = image {
@@ -1085,7 +1085,7 @@ pub(crate) fn cursor_elements(
                         pointer_location.y - f64::from(origin.1),
                     )
                         .into(),
-                    scale,
+                    placement,
                 )?
                 .into(),
         );
@@ -1493,8 +1493,7 @@ impl Scene<'_> {
             self.cursor,
             self.cursor_theme,
             self.pointer_location,
-            origin,
-            placement.scale,
+            placement,
         )?;
         if !elements.is_empty()
             && let smithay::input::pointer::CursorImageStatus::Surface(surface) = self.cursor
@@ -1667,8 +1666,7 @@ impl Scene<'_> {
             &smithay::input::pointer::CursorImageStatus::default_named(),
             self.cursor_theme,
             self.pointer_location,
-            origin,
-            placement.scale,
+            placement,
         )?;
         if let Some(prompt) = &secure.prompt
             && let Some(entry) = self.layers.iter().find(|entry| {
@@ -2481,8 +2479,7 @@ impl NativeOutput {
                     cursor,
                     cursor_theme,
                     pointer.0,
-                    self.placement().origin,
-                    crate::config::schema::Scale::ONE,
+                    ScenePlacement::unscaled(self.placement().origin),
                 )?;
                 let refreshed = !drag_icon
                     && elements.len() == 1
@@ -2605,8 +2602,7 @@ impl NativeOutput {
             cursor,
             cursor_theme,
             pointer_location,
-            self.placement().origin,
-            crate::config::schema::Scale::ONE,
+            ScenePlacement::unscaled(self.placement().origin),
         )?;
         // Rotated and scaled outputs draw the cursor with the scene rather than on the cursor
         // plane.

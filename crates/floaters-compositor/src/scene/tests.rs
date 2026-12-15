@@ -445,8 +445,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         &image,
         &mut theme,
         initial,
-        origin,
-        crate::config::schema::Scale::ONE,
+        crate::outputs::layout::ScenePlacement::unscaled(origin),
     )?;
     let mut schedule = crate::scheduling::Schedule::default();
     schedule.set_cursor_plane(true);
@@ -466,8 +465,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         &image,
         &mut theme,
         latest,
-        origin,
-        crate::config::schema::Scale::ONE,
+        crate::outputs::layout::ScenePlacement::unscaled(origin),
     )?;
     assert_eq!(before.len(), 1);
     assert_eq!(at_submission.len(), 1);
@@ -483,8 +481,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         &image,
         &mut theme,
         latest,
-        (0, 0),
-        crate::config::schema::Scale::ONE,
+        crate::outputs::layout::ScenePlacement::unscaled((0, 0)),
     )?;
     assert_eq!(
         on_first_output[0].location(1.0.into()) - at_submission[0].location(1.0.into()),
@@ -495,8 +492,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         &CursorImageStatus::Hidden,
         &mut theme,
         latest,
-        origin,
-        crate::config::schema::Scale::ONE,
+        crate::outputs::layout::ScenePlacement::unscaled(origin),
     )?;
     assert!(hidden.is_empty());
     assert!(guards.is_empty());
@@ -1102,7 +1098,7 @@ fn opaque_cursor_above_blur_does_not_occlude_filter_inputs() {
                 .element(
                     &mut renderer,
                     (10.0, 10.0).into(),
-                    crate::config::schema::Scale::ONE,
+                    crate::outputs::layout::ScenePlacement::unscaled((0, 0)),
                 )
                 .unwrap()
                 .into();
