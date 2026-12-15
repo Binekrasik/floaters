@@ -8,7 +8,6 @@
 //! clear color) without the prompt surface so passwords are never leaked into a stream.
 use crate::outputs::layout::ScenePlacement;
 use crate::{
-    cursor::CursorBitmap,
     protocol::State,
     scene::{Scene, SceneElement, SurfaceBuffer, blur},
 };
@@ -199,13 +198,6 @@ const SHM_WORKER_QUEUE_CAP: usize = 32;
 /// Minimum interval between coalesced pointer-cursor session metadata flushes (250 Hz).
 const CURSOR_META_FLUSH_INTERVAL: Duration = Duration::from_millis(4);
 
-/// Cursor bitmap + output-local top-left coordinate composited on the SHM worker thread when
-/// capturing a native DRM output with a hardware cursor plane.
-struct CursorOverlay {
-    bitmap: CursorBitmap,
-    origin: (i32, i32),
-}
-
 struct ShmJob {
     job_id: u64,
     session_id: SessionId,
@@ -219,7 +211,6 @@ struct ShmJob {
     dst_buffer: WlBuffer,
     dst_format: wl_shm::Format,
     size: (u32, u32),
-    cursor: Option<CursorOverlay>,
 }
 
 struct ShmJobResult {
@@ -331,7 +322,6 @@ fn run_shm_job(job: &ShmJob) -> Result<()> {
         job.dst_format,
         job.size,
         pixels,
-        job.cursor.as_ref(),
     )
 }
 
@@ -820,53 +810,6 @@ impl State {
                 .into(),
         );
         output_rect.overlaps(cursor_rect)
-    }
-
-    /// Returns a CPU-compositeable [`CursorOverlay`] for `output_id`, or `Err(())` when a custom
-    /// client `wl_surface` cursor is active and requires a lightweight GPU quad blit instead.
-    fn current_cursor_overlay(&self, output_id: OutputId) -> Result<Option<CursorOverlay>, ()> {
-        match &self.cursor {
-            CursorImageStatus::Hidden => Ok(None),
-            CursorImageStatus::Named(_) => {
-                let Some(bounds) = self.policy.output_bounds(output_id) else {
-                    return Ok(None);
-                };
-                let Some(bitmap) = self.cursor_theme.current_bitmap() else {
-                    return Ok(None);
-                };
-                let pointer = self.pointer_location.to_i32_round::<i32>();
-                let ox = pointer
-                    .x
-                    .saturating_sub(bounds.x())
-                    .saturating_sub(bitmap.hotspot.0);
-                let oy = pointer
-                    .y
-                    .saturating_sub(bounds.y())
-                    .saturating_sub(bitmap.hotspot.1);
-                let out_w = i32::try_from(bounds.width()).unwrap_or(i32::MAX);
-                let out_h = i32::try_from(bounds.height()).unwrap_or(i32::MAX);
-                let cur_w = i32::try_from(bitmap.width).unwrap_or(0);
-                let cur_h = i32::try_from(bitmap.height).unwrap_or(0);
-                if ox >= out_w
-                    || oy >= out_h
-                    || ox.saturating_add(cur_w) <= 0
-                    || oy.saturating_add(cur_h) <= 0
-                {
-                    return Ok(None);
-                }
-                Ok(Some(CursorOverlay {
-                    bitmap,
-                    origin: (ox, oy),
-                }))
-            }
-            CursorImageStatus::Surface(_) => {
-                if self.cursor_overlaps_output(output_id) {
-                    Err(())
-                } else {
-                    Ok(None)
-                }
-            }
-        }
     }
 
     fn capture_target_size(&self, target: CaptureTarget) -> Option<(u32, u32)> {
@@ -1506,12 +1449,12 @@ impl State {
         anyhow::bail!("no active renderer available for image capture")
     }
 
-    /// Zero-recomposition output capture for the native DRM backend when a recently rendered
-    /// primary framebuffer is available, falling back to background scene rendering otherwise.
+    /// Output capture for the native DRM backend: renders the scene into a capture-owned image.
+    /// Captures never read the scanout buffers: those DMA-BUFs are shared with KMS, and reading
+    /// them on the capture queue showed moving windows flashing in captures.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "Dispatches native DRM direct copy/readback, 2-quad cursor blit, and fallback paths"
+        reason = "Forwards native backend, session, target, buffer and reusable allocations"
     )]
     fn start_native_capture(
         &mut self,
@@ -1527,106 +1470,6 @@ impl State {
         cached_offscreen: Option<OffscreenBuffer>,
         cached_readback: Option<ReadbackBuffer>,
     ) -> Result<StartedCapture> {
-        if let CaptureTarget::Output(output_id) = target
-            && !self.secure.is_active()
-            && let Some(primary) = backend
-                .outputs
-                .iter()
-                .find(|output| output.id == output_id)
-                .and_then(|output| output.last_primary.as_ref())
-            && primary.image.size() == size
-        {
-            let cursor_overlaps = self.cursor_overlaps_output(output_id);
-            let can_reuse_primary = paint_cursors || !primary.cursor_embedded || !cursor_overlaps;
-            if can_reuse_primary {
-                let primary_image = primary.image.clone();
-                let primary_sync = primary.sync.clone();
-                let cursor_embedded = primary.cursor_embedded;
-                match kind {
-                    CaptureBufferKind::Shm(format) => {
-                        if primary_image.can_transfer_src() {
-                            let overlay = if paint_cursors && !cursor_embedded {
-                                self.current_cursor_overlay(output_id)
-                            } else {
-                                Ok(None)
-                            };
-                            if let Ok(cursor_overlay) = overlay {
-                                let mut readback = cached_readback.unwrap_or_default();
-                                let (copy_sync, byte_len) =
-                                    backend.renderer.start_readback_dmabuf(
-                                        &primary_image,
-                                        &mut readback,
-                                        primary_sync.as_ref(),
-                                    )?;
-                                return self.build_shm_worker_capture(
-                                    session_id,
-                                    frame_id,
-                                    size,
-                                    buffer,
-                                    primary_image.format(),
-                                    format,
-                                    &copy_sync,
-                                    byte_len,
-                                    readback,
-                                    cached_offscreen,
-                                    Vec::new(),
-                                    cursor_overlay,
-                                );
-                            }
-                        }
-                        // Client surface cursor or non-transfer primary: 2-quad background blit
-                        // without rebuilding the desktop scene or recomputing blur.
-                        if let Some(primary_tex) = primary_image.texture() {
-                            if backend.renderer.available_submission_slots() < 3 {
-                                return Ok(StartedCapture::Deferred {
-                                    offscreen: cached_offscreen,
-                                    readback: cached_readback,
-                                });
-                            }
-                            return self.blit_primary_to_shm(
-                                &mut backend.renderer,
-                                session_id,
-                                frame_id,
-                                output_id,
-                                primary_tex,
-                                paint_cursors && !cursor_embedded,
-                                size,
-                                buffer,
-                                format,
-                                cached_offscreen,
-                                cached_readback,
-                            );
-                        }
-                    }
-                    CaptureBufferKind::Dmabuf(dmabuf) => {
-                        let target_image = backend.renderer.import_dmabuf_target(&dmabuf)?;
-                        self.cache_dmabuf_image(session_id, buffer, target_image.clone());
-                        return self.capture_primary_to_dmabuf(
-                            &mut backend.renderer,
-                            frame_id,
-                            output_id,
-                            &primary_image,
-                            primary_sync.as_ref(),
-                            paint_cursors && !cursor_embedded && cursor_overlaps,
-                            size,
-                            target_image,
-                        );
-                    }
-                    CaptureBufferKind::CachedDmabuf(target_image) => {
-                        return self.capture_primary_to_dmabuf(
-                            &mut backend.renderer,
-                            frame_id,
-                            output_id,
-                            &primary_image,
-                            primary_sync.as_ref(),
-                            paint_cursors && !cursor_embedded && cursor_overlaps,
-                            size,
-                            target_image,
-                        );
-                    }
-                }
-            }
-        }
         if backend.renderer.available_submission_slots() < 3 {
             return Ok(StartedCapture::Deferred {
                 offscreen: cached_offscreen,
@@ -1648,117 +1491,6 @@ impl State {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Forwards native primary DMA-BUF source, sync, cursor requirement and cached target"
-    )]
-    fn capture_primary_to_dmabuf(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        frame_id: u64,
-        output_id: OutputId,
-        primary_image: &DmabufImage,
-        primary_sync: Option<&SyncPoint>,
-        overlay_cursor: bool,
-        size: (u32, u32),
-        mut target_image: DmabufImage,
-    ) -> Result<StartedCapture> {
-        if !overlay_cursor
-            && primary_image.can_transfer_src()
-            && target_image.can_transfer_dst()
-            && primary_image.format() == target_image.format()
-        {
-            let sync =
-                renderer.start_copy_dmabuf_to_dmabuf(primary_image, &target_image, primary_sync)?;
-            return Ok(StartedCapture::Dmabuf(InFlightCapture::Dmabuf {
-                frame_id,
-                size,
-                sync,
-                guards: Vec::new(),
-            }));
-        }
-        if renderer.available_submission_slots() < 3 {
-            return Ok(StartedCapture::Deferred {
-                offscreen: None,
-                readback: None,
-            });
-        }
-        let primary_tex = primary_image
-            .texture()
-            .context("primary capture DMA-BUF is not sampleable")?;
-        let physical = Size::<i32, Physical>::from((
-            i32::try_from(size.0).context("capture width overflow")?,
-            i32::try_from(size.1).context("capture height overflow")?,
-        ));
-        let (elements, guards) =
-            self.primary_blit_elements(renderer, output_id, primary_tex, overlay_cursor)?;
-        renderer.mark_next_frame_background();
-        let sync = render_into_dmabuf_image(renderer, &mut target_image, physical, &elements)?;
-        Ok(StartedCapture::Dmabuf(InFlightCapture::Dmabuf {
-            frame_id,
-            size,
-            sync,
-            guards,
-        }))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Forwards native primary texture, cursor flag, reusable offscreen/readback and target"
-    )]
-    fn blit_primary_to_shm(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        session_id: SessionId,
-        frame_id: u64,
-        output_id: OutputId,
-        primary_tex: floaters_vulkan::VulkanTexture,
-        overlay_cursor: bool,
-        size: (u32, u32),
-        buffer: &WlBuffer,
-        format: wl_shm::Format,
-        cached_offscreen: Option<OffscreenBuffer>,
-        cached_readback: Option<ReadbackBuffer>,
-    ) -> Result<StartedCapture> {
-        let physical = Size::<i32, Physical>::from((
-            i32::try_from(size.0).context("capture width overflow")?,
-            i32::try_from(size.1).context("capture height overflow")?,
-        ));
-        let (elements, guards) =
-            self.primary_blit_elements(renderer, output_id, primary_tex, overlay_cursor)?;
-        let mut offscreen = match cached_offscreen {
-            Some(existing) => existing,
-            None => renderer.create_buffer(Fourcc::Argb8888, (physical.w, physical.h).into())?,
-        };
-        renderer.mark_next_frame_background();
-        let render_sync = {
-            let mut framebuffer = renderer.bind(&mut offscreen)?;
-            let mut tracker =
-                OutputDamageTracker::new((physical.w, physical.h), 1.0, Transform::Normal);
-            tracker
-                .render_output(renderer, &mut framebuffer, 0, &elements, DESKTOP_CLEAR)
-                .map_err(|error| anyhow::anyhow!("render 2-quad capture blit: {error:?}"))?
-                .sync
-        };
-        let mut readback = cached_readback.unwrap_or_default();
-        let (copy_sync, byte_len) =
-            renderer.start_readback(&offscreen, &mut readback, Some(&render_sync))?;
-        self.build_shm_worker_capture(
-            session_id,
-            frame_id,
-            size,
-            buffer,
-            Fourcc::Argb8888,
-            format,
-            &copy_sync,
-            byte_len,
-            readback,
-            Some(offscreen),
-            guards,
-            None,
-        )
-    }
-
     /// How a capture of the output `id` maps the scene: at the output's scale, with the
     /// desktop area's corner at the frame's corner.
     fn output_capture_placement(&self, id: OutputId) -> Option<ScenePlacement> {
@@ -1768,41 +1500,6 @@ impl State {
             scale: self.output_scale(id),
             offset: (0, 0),
         })
-    }
-
-    fn primary_blit_elements(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        output_id: OutputId,
-        primary_tex: floaters_vulkan::VulkanTexture,
-        overlay_cursor: bool,
-    ) -> Result<(Vec<SceneElement>, Vec<SurfaceBuffer>)> {
-        let mut elements = Vec::with_capacity(4);
-        let mut guards = Vec::new();
-        if overlay_cursor && let Some(placement) = self.output_capture_placement(output_id) {
-            let (cursor_elems, cursor_guards) = crate::scene::cursor_elements(
-                renderer,
-                &self.cursor,
-                &mut self.cursor_theme,
-                self.pointer_location,
-                placement,
-            )?;
-            elements.extend(crate::scene::scaled::wrap(cursor_elems, placement));
-            guards.extend(cursor_guards);
-        }
-        let tex_buf =
-            TextureBuffer::from_texture(renderer, primary_tex, 1, Transform::Normal, None);
-        elements.push(SceneElement::Texture(
-            TextureRenderElement::from_texture_buffer(
-                Point::from((0.0, 0.0)),
-                &tex_buf,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            ),
-        ));
-        Ok((elements, guards))
     }
 
     /// Zero-recomposition output capture for the headless backend: copies directly from the most
@@ -1858,7 +1555,6 @@ impl State {
                         readback,
                         cached_offscreen,
                         Vec::new(),
-                        None,
                     );
                 }
                 CaptureBufferKind::Dmabuf(dmabuf) => {
@@ -2065,7 +1761,6 @@ impl State {
                     readback,
                     Some(offscreen),
                     guards,
-                    None,
                 )
             }
         }
@@ -2088,7 +1783,6 @@ impl State {
         readback: ReadbackBuffer,
         offscreen: Option<OffscreenBuffer>,
         guards: Vec<SurfaceBuffer>,
-        cursor: Option<CursorOverlay>,
     ) -> Result<StartedCapture> {
         let (ptr, cap) = readback
             .mapped_ptr()
@@ -2115,7 +1809,6 @@ impl State {
             dst_buffer: buffer.clone(),
             dst_format,
             size,
-            cursor,
         });
         let pinned = PinnedShmReadback {
             size,
@@ -2449,17 +2142,8 @@ fn dst_pixel_layout(format: wl_shm::Format) -> Result<(PixelOrder, bool)> {
     }
 }
 
-#[inline]
-fn convert_bgra_pixel(bgra: [u8; 4], dst_order: PixelOrder, force_opaque: bool) -> [u8; 4] {
-    let alpha = if force_opaque { 255 } else { bgra[3] };
-    match dst_order {
-        PixelOrder::Bgra => [bgra[0], bgra[1], bgra[2], alpha],
-        PixelOrder::Rgba => [bgra[2], bgra[1], bgra[0], alpha],
-    }
-}
-
 /// Copies tightly packed 32-bit `src_bytes` into `buffer` on the background worker thread,
-/// converting channels as needed for `dst_format` and optionally alpha-blending `cursor`.
+/// converting channels as needed for `dst_format`.
 #[expect(
     unsafe_code,
     reason = "wl_shm pools expose raw pointers because clients can mutate shared memory concurrently"
@@ -2470,7 +2154,6 @@ fn write_shm_pixels(
     dst_format: wl_shm::Format,
     size: (u32, u32),
     src_bytes: &[u8],
-    cursor: Option<&CursorOverlay>,
 ) -> Result<()> {
     let width = usize::try_from(size.0).context("width")?;
     let height = usize::try_from(size.1).context("height")?;
@@ -2547,105 +2230,11 @@ fn write_shm_pixels(
                 }
             }
         }
-        if let Some(overlay) = cursor {
-            composite_cursor_shm(
-                ptr.wrapping_add(offset),
-                stride,
-                size,
-                src_bytes,
-                row_bytes,
-                src_order,
-                dst_order,
-                force_opaque,
-                overlay,
-            );
-        }
         Ok(())
     });
     match copy_result {
         Ok(inner) => inner,
         Err(error) => anyhow::bail!("access SHM buffer: {error:?}"),
-    }
-}
-
-/// Alpha-blends a premultiplied ARGB8888 cursor bitmap over the clipped cursor region of the
-/// destination SHM buffer, reading base pixels from immutable `src_bytes` so client-writable SHM
-/// is never read back.
-#[expect(
-    unsafe_code,
-    clippy::too_many_arguments,
-    reason = "Writes only inside the validated clipped destination rectangle of an SHM buffer"
-)]
-fn composite_cursor_shm(
-    dst_base: *mut u8,
-    dst_stride: usize,
-    frame_size: (u32, u32),
-    src_bytes: &[u8],
-    src_row_bytes: usize,
-    src_order: PixelOrder,
-    dst_order: PixelOrder,
-    force_opaque: bool,
-    overlay: &CursorOverlay,
-) {
-    let fw = i64::from(frame_size.0);
-    let fh = i64::from(frame_size.1);
-    let cw = i64::from(overlay.bitmap.width);
-    let ch = i64::from(overlay.bitmap.height);
-    let ox = i64::from(overlay.origin.0);
-    let oy = i64::from(overlay.origin.1);
-    let x0 = ox.max(0);
-    let y0 = oy.max(0);
-    let x1 = (ox + cw).min(fw);
-    let y1 = (oy + ch).min(fh);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let cur_stride = usize::try_from(overlay.bitmap.width).unwrap_or(0) * 4;
-    let cur_pixels = &overlay.bitmap.pixels;
-    for dy in y0..y1 {
-        let cy = usize::try_from(dy - oy).unwrap_or(0);
-        let fy = usize::try_from(dy).unwrap_or(0);
-        let dst_row = dst_base.wrapping_add(fy * dst_stride);
-        for dx in x0..x1 {
-            let cx = usize::try_from(dx - ox).unwrap_or(0);
-            let fx = usize::try_from(dx).unwrap_or(0);
-            let c_off = cy * cur_stride + cx * 4;
-            let Some(c_px) = cur_pixels.get(c_off..c_off + 4) else {
-                continue;
-            };
-            let ca = c_px[3];
-            if ca == 0 {
-                continue;
-            }
-            let blended_bgra = if ca == 255 {
-                [c_px[0], c_px[1], c_px[2], 255]
-            } else {
-                let s_off = fy * src_row_bytes + fx * 4;
-                let Some(s_px) = src_bytes.get(s_off..s_off + 4) else {
-                    continue;
-                };
-                let bg_bgra = match src_order {
-                    PixelOrder::Bgra => [s_px[0], s_px[1], s_px[2], s_px[3]],
-                    PixelOrder::Rgba => [s_px[2], s_px[1], s_px[0], s_px[3]],
-                };
-                let inv = u16::from(255 - ca);
-                let blend = |fg: u8, bg: u8| -> u8 {
-                    let scaled = (u16::from(bg) * inv + 127) / 255;
-                    fg.saturating_add(u8::try_from(scaled).unwrap_or(255))
-                };
-                [
-                    blend(c_px[0], bg_bgra[0]),
-                    blend(c_px[1], bg_bgra[1]),
-                    blend(c_px[2], bg_bgra[2]),
-                    blend(ca, bg_bgra[3]),
-                ]
-            };
-            let out = convert_bgra_pixel(blended_bgra, dst_order, force_opaque);
-            // SAFETY: `fx < frame_size.0` and `fy < frame_size.1`, verified inside `with_buffer_contents_mut`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(out.as_ptr(), dst_row.wrapping_add(fx * 4), 4);
-            }
-        }
     }
 }
 

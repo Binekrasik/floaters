@@ -416,20 +416,6 @@ impl VulkanRenderer {
         self.engine
             .start_readback(&buffer.image, &mut target.inner, wait)
     }
-    /// Starts a non-blocking GPU copy from an imported transfer-capable DMA-BUF `source` into
-    /// `target` on the dedicated capture queue and returns `(sync, byte_len)`.
-    ///
-    /// # Errors
-    /// Returns errors for unsupported transfer usage, exhausted capture slots, or submission failure.
-    pub fn start_readback_dmabuf(
-        &mut self,
-        source: &DmabufImage,
-        target: &mut ReadbackBuffer,
-        wait: Option<&SyncPoint>,
-    ) -> Result<(SyncPoint, usize), Error> {
-        self.engine
-            .start_readback(&source.image, &mut target.inner, wait)
-    }
     /// Copies an offscreen image directly into a cached DMA-BUF capture target on the dedicated
     /// async capture queue without scene re-composition or shader dispatches.
     ///
@@ -444,20 +430,6 @@ impl VulkanRenderer {
         self.engine
             .start_copy_image(&source.image, &target.image, wait)
     }
-    /// Copies a transfer-capable DMA-BUF (such as a composited swapchain buffer) directly into a
-    /// cached DMA-BUF capture target on the dedicated async capture queue.
-    ///
-    /// # Errors
-    /// Returns errors for mismatched sizes/formats, missing transfer usage, or submission failure.
-    pub fn start_copy_dmabuf_to_dmabuf(
-        &mut self,
-        source: &DmabufImage,
-        target: &DmabufImage,
-        wait: Option<&SyncPoint>,
-    ) -> Result<SyncPoint, Error> {
-        self.engine
-            .start_copy_image(&source.image, &target.image, wait)
-    }
     /// Imports and retains a renderable DMA-BUF target so repeated captures reuse the Vulkan image
     /// and memory allocation instead of calling `vkAllocateMemory` on every frame.
     ///
@@ -466,15 +438,6 @@ impl VulkanRenderer {
     pub fn import_dmabuf_target(&mut self, dmabuf: &Dmabuf) -> Result<DmabufImage, Error> {
         Ok(DmabufImage {
             image: self.engine.import_dma(dmabuf, true)?,
-        })
-    }
-    /// Imports and retains a sampled/transfer-readable DMA-BUF source (e.g. a direct-scanout buffer).
-    ///
-    /// # Errors
-    /// Returns errors when the DMA-BUF format/modifier or external memory import fails.
-    pub fn import_dmabuf_source(&mut self, dmabuf: &Dmabuf) -> Result<DmabufImage, Error> {
-        Ok(DmabufImage {
-            image: self.engine.import_dma(dmabuf, false)?,
         })
     }
     /// Binds a cached [`DmabufImage`] as a framebuffer without re-importing it.

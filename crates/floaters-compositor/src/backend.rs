@@ -94,14 +94,6 @@ pub(crate) struct PreparedDesktop {
     pub(crate) hardware_cursor: bool,
     pub(crate) allow_tearing: bool,
 }
-/// Most recently rendered primary-plane image on a native output, reused by zero-recomposition
-/// async screen capture.
-pub(crate) struct PrimaryCaptureSource {
-    pub(crate) image: floaters_vulkan::DmabufImage,
-    pub(crate) sync: Option<smithay::backend::renderer::sync::SyncPoint>,
-    /// True when the pointer cursor was already composited into `image` (no hardware cursor plane).
-    pub(crate) cursor_embedded: bool,
-}
 #[expect(
     clippy::struct_excessive_bools,
     reason = "cursor, modeset and variable refresh flags change independently"
@@ -161,14 +153,6 @@ pub(crate) struct NativeOutput {
     pub(crate) color_profile: Option<String>,
     /// Entries in the CRTC's gamma table; zero when it has none.
     pub(crate) gamma_size: usize,
-    /// Cached Vulkan DMA-BUF imports of this output's GBM swapchain slots, keyed by GEM handle,
-    /// so zero-recomposition screen capture avoids per-frame `gbm_bo_get_fd` and `vkAllocateMemory`.
-    pub(crate) primary_cache: Vec<(
-        smithay::reexports::drm::buffer::Handle,
-        floaters_vulkan::DmabufImage,
-    )>,
-    /// Most recently composited or directly scanned-out primary image for async output capture.
-    pub(crate) last_primary: Option<PrimaryCaptureSource>,
     /// Variable refresh as configured.
     pub(crate) vrr: bool,
     /// Whether variable refresh is held off around a modeset.
@@ -596,8 +580,6 @@ impl NativeBackend {
                 color_profile: None,
                 vrr: false,
                 vrr_hold: VrrHold::Released,
-                primary_cache: Vec::new(),
-                last_primary: None,
                 gamma_size: {
                     use smithay::reexports::drm::control::Device as _;
                     self.device
@@ -939,8 +921,6 @@ impl crate::outputs::OutputBackend for NativeBackend {
             let mode = output.scanout.pending_mode();
             output.cancel_prepared();
             output.backdrops = crate::scene::blur::Backdrops::default();
-            output.primary_cache.clear();
-            output.last_primary = None;
             output
                 .output
                 .change_current_state(Some(Mode::from(mode)), None, None, None);
@@ -1105,8 +1085,6 @@ impl crate::outputs::OutputBackend for NativeBackend {
                     None,
                 );
                 output.backdrops = crate::scene::blur::Backdrops::default();
-                output.primary_cache.clear();
-                output.last_primary = None;
                 output.scanout.reset_buffers();
                 output.schedule.request_damage();
             }

@@ -1439,7 +1439,8 @@ impl State {
             let capture_active = self.capture.has_sessions();
             let has_fifo = !self.fifo.is_empty();
             did_work = true;
-            if let Err(error) = output.render_scene(
+            let output_id = output.id;
+            let rendered = output.render_scene(
                 &mut backend.renderer,
                 Scene {
                     policy: &self.policy,
@@ -1479,10 +1480,16 @@ impl State {
                 capture_active,
                 has_fifo,
                 &mut fifo_signaled,
-            ) {
+            );
+            if let Err(error) = rendered {
                 output.cancel_prepared();
                 output.retry_session_frame(error, now)?;
             } else {
+                // A drawn frame is the ground truth for changed output contents; drags and
+                // animations repaint without reporting damage to captures.
+                if matches!(rendered, Ok(true)) {
+                    self.capture.mark_output_dirty(output_id);
+                }
                 let commit_now = Duration::from_micros(self.clock.now().as_micros());
                 output.advance_prepared(
                     &mut backend.renderer,
@@ -2027,13 +2034,9 @@ impl NativeOutput {
         capture_active: bool,
         has_fifo: bool,
         fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
-        let capture_eligible = self.transform == crate::config::schema::Transform::Normal
-            && self.overscan == 0
-            && scene.overlay.is_none()
-            && scene.secure.is_none();
         self.backdrops
             .begin(self.effects.suspended(), std::time::Instant::now());
         let (elements, surfaces, guards) =
@@ -2109,18 +2112,6 @@ impl NativeOutput {
             PrimaryPlaneElement::Swapchain(element) if !empty => Some(element.sync.clone()),
             _ => None,
         };
-        if !empty {
-            if capture_active && capture_eligible && result.overlay_elements.is_empty() {
-                self.update_primary_capture(
-                    renderer,
-                    &result.primary_element,
-                    sync.as_ref(),
-                    !hardware_cursor,
-                );
-            } else {
-                self.last_primary = None;
-            }
-        }
         let scanout = (!empty).then(|| {
             let output = self
                 .output
@@ -2263,63 +2254,6 @@ impl NativeOutput {
         let schedule = &mut self.schedule;
         self.backdrops
             .schedule(handle, || schedule.request_damage());
-        Ok(())
-    }
-
-    fn update_primary_capture<B, F>(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        primary: &PrimaryPlaneElement<'_, B, F, SceneElement>,
-        sync: Option<&smithay::backend::renderer::sync::SyncPoint>,
-        cursor_embedded: bool,
-    ) where
-        B: smithay::backend::allocator::Buffer
-            + smithay::backend::allocator::dmabuf::AsDmabuf
-            + smithay::reexports::drm::buffer::Buffer,
-        F: smithay::backend::drm::Framebuffer,
-    {
-        match primary {
-            PrimaryPlaneElement::Swapchain(element) => {
-                let bo = element.buffer();
-                let handle = smithay::reexports::drm::buffer::Buffer::handle(bo);
-                let cached = self
-                    .primary_cache
-                    .iter()
-                    .find(|(cached_handle, _)| *cached_handle == handle)
-                    .map(|(_, image)| image.clone());
-                let image = cached.or_else(|| {
-                    let dmabuf = bo.export().ok()?;
-                    let imported = renderer.import_dmabuf_target(&dmabuf).ok()?;
-                    if self.primary_cache.len() >= 8 {
-                        self.primary_cache.remove(0);
-                    }
-                    self.primary_cache.push((handle, imported.clone()));
-                    Some(imported)
-                });
-                self.last_primary = image.map(|image| crate::backend::PrimaryCaptureSource {
-                    image,
-                    sync: sync.cloned(),
-                    cursor_embedded,
-                });
-            }
-            PrimaryPlaneElement::Element(element) => {
-                let image = smithay::backend::renderer::element::RenderElement::underlying_storage(
-                    *element, renderer,
-                )
-                .and_then(|storage| match storage {
-                    smithay::backend::renderer::element::UnderlyingStorage::Wayland(buffer) => {
-                        smithay::wayland::dmabuf::get_dmabuf(buffer)
-                            .ok()
-                            .and_then(|dmabuf| renderer.import_dmabuf_source(dmabuf).ok())
-                    }
-                    smithay::backend::renderer::element::UnderlyingStorage::Memory(_) => None,
-                });
-                self.last_primary = image.map(|image| crate::backend::PrimaryCaptureSource {
-                    image,
-                    sync: None,
-                    cursor_embedded,
-                });
-            }
-        }
+        Ok(!empty)
     }
 }

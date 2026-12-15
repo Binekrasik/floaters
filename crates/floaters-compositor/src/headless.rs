@@ -511,9 +511,9 @@ impl HeadlessOutput {
         capture_active: bool,
         has_fifo: bool,
         fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
-            return Ok(());
+            return Ok(false);
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
@@ -658,7 +658,7 @@ impl HeadlessOutput {
         let schedule = &mut self.schedule;
         self.backdrops
             .schedule(handle, || schedule.request_damage());
-        Ok(())
+        Ok(!empty)
     }
 }
 
@@ -1624,7 +1624,8 @@ impl State {
             let capture_active = self.capture.has_sessions();
             let has_fifo = !self.fifo.is_empty();
             did_work = true;
-            if let Err(error) = output.render_scene(
+            let output_id = output.id;
+            let rendered = output.render_scene(
                 &mut backend.renderer,
                 Scene {
                     policy: &self.policy,
@@ -1663,9 +1664,16 @@ impl State {
                 capture_active,
                 has_fifo,
                 &mut fifo_signaled,
-            ) {
-                output.cancel_prepared();
-                return Err(error);
+            );
+            match rendered {
+                Err(error) => {
+                    output.cancel_prepared();
+                    return Err(error);
+                }
+                // A drawn frame is the ground truth for changed output contents; drags and
+                // animations repaint without reporting damage to captures.
+                Ok(true) => self.capture.mark_output_dirty(output_id),
+                Ok(false) => {}
             }
             let commit_now = Duration::from_micros(self.clock.now().as_micros());
             output.advance_prepared(self.pointer_sample, commit_now);

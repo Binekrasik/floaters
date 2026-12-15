@@ -373,6 +373,31 @@ fn save_ppm(path: &PathBuf, width: u32, height: u32, bgra: &[u8]) -> Result<()> 
     Ok(())
 }
 
+/// Pixels of the probe's magenta (B, G, R, A byte order) in `pixels`.
+fn count_magenta(pixels: &[u8]) -> u64 {
+    let count = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[2] > 200 && px[1] < 60 && px[0] > 120)
+        .count();
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// Magenta pixel count and the smallest x and y among them in a frame `width` pixels wide.
+fn magenta_extent(pixels: &[u8], width: u32) -> [u64; 3] {
+    let width = usize::try_from(width).unwrap_or(usize::MAX).max(1);
+    let mut extent = [0, u64::MAX, u64::MAX];
+    for (index, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if px[2] > 200 && px[1] < 60 && px[0] > 120 {
+            extent[0] += 1;
+            extent[1] = extent[1].min(u64::try_from(index % width).unwrap_or(u64::MAX));
+            extent[2] = extent[2].min(u64::try_from(index / width).unwrap_or(u64::MAX));
+        }
+    }
+    extent
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "self-contained CLI verification example"
@@ -523,6 +548,9 @@ fn main() -> Result<()> {
     let stream_duration = duration_secs.map(std::time::Duration::from_secs_f64);
     let stream_start = std::time::Instant::now();
     let mut frames_captured = 0u64;
+    // Magenta pixel count and top-left corner of each streamed SHM frame, to spot frames that
+    // lose moving content or show it out of order.
+    let mut frame_magenta: Vec<[u64; 3]> = Vec::new();
 
     let pixels: Vec<u8> = match mode {
         Mode::OutputShm | Mode::WindowShm => {
@@ -557,6 +585,16 @@ fn main() -> Result<()> {
                 );
                 frames_captured += 1;
                 frame.destroy();
+                if stream_duration.is_some() {
+                    let mut buf = vec![0u8; len];
+                    let mut offset = 0usize;
+                    while offset < len {
+                        let n = rustix::io::pread(&fd, &mut buf[offset..], u64::try_from(offset)?)?;
+                        anyhow::ensure!(n > 0, "short pread");
+                        offset += n;
+                    }
+                    frame_magenta.push(magenta_extent(&buf, width));
+                }
                 if stream_duration.is_none_or(|d| stream_start.elapsed() >= d) {
                     break;
                 }
@@ -716,14 +754,8 @@ fn main() -> Result<()> {
         save_ppm(path, width, height, &pixels)?;
     }
 
-    let mut magenta = 0u64;
+    let magenta = count_magenta(&pixels);
     let total = u64::from(width) * u64::from(height);
-    for px in pixels.as_chunks::<4>().0 {
-        let (b, g, r) = (px[0], px[1], px[2]);
-        if r > 200 && g < 60 && b > 120 {
-            magenta += 1;
-        }
-    }
     let output_names: Vec<&str> = state
         .output_order
         .iter()
@@ -749,6 +781,7 @@ fn main() -> Result<()> {
             "frames_captured": frames_captured,
             "capture_fps": f64::from(u32::try_from(frames_captured).unwrap_or(u32::MAX)) / elapsed_s,
             "magenta_pixels": magenta,
+            "frame_magenta": frame_magenta,
             "total_pixels": total,
         })
     );
