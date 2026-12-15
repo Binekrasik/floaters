@@ -1837,3 +1837,58 @@ fn uncovering_occluded_elements_does_not_corrupt_or_re_submit_backdrops() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn previews_fill_their_slot_on_scaled_outputs() {
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let white = SolidColorBuffer::new((20, 20), [1.0, 1.0, 1.0, 1.0]);
+    let window = Rc::new(solid(&white, (0, 0), Kind::Unspecified));
+    let source = Rect::new(0, 0, 20, 20).unwrap();
+    let slot = Rect::new(8, 8, 24, 24).unwrap();
+    let motion = MotionElement::new(window, source, slot.into(), (0, 0));
+    let preview =
+        crate::switcher::thumbnail::RoundedPreview::new(motion, rect(8, 8, 24, 24)).unwrap();
+    let placement = ScenePlacement {
+        origin: (0, 0),
+        scale: crate::config::schema::Scale::from_units(180).unwrap(),
+        offset: (0, 0),
+    };
+    let elements = scaled::wrap(vec![preview.into()], placement);
+    let mut target: OffscreenBuffer = renderer
+        .create_buffer(Fourcc::Argb8888, (64, 64).into())
+        .unwrap();
+    let mut framebuffer = renderer.bind(&mut target).unwrap();
+    let mut frame = renderer
+        .render(&mut framebuffer, (64, 64).into(), Transform::Normal)
+        .unwrap();
+    frame
+        .clear([0.0; 4].into(), &[Rectangle::from_size((64, 64).into())])
+        .unwrap();
+    let geometry = elements[0].geometry(1.5.into());
+    assert_eq!(geometry, rect(12, 12, 36, 36));
+    elements[0]
+        .draw(
+            &mut frame,
+            elements[0].src(),
+            geometry,
+            &[Rectangle::from_size(geometry.size)],
+            &[],
+        )
+        .unwrap();
+    let _sync = frame.finish().unwrap();
+    drop(framebuffer);
+    let pixels = renderer.readback(&target).unwrap();
+    for (x, y) in [(30, 13), (13, 30), (46, 30), (30, 46), (40, 40)] {
+        assert_eq!(pixel(&pixels, x, y), [255; 4], "inside at ({x}, {y})");
+    }
+    for (x, y) in [(11, 30), (48, 30), (30, 48)] {
+        assert_eq!(pixel(&pixels, x, y)[3], 0, "outside at ({x}, {y})");
+    }
+    for (x, y) in [(12, 12), (47, 12), (12, 47), (47, 47)] {
+        assert!(
+            pixel(&pixels, x, y)[3] < 128,
+            "rounded corner at ({x}, {y})"
+        );
+    }
+}
