@@ -2427,6 +2427,15 @@ fn the_default_file_parses_to_the_defaults() {
 }
 
 #[test]
+fn window_outlines_default_to_solid_333333() {
+    let decorations = Document::default().decorations;
+    for color in [decorations.border_active, decorations.border_inactive] {
+        let bytes = color.map(|channel| (channel * 255.0).round());
+        assert_eq!(bytes, [51.0, 51.0, 51.0, 255.0]);
+    }
+}
+
+#[test]
 fn every_commented_default_is_valid_and_matches_the_defaults() {
     let uncommented: String = files::DEFAULT_SOURCE
         .lines()

@@ -261,7 +261,8 @@ def check_delayed_resize(session, process):
             if extra_width > 0 and extra_height > 0:
                 expected.paste(original.getpixel((original.width - 1, original.height - 1)),
                                (original.width, original.height, expected.width, expected.height))
-            difference = ImageChops.difference(actual, expected)
+            # Captures vary by one step per channel; anything larger is a real difference.
+            difference = ImageChops.difference(actual, expected).point(lambda value: 255 if value > 1 else 0)
             # The compositor cursor overlaps the bottom-right resize corner in the capture.
             difference.paste(0, (actual.width - 16, actual.height - 16, actual.width, actual.height))
             for box in [(0, 0, 1, actual.height), (actual.width - 1, 0, actual.width, actual.height),

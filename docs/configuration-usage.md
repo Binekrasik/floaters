@@ -26,8 +26,8 @@ color_bias = [0.0, 0.0, 0.0]
 [decorations]
 title_active = [0.14117648, 0.14117648, 0.14117648, 1.0]
 title_inactive = [0.14117648, 0.14117648, 0.14117648, 1.0]
-border_active = [0.3764706, 0.3764706, 0.3764706, 0.2509804]
-border_inactive = [0.3764706, 0.3764706, 0.3764706, 0.2509804]
+border_active = [0.2, 0.2, 0.2, 1.0]
+border_inactive = [0.2, 0.2, 0.2, 1.0]
 ```
 
 ## Validation and precedence
@@ -43,7 +43,7 @@ border_inactive = [0.3764706, 0.3764706, 0.3764706, 0.2509804]
 
 All animation and decoration color fields reload live:
 
-- **Colors** (`[decorations]`): Four floats in `[0.0, 1.0]`. `title_*` fill the title bar and need opaque alpha `1.0`; `border_*` color the outline drawn over the window's outermost pixels and may be translucent. The defaults are ThornyUI's dark title bar and window outline. Maximized and fullscreen windows have no outline.
+- **Colors** (`[decorations]`): Four floats in `[0.0, 1.0]`. `title_*` fill the title bar and need opaque alpha `1.0`; `border_*` color the outline drawn over the window's outermost pixels and may be translucent. The defaults are ThornyUI's dark title bar and a solid `#333333` outline. Maximized and fullscreen windows have no outline.
 - **Animations** (`[animations]`): `duration_scale` is in `[0.0, 2.0]` (`0.0` disables transitions; effective duration caps at 600 ms). `curve` takes four cubic-bezier control points in `[0.0, 1.0]`. Changing animation settings finishes running transitions immediately.
 
 ## Layer blur

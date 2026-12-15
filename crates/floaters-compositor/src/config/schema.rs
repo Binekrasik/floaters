@@ -158,19 +158,18 @@ pub(crate) struct Decorations {
 }
 /// `#242424`, the title bar of a `ThornyUI` window in the dark theme.
 const TITLE_FILL: [f32; 4] = [36.0 / 255.0, 36.0 / 255.0, 36.0 / 255.0, 1.0];
-/// `#60606040`, the outline of a `ThornyUI` window in the dark theme.
-const OUTLINE: [f32; 4] = [96.0 / 255.0, 96.0 / 255.0, 96.0 / 255.0, 64.0 / 255.0];
+/// `#333333`, a solid grey outline.
+const OUTLINE: [f32; 4] = [51.0 / 255.0, 51.0 / 255.0, 51.0 / 255.0, 1.0];
 impl Default for Decorations {
     fn default() -> Self {
         Self {
             // ThornyUI's dark title bar: its faint fill over the opaque window background.
             title_active: TITLE_FILL,
             title_inactive: TITLE_FILL,
-            // ThornyUI's window outline, translucent over the window's edge.
             border_active: OUTLINE,
             border_inactive: OUTLINE,
             border_width: 1,
-            title_height: 32,
+            title_height: 34,
             shadow_radius: 20,
         }
     }
