@@ -308,6 +308,9 @@ pub(crate) struct StylusState {
     /// Whether the stylus moved the pointer last, which hides the pointer's cursor until the
     /// mouse moves so the stylus dot stays the only cursor.
     pub(crate) drives_pointer: bool,
+    /// Where the mouse left the pointer before the stylus took it over; mouse input puts the
+    /// pointer back there, so the mouse and the stylus each keep their own position.
+    pub(crate) mouse_position: Option<Point<f64, Logical>>,
     /// Whether the pointer's cursor, as the stylus found it, is hidden by the client beneath.
     pointer_cursor_hidden: bool,
     /// Bounds of the stylus cursor as last damaged, so a change that skips damage is still
@@ -325,6 +328,7 @@ impl Default for StylusState {
             active: None,
             acceleration: crate::config::schema::StylusAcceleration::default(),
             drives_pointer: false,
+            mouse_position: None,
             pointer_cursor_hidden: false,
             damaged_bounds: None,
             id: Id::new(),
@@ -763,11 +767,8 @@ impl State {
     fn position_stylus_for_interaction(&mut self, position: Point<f64, Logical>) {
         let old_cursor =
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
+        self.drive_pointer_with_stylus();
         self.pointer_location = position;
-        if !self.stylus.drives_pointer {
-            self.stylus.drives_pointer = true;
-            self.update_cursor();
-        }
         self.request_cursor_update(old_cursor);
     }
 
@@ -798,11 +799,26 @@ impl State {
         if self.mouse_holds_pointer() {
             return;
         }
+        self.drive_pointer_with_stylus();
+        self.motion(position, time);
+    }
+
+    /// Hands the pointer to the stylus, remembering where the mouse left it.
+    fn drive_pointer_with_stylus(&mut self) {
         if !self.stylus.drives_pointer {
+            self.stylus.mouse_position = Some(self.pointer_location);
             self.stylus.drives_pointer = true;
             self.update_cursor();
         }
-        self.motion(position, time);
+    }
+
+    /// Whether the stylus holds a pointer button, so mouse input must not move the pointer
+    /// out from under it.
+    pub(crate) fn stylus_holds_pointer(&self) -> bool {
+        self.stylus
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.pointer_buttons.is_empty())
     }
 
     fn stylus_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {

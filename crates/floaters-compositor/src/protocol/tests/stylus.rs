@@ -40,6 +40,36 @@ fn stylus_dot_hides_with_the_pointer_cursor_of_a_client_without_tablet_support()
     Ok(())
 }
 
+#[test]
+fn the_mouse_takes_the_pointer_back_where_it_left_it() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, _, _) = window_client(&mut display, &mut state, false)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+
+    state.motion((900.0, 600.0).into(), 1);
+    stylus_to(&mut state, 200.0, 200.0);
+    stylus_to(&mut state, 250.0, 220.0);
+    assert_eq!(state.pointer_location, (250.0, 220.0).into());
+    state.stylus_proximity(
+        synthetic_tablet(),
+        synthetic_tool(),
+        (250.0, 220.0).into(),
+        false,
+        StylusAxes::default(),
+        2,
+    );
+    state.reveal_pointer();
+    assert!(!state.stylus.drives_pointer);
+    assert_eq!(
+        state.pointer_location,
+        (900.0, 600.0).into(),
+        "the mouse resumes from its own position, not the pen's"
+    );
+    Ok(())
+}
+
 /// A window client with a tablet seat, and the stylus over its window at (200, 200). Returns
 /// the client's wire and its `zwp_tablet_tool_v2` id; the client's next free id is 17.
 fn tablet_client(

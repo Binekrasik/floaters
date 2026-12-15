@@ -779,10 +779,21 @@ impl State {
         self.request_cursor_update(old);
         self.sync_capture_cursors(true);
     }
-    /// Shows the pointer's cursor again after the stylus hid it; called on mouse input.
+    /// Gives the pointer back to the mouse after the stylus drove it: the pointer returns to
+    /// where the mouse left it and shows its cursor again. Called on mouse input.
     pub(crate) fn reveal_pointer(&mut self) {
-        if self.stylus.drives_pointer {
-            self.stylus.drives_pointer = false;
+        if !self.stylus.drives_pointer {
+            return;
+        }
+        self.stylus.drives_pointer = false;
+        let mouse = self.stylus.mouse_position.take();
+        if let Some(position) = mouse
+            .filter(|_| !self.stylus_holds_pointer() && !self.is_window_operation_active())
+            .and_then(|position| self.clamp_pointer_position(position))
+        {
+            self.update_cursor();
+            self.motion(position, self.clock.now().as_millis());
+        } else {
             self.update_cursor();
         }
     }
