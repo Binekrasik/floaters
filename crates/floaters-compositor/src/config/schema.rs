@@ -156,13 +156,19 @@ pub(crate) struct Decorations {
     pub(crate) title_height: u32,
     pub(crate) shadow_radius: u32,
 }
+/// `#242424`, the title bar of a `ThornyUI` window in the dark theme.
+const TITLE_FILL: [f32; 4] = [36.0 / 255.0, 36.0 / 255.0, 36.0 / 255.0, 1.0];
+/// `#60606040`, the outline of a `ThornyUI` window in the dark theme.
+const OUTLINE: [f32; 4] = [96.0 / 255.0, 96.0 / 255.0, 96.0 / 255.0, 64.0 / 255.0];
 impl Default for Decorations {
     fn default() -> Self {
         Self {
-            title_active: [0.16, 0.21, 0.30, 1.0],
-            title_inactive: [0.14, 0.16, 0.20, 1.0],
-            border_active: [0.32, 0.46, 0.68, 1.0],
-            border_inactive: [0.22, 0.25, 0.31, 1.0],
+            // ThornyUI's dark title bar: its faint fill over the opaque window background.
+            title_active: TITLE_FILL,
+            title_inactive: TITLE_FILL,
+            // ThornyUI's window outline, translucent over the window's edge.
+            border_active: OUTLINE,
+            border_inactive: OUTLINE,
             border_width: 1,
             title_height: 32,
             shadow_radius: 20,
@@ -772,21 +778,25 @@ fn validate_stylus_acceleration(curve: &StylusAcceleration) -> Result<(), Diagno
 
 fn validate_visuals(document: &Document) -> Result<(), Diagnostic> {
     let d = &document.decorations;
-    for (field, color) in [
-        ("title_active", d.title_active),
-        ("title_inactive", d.title_inactive),
-        ("border_active", d.border_active),
-        ("border_inactive", d.border_inactive),
+    for (field, color, opaque) in [
+        ("title_active", d.title_active, true),
+        ("title_inactive", d.title_inactive, true),
+        ("border_active", d.border_active, false),
+        ("border_inactive", d.border_inactive, false),
     ] {
         if color
             .into_iter()
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-            || color[3].to_bits() != 1.0f32.to_bits()
+            || (opaque && color[3].to_bits() != 1.0f32.to_bits())
         {
             return Err(error(
                 "out_of_range",
                 &format!("decorations.{field}"),
-                "Colors are four finite components in [0, 1], with opaque alpha 1",
+                if opaque {
+                    "Colors are four finite components in [0, 1], with opaque alpha 1"
+                } else {
+                    "Colors are four finite components in [0, 1]"
+                },
             ));
         }
     }

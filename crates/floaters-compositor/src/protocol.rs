@@ -390,6 +390,7 @@ impl State {
         crate::capture::init(&display);
         crate::fifo::init(&display);
         crate::tearing::init(&display);
+        crate::title_bar::start_icon_loader(&handle, Self::request_redraw);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -1338,7 +1339,7 @@ impl State {
                         external_id,
                         surface: WindowSurface::Wayland(surface),
                         last_frame_size: None,
-                        decoration: Decoration::new(self.title_font.clone()),
+                        decoration: Decoration::new(),
                         snapshot: crate::animations::Snapshot::default(),
                         probe: crate::responsiveness::Probe::default(),
                         foreign_toplevel: None,

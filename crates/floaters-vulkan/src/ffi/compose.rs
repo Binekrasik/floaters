@@ -8,7 +8,7 @@
 //! dispatches only the tiles it has commands for. GPU work therefore scales with the
 //! commands each tile needs rather than with tiles times batch length. Encoding allocates
 //! and never touches Vulkan handles.
-use super::{Draw, Image};
+use super::{Draw, Image, RoundedMask};
 use crate::Error;
 use smithay::backend::renderer::TextureFilter;
 use std::{collections::HashMap, hash::Hash, ops::Range, rc::Rc};
@@ -23,7 +23,7 @@ pub(super) fn max_batches() -> u32 {
     u32::try_from(crate::MAX_COMMANDS.div_ceil(BATCH_TEXTURES)).expect("batch bound fits u32")
 }
 /// Size of one std430 `Command` record in `compose.comp`.
-const COMMAND_BYTES: usize = 112;
+const COMMAND_BYTES: usize = 128;
 /// Words in one tile record: packed tile coordinate, first list word, list length.
 const RECORD_WORDS: usize = 3;
 
@@ -92,6 +92,7 @@ struct Command<'a> {
     color: [f32; 4],
     rect: [u32; 4],
     texture: Option<(&'a Rc<Image>, TextureFilter)>,
+    mask: Option<RoundedMask>,
     /// Range of `[x0, y0, x1, y1)` rectangles in the encoder's replacement list where this
     /// command writes every pixel without reading the target.
     replaces: Range<usize>,
@@ -349,6 +350,7 @@ fn expand<'a>(
                     color: *color,
                     rect,
                     texture: None,
+                    mask: None,
                     replaces: replacing.len() - 1..replacing.len(),
                 });
             }
@@ -360,6 +362,7 @@ fn expand<'a>(
             scissors,
             opaque,
             filter,
+            mask,
         } => {
             if vertices.iter().flatten().any(|value| !value.is_finite()) {
                 return;
@@ -380,25 +383,77 @@ fn expand<'a>(
                 (Shape::Triangles { positions, uvs }, bounds)
             };
             let coverage = Coverage::of(shape, *color, image.as_deref());
+            let solid = mask.map_or_else(Vec::new, solid_parts);
             for rect in scissors.iter().filter_map(|scissor| clip(*scissor, bounds)) {
                 let start = replacing.len();
-                match coverage {
-                    Coverage::Blended => {}
-                    Coverage::Opaque => replacing.push(rect),
-                    Coverage::OpaqueRegions => {
-                        replacing.extend(opaque.iter().filter_map(|region| clip(*region, rect)));
+                let replaced = match coverage {
+                    Coverage::Blended => Vec::new(),
+                    Coverage::Opaque => vec![rect],
+                    Coverage::OpaqueRegions => opaque
+                        .iter()
+                        .filter_map(|region| clip(*region, rect))
+                        .collect(),
+                };
+                if mask.is_some() {
+                    // Only the parts of the clip that cover whole pixels replace the target.
+                    for part in &replaced {
+                        replacing.extend(solid.iter().filter_map(|inner| intersect(*inner, *part)));
                     }
+                } else {
+                    replacing.extend(replaced);
                 }
                 commands.push(Command {
                     shape,
                     color: *color,
                     rect,
                     texture: image.as_ref().map(|image| (image, *filter)),
+                    mask: *mask,
                     replaces: start..replacing.len(),
                 });
             }
         }
     }
+}
+
+/// The `[x0, y0, x1, y1)` pixel rectangles a rounded clip covers completely: its bounds without
+/// the corner squares, as one rectangle across and one down. Pixels outside the clip's
+/// integral bounds are never covered completely.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clip bounds are clamped to non-negative frame coordinates before conversion"
+)]
+fn solid_parts(mask: RoundedMask) -> Vec<[u32; 4]> {
+    let [x0, y0, x1, y1] = mask.bounds;
+    let half = ((x1 - x0).min(y1 - y0) / 2.0).max(0.0);
+    let radius = mask.radius.clamp(0.0, half);
+    let pixel = |value: f32| value.clamp(0.0, f32::from(u16::MAX)) as u32;
+    let (left, top, right, bottom) = (
+        pixel(x0.ceil()),
+        pixel(y0.ceil()),
+        pixel(x1.floor()),
+        pixel(y1.floor()),
+    );
+    let (inner_left, inner_top) = (pixel((x0 + radius).ceil()), pixel((y0 + radius).ceil()));
+    let (inner_right, inner_bottom) = (pixel((x1 - radius).floor()), pixel((y1 - radius).floor()));
+    [
+        [inner_left, top, inner_right, bottom],
+        [left, inner_top, right, inner_bottom],
+    ]
+    .into_iter()
+    .filter(|[left, top, right, bottom]| left < right && top < bottom)
+    .collect()
+}
+
+/// The overlap of two `[x0, y0, x1, y1)` rectangles, if any.
+fn intersect(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let rect = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
 }
 
 /// Where a quad's result ignores the pixels beneath it.
@@ -576,7 +631,13 @@ fn write_command(
     let slot = slot
         .map_or(Ok(0), u32::try_from)
         .map_err(|_| Error::Invalid("texture slot"))?;
-    for value in [kind, slot, coverage, 0] {
+    let (bounds, radius) = command
+        .mask
+        .map_or(([0.0; 4], -1.0_f32), |mask| (mask.bounds, mask.radius));
+    for value in [kind, slot, coverage, radius.to_bits()] {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    for value in bounds {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }
     debug_assert_eq!(bytes.len() - start, COMMAND_BYTES);
@@ -768,6 +829,21 @@ impl Bins {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rounded_clips_replace_only_pixels_away_from_their_corners() {
+        let mask = RoundedMask {
+            bounds: [10.0, 20.0, 50.0, 40.0],
+            radius: 4.5,
+        };
+        assert_eq!(solid_parts(mask), vec![[15, 20, 45, 40], [10, 25, 50, 35]]);
+        let tiny = RoundedMask {
+            bounds: [0.0, 0.0, 6.0, 4.0],
+            radius: 9.0,
+        };
+        assert_eq!(solid_parts(tiny), vec![[2, 0, 4, 4]]);
+        assert_eq!(intersect([0, 0, 4, 4], [4, 0, 8, 4]), None);
+    }
+
     fn solid(rect: [f32; 4], scissors: Vec<[u32; 4]>, size: (u32, u32)) -> Draw {
         let ndc = |x: f32, extent: u32| x / f32::from(u16::try_from(extent).unwrap()) * 2.0 - 1.0;
         let (x0, y0) = (ndc(rect[0], size.0), ndc(rect[1], size.1));
@@ -787,6 +863,7 @@ mod tests {
             scissors: super::super::RectList::Heap(scissors),
             opaque: super::super::RectList::new(),
             filter: TextureFilter::Linear,
+            mask: None,
         }
     }
 

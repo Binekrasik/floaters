@@ -41,6 +41,7 @@ mod surface_scale;
 mod switcher;
 mod tearing;
 mod text;
+mod title_bar;
 mod toplevel_drag;
 mod toplevel_icon;
 mod touch;

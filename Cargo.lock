@@ -1160,13 +1160,14 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "floaters-compositor"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "chrono",
  "drm-ffi",
  "floaters-core",
+ "floaters-icons",
  "floaters-ipc",
  "floaters-protocols",
  "floaters-render",
@@ -1183,6 +1184,7 @@ dependencies = [
  "sha2",
  "signal-hook-registry",
  "smithay",
+ "thornyui",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
@@ -1192,14 +1194,14 @@ dependencies = [
 
 [[package]]
 name = "floaters-core"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "floaters-display"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "floaters-ipc",
@@ -1212,8 +1214,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "floaters-icons"
+version = "0.4.0-dev"
+dependencies = [
+ "freedesktop-icons",
+ "thornyui",
+]
+
+[[package]]
 name = "floaters-ipc"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -1222,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-latency"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "rustix 1.1.6",
@@ -1234,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-protocols"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "wayland-backend",
  "wayland-client",
@@ -1244,14 +1254,14 @@ dependencies = [
 
 [[package]]
 name = "floaters-render"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "floaters-core",
 ]
 
 [[package]]
 name = "floaters-shell"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -1260,9 +1270,9 @@ dependencies = [
  "async-io",
  "chrono",
  "env_logger",
+ "floaters-icons",
  "floaters-ipc",
  "floaters-protocols",
- "freedesktop-icons",
  "futures-lite",
  "image",
  "pollster",
@@ -1282,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-vulkan"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "ash",
  "ash-window",
@@ -1296,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-warden"
-version = "0.3.3-dev"
+version = "0.4.0-dev"
 dependencies = [
  "aes",
  "anyhow",

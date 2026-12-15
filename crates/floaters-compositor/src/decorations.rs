@@ -3,8 +3,8 @@ use crate::actions::Action;
 use floaters_core::{Placement, Rect, ResizeEdge};
 use smithay::input::pointer::CursorIcon;
 
-pub(crate) const BUTTON_WIDTH: i32 = 40;
-pub(crate) const BUTTONS_WIDTH: i32 = 120;
+pub(crate) const BUTTON_WIDTH: i32 = crate::title_bar::BUTTON_WIDTH;
+pub(crate) const BUTTONS_WIDTH: i32 = BUTTON_WIDTH * 3;
 /// Width of the server-side resize border inside a window's edges.
 const BORDER: f64 = 5.0;
 /// Width of the invisible band outside a floating window's edges where touch and stylus

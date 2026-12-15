@@ -1,5 +1,5 @@
 #version 450
-layout(push_constant) uniform Push { vec4 vertices[4]; vec4 color; uint textured; } p;
+layout(push_constant) uniform Push { vec4 vertices[4]; vec4 color; uint textured; float radius; vec4 mask; } p;
 layout(location=0) out vec2 uv;
 void main() {
     vec4 vertex;

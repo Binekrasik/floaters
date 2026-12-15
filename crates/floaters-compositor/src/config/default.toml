@@ -20,10 +20,10 @@ schema_version = 1
 # color_bias = [0.0, 0.0, 0.0]
 
 # [decorations]
-# title_active = [0.16, 0.21, 0.30, 1.0]
-# title_inactive = [0.14, 0.16, 0.20, 1.0]
-# border_active = [0.32, 0.46, 0.68, 1.0]
-# border_inactive = [0.22, 0.25, 0.31, 1.0]
+# title_active = [0.14117648, 0.14117648, 0.14117648, 1.0]
+# title_inactive = [0.14117648, 0.14117648, 0.14117648, 1.0]
+# border_active = [0.3764706, 0.3764706, 0.3764706, 0.2509804]
+# border_inactive = [0.3764706, 0.3764706, 0.3764706, 0.2509804]
 
 # Unset keyboard fields come from the system's layout configuration.
 # [keyboard]

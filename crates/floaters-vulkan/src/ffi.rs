@@ -40,6 +40,9 @@ use std::{
 };
 
 const WAIT_NS: u64 = 5_000_000_000;
+/// Size of the quad shaders' push constants: four vertices, the color, the texture flag, the
+/// clip radius and, at offset 96, the clip rectangle.
+const PUSH_BYTES: usize = 112;
 const FORMATS: [Fourcc; 4] = [
     Fourcc::Argb8888,
     Fourcc::Xrgb8888,
@@ -52,7 +55,7 @@ fn opaque_format(format: Fourcc) -> bool {
 }
 
 /// A rectangle `[x0, y0, x1, y1)` in target pixels with circular corners of `radius`
-/// pixels, which the blur shaders clamp to half the shorter side.
+/// pixels, which the shaders clamp to half the shorter side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RoundedMask {
     pub(super) bounds: [f32; 4],
@@ -133,6 +136,8 @@ pub(super) enum Draw {
         /// `[x, y, w, h]` target rectangles where the source is opaque before `color` applies.
         opaque: RectList,
         filter: TextureFilter,
+        /// Clips the quad to a rounded shape; edge pixels blend by their coverage.
+        mask: Option<RoundedMask>,
     },
 }
 
@@ -2096,6 +2101,7 @@ impl Engine {
             filter,
             color,
             scissors,
+            mask,
             ..
         } = draw
         else {
@@ -2137,7 +2143,7 @@ impl Engine {
                 *bound_set = set;
             }
         }
-        let mut push = [0u8; 84];
+        let mut push = [0u8; PUSH_BYTES];
         for (output, value) in push
             .as_chunks_mut::<4>()
             .0
@@ -2146,8 +2152,13 @@ impl Engine {
         {
             output.copy_from_slice(&value.to_ne_bytes());
         }
-        push[80..].copy_from_slice(&u32::from(image.is_some()).to_ne_bytes());
-        // SAFETY: The initialized 84-byte payload exactly matches both shaders' push-constant declaration.
+        push[80..84].copy_from_slice(&u32::from(image.is_some()).to_ne_bytes());
+        let (bounds, radius) = mask.map_or(([0.0; 4], -1.0), |mask| (mask.bounds, mask.radius));
+        push[84..88].copy_from_slice(&radius.to_ne_bytes());
+        for (output, value) in push[96..].as_chunks_mut::<4>().0.iter_mut().zip(bounds) {
+            output.copy_from_slice(&value.to_ne_bytes());
+        }
+        // SAFETY: The initialized payload exactly matches both shaders' push-constant declaration.
         unsafe {
             self.device.raw.cmd_push_constants(
                 flight.command,
@@ -4563,7 +4574,7 @@ fn create_pipelines(device: &Rc<Device>) -> Result<Pipelines, Error> {
     let layouts = [pipelines.descriptor];
     let constants = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-        .size(84)];
+        .size(u32::try_from(PUSH_BYTES).expect("small push constant block"))];
     // SAFETY: Descriptor layout is live and the guaranteed push constant limit is at least 128 bytes.
     pipelines.layout = unsafe {
         device.raw.create_pipeline_layout(

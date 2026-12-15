@@ -11,6 +11,7 @@
 #extension GL_EXT_shader_image_load_formatted : require
 
 #include "dither.glsl"
+#include "rounded.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -24,6 +25,9 @@ struct Command {
     vec4 color;
     ivec4 rect;
     uvec4 meta;
+    // Rounded clip [x0, y0, x1, y1) in target pixels; its radius is meta.w's float bits,
+    // negative without a clip.
+    vec4 mask;
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer Commands { Command commands[]; };
@@ -141,6 +145,7 @@ void main() {
             // The slot comes from the same command for every invocation, so it is dynamically uniform.
             source *= textureLod(textures[commands[i].meta.y], uv, 0.0);
         }
+        source *= rounded_coverage(point, commands[i].mask, uintBitsToFloat(commands[i].meta.w));
         if (!loaded) {
             // An opaque source ignores the target: source + color * 0 equals source.
             if (source.a < 1.0) {

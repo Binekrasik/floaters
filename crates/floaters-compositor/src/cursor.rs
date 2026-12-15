@@ -666,14 +666,20 @@ mod gpu_tests {
         let frame = &cursor.scaled[&(180, CursorIcon::Default)][0];
         for scale in [1.0, 1.5, 2.0] {
             let geometry = element.geometry(scale.into());
-            assert_eq!(geometry.size, frame.size.to_logical(1, Transform::Normal).to_physical(1));
+            assert_eq!(
+                geometry.size,
+                frame.size.to_logical(1, Transform::Normal).to_physical(1)
+            );
             assert_eq!(
                 geometry.loc,
                 Point::from((15 + 5 - frame.hotspot.x, 31 + 7 - frame.hotspot.y))
             );
         }
         let wrapped = crate::scene::scaled::wrap(vec![element.into()], placement);
-        assert!(matches!(wrapped[..], [crate::scene::SceneElement::Cursor(_)]));
+        assert!(matches!(
+            wrapped[..],
+            [crate::scene::SceneElement::Cursor(_)]
+        ));
         Ok(())
     }
 }

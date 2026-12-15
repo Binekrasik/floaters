@@ -192,6 +192,9 @@ def check_modifier_actions(session, name, fixed):
     print(f"{name}: modifier move, four locked resize corners and grabbing cursor passed", flush=True)
 
 
+CORNER = 10
+
+
 def check_delayed_resize(session, process):
     x, y, width, height = session.window()["geometry"]
     point = (x + width - 2, y + height - 2)
@@ -211,6 +214,14 @@ def check_delayed_resize(session, process):
         with Image.open(session.artifacts / "delayed-original.png") as image:
             border = image.convert("RGB").getpixel((x + width, y + title_height + 12))
             original = image.convert("RGB").crop((x, y + title_height, x + width, y + height))
+        # The outline covers the window's outermost pixels and the bottom corners are rounded.
+        # The client keeps a plain margin there, so rebuild those pixels from their neighbours.
+        original.paste(original.crop((1, 0, 2, original.height)), (0, 0))
+        original.paste(original.crop((original.width - 2, 0, original.width - 1, original.height)),
+                       (original.width - 1, 0))
+        margin_row = original.crop((0, original.height - CORNER - 1, original.width, original.height - CORNER))
+        for row in range(original.height - CORNER, original.height):
+            original.paste(margin_row, (0, row))
         for index, (dw, dh) in enumerate([(80, 60), (-80, -60), (80, -60), (-80, 60)]):
             current = session.window()["geometry"]
             point = (x + current[2] - 2, y + current[3] - 2)
@@ -252,6 +263,10 @@ def check_delayed_resize(session, process):
             difference = ImageChops.difference(actual, expected)
             # The compositor cursor overlaps the bottom-right resize corner in the capture.
             difference.paste(0, (actual.width - 16, actual.height - 16, actual.width, actual.height))
+            for box in [(0, 0, 1, actual.height), (actual.width - 1, 0, actual.width, actual.height),
+                        (0, actual.height - 1, actual.width, actual.height),
+                        (0, actual.height - CORNER, CORNER, actual.height)]:
+                difference.paste(0, box)
             assert difference.getbbox() is None, (name, difference.getbbox())
         print("delayed client: native pixels, clipping and right/bottom/corner copies passed", flush=True)
     finally:

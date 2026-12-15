@@ -870,6 +870,7 @@ fn quad(image: &Rc<Image>, scissor: [u32; 4], canvas: &Image, opaque: bool) -> D
             list
         },
         filter: TextureFilter::Nearest,
+        mask: None,
     }
 }
 

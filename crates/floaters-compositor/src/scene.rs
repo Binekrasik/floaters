@@ -48,10 +48,13 @@ use smithay::{
 use std::time::Duration;
 
 pub(crate) mod blur;
+mod decoration;
 mod edges;
 pub(crate) mod effects;
 pub(crate) mod scaled;
 pub(crate) mod scanout;
+
+pub(crate) use decoration::Decoration;
 
 render_elements! {
     #[derive(Debug)]
@@ -68,744 +71,16 @@ render_elements! {
     Backdrop=blur::BackdropElement,
     Scoped=blur::ScopedElement,
     Unoccluded=blur::UnoccludedElement,
-    Border=BorderElement,
-    Shadow=ShadowElement,
+    Outline=decoration::OutlineElement,
+    Shadow=decoration::ShadowElement,
+    Clipped=decoration::ClippedElement,
     Scaled=scaled::ScaledElement,
-}
-
-/// Draws a 1 px window border (four edge strips) as a single render element.
-#[derive(Debug)]
-pub(crate) struct BorderElement {
-    id: smithay::backend::renderer::element::Id,
-    commit: smithay::backend::renderer::utils::CommitCounter,
-    rect: Rectangle<i32, smithay::utils::Physical>,
-    color: Color32F,
-}
-
-impl smithay::backend::renderer::element::Element for BorderElement {
-    fn id(&self) -> &smithay::backend::renderer::element::Id {
-        &self.id
-    }
-    fn current_commit(&self) -> smithay::backend::renderer::utils::CommitCounter {
-        self.commit
-    }
-    fn src(&self) -> Rectangle<f64, smithay::utils::Buffer> {
-        Rectangle::from_size((f64::from(self.rect.size.w), f64::from(self.rect.size.h)).into())
-    }
-    fn geometry(
-        &self,
-        scale: smithay::utils::Scale<f64>,
-    ) -> Rectangle<i32, smithay::utils::Physical> {
-        if scale == smithay::utils::Scale::from(1.0) {
-            self.rect
-        } else {
-            self.rect.to_f64().upscale(scale).to_i32_round()
-        }
-    }
-    fn alpha(&self) -> f32 {
-        self.color.a()
-    }
-    fn kind(&self) -> Kind {
-        Kind::Unspecified
-    }
-}
-
-impl smithay::backend::renderer::element::RenderElement<VulkanRenderer> for BorderElement {
-    fn draw(
-        &self,
-        frame: &mut <VulkanRenderer as smithay::backend::renderer::RendererSuper>::Frame<'_, '_>,
-        _src: Rectangle<f64, smithay::utils::Buffer>,
-        dst: Rectangle<i32, smithay::utils::Physical>,
-        damage: &[Rectangle<i32, smithay::utils::Physical>],
-        _opaque_regions: &[Rectangle<i32, smithay::utils::Physical>],
-    ) -> std::result::Result<(), floaters_vulkan::Error> {
-        use smithay::backend::renderer::Frame as _;
-        let w = dst.size.w;
-        let h = dst.size.h;
-        if w <= 0 || h <= 0 {
-            return Ok(());
-        }
-        let mut clipped = Vec::with_capacity(damage.len());
-        let strips = [
-            Rectangle::new((0, 0).into(), (w, 1).into()),
-            Rectangle::new((0, h.saturating_sub(1)).into(), (w, 1).into()),
-            Rectangle::new((0, 1).into(), (1, h.saturating_sub(2)).into()),
-            Rectangle::new(
-                (w.saturating_sub(1), 1).into(),
-                (1, h.saturating_sub(2)).into(),
-            ),
-        ];
-        for local in strips {
-            if local.size.w <= 0 || local.size.h <= 0 {
-                continue;
-            }
-            clipped.clear();
-            for rect in damage {
-                if let Some(mut hit) = rect.intersection(local) {
-                    hit.loc.x -= local.loc.x;
-                    hit.loc.y -= local.loc.y;
-                    clipped.push(hit);
-                }
-            }
-            if !clipped.is_empty() {
-                let target = Rectangle::new(
-                    (
-                        dst.loc.x.saturating_add(local.loc.x),
-                        dst.loc.y.saturating_add(local.loc.y),
-                    )
-                        .into(),
-                    local.size,
-                );
-                frame.draw_solid(target, &clipped, self.color)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Generates a 44x44 premultiplied ARGB8888 9-slice drop-shadow texture (20 px border + 4 px
-/// constant center strip) matching the ten concentric 2 px quadratic rings.
-fn shadow_nine_slice_pixels(focused: bool) -> Vec<u8> {
-    const SIZE: usize = 44;
-    let strength = if focused { 0.095_f32 } else { 0.045_f32 };
-    let mut pixels = vec![0u8; SIZE * SIZE * 4];
-    for py in 0..SIZE {
-        let dy = if py < 20 {
-            20 - py
-        } else if py >= 24 {
-            py - 23
-        } else {
-            0
-        };
-        for px in 0..SIZE {
-            let dx = if px < 20 {
-                20 - px
-            } else if px >= 24 {
-                px - 23
-            } else {
-                0
-            };
-            let dist = dx.max(dy);
-            if dist == 0 {
-                continue;
-            }
-            let index = (dist - 1) / 2;
-            let alpha = strength
-                * (1.0 - f32::from(u16::try_from(index).expect("ten bands")) / 10.0).powi(2);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "alpha is clamped to 0..=1 so alpha * 255 fits in u8"
-            )]
-            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[(py * SIZE + px) * 4 + 3] = a;
-        }
-    }
-    pixels
-}
-
-/// Draws ten concentric 2 px drop-shadow rings around a floating window as a single render element,
-/// using a cached 44x44 9-slice texture (at most 8 quads) when available.
-#[derive(Debug)]
-pub(crate) struct ShadowElement {
-    id: smithay::backend::renderer::element::Id,
-    commit: smithay::backend::renderer::utils::CommitCounter,
-    rect: Rectangle<i32, smithay::utils::Physical>,
-    focused: bool,
-    texture: Option<floaters_vulkan::VulkanTexture>,
-}
-
-impl smithay::backend::renderer::element::Element for ShadowElement {
-    fn id(&self) -> &smithay::backend::renderer::element::Id {
-        &self.id
-    }
-    fn current_commit(&self) -> smithay::backend::renderer::utils::CommitCounter {
-        self.commit
-    }
-    fn src(&self) -> Rectangle<f64, smithay::utils::Buffer> {
-        Rectangle::from_size((f64::from(self.rect.size.w), f64::from(self.rect.size.h)).into())
-    }
-    fn geometry(
-        &self,
-        scale: smithay::utils::Scale<f64>,
-    ) -> Rectangle<i32, smithay::utils::Physical> {
-        if scale == smithay::utils::Scale::from(1.0) {
-            self.rect
-        } else {
-            self.rect.to_f64().upscale(scale).to_i32_round()
-        }
-    }
-    fn kind(&self) -> Kind {
-        Kind::Unspecified
-    }
-}
-
-impl smithay::backend::renderer::element::RenderElement<VulkanRenderer> for ShadowElement {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "nine-slice texture draw and solid-ring fallback share one element implementation"
-    )]
-    fn draw(
-        &self,
-        frame: &mut <VulkanRenderer as smithay::backend::renderer::RendererSuper>::Frame<'_, '_>,
-        _src: Rectangle<f64, smithay::utils::Buffer>,
-        dst: Rectangle<i32, smithay::utils::Physical>,
-        damage: &[Rectangle<i32, smithay::utils::Physical>],
-        _opaque_regions: &[Rectangle<i32, smithay::utils::Physical>],
-    ) -> std::result::Result<(), floaters_vulkan::Error> {
-        use smithay::backend::renderer::Frame as _;
-        if dst.size.w <= 0 || dst.size.h <= 0 || self.rect.size.w <= 0 || self.rect.size.h <= 0 {
-            return Ok(());
-        }
-        let mut clipped = Vec::with_capacity(damage.len());
-        if let Some(texture) = &self.texture {
-            let unscaled = dst.size == self.rect.size;
-            let (bw, bh) = if unscaled {
-                (20.min(dst.size.w / 2), 20.min(dst.size.h / 2))
-            } else {
-                let sx = f64::from(dst.size.w) / f64::from(self.rect.size.w);
-                let sy = f64::from(dst.size.h) / f64::from(self.rect.size.h);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "scaled 20 px border is bounded by dst size"
-                )]
-                (
-                    ((20.0 * sx).round() as i32).clamp(0, dst.size.w / 2),
-                    ((20.0 * sy).round() as i32).clamp(0, dst.size.h / 2),
-                )
-            };
-            let iw = dst.size.w.saturating_sub(bw * 2);
-            let ih = dst.size.h.saturating_sub(bh * 2);
-            let patches: [(
-                Rectangle<f64, smithay::utils::Buffer>,
-                Rectangle<i32, smithay::utils::Physical>,
-            ); 8] = [
-                (
-                    Rectangle::new((0.0, 0.0).into(), (20.0, 20.0).into()),
-                    Rectangle::new((0, 0).into(), (bw, bh).into()),
-                ),
-                (
-                    Rectangle::new((24.0, 0.0).into(), (20.0, 20.0).into()),
-                    Rectangle::new((dst.size.w - bw, 0).into(), (bw, bh).into()),
-                ),
-                (
-                    Rectangle::new((0.0, 24.0).into(), (20.0, 20.0).into()),
-                    Rectangle::new((0, dst.size.h - bh).into(), (bw, bh).into()),
-                ),
-                (
-                    Rectangle::new((24.0, 24.0).into(), (20.0, 20.0).into()),
-                    Rectangle::new((dst.size.w - bw, dst.size.h - bh).into(), (bw, bh).into()),
-                ),
-                (
-                    Rectangle::new((21.0, 0.0).into(), (2.0, 20.0).into()),
-                    Rectangle::new((bw, 0).into(), (iw, bh).into()),
-                ),
-                (
-                    Rectangle::new((21.0, 24.0).into(), (2.0, 20.0).into()),
-                    Rectangle::new((bw, dst.size.h - bh).into(), (iw, bh).into()),
-                ),
-                (
-                    Rectangle::new((0.0, 21.0).into(), (20.0, 2.0).into()),
-                    Rectangle::new((0, bh).into(), (bw, ih).into()),
-                ),
-                (
-                    Rectangle::new((24.0, 21.0).into(), (20.0, 2.0).into()),
-                    Rectangle::new((dst.size.w - bw, bh).into(), (bw, ih).into()),
-                ),
-            ];
-            for (src_patch, local) in patches {
-                if local.size.w <= 0 || local.size.h <= 0 {
-                    continue;
-                }
-                clipped.clear();
-                for rect in damage {
-                    if let Some(mut hit) = rect.intersection(local) {
-                        hit.loc.x -= local.loc.x;
-                        hit.loc.y -= local.loc.y;
-                        clipped.push(hit);
-                    }
-                }
-                if !clipped.is_empty() {
-                    let target = Rectangle::new(
-                        (
-                            dst.loc.x.saturating_add(local.loc.x),
-                            dst.loc.y.saturating_add(local.loc.y),
-                        )
-                            .into(),
-                        local.size,
-                    );
-                    frame.render_texture_from_to(
-                        texture,
-                        src_patch,
-                        target,
-                        &clipped,
-                        &[],
-                        smithay::utils::Transform::Normal,
-                        1.0,
-                    )?;
-                }
-            }
-            return Ok(());
-        }
-        let strength = if self.focused { 0.095_f32 } else { 0.045_f32 };
-        let unscaled = dst.size == self.rect.size;
-        let sx = f64::from(dst.size.w) / f64::from(self.rect.size.w);
-        let sy = f64::from(dst.size.h) / f64::from(self.rect.size.h);
-        for index in 0..10_i32 {
-            let inset = 18 - index * 2;
-            let alpha = strength
-                * (1.0 - f32::from(u16::try_from(index).expect("ten bands")) / 10.0).powi(2);
-            let color: Color32F = [0.0, 0.0, 0.0, alpha].into();
-            let outer_w = self.rect.size.w.saturating_sub(inset * 2);
-            let outer_h = self.rect.size.h.saturating_sub(inset * 2);
-            let strips = [
-                Rectangle::new((inset, inset).into(), (outer_w, 2).into()),
-                Rectangle::new(
-                    (inset, inset.saturating_add(outer_h - 2)).into(),
-                    (outer_w, 2).into(),
-                ),
-                Rectangle::new((inset, inset + 2).into(), (2, outer_h - 4).into()),
-                Rectangle::new(
-                    (inset.saturating_add(outer_w - 2), inset + 2).into(),
-                    (2, outer_h - 4).into(),
-                ),
-            ];
-            for strip in strips {
-                let local = if unscaled {
-                    strip
-                } else {
-                    Rectangle::new(
-                        (
-                            (f64::from(strip.loc.x) * sx).round(),
-                            (f64::from(strip.loc.y) * sy).round(),
-                        )
-                            .into(),
-                        (
-                            (f64::from(strip.size.w) * sx).round(),
-                            (f64::from(strip.size.h) * sy).round(),
-                        )
-                            .into(),
-                    )
-                    .to_i32_round()
-                };
-                if local.size.w <= 0 || local.size.h <= 0 {
-                    continue;
-                }
-                clipped.clear();
-                for rect in damage {
-                    if let Some(mut hit) = rect.intersection(local) {
-                        hit.loc.x -= local.loc.x;
-                        hit.loc.y -= local.loc.y;
-                        clipped.push(hit);
-                    }
-                }
-                if !clipped.is_empty() {
-                    let target = Rectangle::new(
-                        (
-                            dst.loc.x.saturating_add(local.loc.x),
-                            dst.loc.y.saturating_add(local.loc.y),
-                        )
-                            .into(),
-                        local.size,
-                    );
-                    frame.draw_solid(target, &clipped, color)?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 pub(crate) const TITLE_HEIGHT: i32 = 32;
 
-/// Whether a window placed like this has a border. Maximized and fullscreen windows fill their
-/// output, where a border would only show on the neighbouring one.
-fn bordered(placement: Placement) -> bool {
-    !matches!(placement, Placement::Maximized | Placement::Fullscreen)
-}
-type DecorationCacheKey = (
-    Rect,
-    bool,
-    Placement,
-    Option<crate::actions::Action>,
-    bool,
-    u64,
-);
-
-pub(crate) struct Decoration {
-    settings: crate::config::schema::Decorations,
-    font: Option<ab_glyph::FontArc>,
-    title_texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
-    cached_title: String,
-    cached_width: usize,
-    cached_height: usize,
-    cached_focus: bool,
-    cached_hover: Option<crate::actions::Action>,
-    cached_title_bg: [f32; 4],
-    /// Physical pixels per logical pixel of the window's output, which the title bar is
-    /// rasterized at.
-    scale: crate::config::schema::Scale,
-    cached_scale: crate::config::schema::Scale,
-    /// Size of the title texture in pixels.
-    cached_pixels: (i32, i32),
-    border_id: smithay::backend::renderer::element::Id,
-    border_commit: smithay::backend::renderer::utils::CommitCounter,
-    cached_border: (i32, i32, [f32; 4]),
-    shadow_id: smithay::backend::renderer::element::Id,
-    shadow_commit: smithay::backend::renderer::utils::CommitCounter,
-    cached_shadow: (i32, i32, bool),
-    shadow_textures: [Option<floaters_vulkan::VulkanTexture>; 2],
-    cached_rc: Option<(DecorationCacheKey, Vec<std::rc::Rc<SceneElement>>)>,
-    title_generation: u64,
-}
-impl Decoration {
-    pub(crate) fn new(font: Option<ab_glyph::FontArc>) -> Self {
-        Self {
-            settings: crate::config::schema::Decorations::default(),
-            font,
-            title_texture: None,
-            cached_title: String::new(),
-            cached_width: 0,
-            cached_height: 0,
-            cached_focus: false,
-            cached_hover: None,
-            cached_title_bg: [0.0; 4],
-            scale: crate::config::schema::Scale::ONE,
-            cached_scale: crate::config::schema::Scale::ONE,
-            cached_pixels: (0, 0),
-            border_id: smithay::backend::renderer::element::Id::new(),
-            border_commit: smithay::backend::renderer::utils::CommitCounter::default(),
-            cached_border: (0, 0, [0.0; 4]),
-            shadow_id: smithay::backend::renderer::element::Id::new(),
-            shadow_commit: smithay::backend::renderer::utils::CommitCounter::default(),
-            cached_shadow: (0, 0, false),
-            shadow_textures: [None, None],
-            cached_rc: None,
-            title_generation: 0,
-        }
-    }
-    /// Rasterizes the title bar for an output of `scale` from the next frame on.
-    pub(crate) fn set_scale(&mut self, scale: crate::config::schema::Scale) {
-        self.scale = scale;
-    }
-    pub(crate) fn configure(&mut self, settings: crate::config::schema::Decorations) {
-        if self.settings != settings {
-            self.settings = settings;
-            self.cached_rc = None;
-        }
-    }
-    fn title_color(&self, focused: bool) -> [f32; 4] {
-        if focused {
-            self.settings.title_active
-        } else {
-            self.settings.title_inactive
-        }
-    }
-    /// Appends cached `Rc<SceneElement>`s for the title bar, border and (with `shadows`) drop
-    /// shadow into `out`, avoiding per-frame `Rc` and `Vec` allocations when decoration state is unchanged.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "decoration state of one window in one frame"
-    )]
-    fn push_rc_elements(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        title: &str,
-        rect: Rect,
-        focused: bool,
-        placement: Placement,
-        hover: Option<crate::actions::Action>,
-        shadows: bool,
-        out: &mut Vec<std::rc::Rc<SceneElement>>,
-    ) {
-        let width = i32::try_from(rect.width()).expect("validated width");
-        let height = i32::try_from(rect.height()).expect("validated height");
-        let title_height = TITLE_HEIGHT.min(height).max(1);
-        self.upload_title(
-            renderer,
-            title,
-            usize::try_from(width.clamp(1, 4096)).expect("bounded title width"),
-            usize::try_from(title_height).expect("bounded title height"),
-            focused,
-            hover,
-        );
-        let key = (
-            rect,
-            focused,
-            placement,
-            hover,
-            shadows,
-            self.title_generation,
-        );
-        if let Some((cached_key, cached_elements)) = &self.cached_rc
-            && *cached_key == key
-        {
-            out.extend(cached_elements.iter().cloned());
-            return;
-        }
-        let mut built = Vec::with_capacity(3);
-        let x = rect.x();
-        let y = rect.y();
-        if let Some(texture) = &self.title_texture {
-            built.push(std::rc::Rc::new(
-                texture_in(
-                    (f64::from(x), f64::from(y)),
-                    texture,
-                    self.cached_pixels,
-                    (self.cached_width_logical(), self.cached_height_logical()),
-                    Kind::Unspecified,
-                )
-                .into(),
-            ));
-        }
-        let border_color = if focused {
-            self.settings.border_active
-        } else {
-            self.settings.border_inactive
-        };
-        let border_key = (width, height, border_color);
-        if self.cached_border != border_key {
-            self.cached_border = border_key;
-            self.border_commit.increment();
-        }
-        if bordered(placement) {
-            built.push(std::rc::Rc::new(
-                BorderElement {
-                    id: self.border_id.clone(),
-                    commit: self.border_commit,
-                    rect: Rectangle::new(
-                        (x.saturating_sub(1), y.saturating_sub(1)).into(),
-                        (width.saturating_add(2), height.saturating_add(2)).into(),
-                    ),
-                    color: border_color.into(),
-                }
-                .into(),
-            ));
-        }
-        if shadows && placement == Placement::Floating {
-            let shadow_key = (width, height, focused);
-            if self.cached_shadow != shadow_key {
-                self.cached_shadow = shadow_key;
-                self.shadow_commit.increment();
-            }
-            let slot = usize::from(focused);
-            if self.shadow_textures[slot].is_none() {
-                use smithay::backend::renderer::ImportMem as _;
-                let pixels = shadow_nine_slice_pixels(focused);
-                match renderer.import_memory(
-                    &pixels,
-                    smithay::backend::allocator::Fourcc::Argb8888,
-                    (44, 44).into(),
-                    false,
-                ) {
-                    Ok(texture) => self.shadow_textures[slot] = Some(texture),
-                    Err(error) => tracing::warn!(?error, "upload shadow nine-slice texture"),
-                }
-            }
-            let texture = self.shadow_textures[slot].clone();
-            built.push(std::rc::Rc::new(
-                ShadowElement {
-                    id: self.shadow_id.clone(),
-                    commit: self.shadow_commit,
-                    rect: Rectangle::new(
-                        (x.saturating_sub(20), y.saturating_sub(20)).into(),
-                        (width.saturating_add(40), height.saturating_add(40)).into(),
-                    ),
-                    focused,
-                    texture,
-                }
-                .into(),
-            ));
-        }
-        out.extend(built.iter().cloned());
-        self.cached_rc = Some((key, built));
-    }
-    /// Title bar, border and (with `shadows`) drop shadow of a window at `rect`.
-    #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "decoration state of one window in one frame"
-    )]
-    fn elements(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        title: &str,
-        rect: Rect,
-        focused: bool,
-        placement: Placement,
-        hover: Option<crate::actions::Action>,
-        shadows: bool,
-    ) -> Vec<SceneElement> {
-        let x = rect.x();
-        let y = rect.y();
-        let width = i32::try_from(rect.width()).expect("validated width");
-        let height = i32::try_from(rect.height()).expect("validated height");
-        let mut elements = Vec::with_capacity(3);
-        let title_height = TITLE_HEIGHT.min(height).max(1);
-        self.upload_title(
-            renderer,
-            title,
-            usize::try_from(width.clamp(1, 4096)).expect("bounded title width"),
-            usize::try_from(title_height).expect("bounded title height"),
-            focused,
-            hover,
-        );
-        if let Some(texture) = &self.title_texture {
-            elements.push(
-                texture_in(
-                    (f64::from(x), f64::from(y)),
-                    texture,
-                    self.cached_pixels,
-                    (self.cached_width_logical(), self.cached_height_logical()),
-                    Kind::Unspecified,
-                )
-                .into(),
-            );
-        }
-        let border_color = if focused {
-            self.settings.border_active
-        } else {
-            self.settings.border_inactive
-        };
-        let border_key = (width, height, border_color);
-        if self.cached_border != border_key {
-            self.cached_border = border_key;
-            self.border_commit.increment();
-        }
-        if bordered(placement) {
-            elements.push(
-                BorderElement {
-                    id: self.border_id.clone(),
-                    commit: self.border_commit,
-                    rect: Rectangle::new(
-                        (x.saturating_sub(1), y.saturating_sub(1)).into(),
-                        (width.saturating_add(2), height.saturating_add(2)).into(),
-                    ),
-                    color: border_color.into(),
-                }
-                .into(),
-            );
-        }
-        if shadows && placement == Placement::Floating {
-            elements.extend(self.shadow_elements(rect, focused));
-        }
-        elements
-    }
-    fn cached_width_logical(&self) -> i32 {
-        i32::try_from(self.cached_width).unwrap_or(i32::MAX)
-    }
-    fn cached_height_logical(&self) -> i32 {
-        i32::try_from(self.cached_height).unwrap_or(i32::MAX)
-    }
-    fn upload_title(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        title: &str,
-        width: usize,
-        height: usize,
-        focused: bool,
-        hover: Option<crate::actions::Action>,
-    ) {
-        let bg = self.title_color(focused);
-        if self.cached_title != title
-            || self.cached_width != width
-            || self.cached_height != height
-            || self.cached_focus != focused
-            || self.cached_hover != hover
-            || self.cached_title_bg.map(f32::to_bits) != bg.map(f32::to_bits)
-            || self.cached_scale != self.scale
-        {
-            let placement = ScenePlacement {
-                origin: (0, 0),
-                scale: self.scale,
-                offset: (0, 0),
-            };
-            let physical = placement.rect(Rectangle::<i32, smithay::utils::Logical>::from_size(
-                (
-                    i32::try_from(width).expect("bounded title width"),
-                    i32::try_from(height).expect("bounded title height"),
-                )
-                    .into(),
-            ));
-            let (physical_width, physical_height) = (
-                usize::try_from(physical.size.w)
-                    .unwrap_or(1)
-                    .clamp(1, 4096 * 3),
-                usize::try_from(physical.size.h).unwrap_or(1).max(1),
-            );
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "output scales are at most 3"
-            )]
-            let factor = self.scale.factor() as f32;
-            let pixels = crate::text::title_bar_pixels(
-                self.font.as_ref(),
-                title,
-                physical_width,
-                physical_height,
-                focused,
-                bg,
-                hover,
-                factor,
-            );
-            match TextureBuffer::from_memory(
-                renderer,
-                &pixels,
-                smithay::backend::allocator::Fourcc::Xrgb8888,
-                (
-                    i32::try_from(physical_width).expect("bounded title width"),
-                    i32::try_from(physical_height).expect("bounded title height"),
-                ),
-                false,
-                1,
-                smithay::utils::Transform::Normal,
-                None,
-            ) {
-                Ok(texture) => {
-                    self.title_texture = Some(texture);
-                    self.cached_title = title.into();
-                    self.cached_width = width;
-                    self.cached_height = height;
-                    self.cached_focus = focused;
-                    self.cached_hover = hover;
-                    self.cached_title_bg = bg;
-                    self.cached_scale = self.scale;
-                    self.cached_pixels = (
-                        i32::try_from(physical_width).expect("bounded title width"),
-                        i32::try_from(physical_height).expect("bounded title height"),
-                    );
-                    self.title_generation = self.title_generation.wrapping_add(1);
-                }
-                Err(error) => tracing::warn!(?error, "upload title glyphs"),
-            }
-        }
-    }
-    #[cfg(test)]
-    fn shadow_elements(&mut self, rect: Rect, focused: bool) -> Vec<SceneElement> {
-        let width = i32::try_from(rect.width()).expect("validated width");
-        let height = i32::try_from(rect.height()).expect("validated height");
-        let key = (width, height, focused);
-        if self.cached_shadow != key {
-            self.cached_shadow = key;
-            self.shadow_commit.increment();
-        }
-        vec![
-            ShadowElement {
-                id: self.shadow_id.clone(),
-                commit: self.shadow_commit,
-                rect: Rectangle::new(
-                    (rect.x().saturating_sub(20), rect.y().saturating_sub(20)).into(),
-                    (width.saturating_add(40), height.saturating_add(40)).into(),
-                ),
-                focused,
-                texture: None,
-            }
-            .into(),
-        ]
-    }
-}
 /// How far a window's shadow reaches past its rectangle, in logical pixels.
-const SHADOW_REACH: f64 = 20.0;
+const SHADOW_REACH: f64 = decoration::SHADOW_REACH as f64;
 
 /// Whether a window assigned to `assigned` and drawn at `visual` shows on `output`. It always
 /// shows on its own output, and on any other output that it or its shadow overlaps.
@@ -986,23 +261,37 @@ pub(crate) fn window_snapshot(
             )
         });
     }
-    let mut rc_elements: Vec<std::rc::Rc<SceneElement>> =
-        Vec::with_capacity(elements.len() + if title_height > 0 { 3 } else { 0 });
-    rc_elements.extend(elements.into_iter().map(std::rc::Rc::new));
+    if title_height > 0 && decoration::rounded(placement) {
+        elements = elements
+            .into_iter()
+            .map(|element| decoration::ClippedElement::new(element, rect).into())
+            .collect();
+    }
+    let mut decorations = Vec::with_capacity(3);
     if title_height > 0 {
+        let icon = title_bar_icon(managed);
         managed.surface.with_title(|title| {
-            managed.decoration.push_rc_elements(
+            managed.decoration.push_elements(
                 renderer,
                 title,
+                icon,
                 rect,
                 focused,
                 placement,
                 hover,
                 shadows,
-                &mut rc_elements,
+                &mut decorations,
             );
         });
     }
+    // The outline lies over the window's outermost pixels, so it comes before the content.
+    let outline =
+        usize::from(title_height > 0 && decoration::outlined(placement)).min(decorations.len());
+    let mut rc_elements: Vec<std::rc::Rc<SceneElement>> =
+        Vec::with_capacity(elements.len() + decorations.len());
+    rc_elements.extend(decorations.drain(..outline));
+    rc_elements.extend(elements.into_iter().map(std::rc::Rc::new));
+    rc_elements.extend(decorations);
     let mut buffers = Vec::new();
     retain_buffers(managed.surface.wl_surface(), &mut buffers);
     crate::animations::Snapshot {
@@ -1010,6 +299,27 @@ pub(crate) fn window_snapshot(
         buffers,
         rect: Some(rect),
     }
+}
+/// The icon a window's title bar shows, once it has loaded: the client's
+/// `xdg_toplevel_icon_v1` icon, or the icon of its app ID's desktop entry.
+fn title_bar_icon(managed: &ManagedWindow) -> Option<std::sync::Arc<thornyui::Image>> {
+    let (_, app_id) = managed.surface.metadata();
+    let icon = crate::toplevel_icon::window_icon(managed.surface.wl_surface());
+    let mut spec = String::new();
+    for candidate in [icon.name, icon.path, Some(app_id)].into_iter().flatten() {
+        if candidate.is_empty()
+            || spec
+                .split(floaters_icons::CANDIDATE_SEP)
+                .any(|part| part == candidate)
+        {
+            continue;
+        }
+        if !spec.is_empty() {
+            spec.push(floaters_icons::CANDIDATE_SEP);
+        }
+        spec.push_str(&candidate);
+    }
+    crate::title_bar::icon(&spec, managed.decoration.icon_pixels())
 }
 #[derive(Clone)]
 pub(crate) struct SurfaceBuffer {

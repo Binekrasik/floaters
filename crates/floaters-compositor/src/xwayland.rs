@@ -338,7 +338,7 @@ impl State {
                     surface,
                 },
                 last_frame_size: None,
-                decoration: Decoration::new(self.title_font.clone()),
+                decoration: Decoration::new(),
                 snapshot: crate::animations::Snapshot::default(),
                 probe: crate::responsiveness::Probe::default(),
                 foreign_toplevel: None,

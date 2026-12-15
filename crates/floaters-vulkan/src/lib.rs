@@ -912,6 +912,33 @@ impl VulkanFrame<'_, '_> {
         Ok(())
     }
 
+    /// Clips quads recorded by `draw` to `region`, in frame coordinates, with circular corners
+    /// of `radius` pixels, clamped to half its shorter side. Edge pixels blend by their
+    /// coverage, so the clipped quads are not opaque at the corners. A quad already clipped
+    /// keeps its clip.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a negative or nonfinite radius, or propagates the
+    /// drawing error.
+    pub fn draw_with_rounded_clip(
+        &mut self,
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+        draw: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let clip = self.rounded_mask(region, radius)?;
+        let start = self.commands.len();
+        draw(self)?;
+        for command in self.commands.iter_mut().skip(start) {
+            if let ffi::Draw::Quad { mask, .. } = command
+                && mask.is_none()
+            {
+                *mask = Some(clip);
+            }
+        }
+        Ok(())
+    }
+
     /// Multiply the premultiplied colors of quads recorded by `draw` by `opacity`.
     ///
     /// # Errors
@@ -1015,7 +1042,7 @@ impl VulkanFrame<'_, '_> {
         } else if radius == 0.0 {
             None
         } else {
-            return Err(Error::Invalid("backdrop corner radius"));
+            return Err(Error::Invalid("corner radius"));
         };
         let Some([_, _, width, height]) = self.scissor(region) else {
             return Ok(());
@@ -1086,7 +1113,7 @@ impl VulkanFrame<'_, '_> {
         radius: f32,
     ) -> Result<ffi::RoundedMask, Error> {
         if !radius.is_finite() || radius < 0.0 {
-            return Err(Error::Invalid("backdrop corner radius"));
+            return Err(Error::Invalid("corner radius"));
         }
         let shape = self.transform.transform_rect_in(region, &self.size);
         #[expect(
@@ -1231,6 +1258,7 @@ impl VulkanFrame<'_, '_> {
                 scissors,
                 opaque,
                 filter,
+                mask: None,
             });
         }
         Ok(())

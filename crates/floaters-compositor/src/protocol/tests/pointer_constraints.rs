@@ -78,7 +78,7 @@ fn pointer_client(
             external_id: 1,
             surface: WindowSurface::Wayland(toplevel),
             last_frame_size: None,
-            decoration: Decoration::new(None),
+            decoration: Decoration::new(),
             snapshot: crate::animations::Snapshot::default(),
             probe: crate::responsiveness::Probe::default(),
             foreign_toplevel: None,

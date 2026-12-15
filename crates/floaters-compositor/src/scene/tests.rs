@@ -85,7 +85,7 @@ fn pixel(pixels: &[u8], x: i32, y: i32) -> &[u8] {
 
 #[test]
 fn floating_shadow_stays_centered_on_window_bounds() {
-    let mut decoration = Decoration::new(None);
+    let mut decoration = Decoration::new();
     for rect in [
         Rect::new(100, 120, 800, 632).unwrap(),
         Rect::new(-40, -20, 640, 452).unwrap(),
@@ -115,13 +115,17 @@ fn floating_shadow_pixels_fade_outward_without_gaps() {
     let mut renderer = VulkanRenderer::new_offscreen().unwrap();
     let bounds = Rect::new(22, 20, 20, 24).unwrap();
     let background = SolidColorBuffer::new((64, 64), [1.0; 4]);
-    let mut decoration = Decoration::new(None);
+    let mut decoration = Decoration::new();
     for focused in [false, true] {
-        let mut elements: Vec<_> = decoration
-            .shadow_elements(bounds, focused)
-            .into_iter()
-            .map(|element| MotionElement::new(Rc::new(element), bounds, bounds.into(), (0, 0)))
-            .collect();
+        let shadow: SceneElement = decoration
+            .shadow_element(&mut renderer, bounds, focused)
+            .into();
+        let mut elements = vec![MotionElement::new(
+            Rc::new(shadow),
+            bounds,
+            bounds.into(),
+            (0, 0),
+        )];
         elements.push(MotionElement::new(
             Rc::new(
                 SolidColorRenderElement::from_buffer(
@@ -224,7 +228,7 @@ fn fading_decorations_leave_the_client_background_transparent() {
     let mut renderer = VulkanRenderer::new_offscreen().unwrap();
     let bounds = Rect::new(8, 6, 40, 48).unwrap();
     let content = SolidColorBuffer::new((20, 16), [0.0, 1.0, 0.0, 1.0]);
-    let mut decoration = Decoration::new(None);
+    let mut decoration = Decoration::new();
     for focused in [false, true] {
         for opacity in [0.25, 0.5, 1.0] {
             let mut elements = vec![
@@ -260,8 +264,12 @@ fn fading_decorations_leave_the_client_background_transparent() {
             assert_eq!(client[2], 0);
             assert!((f32::from(client[1]) - 255.0 * opacity).abs() <= 1.0);
             assert_eq!(pixel(&pixels, 36, 43), [0, 0, 0, 255]);
-            for (x, y) in [(16, 5), (7, 43), (48, 43), (16, 54)] {
+            // The outline lies over the window's outermost pixels and stays inside it.
+            for (x, y) in [(16, 6), (8, 20), (47, 43), (30, 53)] {
                 assert!(pixel(&pixels, x, y)[..3].iter().all(|channel| *channel > 0));
+            }
+            for (x, y) in [(16, 5), (7, 43), (48, 43), (30, 54)] {
+                assert_eq!(pixel(&pixels, x, y)[..3], [0, 0, 0], "at ({x}, {y})");
             }
         }
     }
@@ -272,7 +280,7 @@ fn fading_decorations_leave_the_client_background_transparent() {
 fn windows_filling_their_output_have_no_border() {
     let mut renderer = VulkanRenderer::new_offscreen().unwrap();
     let bounds = Rect::new(0, 0, 40, 48).unwrap();
-    let mut decoration = Decoration::new(None);
+    let mut decoration = Decoration::new();
     for (placement, bordered) in [
         (Placement::Floating, true),
         (Placement::Maximized, false),
@@ -281,7 +289,7 @@ fn windows_filling_their_output_have_no_border() {
         let elements = decoration.elements(&mut renderer, "", bounds, true, placement, None, false);
         let borders = elements
             .iter()
-            .filter(|element| matches!(element, SceneElement::Border(_)))
+            .filter(|element| matches!(element, SceneElement::Outline(_)))
             .count();
         assert_eq!(borders, usize::from(bordered), "{placement:?}");
     }

@@ -309,6 +309,78 @@ fn window_opacity(renderer: &mut VulkanRenderer) -> TestResult {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn rounded_clips_cut_opaque_textures_and_solids_at_their_corners() -> TestResult {
+    each_composition(rounded_clip)
+}
+fn rounded_clip(renderer: &mut VulkanRenderer) -> TestResult {
+    let size = (40, 30);
+    let region = [4, 3, 30, 24];
+    let radius = 7.5;
+    let mut target: OffscreenBuffer = renderer.create_buffer(Fourcc::Argb8888, size.into())?;
+    // An opaque format, so the clip alone makes the corners translucent.
+    let white = vec![255_u8; 30 * 24 * 4];
+    let texture = renderer.import_memory(&white, Fourcc::Xrgb8888, (30, 24).into(), false)?;
+    let mut framebuffer = renderer.bind(&mut target)?;
+    let mut frame = renderer.render(&mut framebuffer, size.into(), Transform::Normal)?;
+    let everything = [Rectangle::from_size(size.into())];
+    frame.clear([0.0, 0.0, 1.0, 1.0].into(), &everything)?;
+    let clip = Rectangle::new((region[0], region[1]).into(), (region[2], region[3]).into());
+    frame.draw_with_rounded_clip(clip, radius, |frame| {
+        // A solid under the texture: both are clipped, and the texture must not hide the
+        // corners the clip leaves translucent.
+        frame.draw_solid(
+            clip,
+            &[Rectangle::from_size(clip.size)],
+            [1.0, 0.0, 0.0, 1.0].into(),
+        )?;
+        frame.render_texture_from_to(
+            &texture,
+            Rectangle::from_size((30.0, 24.0).into()),
+            clip,
+            &[Rectangle::from_size(clip.size)],
+            &[Rectangle::from_size(clip.size)],
+            Transform::Normal,
+            1.0,
+        )
+    })?;
+    assert!(
+        frame
+            .draw_with_rounded_clip(clip, -1.0, |_| Ok(()))
+            .is_err()
+    );
+    let _sync = frame.finish()?;
+    let pixels = renderer.readback(&target)?;
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let coverage = rounded_coverage(x, y, region, radius);
+            let at = pixel_index(size, x, y);
+            let [blue, green, red, alpha] =
+                [0, 1, 2, 3].map(|channel| f32::from(pixels[at + channel]));
+            // White over the clipped red over blue, by coverage twice.
+            let expected_blue = 255.0 * (coverage + (1.0 - coverage) * (1.0 - coverage));
+            let expected_green = 255.0 * coverage;
+            let expected_red = 255.0 * (coverage + coverage * (1.0 - coverage));
+            for (actual, expected, name) in [
+                (blue, expected_blue, "blue"),
+                (green, expected_green, "green"),
+                (red, expected_red, "red"),
+            ] {
+                if (actual - expected).abs() > 2.0 {
+                    return Err(format!(
+                        "{name} at ({x}, {y}): {actual} for coverage {coverage}, pixel {:?}",
+                        &pixels[at..at + 4]
+                    )
+                    .into());
+                }
+            }
+            assert_eq!(alpha, 255.0);
+        }
+    }
+    Ok(())
+}
+
 /// Draws translucent solids, scaled and rotated textures with both filters, opacity groups,
 /// an output transform, and [`occluding_batches`].
 fn mixed_scene(renderer: &mut VulkanRenderer) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

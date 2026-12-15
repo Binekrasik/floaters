@@ -493,6 +493,7 @@ fn parser_rejects_unknown_duplicate_nonfinite_and_extreme_values() {
         "[decorations]\ntitle_height=15",
         "[decorations]\nshadow_radius=65",
         "[decorations]\ntitle_active=[1,1,1,0]",
+        "[decorations]\nborder_active=[1,1,1,1.5]",
         "[outputs]\nscale=2",
         "[outputs]\nrules=[{identity={connector='DP-1'},enabled=false,position=[2147483648,0]}]",
         "bindings=[{chord='Ctrl+Alt+BackSpace',action='close'}]",
@@ -508,6 +509,14 @@ fn parser_rejects_unknown_duplicate_nonfinite_and_extreme_values() {
         schema::parse("schema_version=1").unwrap(),
         Document::default()
     );
+}
+
+#[test]
+fn decoration_outlines_may_be_translucent() {
+    let parsed = schema::parse("schema_version=1\n[decorations]\nborder_inactive=[1,1,1,0.25]")
+        .unwrap()
+        .decorations;
+    assert_eq!(parsed.border_inactive, [1.0, 1.0, 1.0, 0.25]);
 }
 
 #[test]
