@@ -1228,3 +1228,51 @@ fn reusing_a_client_cursor_surface_updates_its_hotspot_without_a_commit() -> any
     assert_eq!(state.cursor, CursorImageStatus::default_named());
     Ok(())
 }
+
+#[test]
+fn frames_for_a_superseded_configure_keep_the_newest_floating_size() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, id) = window_client(&mut display, &mut state, false)?;
+    let serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        serial,
+        [0, 0, 160, 150],
+    )?;
+    let output = state.policy.window(id).expect("test window").output();
+    // A 220x200 configure the client never draws is replaced by one back to 160x150, such as a
+    // snap followed at once by a restore.
+    state
+        .policy
+        .move_resize(id, output, Rect::new(100, 100, 220, 200)?)?;
+    state.configure_window(id);
+    let restored = Rect::new(100, 100, 160, 150)?;
+    state.policy.move_resize(id, output, restored)?;
+    state.configure_window(id);
+    // The client acknowledges the newest configure, then its rendering thread commits the frame
+    // it drew for the superseded one.
+    let serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        serial,
+        [0, 0, 220, 200],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        restored
+    );
+    // Once the client draws the newest size, a size it picks itself is adopted again.
+    commit_geometry(&mut display, &mut state, &mut wire, None, [0, 0, 160, 150])?;
+    commit_geometry(&mut display, &mut state, &mut wire, None, [0, 0, 220, 200])?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(100, 100, 220, 200)?
+    );
+    Ok(())
+}

@@ -282,6 +282,8 @@ pub struct VulkanRenderer {
     downscale: TextureFilter,
     upscale: TextureFilter,
     flags: DebugFlags,
+    /// Reusable command scratch vector moved into each `VulkanFrame` and returned on drop/finish.
+    command_scratch: Vec<ffi::Draw>,
 }
 impl VulkanRenderer {
     /// Opens the exact DRM render node, requiring native DMA-BUF and sync-file support.
@@ -354,6 +356,7 @@ impl VulkanRenderer {
             downscale: TextureFilter::Linear,
             upscale: TextureFilter::Linear,
             flags: DebugFlags::empty(),
+            command_scratch: Vec::new(),
         })
     }
     /// Acquires a window render target without blocking; returns `None` while presentation is busy.
@@ -379,6 +382,7 @@ impl VulkanRenderer {
             downscale: TextureFilter::Linear,
             upscale: TextureFilter::Linear,
             flags: DebugFlags::empty(),
+            command_scratch: Vec::new(),
         })
     }
     /// Duplicates the nested presentation worker's eventfd, absent for renderers without a window.
@@ -623,13 +627,14 @@ impl Renderer for VulkanRenderer {
             return Err(Error::Invalid("output size does not match framebuffer"));
         }
         self.engine.check_image(&framebuffer.image)?;
-        self.engine.reap()?;
+        let mut commands = std::mem::take(&mut self.command_scratch);
+        commands.clear();
         Ok(VulkanFrame {
             renderer: self,
             framebuffer,
             size: transform.transform_size(output_size),
             transform,
-            commands: Vec::new(),
+            commands,
             command_count: 0,
             blur_count: 0,
             waits: Vec::new(),
@@ -792,17 +797,22 @@ impl Frame for VulkanFrame<'_, '_> {
         self.renderer.context.clone()
     }
     fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), Error> {
-        let scissors: Vec<_> = at
-            .iter()
-            .filter_map(|rect| self.scissor(*rect))
-            .take(MAX_COMMANDS + 1)
-            .collect();
-        self.reserve(scissors.len())?;
-        self.commands
-            .extend(scissors.into_iter().map(|scissor| ffi::Draw::Clear {
-                color: color.components(),
-                scissor,
-            }));
+        let start = self.commands.len();
+        let mut count = 0usize;
+        for rect in at {
+            if let Some(scissor) = self.scissor(*rect) {
+                count += 1;
+                if self.command_count.saturating_add(count) > MAX_COMMANDS {
+                    self.commands.truncate(start);
+                    return Err(Error::CommandCapacity);
+                }
+                self.commands.push(ffi::Draw::Clear {
+                    color: color.components(),
+                    scissor,
+                });
+            }
+        }
+        self.command_count += count;
         Ok(())
     }
     fn draw_solid(
@@ -858,7 +868,7 @@ impl Frame for VulkanFrame<'_, '_> {
         self.waits.push(sync.clone());
         Ok(())
     }
-    fn finish(self) -> Result<SyncPoint, Error> {
+    fn finish(mut self) -> Result<SyncPoint, Error> {
         let sync =
             self.renderer
                 .engine
@@ -866,7 +876,17 @@ impl Frame for VulkanFrame<'_, '_> {
         for cache in &self.captured {
             cache.0.filled.set(true);
         }
+        self.commands.clear();
+        self.renderer.command_scratch = std::mem::take(&mut self.commands);
         Ok(sync)
+    }
+}
+impl Drop for VulkanFrame<'_, '_> {
+    fn drop(&mut self) {
+        if !self.commands.is_empty() || self.commands.capacity() > 0 {
+            self.commands.clear();
+            self.renderer.command_scratch = std::mem::take(&mut self.commands);
+        }
     }
 }
 impl VulkanFrame<'_, '_> {
@@ -897,6 +917,10 @@ impl VulkanFrame<'_, '_> {
     /// # Errors
     /// Returns [`Error::Invalid`] for nonfinite opacity or values outside `0..=1`,
     /// or propagates the drawing error. No opacity state persists between calls.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact 1.0 check skips a no-op pass over all recorded quads"
+    )]
     pub fn draw_with_opacity(
         &mut self,
         opacity: f32,
@@ -904,6 +928,9 @@ impl VulkanFrame<'_, '_> {
     ) -> Result<(), Error> {
         if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
             return Err(Error::Invalid("opacity outside 0..=1"));
+        }
+        if opacity == 1.0 {
+            return draw(self);
         }
         let start = self.commands.len();
         draw(self)?;
@@ -1194,7 +1221,7 @@ impl VulkanFrame<'_, '_> {
             let opaque = if texture.is_some() {
                 self.target_rects(dst, opaque)?
             } else {
-                Vec::new()
+                ffi::RectList::new()
             };
             self.reserve(scissors.len())?;
             self.commands.push(ffi::Draw::Quad {
@@ -1213,8 +1240,8 @@ impl VulkanFrame<'_, '_> {
         &self,
         dst: Rectangle<i32, Physical>,
         rects: &[Rectangle<i32, Physical>],
-    ) -> Result<Vec<[u32; 4]>, Error> {
-        let mut scissors = Vec::new();
+    ) -> Result<ffi::RectList, Error> {
+        let mut scissors = ffi::RectList::new();
         for rect in rects {
             let Some(local) = rect.intersection(Rectangle::from_size(dst.size)) else {
                 continue;

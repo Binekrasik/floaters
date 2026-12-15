@@ -62,16 +62,33 @@ pub(crate) struct WindowIcon {
 #[derive(Clone, Debug, Default)]
 struct ResolvedIconCachedState {
     icon: WindowIcon,
+    dirty: bool,
 }
 
 impl Cacheable for ResolvedIconCachedState {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
-        self.clone()
+        let dirty = std::mem::take(&mut self.dirty);
+        Self {
+            icon: self.icon.clone(),
+            dirty,
+        }
     }
 
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
-        *into = self;
+        let dirty = self.dirty || into.dirty;
+        *into = Self {
+            icon: self.icon,
+            dirty,
+        };
     }
+}
+
+/// Returns whether a new icon was committed on `surface` since the last check.
+pub(crate) fn take_icon_changed(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let mut guard = states.cached_state.get::<ResolvedIconCachedState>();
+        std::mem::take(&mut guard.current().dirty)
+    })
 }
 
 /// Returns the committed `xdg_toplevel_icon_v1` metadata for `surface`, if any.
@@ -191,12 +208,12 @@ impl XdgToplevelIconHandler for State {
         });
         let path = png.and_then(|bytes| self.toplevel_icons.store_png(&bytes));
         with_states(&wl_surface, |states| {
-            states
-                .cached_state
-                .get::<ResolvedIconCachedState>()
-                .pending()
-                .icon = WindowIcon { name, path };
+            let mut guard = states.cached_state.get::<ResolvedIconCachedState>();
+            let pending = guard.pending();
+            pending.icon = WindowIcon { name, path };
+            pending.dirty = true;
         });
+        self.mark_ipc_dirty();
     }
 }
 

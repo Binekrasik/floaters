@@ -362,6 +362,7 @@ impl WindowState {
                 swapchain: Some(Rc::clone(&chain)),
                 uses: Cell::new([0; 2]),
                 capture_use: Cell::new(0),
+                sampler_sets: Cell::new([vk::DescriptorSet::null(); 2]),
             };
             // SAFETY: The view references a retained swapchain image using its declared format and color range.
             image.attachment = unsafe {

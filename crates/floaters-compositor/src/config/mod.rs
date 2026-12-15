@@ -195,6 +195,7 @@ impl Coordinator {
     pub(crate) fn start(
         options: &crate::cli::Options,
         cursor: &crate::cursor::Settings,
+        wake: Option<smithay::reexports::calloop::ping::Ping>,
     ) -> anyhow::Result<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
@@ -224,13 +225,23 @@ impl Coordinator {
         let state = state_home
             .join("floaters")
             .join(files::digest(path.as_os_str().as_encoded_bytes()));
-        Self::open(path, state, defaults, options.safe_mode)
+        Self::open_with_wake(path, state, defaults, options.safe_mode, wake)
     }
+    #[cfg(test)]
     fn open(
         path: PathBuf,
         state: PathBuf,
         defaults: Defaults,
         safe_mode: bool,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_wake(path, state, defaults, safe_mode, None)
+    }
+    fn open_with_wake(
+        path: PathBuf,
+        state: PathBuf,
+        defaults: Defaults,
+        safe_mode: bool,
+        wake: Option<smithay::reexports::calloop::ping::Ping>,
     ) -> anyhow::Result<Self> {
         let mut preferences = Document::default();
         if safe_mode {
@@ -274,8 +285,8 @@ impl Coordinator {
             event_sequence: 1,
             last_publication: Instant::now(),
             // Safe mode ignores the file, so it doesn't create one either.
-            storage: Storage::start(path, state, !safe_mode)?,
-            preparation: prepare::Worker::start()?,
+            storage: Storage::start_with_wake(path, state, !safe_mode, wake.clone())?,
+            preparation: prepare::Worker::start(wake)?,
             storage_available: true,
             initialized: false,
             safe_mode,
@@ -1294,6 +1305,27 @@ impl Coordinator {
     pub(crate) fn request_emergency_reset(&mut self) {
         self.emergency_requested = true;
     }
+    /// Whether configuration has in-flight work or timers that need short-cadence polling.
+    pub(crate) fn has_active_work(&self) -> bool {
+        !self.initialized
+            || self.pending.is_some()
+            || self.lease.is_some()
+            || self.trial.is_some()
+            || self.output_change.is_some()
+            || self.cancellation.is_some()
+            || self.emergency_requested
+            || self.deferred_source.is_some()
+            || self.deferred_startup.is_some()
+    }
+    /// Next poll interval: 8 ms while active transactions, leases or trials are running,
+    /// otherwise 250 ms solely for supervisor heartbeats (2 s stall threshold).
+    pub(crate) fn next_poll_delay(&self) -> Duration {
+        if self.has_active_work() {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(250)
+        }
+    }
 }
 
 impl crate::protocol::State {
@@ -1301,7 +1333,17 @@ impl crate::protocol::State {
         &mut self,
         options: &crate::cli::Options,
     ) -> anyhow::Result<()> {
-        self.config = Some(Coordinator::start(options, &self.cursor_theme.settings)?);
+        let (wake, wake_source) = smithay::reexports::calloop::ping::make_ping()?;
+        self.handle
+            .insert_source(wake_source, |(), (), state| {
+                state.config_poll_due = true;
+            })
+            .map_err(|e| e.error)?;
+        self.config = Some(Coordinator::start(
+            options,
+            &self.cursor_theme.settings,
+            Some(wake),
+        )?);
         let active = self
             .config
             .as_ref()
@@ -1316,16 +1358,50 @@ impl crate::protocol::State {
                 smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(8)),
                 |_, (), state| {
                     state.config_poll_due = true;
-                    smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
-                        Duration::from_millis(8),
-                    )
+                    let delay = state
+                        .config
+                        .as_ref()
+                        .map_or(Duration::from_millis(250), Coordinator::next_poll_delay);
+                    smithay::reexports::calloop::timer::TimeoutAction::ToDuration(delay)
                 },
             )
             .map_err(|e| e.error)?;
+        self.config_topology_dirty = true;
         self.poll_configuration();
         Ok(())
     }
-    /// Runs [`Self::poll_configuration`] only when the 8 ms configuration timer or an IPC/output
+    /// Arms a short 8 ms poll timer whenever configuration has active work (transactions, leases
+    /// or trials) while the idle heartbeat timer may be sleeping for 250 ms.
+    fn arm_config_fast_timer(&mut self) {
+        let active = self
+            .config
+            .as_ref()
+            .is_some_and(Coordinator::has_active_work);
+        if !active || self.config_fast_timer.is_some() {
+            return;
+        }
+        if let Ok(token) = self.handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(8)),
+            |_, (), state| {
+                state.config_poll_due = true;
+                if state
+                    .config
+                    .as_ref()
+                    .is_some_and(Coordinator::has_active_work)
+                {
+                    smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                        Duration::from_millis(8),
+                    )
+                } else {
+                    state.config_fast_timer = None;
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                }
+            },
+        ) {
+            self.config_fast_timer = Some(token);
+        }
+    }
+    /// Runs [`Self::poll_configuration`] only when a worker wakeup, timer, IPC or output
     /// change marked it due, avoiding per-input-event JSON serialization at 2000-8000 Hz.
     pub(crate) fn poll_configuration_if_due(&mut self) {
         if std::mem::take(&mut self.config_poll_due) {
@@ -1348,24 +1424,49 @@ impl crate::protocol::State {
         {
             config.request_emergency_reset();
         }
-        let outputs = self.topology_value();
-        let described = self.describe_outputs();
+        let topology_dirty = std::mem::take(&mut self.config_topology_dirty);
+        let now = Instant::now();
+        let mut described = if topology_dirty {
+            let outputs = self.topology_value();
+            let described = self.describe_outputs();
+            if let Some(config) = &mut self.config {
+                if config.outputs != outputs {
+                    config.available_modes = self.backend.as_ref().map_or_else(
+                        || json!([]),
+                        |backend| {
+                            json!(
+                                backend
+                                    .outputs
+                                    .iter()
+                                    .map(|output| json!({"connector":output.output.name(),"modes":output.configuration_modes}))
+                                    .collect::<Vec<_>>()
+                            )
+                        },
+                    );
+                }
+                config.update_topology(outputs, described.clone(), now);
+            }
+            Some(described)
+        } else {
+            None
+        };
         let Some(config) = &mut self.config else {
             return;
         };
-        if config.outputs != outputs {
-            config.available_modes = self.backend.as_ref().map_or_else(||json!([]),|backend| json!(backend.outputs.iter().map(|output|json!({"connector":output.output.name(),"modes":output.configuration_modes})).collect::<Vec<_>>()));
-        }
         let previous = config.generation();
-        let now = Instant::now();
-        config.update_topology(outputs, described, now);
+        let previous_events = config.event_sequence();
         config.poll(now);
-        self.apply_requested_outputs(now);
+        let applied_outputs = self.apply_requested_outputs(now);
+        if applied_outputs {
+            described = None;
+        }
         self.sync_confirm_card(now);
         let Some(config) = &mut self.config else {
             return;
         };
-        if previous != config.generation() {
+        let generation_changed = previous != config.generation();
+        let events_changed = previous_events != config.event_sequence();
+        if generation_changed {
             let settings = config.active().clone();
             self.stylus.acceleration = settings.stylus.acceleration;
             self.animations.configure(settings.animations.clone());
@@ -1378,6 +1479,12 @@ impl crate::protocol::State {
                 self.request_output_redraw(id);
             }
         }
-        self.reconcile_outputs();
+        if topology_dirty || generation_changed || applied_outputs {
+            self.reconcile_outputs_with(described);
+        }
+        if generation_changed || events_changed {
+            self.mark_ipc_dirty();
+        }
+        self.arm_config_fast_timer();
     }
 }

@@ -126,9 +126,110 @@ impl PolicyScene {
         }
     }
 }
+struct DeferredAcquireBlocker(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl smithay::wayland::compositor::Blocker for DeferredAcquireBlocker {
+    fn state(&self) -> smithay::wayland::compositor::BlockerState {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            smithay::wayland::compositor::BlockerState::Released
+        } else {
+            smithay::wayland::compositor::BlockerState::Pending
+        }
+    }
+}
+
+pub(crate) struct DeferredAcquire {
+    surface: WlSurface,
+    acquire: smithay::wayland::drm_syncobj::DrmSyncPoint,
+    signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The configure serial a toplevel had acknowledged when each of its not yet applied commits
+/// arrived, oldest first. Smithay hands an applied commit the latest acknowledged state, so a
+/// commit held by a blocker would otherwise look like it answers a later configure.
+#[derive(Default)]
+struct CommitAckSerials(std::cell::RefCell<VecDeque<Option<Serial>>>);
+
+/// Client sizes a toplevel was configured with, to recognize frames drawn for a superseded size.
+#[derive(Default)]
+struct SentSizes {
+    /// The newest size-changing configure.
+    latest: std::cell::Cell<Option<ClientSize>>,
+    /// Whether the client has committed `latest`.
+    fulfilled: std::cell::Cell<bool>,
+    /// The configure `latest` replaced before the client committed it: a frame for it may still
+    /// be in flight. Clears once the client commits `latest`.
+    superseded: std::cell::Cell<Option<ClientSize>>,
+}
+type ClientSize = Size<i32, Logical>;
+impl SentSizes {
+    fn sent(&self, size: Option<ClientSize>, committed: ClientSize) {
+        if self.latest.get() == size {
+            return;
+        }
+        let unfulfilled = (!self.fulfilled.get()).then(|| self.latest.get()).flatten();
+        self.superseded.set(unfulfilled);
+        self.latest.set(size);
+        self.fulfilled.set(size == Some(committed));
+    }
+    /// Records a commit of `size` and returns whether it is a frame for a superseded configure.
+    fn is_stale(&self, size: ClientSize) -> bool {
+        if self.latest.get() == Some(size) {
+            self.fulfilled.set(true);
+            self.superseded.set(None);
+            return false;
+        }
+        self.superseded.get() == Some(size)
+    }
+}
+
+/// Commits a toplevel may queue behind blockers; older records are dropped past this.
+const MAX_QUEUED_COMMITS: usize = 32;
+
+/// Records the acknowledged configure serial for a commit as the client sends it.
+fn record_commit_ack_serial(surface: &WlSurface) {
+    compositor::with_states(surface, |states| {
+        let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else {
+            return;
+        };
+        let serial = data
+            .lock()
+            .ok()
+            .and_then(|attributes| attributes.configure_serial);
+        states.data_map.insert_if_missing(CommitAckSerials::default);
+        if let Some(queue) = states.data_map.get::<CommitAckSerials>() {
+            let mut queue = queue.0.borrow_mut();
+            if queue.len() == MAX_QUEUED_COMMITS {
+                queue.pop_front();
+            }
+            queue.push_back(serial);
+        }
+    });
+}
+
+/// Takes the serial [`record_commit_ack_serial`] recorded for the commit being applied.
+#[expect(
+    clippy::option_option,
+    reason = "None means no record; Some(None) means the commit preceded every acknowledgement"
+)]
+fn take_commit_ack_serial(surface: &WlSurface) -> Option<Option<Serial>> {
+    compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<CommitAckSerials>()
+            .and_then(|queue| queue.0.borrow_mut().pop_front())
+    })
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "compositor State holds independent runtime, IPC, config and event-loop flags"
+)]
 pub(crate) struct State {
     pub(crate) config: Option<crate::config::Coordinator>,
     pub(crate) config_poll_due: bool,
+    pub(crate) config_topology_dirty: bool,
+    pub(crate) config_fast_timer: Option<RegistrationToken>,
     pub(crate) display: DisplayHandle,
     pub(crate) handle: LoopHandle<'static, Self>,
     compositor: CompositorState,
@@ -179,11 +280,19 @@ pub(crate) struct State {
     surface_count: usize,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
+    /// Live XDG popup root surfaces, so popup hit-testing and rendering skip `PopupManager`
+    /// lookups when no popups exist.
+    pub(crate) tracked_popups: Vec<WlSurface>,
     pub(crate) popup_grab: Option<smithay::desktop::PopupGrab<Self>>,
     pub(crate) backend: Option<NativeBackend>,
     pub(crate) native_session: Option<smithay::backend::session::libseat::LibSeatSession>,
     pub(crate) native_input: Option<smithay::backend::libinput::LibinputInputBackend>,
+    pub(crate) native_input_token: Option<RegistrationToken>,
+    pub(crate) deferred_acquires: Vec<DeferredAcquire>,
     pub(crate) input_pending: bool,
+    pub(crate) clients_readable: bool,
+    pub(crate) drag_motion_only: bool,
+    pub(crate) non_drag_event: bool,
     pub(crate) nested: Option<crate::nested::NestedBackend>,
     pub(crate) headless: Option<crate::headless::HeadlessBackend>,
     pub(crate) running: bool,
@@ -288,6 +397,8 @@ impl State {
         let mut state = Self {
             config: None,
             config_poll_due: false,
+            config_topology_dirty: true,
+            config_fast_timer: None,
             compositor: CompositorState::new::<Self>(&display),
             shell: XdgShellState::new::<Self>(&display),
             xwayland: crate::xwayland::XwaylandState::new(&display),
@@ -340,11 +451,17 @@ impl State {
             surface_count: 0,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
+            tracked_popups: Vec::new(),
             popup_grab: None,
             backend: None,
             native_session: None,
             native_input: None,
+            native_input_token: None,
+            deferred_acquires: Vec::new(),
             input_pending: false,
+            clients_readable: true,
+            drag_motion_only: false,
+            non_drag_event: false,
             nested: None,
             headless: None,
             running: true,
@@ -391,6 +508,98 @@ impl State {
         state.start_responsiveness_checks()?;
         Ok(state)
     }
+    pub(crate) fn cleanup_popups(&mut self) {
+        if self.tracked_popups.is_empty() {
+            return;
+        }
+        self.popups.cleanup();
+        self.tracked_popups
+            .retain(|surface| self.popups.find_popup(surface).is_some());
+    }
+    pub(crate) fn mark_ipc_dirty(&mut self) {
+        crate::ipc::mark_dirty(self);
+    }
+    pub(crate) fn has_pending_flip(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| {
+            backend.active
+                && backend
+                    .outputs
+                    .iter()
+                    .any(|output| output.schedule.pending())
+        }) || self.headless.as_ref().is_some_and(|backend| {
+            backend
+                .outputs
+                .iter()
+                .any(|output| output.enabled() && output.schedule.pending())
+        })
+    }
+    /// Checks deferred explicit-sync acquire points once a pending flip finishes; signaled points
+    /// release immediately without ever creating an eventfd, and still-pending points are promoted
+    /// to an eventfd blocker so slow clients never stall the compositor.
+    pub(crate) fn service_deferred_acquires(&mut self) {
+        use smithay::backend::renderer::sync::Fence as _;
+        if self.deferred_acquires.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.deferred_acquires);
+        let mut cleared_clients = Vec::new();
+        for entry in entries {
+            if entry.acquire.is_signaled() {
+                entry
+                    .signal
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(client) = entry.surface.client()
+                    && !cleared_clients.iter().any(|seen: &Client| seen == &client)
+                {
+                    cleared_clients.push(client);
+                }
+                continue;
+            }
+            match entry.acquire.generate_blocker() {
+                Ok((_blocker, source)) => {
+                    let client = entry.surface.client();
+                    let display = self.display.clone();
+                    let signal = entry.signal;
+                    let error_signal = std::sync::Arc::clone(&signal);
+                    if let Err(error) = self.handle.insert_source(source, move |(), (), state| {
+                        signal.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(client) = &client {
+                            state
+                                .client_compositor_state(client)
+                                .blocker_cleared(state, &display);
+                        }
+                        Ok(())
+                    }) {
+                        tracing::error!(?error, "register promoted explicit acquire fence");
+                        error_signal.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(client) = entry.surface.client() {
+                            self.display
+                                .backend_handle()
+                                .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(?error, "create promoted explicit acquire blocker");
+                    entry
+                        .signal
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(client) = entry.surface.client() {
+                        self.display
+                            .backend_handle()
+                            .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                    }
+                }
+            }
+        }
+        if !cleared_clients.is_empty() {
+            let display = self.display.clone();
+            for client in cleared_clients {
+                self.client_compositor_state(&client)
+                    .blocker_cleared(self, &display);
+            }
+        }
+    }
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
         #[cfg(test)]
         if let Some(area) = self.test_output_area {
@@ -405,6 +614,30 @@ impl State {
                 .as_ref()
                 .map(|backend| vec![(backend.id, backend.area())])
                 .unwrap_or_default()
+        }
+    }
+    /// Finds the output containing `position` without allocating.
+    pub(crate) fn output_at(
+        &self,
+        position: Point<f64, Logical>,
+    ) -> Option<(floaters_core::OutputId, Rect)> {
+        #[cfg(test)]
+        if let Some(area) = self.test_output_area {
+            return area.1.contains(position.x, position.y).then_some(area);
+        }
+        if let Some(backend) = &self.backend {
+            backend
+                .areas()
+                .find(|(_, area)| area.contains(position.x, position.y))
+        } else if let Some(headless) = &self.headless {
+            headless
+                .areas()
+                .find(|(_, area)| area.contains(position.x, position.y))
+        } else {
+            self.nested
+                .as_ref()
+                .map(|backend| (backend.id, backend.area()))
+                .filter(|(_, area)| area.contains(position.x, position.y))
         }
     }
     pub(crate) fn request_redraw(&mut self) {
@@ -856,6 +1089,7 @@ impl State {
         self.sync_x11_stacking();
         self.sync_pointer_constraint();
         self.update_pointer_cursor();
+        self.mark_ipc_dirty();
     }
     pub(crate) fn configure_window(&self, id: WindowId) {
         let Some(managed) = self.windows.get(&id) else {
@@ -913,26 +1147,72 @@ impl State {
                 }
             }
         });
-        surface.send_pending_configure();
+        if surface.send_pending_configure().is_some() {
+            let size = surface.with_pending_state(|pending| pending.size);
+            let committed = crate::scene::surface_geometry(surface.wl_surface()).size;
+            compositor::with_states(surface.wl_surface(), |states| {
+                states.data_map.insert_if_missing(SentSizes::default);
+                if let Some(sizes) = states.data_map.get::<SentSizes>() {
+                    sizes.sent(size, committed);
+                }
+            });
+        }
     }
     pub(crate) fn configure_interaction(
         &mut self,
         id: WindowId,
         old_output: floaters_core::OutputId,
     ) {
-        self.sync_animations();
-        self.configure_window(id);
-        let new_output = self.policy.window(id).map(floaters_core::Window::output);
+        self.configure_interaction_with(id, old_output, None);
+    }
+    /// Applies an interactive geometry change. `moved_from` is the window's previous geometry
+    /// when only its position changed; `None` means its size or state changed too.
+    pub(crate) fn configure_interaction_with(
+        &mut self,
+        id: WindowId,
+        old_output: floaters_core::OutputId,
+        moved_from: Option<floaters_core::Rect>,
+    ) {
+        let window = self.policy.window(id);
+        let new_output = window.map(floaters_core::Window::output);
+        let new_geometry = window.map(floaters_core::Window::geometry);
+        let output_changed = new_output != Some(old_output);
+        let fast = moved_from.is_some() && !output_changed;
+        if fast {
+            self.sync_interactive_animation(id);
+        } else {
+            self.sync_animations();
+        }
+        let needs_configure = !fast
+            || self
+                .windows
+                .get(&id)
+                .is_some_and(|w| matches!(w.surface, WindowSurface::X11 { .. }));
+        if needs_configure {
+            self.configure_window(id);
+        }
+        // A window spanning outputs shows on outputs besides its own; repaint each one that its
+        // old or new geometry reaches so none keeps a stale copy.
+        let schedule = |output: floaters_core::OutputId, area: Option<floaters_core::Rect>| {
+            output == old_output
+                || Some(output) == new_output
+                || area.is_some_and(|area| {
+                    [moved_from, new_geometry]
+                        .into_iter()
+                        .flatten()
+                        .any(|rect| crate::scene::reaches(rect, area))
+                })
+        };
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
-                if output.id == old_output || Some(output.id) == new_output {
+                if schedule(output.id, output.mapping().map(|mapping| mapping.area)) {
                     output.schedule.request();
                 }
             }
         }
         if let Some(headless) = &mut self.headless {
             for output in &mut headless.outputs {
-                if output.id == old_output || Some(output.id) == new_output {
+                if schedule(output.id, output.area()) {
                     output.schedule.request();
                 }
             }
@@ -940,6 +1220,9 @@ impl State {
         if let Some(nested) = &mut self.nested {
             nested.dirty = true;
             nested.window.request_redraw();
+        }
+        if output_changed {
+            self.mark_ipc_dirty();
         }
     }
     pub(crate) fn remap_pending_windows(&mut self) {
@@ -1081,7 +1364,7 @@ impl State {
             managed.foreign_toplevel = Some(handle);
         }
     }
-    pub(crate) fn sync_foreign_toplevel(&self, id: WindowId) {
+    pub(crate) fn sync_foreign_toplevel(&mut self, id: WindowId) {
         let Some(managed) = self.windows.get(&id) else {
             return;
         };
@@ -1094,6 +1377,7 @@ impl State {
             handle.send_title(&title);
             handle.send_app_id(&app_id);
             handle.send_done();
+            self.mark_ipc_dirty();
         }
     }
     pub(crate) fn remove_foreign_toplevel(&mut self, id: WindowId) {
@@ -1148,7 +1432,13 @@ impl State {
             Err(error) => tracing::debug!(?error, "client size constraints rejected"),
         }
     }
-    fn sync_committed_geometry(&mut self, id: WindowId) {
+    /// `requested_ack` is the configure serial the client had acknowledged when it sent the
+    /// commit now being applied, from [`record_commit_ack_serial`].
+    #[expect(
+        clippy::option_option,
+        reason = "None means no record; Some(None) means the commit preceded every acknowledgement"
+    )]
+    fn sync_committed_geometry(&mut self, id: WindowId, requested_ack: Option<Option<Serial>>) {
         let Some(managed) = self.windows.get_mut(&id) else {
             return;
         };
@@ -1163,6 +1453,18 @@ impl State {
         // A client switching to its own decorations keeps its size and loses the title bar, so
         // the frame changes with the title as well as with the client's size.
         let frame = Size::from((size.w, size.h.saturating_add(title)));
+        // A rendering thread can commit a frame drawn for the configure the client's latest
+        // acknowledgement superseded. Skip such frames, without recording them, until the
+        // client commits the newest configured size.
+        let stale = compositor::with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<SentSizes>()
+                .is_some_and(|sizes| sizes.is_stale(size))
+        });
+        if stale {
+            return;
+        }
         // An acknowledgement can precede the rendering thread's commit with the configured size.
         if managed.last_frame_size.replace(frame) == Some(frame) {
             return;
@@ -1172,14 +1474,16 @@ impl State {
         {
             return;
         }
-        // An old buffer must not undo geometry requested by an outstanding compositor configure.
+        // An old buffer must not undo geometry requested by an outstanding compositor configure,
+        // nor one the client acknowledged while this commit waited on a blocker.
         let settled = compositor::with_states(surface.wl_surface(), |states| {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
                 .is_some_and(|data| {
                     data.lock().is_ok_and(|attributes| {
-                        attributes.pending_configures().is_empty()
+                        requested_ack.is_none_or(|serial| serial == attributes.configure_serial)
+                            && attributes.pending_configures().is_empty()
                             && !attributes.has_pending_changes()
                             && !attributes
                                 .current
@@ -1242,8 +1546,15 @@ impl CompositorHandler for State {
                 .compositor
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "surface creation installs explicit-sync and DMA-BUF commit hooks alongside accounting"
+    )]
     fn new_surface(&mut self, surface: &WlSurface) {
         self.surface_count = self.surface_count.saturating_add(1);
+        compositor::add_pre_commit_hook::<Self, _>(surface, |_, _, surface| {
+            record_commit_ack_serial(surface);
+        });
         if let Some(client) = surface.client() {
             let count = client
                 .get_data::<ClientState>()
@@ -1264,15 +1575,41 @@ impl CompositorHandler for State {
             }
         }
         compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
-            let acquire = compositor::with_states(surface, |states| {
-                states
+            use smithay::backend::renderer::sync::Fence as _;
+            let (acquire, dmabuf) = compositor::with_states(surface, |states| {
+                let acquire = states
                     .cached_state
                     .get::<DrmSyncobjCachedState>()
                     .pending()
                     .acquire_point
-                    .clone()
+                    .clone();
+                if acquire.is_some() {
+                    return (acquire, None);
+                }
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                let dmabuf = match attributes.pending().buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
+                    _ => None,
+                };
+                (None, dmabuf)
             });
             if let Some(acquire) = acquire {
+                if acquire.is_signaled() {
+                    return;
+                }
+                if state.has_pending_flip() {
+                    let signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    compositor::add_blocker(
+                        surface,
+                        DeferredAcquireBlocker(std::sync::Arc::clone(&signal)),
+                    );
+                    state.deferred_acquires.push(DeferredAcquire {
+                        surface: surface.clone(),
+                        acquire,
+                        signal,
+                    });
+                    return;
+                }
                 match acquire.generate_blocker() {
                     Ok((blocker, source)) => {
                         let client = surface.client();
@@ -1309,13 +1646,6 @@ impl CompositorHandler for State {
                 }
                 return;
             }
-            let dmabuf = compositor::with_states(surface, |states| {
-                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-                match attributes.pending().buffer.as_ref() {
-                    Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
-                    _ => None,
-                }
-            });
             if let Some(dmabuf) = dmabuf
                 && let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ)
             {
@@ -1406,6 +1736,7 @@ impl CompositorHandler for State {
         }
     }
     fn commit(&mut self, surface: &WlSurface) {
+        let requested_ack = take_commit_ack_serial(surface);
         // Names the overlay's content while the buffer assignment is still visible.
         crate::switcher::content::surface_committed(surface);
         // Smithay consumes buffer assignments; callback-only commits keep no-op pacing.
@@ -1423,7 +1754,9 @@ impl CompositorHandler for State {
         if self.commit_layer(surface) {
             return;
         }
-        self.popups.commit(surface);
+        if !self.tracked_popups.is_empty() {
+            self.popups.commit(surface);
+        }
         self.map_or_unmap(surface);
         if let Some(toplevel) = self
             .pending_windows
@@ -1439,8 +1772,11 @@ impl CompositorHandler for State {
             if buffer_changed {
                 self.capture.mark_window_dirty(id);
             }
+            if crate::toplevel_icon::take_icon_changed(surface) {
+                self.mark_ipc_dirty();
+            }
             self.update_constraints(id);
-            self.sync_committed_geometry(id);
+            self.sync_committed_geometry(id, requested_ack);
         }
         let mut root = surface.clone();
         while let Some(parent) = compositor::get_parent(&root) {
@@ -1664,6 +2000,8 @@ impl XdgShellHandler for State {
         surface.with_pending_state(|pending| pending.geometry = geometry);
         if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
             tracing::debug!(?error, "popup disappeared");
+        } else {
+            self.tracked_popups.push(surface.wl_surface().clone());
         }
         if let Err(error) = surface.send_configure() {
             tracing::debug!(?error, "popup configure rejected");

@@ -668,6 +668,7 @@ impl Engine {
         push: &[u8],
         groups: [u32; 2],
     ) -> Result<(), Error> {
+        flight.descriptors_used.set(true);
         let layouts = [pipelines.descriptor];
         // SAFETY: Descriptor pool and layout remain alive through this flight.
         let set = unsafe {
@@ -856,8 +857,18 @@ fn quad(image: &Rc<Image>, scissor: [u32; 4], canvas: &Image, opaque: bool) -> D
             [x1, y1, u, v],
         ],
         color: [1.0; 4],
-        scissors: vec![scissor],
-        opaque: if opaque { vec![scissor] } else { Vec::new() },
+        scissors: {
+            let mut list = super::RectList::new();
+            list.push(scissor);
+            list
+        },
+        opaque: {
+            let mut list = super::RectList::new();
+            if opaque {
+                list.push(scissor);
+            }
+            list
+        },
         filter: TextureFilter::Nearest,
     }
 }
@@ -1009,6 +1020,7 @@ fn create_scratch(
         swapchain: None,
         uses: Cell::new([0; 2]),
         capture_use: Cell::new(0),
+        sampler_sets: Cell::new([vk::DescriptorSet::null(); 2]),
     };
     let mut families: Vec<u32> = device.lanes.iter().map(|lane| lane.family).collect();
     families.sort_unstable();

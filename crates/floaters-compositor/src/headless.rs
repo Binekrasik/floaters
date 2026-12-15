@@ -34,7 +34,9 @@ use smithay::{
     input::pointer::RelativeMotionEvent,
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
-        calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, generic::Generic},
+        calloop::{
+            EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken, generic::Generic,
+        },
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::{Display, DisplayHandle},
     },
@@ -249,14 +251,11 @@ impl HeadlessOutput {
     }
 
     fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
-        let frame = self.prepared.as_ref()?;
+        let _frame = self.prepared.as_ref()?;
         if self.schedule.pending() {
             return None;
         }
-        if frame.timing.sync.as_ref().is_none_or(SyncPoint::is_reached) {
-            return Some(now);
-        }
-        Some(self.schedule.commit_at(frame.timing.target, now))
+        Some(now)
     }
 
     fn next_wakeup(&self, now: Duration) -> Option<Duration> {
@@ -291,12 +290,24 @@ impl HeadlessOutput {
             .retain(|(sync, _)| !sync.is_reached());
         let committed = self.queued.as_mut().and_then(|frame| {
             let readiness = frame.timing.ready()?;
-            frame.ready_at = Some(now);
-            Some((readiness, frame.timing.fenced))
+            let (ready_at, wait) = if frame.timing.fenced && !frame.timing.watched_sync {
+                let gpu = frame.timing.gpu.unwrap_or_default();
+                let estimate = frame
+                    .timing
+                    .sampled
+                    .saturating_add(frame.timing.rendered)
+                    .saturating_add(gpu)
+                    .min(now);
+                (estimate, frame.timing.gpu.unwrap_or(readiness))
+            } else {
+                (now, readiness)
+            };
+            frame.ready_at = Some(ready_at);
+            Some((wait, readiness, frame.timing.fenced))
         });
-        if let Some((readiness, fenced)) = committed {
+        if let Some((wait, readiness, fenced)) = committed {
             if fenced {
-                self.observe_render_wait(readiness);
+                self.observe_render_wait(wait);
             }
             self.latency.record(Metric::FenceReady, readiness);
         }
@@ -311,9 +322,13 @@ impl HeadlessOutput {
         }
     }
 
-    fn advance_vblanks(&mut self, now: Duration) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "vblank advancement, timing reporting and feedback presentation share one transaction"
+    )]
+    fn advance_vblanks(&mut self, now: Duration) -> bool {
         if now < self.next_vblank {
-            return;
+            return false;
         }
         if self.queued.is_none() {
             // Keep exact refresh phase without iterating through long idle intervals.
@@ -325,8 +340,9 @@ impl HeadlessOutput {
                 .next_vblank
                 .saturating_add(self.refresh_interval.saturating_mul(steps));
             self.vblank_seq = self.vblank_seq.saturating_add(u64::from(steps));
-            return;
+            return false;
         }
+        let mut presented = false;
         while now >= self.next_vblank {
             let vblank_at = self.next_vblank;
             self.next_vblank = self.next_vblank.saturating_add(self.refresh_interval);
@@ -388,11 +404,20 @@ impl HeadlessOutput {
                 self.vblank_seq,
                 wp_presentation_feedback::Kind::Vsync,
             );
+            let wait = if queued.timing.fenced && !queued.timing.watched_sync {
+                queued
+                    .timing
+                    .gpu
+                    .or(queued.timing.readiness)
+                    .unwrap_or_default()
+            } else {
+                queued.timing.readiness.unwrap_or_default()
+            };
             self.schedule.observe_frame_cost(
                 queued
                     .timing
                     .rendered
-                    .saturating_add(queued.timing.readiness.unwrap_or_default())
+                    .saturating_add(wait)
                     .saturating_add(queued.timing.commit_cpu.unwrap_or_default()),
             );
             if let Some(frame) = self
@@ -401,6 +426,7 @@ impl HeadlessOutput {
             {
                 self.perf.presented(vblank_at, frame, &queued.timing);
             }
+            presented = true;
             break;
         }
         // Catch up any remaining past vblanks if nothing is queued anymore.
@@ -414,6 +440,7 @@ impl HeadlessOutput {
                 .saturating_add(self.refresh_interval.saturating_mul(steps));
             self.vblank_seq = self.vblank_seq.saturating_add(u64::from(steps));
         }
+        presented
     }
 
     fn advance_prepared(&mut self, pointer_sample: Option<Duration>, now: Duration) {
@@ -476,6 +503,8 @@ impl HeadlessOutput {
         render_started: Instant,
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &LoopHandle<'static, State>,
+        capture_active: bool,
+        has_fifo: bool,
         fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) -> Result<()> {
         let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
@@ -541,10 +570,19 @@ impl HeadlessOutput {
             );
         }
         let (mut scanout_guards, rendering_guards) = partition_buffers(guards, &result.states);
+        let mut watched_sync = false;
         if let Some(sync) = &sync {
             self.rendering_buffers
                 .push((sync.clone(), rendering_guards));
-            crate::runtime::watch_sync(handle, sync)?;
+            let needs_sync_wakeup = !renderer.has_submission_capacity()
+                || capture_active
+                || self.pixel_probe.is_some()
+                || self.latency.enabled
+                || self.latency.frames;
+            if needs_sync_wakeup {
+                crate::runtime::watch_sync(handle, sync)?;
+                watched_sync = true;
+            }
         } else if !empty {
             scanout_guards.extend(rendering_guards);
         }
@@ -588,6 +626,7 @@ impl HeadlessOutput {
             timing.cursor = shown_cursor;
             timing.overlap = overlap;
             timing.trial_card = trial_card;
+            timing.watched_sync = watched_sync;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(HeadlessPrepared {
                 slot,
@@ -607,7 +646,9 @@ impl HeadlessOutput {
                 None,
                 surface_primary_scanout_output,
             );
-            crate::fifo::clear_surface_tree(&surface, Some(&self.output), fifo_signaled);
+            if has_fifo {
+                crate::fifo::clear_surface_tree(&surface, Some(&self.output), fifo_signaled);
+            }
         }
         let schedule = &mut self.schedule;
         self.backdrops
@@ -620,6 +661,8 @@ pub(crate) struct HeadlessBackend {
     pub(crate) renderer: VulkanRenderer,
     pub(crate) outputs: Vec<HeadlessOutput>,
     input_clients: usize,
+    next_input_id: u64,
+    input_tokens: Vec<(u64, RegistrationToken)>,
     display: DisplayHandle,
 }
 
@@ -753,6 +796,8 @@ impl HeadlessBackend {
                 renderer,
                 outputs,
                 input_clients: 0,
+                next_input_id: 1,
+                input_tokens: Vec::new(),
                 display: display.clone(),
             },
             render_path,
@@ -766,16 +811,17 @@ impl HeadlessBackend {
     }
 
     fn retire_submissions(&mut self) -> Result<()> {
-        self.renderer
-            .reap()
-            .context("retire headless Vulkan submissions")?;
+        if !self.renderer.is_idle() {
+            self.renderer
+                .reap()
+                .context("retire headless Vulkan submissions")?;
+        }
         if self.renderer.has_submission_capacity() {
             for output in &mut self.outputs {
                 output.schedule.capacity_available();
             }
         }
-        let timings: Vec<_> = self.renderer.take_timings().collect();
-        for timing in timings {
+        for timing in self.renderer.take_timings() {
             for output in &mut self.outputs {
                 let frame = output
                     .prepared
@@ -793,8 +839,7 @@ impl HeadlessBackend {
                 }
             }
         }
-        let pixels: Vec<_> = self.renderer.take_pixel_samples().collect();
-        for (submission_id, rgb) in pixels {
+        for (submission_id, rgb) in self.renderer.take_pixel_samples() {
             for output in &mut self.outputs {
                 if let Some(prepared) = &mut output.prepared
                     && prepared.timing.submission_id == submission_id
@@ -1054,11 +1099,16 @@ fn listen_input_socket(
                         tracing::warn!(?error, "configure headless input client");
                         continue;
                     }
-                    if let Some(headless) = &mut state.headless {
+                    let client_id = if let Some(headless) = &mut state.headless {
                         headless.input_clients = headless.input_clients.saturating_add(1);
-                    }
+                        let id = headless.next_input_id;
+                        headless.next_input_id = headless.next_input_id.wrapping_add(1);
+                        id
+                    } else {
+                        continue;
+                    };
                     let mut pending = Vec::new();
-                    if let Err(error) = loop_handle.insert_source(
+                    match loop_handle.insert_source(
                         Generic::new(stream, Interest::READ, Mode::Level),
                         move |_, stream, state| {
                             let action = drain_input_client(stream, &mut pending, state);
@@ -1066,13 +1116,21 @@ fn listen_input_socket(
                                 && let Some(headless) = &mut state.headless
                             {
                                 headless.input_clients = headless.input_clients.saturating_sub(1);
+                                headless.input_tokens.retain(|(id, _)| *id != client_id);
                             }
                             Ok(action)
                         },
                     ) {
-                        tracing::warn!(error = ?error.error, "register headless input client");
-                        if let Some(headless) = &mut state.headless {
-                            headless.input_clients = headless.input_clients.saturating_sub(1);
+                        Ok(token) => {
+                            if let Some(headless) = &mut state.headless {
+                                headless.input_tokens.push((client_id, token));
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = ?error.error, "register headless input client");
+                            if let Some(headless) = &mut state.headless {
+                                headless.input_clients = headless.input_clients.saturating_sub(1);
+                            }
                         }
                     }
                 }
@@ -1085,6 +1143,10 @@ fn listen_input_socket(
     Ok(guard)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "input framing, drag motion coalescing and batch flush stay together"
+)]
 fn drain_input_client(
     mut stream: &UnixStream,
     pending: &mut Vec<u8>,
@@ -1115,6 +1177,20 @@ fn drain_input_client(
     let mut processed = 0usize;
     let mut offset = 0usize;
     let mut disconnect = false;
+    let mut saw_drag_motion = false;
+    let mut saw_non_drag = false;
+    let mut pending_abs_motion: Option<(f64, f64, Option<u64>)> = None;
+    let mut pending_rel_motion: Option<(f64, f64, Option<u64>)> = None;
+    let flush_motion = |state: &mut State,
+                        abs: &mut Option<(f64, f64, Option<u64>)>,
+                        rel: &mut Option<(f64, f64, Option<u64>)>| {
+        if let Some((x, y, sent_ns)) = abs.take() {
+            apply_input_message(state, InputMessage::Motion { x, y, sent_ns });
+        }
+        if let Some((dx, dy, sent_ns)) = rel.take() {
+            apply_input_message(state, InputMessage::RelativeMotion { dx, dy, sent_ns });
+        }
+    };
     while processed < MAX_INPUT_BATCH {
         let Some(rel_newline) = pending[offset..].iter().position(|&byte| byte == b'\n') else {
             break;
@@ -1133,7 +1209,50 @@ fn drain_input_client(
         }
         match serde_json::from_slice::<InputMessage>(trimmed) {
             Ok(message) => {
+                if state.is_window_operation_active() {
+                    match message {
+                        InputMessage::Motion { x, y, sent_ns }
+                            if x.is_finite() && y.is_finite() =>
+                        {
+                            if pending_rel_motion.is_some() {
+                                flush_motion(
+                                    state,
+                                    &mut pending_abs_motion,
+                                    &mut pending_rel_motion,
+                                );
+                            }
+                            pending_abs_motion = Some((x, y, sent_ns));
+                            saw_drag_motion = true;
+                            processed += 1;
+                            continue;
+                        }
+                        InputMessage::RelativeMotion { dx, dy, sent_ns }
+                            if dx.is_finite() && dy.is_finite() =>
+                        {
+                            if pending_abs_motion.is_some() {
+                                flush_motion(
+                                    state,
+                                    &mut pending_abs_motion,
+                                    &mut pending_rel_motion,
+                                );
+                            }
+                            if let Some((adx, ady, last_ns)) = &mut pending_rel_motion {
+                                *adx += dx;
+                                *ady += dy;
+                                *last_ns = sent_ns;
+                            } else {
+                                pending_rel_motion = Some((dx, dy, sent_ns));
+                            }
+                            saw_drag_motion = true;
+                            processed += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                flush_motion(state, &mut pending_abs_motion, &mut pending_rel_motion);
                 apply_input_message(state, message);
+                saw_non_drag = true;
                 processed += 1;
             }
             Err(error) => {
@@ -1141,6 +1260,7 @@ fn drain_input_client(
             }
         }
     }
+    flush_motion(state, &mut pending_abs_motion, &mut pending_rel_motion);
     if offset > 0 {
         pending.drain(..offset);
     }
@@ -1148,10 +1268,11 @@ fn drain_input_client(
         return PostAction::Remove;
     }
     state.input_pending = pending.contains(&b'\n');
-    if processed > 0
-        && let Err(error) = state.display.flush_clients()
-    {
-        tracing::warn!(?error, "flush headless input batch");
+    if saw_non_drag {
+        state.non_drag_event = true;
+        state.drag_motion_only = false;
+    } else if saw_drag_motion && !state.non_drag_event {
+        state.drag_motion_only = true;
     }
     if eof && pending.is_empty() {
         PostAction::Remove
@@ -1254,6 +1375,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .insert_source(listener, |stream, (), state| {
             if let Err(error) = state.display.insert_client(stream, client_data()) {
                 tracing::warn!(?error, "accept headless client");
+            } else {
+                state.clients_readable = true;
             }
         })
         .map_err(|error| error.error)
@@ -1266,31 +1389,85 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     handle
         .insert_source(
             Generic::new(poll_fd, Interest::READ, Mode::Level),
-            |_, _, _| Ok(PostAction::Continue),
+            |_, _, state| {
+                state.clients_readable = true;
+                Ok(PostAction::Continue)
+            },
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
     let _cpu_priority = crate::scheduling::prioritize_event_loop();
 
+    let mut timeout = Some(Duration::ZERO);
+    let mut clients_pending = false;
+    let mut next_deadline: Option<Duration> = None;
+    let mut input_paused = false;
     while state.running {
+        state.drag_motion_only = false;
+        state.non_drag_event = false;
         event_loop
-            .dispatch(Some(Duration::ZERO), &mut state)
-            .context("poll headless events")?;
-        let clients_pending = crate::runtime::dispatch_clients(&mut display, &mut state)?;
+            .dispatch(timeout, &mut state)
+            .context("dispatch headless events")?;
+        if input_paused {
+            if let Some(headless) = &state.headless {
+                for (_, token) in &headless.input_tokens {
+                    let _ = state.handle.enable(token);
+                }
+            }
+            input_paused = false;
+            if state.running {
+                event_loop
+                    .dispatch(Some(Duration::ZERO), &mut state)
+                    .context("drain coalesced headless input")?;
+            }
+        }
+        if !state.running {
+            break;
+        }
+        if state.drag_motion_only
+            && !state.non_drag_event
+            && !state.clients_readable
+            && !clients_pending
+            && !state.input_pending
+            && !state.capture.has_sessions()
+            && !state.switcher.is_open()
+            && let Some(deadline) = next_deadline
+        {
+            let now = Duration::from_micros(state.clock.now().as_micros());
+            if now < deadline {
+                timeout = Some(deadline.saturating_sub(now));
+                continue;
+            }
+        }
+        let dispatched_clients = if state.clients_readable || clients_pending {
+            state.clients_readable = false;
+            clients_pending = crate::runtime::dispatch_clients(&mut display, &mut state)?;
+            true
+        } else {
+            false
+        };
         if !state.running {
             break;
         }
         state.poll_configuration_if_due();
-        state.popups.cleanup();
-        display
-            .flush_clients()
-            .context("flush client events before headless rendering")?;
-        state.render_headless()?;
-        state.service_captures();
-        state.follow_switcher_chrome();
-        display
-            .flush_clients()
-            .context("flush headless frame events")?;
+        state.cleanup_popups();
+        if dispatched_clients {
+            display
+                .flush_clients()
+                .context("flush client events before headless rendering")?;
+        }
+        let rendered = state.render_headless()?;
+        if state.capture.has_sessions() {
+            state.service_captures();
+        }
+        if state.switcher.is_open() {
+            state.follow_switcher_chrome();
+        }
+        if rendered || !dispatched_clients {
+            display
+                .flush_clients()
+                .context("flush headless frame events")?;
+        }
         let now = Duration::from_micros(state.clock.now().as_micros());
         let deadline = state
             .headless
@@ -1301,27 +1478,40 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .chain(state.capture.next_deadline(now))
             .chain(state.next_timing_deadline(now))
             .min();
-        let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
-        event_loop
-            .dispatch(
-                if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
-                    Some(Duration::ZERO)
-                } else {
-                    timeout
-                },
-                &mut state,
-            )
-            .context("dispatch headless events")?;
+        next_deadline = deadline;
+        timeout = if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
+            Some(Duration::ZERO)
+        } else if state.is_window_operation_active()
+            && let Some(headless) = &state.headless
+            && !headless.input_tokens.is_empty()
+            && let Some(deadline) = deadline
+            && deadline > now.saturating_add(Duration::from_micros(600))
+        {
+            for (_, token) in &headless.input_tokens {
+                let _ = state.handle.disable(token);
+            }
+            input_paused = true;
+            let wake_at = deadline
+                .saturating_sub(Duration::from_micros(400))
+                .min(now.saturating_add(Duration::from_millis(2)));
+            Some(wake_at.saturating_sub(now))
+        } else {
+            deadline.map(|deadline| deadline.saturating_sub(now))
+        };
     }
     Ok(())
 }
 
 impl State {
-    pub(crate) fn render_headless(&mut self) -> Result<()> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "headless admission, output loop, scene render and immediate commit share one pass"
+    )]
+    pub(crate) fn render_headless(&mut self) -> Result<bool> {
         let now = Duration::from(self.clock.now());
         self.service_commit_timing_and_fifo(now);
         let Some(backend) = &mut self.headless else {
-            return Ok(());
+            return Ok(false);
         };
         backend.retire_submissions()?;
         let now = Duration::from_micros(self.clock.now().as_micros());
@@ -1334,10 +1524,28 @@ impl State {
         if has_pixel_probe && !backend.renderer.is_idle() {
             backend.retire_submissions()?;
         }
+        let mut did_work = false;
         for output in &mut backend.outputs {
-            output.advance_vblanks(now);
-            output.latency.report(now, &output.output.name());
+            did_work |= output.advance_vblanks(now);
+            if output.latency.enabled {
+                output.latency.report(now, &output.output.name());
+            }
             output.advance_prepared(self.pointer_sample, now);
+        }
+        if !self.deferred_acquires.is_empty() && (did_work || !self.has_pending_flip()) {
+            self.service_deferred_acquires();
+        }
+        let Some(backend) = &mut self.headless else {
+            return Ok(did_work);
+        };
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        let any_due = backend
+            .outputs
+            .iter()
+            .any(|output| output.enabled && output.schedule.can_render(now));
+        if !any_due {
+            self.fifo.prune();
+            return Ok(did_work);
         }
         let output_count = backend.outputs.len();
         let multi_order = (output_count > 1).then(|| {
@@ -1403,6 +1611,9 @@ impl State {
                 ),
                 _ => None,
             };
+            let capture_active = self.capture.has_sessions();
+            let has_fifo = !self.fifo.is_empty();
+            did_work = true;
             if let Err(error) = output.render_scene(
                 &mut backend.renderer,
                 Scene {
@@ -1423,6 +1634,7 @@ impl State {
                         }),
                     preview: &mut self.preview,
                     windows: &mut self.windows,
+                    has_popups: !self.tracked_popups.is_empty(),
                     x11_popups: &self.xwayland.popups,
                     cursor: &self.cursor,
                     cursor_theme: &mut self.cursor_theme,
@@ -1438,15 +1650,19 @@ impl State {
                 render_started,
                 &self.clock,
                 &self.handle,
+                capture_active,
+                has_fifo,
                 &mut fifo_signaled,
             ) {
                 output.cancel_prepared();
                 return Err(error);
             }
+            let commit_now = Duration::from_micros(self.clock.now().as_micros());
+            output.advance_prepared(self.pointer_sample, commit_now);
         }
         self.finish_blocker_clears(fifo_signaled);
         self.fifo.prune();
-        Ok(())
+        Ok(did_work)
     }
 }
 
@@ -1540,6 +1756,7 @@ impl HeadlessOutput {
         self.cancel_prepared();
         if let Some(mut queued) = self.queued.take() {
             queued.feedback.discarded();
+            self.schedule.reset();
         }
     }
 

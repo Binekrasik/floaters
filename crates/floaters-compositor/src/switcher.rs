@@ -236,6 +236,7 @@ impl State {
         }
         self.switcher.advance(backwards, 1);
         self.request_redraw();
+        self.mark_ipc_dirty();
     }
 
     pub(crate) fn finish_switcher(&mut self, accept: bool) {
@@ -262,6 +263,7 @@ impl State {
         self.motion(self.pointer_location, self.clock.now().as_millis());
         self.update_pointer_cursor();
         self.request_redraw();
+        self.mark_ipc_dirty();
     }
 
     pub(crate) fn refresh_switcher(&mut self) {
@@ -273,6 +275,7 @@ impl State {
                 self.reconcile_focus();
             }
             self.request_redraw();
+            self.mark_ipc_dirty();
         }
     }
 
@@ -300,6 +303,7 @@ impl State {
         {
             session.hover = hit;
             self.request_redraw();
+            self.mark_ipc_dirty();
         }
     }
 
@@ -314,6 +318,7 @@ impl State {
                 self.switcher
                     .advance(shift || symbol == keysyms::KEY_Left, 1);
                 self.request_redraw();
+                self.mark_ipc_dirty();
             }
             keysyms::KEY_Up | keysyms::KEY_Down => {
                 let columns = self
@@ -322,6 +327,7 @@ impl State {
                     .map_or(1, |layout| layout.columns);
                 self.switcher.advance(symbol == keysyms::KEY_Up, columns);
                 self.request_redraw();
+                self.mark_ipc_dirty();
             }
             keysyms::KEY_Delete | keysyms::KEY_F4 => {
                 if let Some(session) = &self.switcher.session {
@@ -344,6 +350,7 @@ impl State {
                 session.select(id);
             }
             self.request_redraw();
+            self.mark_ipc_dirty();
         }
     }
 

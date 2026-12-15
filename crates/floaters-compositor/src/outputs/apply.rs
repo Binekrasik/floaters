@@ -90,19 +90,21 @@ impl State {
             self.motion(position, time);
         }
         self.request_redraw();
+        self.config_topology_dirty = true;
+        self.mark_ipc_dirty();
         Ok(())
     }
 
     /// Applies the active configuration's output plan when the outputs show something else,
     /// such as after startup, a hotplug or a reverted trial. Transactions apply their own plans.
-    pub(crate) fn reconcile_outputs(&mut self) {
+    pub(crate) fn reconcile_outputs_with(&mut self, topology: Option<Topology>) {
         let Some(config) = &self.config else {
             return;
         };
         if config.outputs_busy() {
             return;
         }
-        let topology = self.describe_outputs();
+        let topology = topology.unwrap_or_else(|| self.describe_outputs());
         if topology.outputs.is_empty() {
             return;
         }
@@ -136,14 +138,15 @@ impl State {
         }
     }
 
-    /// Applies the plan of a configuration transaction and reports the result.
-    pub(crate) fn apply_requested_outputs(&mut self, now: Instant) {
+    /// Applies the plan of a configuration transaction and reports the result. Returns whether
+    /// an output plan was processed.
+    pub(crate) fn apply_requested_outputs(&mut self, now: Instant) -> bool {
         let Some((transaction, plan)) = self
             .config
             .as_mut()
             .and_then(|config| config.output_request(now))
         else {
-            return;
+            return false;
         };
         let result = self.apply_output_plan(&plan);
         if result.is_err()
@@ -158,5 +161,6 @@ impl State {
             config.update_topology(value, topology, now);
             config.output_applied(transaction, result, now);
         }
+        true
     }
 }

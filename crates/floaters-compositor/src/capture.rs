@@ -448,6 +448,11 @@ impl CaptureState {
         self.next_id
     }
 
+    /// Whether any capture session is active.
+    pub(crate) fn has_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
     /// Clears capacity deferral and marks GPU completion ready after a watched sync-file signals.
     pub(crate) fn capacity_available(&mut self) {
         self.waiting_for_capacity = false;
@@ -2177,6 +2182,7 @@ impl State {
             effects_suspended,
             preview: &mut self.preview,
             windows: &mut self.windows,
+            has_popups: !self.tracked_popups.is_empty(),
             x11_popups: &self.xwayland.popups,
             cursor: &self.cursor,
             cursor_theme: &mut self.cursor_theme,

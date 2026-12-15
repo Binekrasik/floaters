@@ -66,6 +66,14 @@ impl Default for Frames {
 ///
 /// Drop order matters: `target` (the `wgpu::Surface`) MUST drop before `layer` (which owns the
 /// `WlSurface`). Struct fields drop in declaration order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LastSessionName {
+    #[default]
+    Unset,
+    Cleared,
+    Set(u64, u64),
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent Wayland surface lifecycle flags"
@@ -75,6 +83,8 @@ pub(super) struct Surface {
     pub(super) software: Option<SoftwareBuffers>,
     pub(super) effects: Option<SurfaceEffects>,
     pub(super) session_name: Option<SessionName>,
+    /// Last session name sent to the compositor, so unchanged frames skip re-sending and repainting.
+    pub(super) last_session_name: LastSessionName,
     pub(super) viewport: Option<WpViewport>,
     pub(super) fractional: Option<WpFractionalScaleV1>,
     pub(super) a11y: Option<SurfaceA11y>,

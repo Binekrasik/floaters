@@ -646,6 +646,47 @@ impl Animations {
             |viewport| (viewport, point),
         )
     }
+    /// Fast path for interactive moves: updates the single dragged window without scanning
+    /// all windows or rebuilding taskbar targets. Returns `false` if a full [`Self::sync`] is needed.
+    pub(crate) fn update_interactive_window(
+        &mut self,
+        id: WindowId,
+        output: OutputId,
+        workspace: floaters_core::WorkspaceId,
+        placement: Placement,
+        rect: Rect,
+        now: Instant,
+    ) -> bool {
+        let Some(old) = self.tracked.get_mut(&id) else {
+            return false;
+        };
+        if !old.visible
+            || old.minimized
+            || old.output != output
+            || old.workspace != workspace
+            || old.placement != placement
+        {
+            return false;
+        }
+        old.rect = rect;
+        if let Some(motion) = &old.transition {
+            let target = VisualRect::from(rect);
+            let (opacity, started, kind) = if motion.kind.resizes_maximized() {
+                (motion.sample(now).opacity, now, TransitionKind::Placement)
+            } else {
+                (motion.from.opacity, motion.started, motion.kind)
+            };
+            old.native_content = false;
+            old.transition = Some(Transition {
+                settings: self.settings.clone(),
+                from: VisualRect { opacity, ..target },
+                to: target,
+                started,
+                kind,
+            });
+        }
+        true
+    }
     pub(crate) fn tick(&mut self, now: Instant) -> bool {
         let mut active = false;
         for old in self.tracked.values_mut() {
@@ -724,12 +765,34 @@ impl State {
             self.interaction.as_ref().map(|interaction| interaction.id),
             now,
         );
+        self.sync_tiling_preview_and_timer(now);
+    }
+    /// Fast path for interactive moves that only changed `id`'s position on its current output.
+    pub(crate) fn sync_interactive_animation(&mut self, id: WindowId) {
+        let now = Instant::now();
+        let updated = self.policy.window(id).is_some_and(|window| {
+            self.animations.update_interactive_window(
+                id,
+                window.output(),
+                window.workspace(),
+                window.placement(),
+                window.geometry(),
+                now,
+            )
+        });
+        if !updated {
+            self.sync_animations();
+            return;
+        }
+        self.sync_tiling_preview_and_timer(now);
+    }
+    pub(crate) fn sync_tiling_preview_and_timer(&mut self, now: Instant) {
         if self.config.as_ref().is_none_or(|config| {
             config.active().animations.enabled && config.active().animations.duration_scale > 0.0
         }) {
             self.sync_tiling_preview(now);
         }
-        if self.animation_timer.is_some() || !self.animations.tick(Instant::now()) {
+        if self.animation_timer.is_some() || !self.animations.tick(now) {
             return;
         }
         match self.handle.insert_source(
@@ -741,11 +804,15 @@ impl State {
                     TimeoutAction::ToDuration(Duration::from_millis(8))
                 } else {
                     state.animation_timer = None;
+                    state.mark_ipc_dirty();
                     TimeoutAction::Drop
                 }
             },
         ) {
-            Ok(token) => self.animation_timer = Some(token),
+            Ok(token) => {
+                self.animation_timer = Some(token);
+                self.mark_ipc_dirty();
+            }
             Err(error) => {
                 self.animations.finish();
                 self.animations.departing.clear();
@@ -802,9 +869,19 @@ impl Element for MotionElement {
     fn src(&self) -> Rectangle<f64, Buffer> {
         self.inner.src()
     }
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact identity check avoids floating-point transform on non-animating windows"
+    )]
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         // Snapshot elements use global coordinates at scale 1, including fixed physical solid geometry.
-        let rect = self.inner.geometry(1.0.into()).to_f64();
+        let mut rect = self.inner.geometry(1.0.into());
+        if self.source == self.target && scale.x == 1.0 && scale.y == 1.0 {
+            rect.loc.x -= self.origin.0;
+            rect.loc.y -= self.origin.1;
+            return rect;
+        }
+        let rect = rect.to_f64();
         Rectangle::new(
             (
                 (self.target.x + (rect.loc.x - self.source.x) * self.target.w / self.source.w
@@ -837,12 +914,19 @@ impl Element for MotionElement {
             std::iter::once(Rectangle::from_size(self.geometry(scale).size)).collect()
         }
     }
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact scale 1.0 fast path avoids allocating a copy of opaque regions"
+    )]
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         if self.target.opacity < 1.0 {
             return OpaqueRegions::default();
         }
         let regions = self.inner.opaque_regions(1.0.into());
         if self.source == self.target {
+            if scale.x == 1.0 && scale.y == 1.0 {
+                return regions;
+            }
             regions
                 .into_iter()
                 .map(|region| region.to_f64().upscale(scale).to_i32_round())

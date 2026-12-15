@@ -322,6 +322,7 @@ impl State {
             (0..u32::try_from(entries.len()).unwrap_or(u32::MAX)).collect();
         self.keyboard_layouts.entries = entries;
         self.keyboard_layouts.applied = Some(keyboard.clone());
+        self.mark_ipc_dirty();
     }
 
     /// Handles a key the layout switcher consumes.
@@ -357,6 +358,7 @@ impl State {
         } else {
             (session.selected + 1) % count
         };
+        self.mark_ipc_dirty();
     }
 
     /// Makes `layout` active, as a secure prompt's layout switcher asks. An index past the
@@ -372,6 +374,7 @@ impl State {
             keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(layout)));
         }
         self.keyboard_layouts.touch(layout);
+        self.mark_ipc_dirty();
     }
 
     /// Closes the session, making its selection active when `accept` is true.
@@ -379,6 +382,7 @@ impl State {
         let Some(session) = self.keyboard_layouts.session.take() else {
             return;
         };
+        self.mark_ipc_dirty();
         let Some(&layout) = session.order.get(session.selected) else {
             return;
         };

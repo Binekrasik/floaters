@@ -286,7 +286,7 @@ impl GlobalDispatch<FloatersPromptManagerV1, ()> for State {
 
 impl Dispatch<FloatersPromptManagerV1, ()> for State {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         manager: &FloatersPromptManagerV1,
         request: floaters_prompt_manager_v1::Request,
@@ -317,6 +317,11 @@ impl Dispatch<FloatersPromptManagerV1, ()> for State {
                 "the surface already has a prompt object",
             );
             return;
+        }
+        for entry in &mut state.layers {
+            if entry.surface.wl_surface() == &surface {
+                entry.is_prompt = true;
+            }
         }
         tracing::debug!(prompt = ?prompt.id(), "prompt object created");
     }
@@ -508,6 +513,7 @@ impl State {
         let time = self.clock.now().as_millis();
         self.motion(self.pointer_location, time);
         self.request_redraw();
+        self.mark_ipc_dirty();
     }
 
     /// Gives input back to the desktop.
@@ -528,6 +534,7 @@ impl State {
         let time = self.clock.now().as_millis();
         self.motion(self.pointer_location, time);
         self.request_redraw();
+        self.mark_ipc_dirty();
     }
 
     /// Starts moving `prompt` when it is the active prompt and `serial` is the press of a
@@ -609,6 +616,7 @@ impl State {
         if offset != self.secure.offset {
             self.secure.offset = offset;
             self.request_redraw();
+            self.mark_ipc_dirty();
         }
     }
 

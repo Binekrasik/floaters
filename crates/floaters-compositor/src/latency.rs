@@ -230,6 +230,8 @@ pub(crate) struct FrameTiming {
     pub(crate) cursor: Option<(f64, f64)>,
     /// Whether the frame shows the display confirmation card.
     pub(crate) trial_card: bool,
+    /// Whether `watch_sync` was registered to observe early fence readiness for this frame.
+    pub(crate) watched_sync: bool,
 }
 impl FrameTiming {
     /// Starts timing a frame sampled at `sampled` and submitted at `submitted`.
@@ -257,6 +259,7 @@ impl FrameTiming {
             gpu: None,
             cursor: None,
             trial_card: false,
+            watched_sync: false,
         }
     }
     /// Returns submission-to-observation time once, the first time the fence is seen signaled.

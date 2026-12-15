@@ -168,6 +168,7 @@ fn device() -> Rc<Device> {
         timestamp_period: 1.0,
         name: "mock".into(),
         render_node_id: None,
+        sampler_pool: vk::DescriptorPool::null(),
     })
 }
 fn flight(device: &Rc<Device>) -> Flight {
@@ -184,12 +185,14 @@ fn flight(device: &Rc<Device>) -> Flight {
         query: vk::QueryPool::null(),
         submission: None,
         descriptors: vk::DescriptorPool::null(),
+        descriptors_used: Cell::new(false),
         semaphores: Vec::new(),
         images: Vec::new(),
         buffers: Vec::new(),
         readbacks: Vec::new(),
         pixel_probe: None,
         blur: blur::Scratch::default(),
+        compose: compose::Scratch::default(),
         background: false,
         submitted: false,
         staging_used: 0,
@@ -209,6 +212,8 @@ fn engine(device: &Rc<Device>) -> Engine {
         background_next_draw: false,
         selector: adaptive::Selector::new(1, 0),
         probes: Vec::new(),
+        dma_cache: Vec::new(),
+        submit_scratch: SubmitScratch::default(),
         failed: false,
         pipelines: Pipelines {
             device: Rc::clone(device),
@@ -262,6 +267,7 @@ fn image(device: &Rc<Device>) -> Rc<Image> {
         swapchain: None,
         uses: Cell::new([0; 2]),
         capture_use: Cell::new(0),
+        sampler_sets: Cell::new([vk::DescriptorSet::null(); 2]),
     })
 }
 #[derive(Debug)]
@@ -573,6 +579,7 @@ fn legal_decorated_window_scene_and_clipped_damage_fit_the_command_budget() {
         downscale: TextureFilter::Linear,
         upscale: TextureFilter::Linear,
         flags: smithay::backend::renderer::DebugFlags::empty(),
+        command_scratch: Vec::new(),
     };
     let mut target = crate::VulkanFramebuffer {
         image: image(&device),

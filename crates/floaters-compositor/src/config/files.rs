@@ -5,14 +5,15 @@ use floaters_ipc::config::{Diagnostic, Revision};
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use smithay::reexports::calloop::ping::Ping;
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, PoisonError,
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -119,38 +120,80 @@ pub(super) struct SaveError {
     pub(super) renamed: bool,
 }
 
+const MAX_STORAGE_JOBS: usize = 2;
+
+struct StorageQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Job>,
+    watch_event: bool,
+    stop: bool,
+}
+
 pub(super) struct Storage {
-    sender: SyncSender<Job>,
+    queue: Arc<StorageQueue>,
     receiver: Option<Receiver<Event>>,
-    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 impl Storage {
+    #[cfg(test)]
     pub(super) fn start(
         path: PathBuf,
         state: PathBuf,
         write_default: bool,
     ) -> std::io::Result<Self> {
-        let (sender, jobs) = mpsc::sync_channel(2);
+        Self::start_with_wake(path, state, write_default, None)
+    }
+    pub(super) fn start_with_wake(
+        path: PathBuf,
+        state: PathBuf,
+        write_default: bool,
+        wake: Option<Ping>,
+    ) -> std::io::Result<Self> {
+        let queue = Arc::new(StorageQueue {
+            state: Mutex::new(QueueState::default()),
+            wake: Condvar::new(),
+        });
         let (results, receiver) = mpsc::sync_channel(8);
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancellation = Arc::clone(&stop);
+        let worker_queue = Arc::clone(&queue);
         let thread = thread::Builder::new()
             .name("floaters-storage".into())
             .spawn(move || {
-                storage_loop(&path, &state, write_default, &jobs, &results, &cancellation);
+                storage_loop(
+                    &path,
+                    &state,
+                    write_default,
+                    &worker_queue,
+                    &results,
+                    wake.as_ref(),
+                );
             })?;
         Ok(Self {
-            sender,
+            queue,
             receiver: Some(receiver),
-            stop,
             thread: Some(thread),
         })
     }
     pub(super) fn submit(&self, job: Job) -> Result<(), Diagnostic> {
-        self.sender
-            .try_send(job)
-            .map_err(|e| error("storage_unavailable", "", e.to_string()))
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.stop {
+            return Err(error("storage_unavailable", "", "storage worker stopped"));
+        }
+        if state.jobs.len() >= MAX_STORAGE_JOBS {
+            return Err(error("storage_unavailable", "", "storage queue is full"));
+        }
+        state.jobs.push_back(job);
+        drop(state);
+        self.queue.wake.notify_one();
+        Ok(())
     }
     pub(super) fn poll(&self) -> Result<Event, TryRecvError> {
         self.receiver
@@ -161,7 +204,15 @@ impl Storage {
 }
 impl Drop for Storage {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.stop = true;
+        }
+        self.queue.wake.notify_all();
         self.receiver.take();
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
@@ -169,6 +220,18 @@ impl Drop for Storage {
             tracing::error!("storage worker panicked");
         }
     }
+}
+
+fn send_event(
+    results: &SyncSender<Event>,
+    wake: Option<&Ping>,
+    event: Event,
+) -> Result<(), Box<mpsc::SendError<Event>>> {
+    results.send(event)?;
+    if let Some(wake) = wake {
+        wake.ping();
+    }
+    Ok(())
 }
 
 #[expect(
@@ -179,9 +242,9 @@ fn storage_loop(
     path: &Path,
     state: &Path,
     write_default: bool,
-    jobs: &Receiver<Job>,
+    queue: &Arc<StorageQueue>,
     results: &SyncSender<Event>,
-    stop: &AtomicBool,
+    wake: Option<&Ping>,
 ) {
     let mut diagnostics = Vec::new();
     let state_lock = lock_state(state);
@@ -193,6 +256,7 @@ fn storage_loop(
         path,
         state,
         results,
+        wake,
         diagnostics,
         write_available,
         write_default,
@@ -200,14 +264,41 @@ fn storage_loop(
     let Ok(mut previous) = startup else {
         return;
     };
-    let (mut watcher, watch_events) = create_watcher();
+    let mut watcher = create_watcher(Arc::clone(queue));
     let mut installed_paths = Vec::new();
     reinstall_watches(path, watcher.as_mut(), &mut installed_paths);
     let mut fallback = Instant::now();
     let mut dirty: Option<(Instant, Instant)> = None;
-    while !stop.load(Ordering::Relaxed) {
-        match jobs.recv_timeout(Duration::from_millis(10)) {
-            Ok(Job::Record {
+    loop {
+        let now = Instant::now();
+        let next_fallback = fallback + Duration::from_secs(2);
+        let next_debounce = dirty.map(|(first, last)| {
+            (last + Duration::from_millis(50)).min(first + Duration::from_millis(250))
+        });
+        let wait_until = match next_debounce {
+            Some(debounce) => debounce.min(next_fallback),
+            None => next_fallback,
+        };
+        let timeout = wait_until.saturating_duration_since(now);
+        let (job, saw_watch, stop) = {
+            let mut guard = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.stop && guard.jobs.is_empty() && !guard.watch_event && !timeout.is_zero() {
+                let (next_guard, _) = queue
+                    .wake
+                    .wait_timeout(guard, timeout)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+            }
+            let stop = guard.stop;
+            let job = guard.jobs.pop_front();
+            let saw_watch = std::mem::take(&mut guard.watch_event);
+            (job, saw_watch, stop)
+        };
+        if stop {
+            return;
+        }
+        match job {
+            Some(Job::Record {
                 transaction,
                 recovery,
             }) => {
@@ -215,18 +306,21 @@ fn storage_loop(
                     .as_ref()
                     .map_err(Clone::clone)
                     .and_then(|_| write_record(state, &recovery));
-                if results
-                    .send(Event::Recorded {
+                if send_event(
+                    results,
+                    wake,
+                    Event::Recorded {
                         transaction,
                         result,
                         write_available: state_lock.is_ok(),
-                    })
-                    .is_err()
+                    },
+                )
+                .is_err()
                 {
                     return;
                 }
             }
-            Ok(Job::Save {
+            Some(Job::Save {
                 transaction,
                 expected,
                 text,
@@ -243,22 +337,24 @@ fn storage_loop(
                 if let Ok(source) = &result {
                     previous = Some(source.revision.clone());
                 }
-                if results
-                    .send(Event::Saved {
+                if send_event(
+                    results,
+                    wake,
+                    Event::Saved {
                         transaction,
                         result,
                         write_available: state_lock.is_ok(),
-                    })
-                    .is_err()
+                    },
+                )
+                .is_err()
                 {
                     return;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            None => {}
         }
         let now = Instant::now();
-        if watch_events.try_recv().is_ok() {
+        if saw_watch {
             dirty = Some((dirty.map_or(now, |(first, _)| first), now));
         }
         let fallback_due = now.duration_since(fallback) >= Duration::from_secs(2);
@@ -281,7 +377,7 @@ fn storage_loop(
                 } else {
                     previous = None;
                 }
-                if results.send(Event::Source(source)).is_err() {
+                if send_event(results, wake, Event::Source(source)).is_err() {
                     return;
                 }
             }
@@ -295,6 +391,7 @@ fn send_startup(
     path: &Path,
     state: &Path,
     results: &SyncSender<Event>,
+    wake: Option<&Ping>,
     mut diagnostics: Vec<Diagnostic>,
     write_available: bool,
     write_default: bool,
@@ -318,12 +415,16 @@ fn send_startup(
         }
     }
     let previous = source.as_ref().ok().map(|source| source.revision.clone());
-    results.send(Event::Startup(Startup {
-        source,
-        recovery,
-        diagnostics,
-        write_available,
-    }))?;
+    send_event(
+        results,
+        wake,
+        Event::Startup(Startup {
+            source,
+            recovery,
+            diagnostics,
+            write_available,
+        }),
+    )?;
     Ok(previous)
 }
 
@@ -352,16 +453,16 @@ fn write_default_source(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn create_watcher() -> (Option<notify::RecommendedWatcher>, Receiver<()>) {
-    let (notify_sender, watch_events) = mpsc::sync_channel(1);
-    let watcher = notify::recommended_watcher(move |_event: notify::Result<notify::Event>| {
-        // A full notification slot already requests the same bounded rescan, including overflow.
-        match notify_sender.try_send(()) {
-            Ok(()) | Err(mpsc::TrySendError::Full(()) | mpsc::TrySendError::Disconnected(())) => {}
+fn create_watcher(queue: Arc<StorageQueue>) -> Option<notify::RecommendedWatcher> {
+    notify::recommended_watcher(move |_event: notify::Result<notify::Event>| {
+        let mut state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.watch_event {
+            state.watch_event = true;
+            drop(state);
+            queue.wake.notify_one();
         }
     })
-    .ok();
-    (watcher, watch_events)
+    .ok()
 }
 
 fn reinstall_watches(

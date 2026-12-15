@@ -50,6 +50,7 @@ pub(crate) fn watch_sync(
         .insert_source(
             Generic::new(fd, Interest::READ, Mode::Level),
             |_, _, state| {
+                state.non_drag_event = true;
                 if let Some(backend) = &mut state.backend {
                     for output in &mut backend.outputs {
                         output.schedule.capacity_available();
@@ -152,6 +153,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .insert_source(listener, |stream, (), state| {
             if let Err(error) = state.display.insert_client(stream, client_data()) {
                 tracing::warn!(?error, "accept Wayland client");
+            } else {
+                state.clients_readable = true;
             }
         })
         .map_err(|error| error.error)
@@ -164,7 +167,10 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     handle
         .insert_source(
             Generic::new(poll_fd, Interest::READ, Mode::Level),
-            |_, _, _| Ok(PostAction::Continue),
+            |_, _, state| {
+                state.clients_readable = true;
+                Ok(PostAction::Continue)
+            },
         )
         .map_err(|error| error.error)
         .context("register Wayland dispatch readiness")?;
@@ -185,29 +191,82 @@ fn start_session(state: &mut State, options: &Options, socket: &std::ffi::OsStr)
     state.start_warden(crate::warden::Warden::new("all", options.test_prompt)?)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Native event loop manages dispatch, drag coalescing, render, flush and timeout in one cycle"
+)]
 fn run_native_loop(
     event_loop: &mut EventLoop<'_, State>,
     display: &mut Display<State>,
     state: &mut State,
 ) -> Result<()> {
+    let mut timeout = Some(Duration::ZERO);
+    let mut clients_pending = false;
+    let mut next_deadline: Option<Duration> = None;
+    let mut input_paused = false;
     while state.running {
+        state.drag_motion_only = false;
+        state.non_drag_event = false;
         event_loop
-            .dispatch(Some(Duration::ZERO), state)
-            .context("poll native events")?;
-        let clients_pending = dispatch_clients(display, state)?;
-        state.poll_input()?;
+            .dispatch(timeout, state)
+            .context("dispatch native events")?;
+        if input_paused {
+            if let Some(token) = &state.native_input_token {
+                let _ = state.handle.enable(token);
+            }
+            input_paused = false;
+            if state.running {
+                state.poll_input()?;
+            }
+        }
+        if !state.running {
+            break;
+        }
+        if state.drag_motion_only
+            && !state.non_drag_event
+            && !state.clients_readable
+            && !clients_pending
+            && !state.input_pending
+            && !state.capture.has_sessions()
+            && !state.switcher.is_open()
+            && let Some(deadline) = next_deadline
+        {
+            let now = std::time::Duration::from_micros(state.clock.now().as_micros());
+            if now < deadline {
+                timeout = Some(deadline.saturating_sub(now));
+                continue;
+            }
+        }
+        let dispatched_clients = if state.clients_readable || clients_pending {
+            state.clients_readable = false;
+            clients_pending = dispatch_clients(display, state)?;
+            true
+        } else {
+            false
+        };
+        if state.input_pending {
+            state.poll_input()?;
+        }
         if !state.running {
             break;
         }
         state.poll_configuration_if_due();
-        state.popups.cleanup();
-        display
-            .flush_clients()
-            .context("flush client events before rendering")?;
-        state.render()?;
-        state.service_captures();
-        state.follow_switcher_chrome();
-        display.flush_clients().context("flush frame events")?;
+        state.cleanup_popups();
+        if dispatched_clients {
+            display
+                .flush_clients()
+                .context("flush client events before rendering")?;
+        }
+        let rendered = state.render()?;
+        if state.capture.has_sessions() {
+            state.service_captures();
+        }
+        if state.switcher.is_open() {
+            state.follow_switcher_chrome();
+        }
+        if rendered || !dispatched_clients {
+            display.flush_clients().context("flush frame events")?;
+        }
         let now = std::time::Duration::from_micros(state.clock.now().as_micros());
         let deadline = state
             .backend
@@ -224,47 +283,102 @@ fn run_native_loop(
             .chain(state.capture.next_deadline(now))
             .chain(state.next_timing_deadline(now))
             .min();
-        let timeout = deadline.map(|deadline| deadline.saturating_sub(now));
-        event_loop
-            .dispatch(
-                if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
-                    Some(Duration::ZERO)
-                } else {
-                    timeout
-                },
-                state,
-            )
-            .context("dispatch native events")?;
+        next_deadline = deadline;
+        timeout = if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
+            Some(Duration::ZERO)
+        } else if state.is_window_operation_active()
+            && let Some(token) = &state.native_input_token
+            && let Some(deadline) = deadline
+            && deadline > now.saturating_add(Duration::from_micros(600))
+        {
+            if state.handle.disable(token).is_ok() {
+                input_paused = true;
+                let wake_at = deadline
+                    .saturating_sub(Duration::from_micros(400))
+                    .min(now.saturating_add(Duration::from_millis(2)));
+                Some(wake_at.saturating_sub(now))
+            } else {
+                Some(deadline.saturating_sub(now))
+            }
+        } else {
+            deadline.map(|deadline| deadline.saturating_sub(now))
+        };
     }
     Ok(())
 }
 
 pub(crate) fn dispatch_clients(display: &mut Display<State>, state: &mut State) -> Result<bool> {
-    let started = Instant::now();
-    let (_, more) = display
+    let measure = state.latency.enabled;
+    let started = measure.then(Instant::now);
+    let (dispatched, more) = display
         .backend()
         .dispatch_all_clients_bounded(state, 256, Duration::from_millis(1))
         .context("dispatch bounded Wayland requests")?;
-    state.sync_pointer_constraint();
-    state
-        .latency
-        .record(crate::latency::Metric::ClientDispatch, started.elapsed());
-    let now = Duration::from_micros(state.clock.now().as_micros());
-    state.latency.report(now, "event_loop");
+    if dispatched > 0 {
+        state.sync_pointer_constraint();
+    }
+    if let Some(started) = started {
+        state
+            .latency
+            .record(crate::latency::Metric::ClientDispatch, started.elapsed());
+        let now = Duration::from_micros(state.clock.now().as_micros());
+        state.latency.report(now, "event_loop");
+    }
     Ok(more)
 }
 
 impl State {
     pub(crate) fn poll_input(&mut self) -> Result<()> {
+        use smithay::backend::input::{Event as _, InputEvent, PointerMotionEvent as _};
         let Some(mut input) = self.native_input.take() else {
             return Ok(());
         };
-        let result = input.dispatch_new_events(|event, ()| self.process_input(event));
+        let mut pending_drag_motion: Option<(
+            smithay::utils::Point<f64, smithay::utils::Logical>,
+            u64,
+            u32,
+        )> = None;
+        let mut saw_drag_motion = false;
+        let mut saw_non_drag = false;
+        let result = input.dispatch_new_events(|event, ()| {
+            if self.is_window_operation_active()
+                && let InputEvent::PointerMotion { event } = &event
+            {
+                saw_drag_motion = true;
+                let delta = event.delta();
+                let sample_us = event.time();
+                let event_msec = event.time_msec();
+                if let Some((accum, last_us, last_ms)) = &mut pending_drag_motion {
+                    accum.x += delta.x;
+                    accum.y += delta.y;
+                    *last_us = sample_us;
+                    *last_ms = event_msec;
+                } else {
+                    pending_drag_motion = Some((delta, sample_us, event_msec));
+                }
+                return;
+            }
+            saw_non_drag = true;
+            if let Some((delta, time_us, time_ms)) = pending_drag_motion.take() {
+                self.reveal_pointer();
+                self.pointer_sample = Some(Duration::from_micros(time_us));
+                self.motion(self.pointer_location + delta, time_ms);
+            }
+            self.process_input(event);
+        });
+        if let Some((delta, time_us, time_ms)) = pending_drag_motion.take() {
+            self.reveal_pointer();
+            self.pointer_sample = Some(Duration::from_micros(time_us));
+            self.motion(self.pointer_location + delta, time_ms);
+        }
         self.native_input = Some(input);
         let count = result.context("dispatch ready libinput events")?;
         self.input_pending = count >= 256;
-        if count > 0 {
-            self.display.flush_clients().context("flush input batch")?;
+        if saw_non_drag {
+            self.non_drag_event = true;
+            self.drag_motion_only = false;
+        } else if saw_drag_motion && !self.non_drag_event {
+            self.drag_motion_only = true;
         }
         Ok(())
     }
@@ -289,7 +403,7 @@ fn register_native_sources(
         .try_clone_to_owned()
         .context("duplicate input poll fd")?;
     state.native_input = Some(backend);
-    handle
+    let token = handle
         .insert_source(
             Generic::new(fd, Interest::READ, Mode::Level),
             |_, _, state| {
@@ -302,6 +416,7 @@ fn register_native_sources(
         )
         .map_err(|error| error.error)
         .context("register libinput readiness")?;
+    state.native_input_token = Some(token);
     handle
         .insert_source(notifier, move |event, (), state| {
             let Some(backend) = &mut state.backend else {
@@ -315,6 +430,8 @@ fn register_native_sources(
                         output.cancel_prepared();
                     }
                     backend.active = false;
+                    state.config_topology_dirty = true;
+                    state.config_poll_due = true;
                     backend.device.pause();
                     state.cancel_pointer_input();
                     state.touch_cancel();
@@ -335,6 +452,8 @@ fn register_native_sources(
                         return;
                     }
                     backend.active = true;
+                    state.config_topology_dirty = true;
+                    state.config_poll_due = true;
                     for output in &mut backend.outputs {
                         if let Err(error) = output.scanout.reset_state() {
                             tracing::error!(?error, "reset output");
@@ -472,6 +591,9 @@ impl State {
             }
         }
         self.configure_windows();
+        self.config_topology_dirty = true;
+        self.config_poll_due = true;
+        self.mark_ipc_dirty();
         Ok(())
     }
 }

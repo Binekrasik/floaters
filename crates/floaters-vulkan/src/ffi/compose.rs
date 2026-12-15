@@ -51,9 +51,19 @@ pub(super) struct Batch<'a> {
 }
 
 /// Storage-buffer contents and the dispatches that read them.
+#[cfg(test)]
 pub(super) struct Encoded<'a> {
     pub(super) bytes: Vec<u8>,
     pub(super) batches: Vec<Batch<'a>>,
+}
+
+/// Reusable per-flight scratch buffers for compute composition encoding.
+#[derive(Default)]
+pub(super) struct Scratch {
+    replacing: Vec<[u32; 4]>,
+    first: Vec<u32>,
+    pub(super) bytes: Vec<u8>,
+    bins: Bins,
 }
 
 /// How a command covers pixels inside its rectangle and where it samples.
@@ -97,12 +107,33 @@ struct Command<'a> {
 /// [`Error::Invalid`] for a zero-sized target, a non-power-of-two alignment, or a target
 /// wider or taller than 16-bit tile coordinates allow; [`Error::CommandCapacity`] when the
 /// clipped commands exceed the frame budget.
+#[cfg(test)]
 pub(super) fn encode(
     draws: &[Draw],
     width: u32,
     height: u32,
     alignment: usize,
 ) -> Result<Encoded<'_>, Error> {
+    let mut scratch = Scratch::default();
+    let batches = encode_with(draws, width, height, alignment, &mut scratch)?;
+    Ok(Encoded {
+        bytes: scratch.bytes,
+        batches,
+    })
+}
+
+/// Encodes `draws` into `scratch.bytes`, reusing allocations across frames.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-command fast path and general tiled batch encoding share the same scratch state"
+)]
+pub(super) fn encode_with<'a>(
+    draws: &'a [Draw],
+    width: u32,
+    height: u32,
+    alignment: usize,
+    scratch: &mut Scratch,
+) -> Result<Vec<Batch<'a>>, Error> {
     if width == 0 || height == 0 {
         return Err(Error::Invalid("empty composition target"));
     }
@@ -110,28 +141,20 @@ pub(super) fn encode(
         return Err(Error::Invalid("storage buffer alignment"));
     }
     let grid = Grid::new(width, height)?;
-    let mut commands = Vec::new();
-    let mut replacing = Vec::new();
+    let mut commands = Vec::with_capacity(draws.len());
+    scratch.replacing.clear();
     for draw in draws {
-        expand(draw, width, height, &mut commands, &mut replacing);
+        expand(draw, width, height, &mut commands, &mut scratch.replacing);
         if commands.len() > crate::MAX_COMMANDS {
             return Err(Error::CommandCapacity);
         }
     }
-    // The first command each tile needs: the last one that replaces all of its pixels.
-    let mut first = vec![0usize; grid.len()];
-    for (index, command) in commands.iter().enumerate() {
-        for rect in &replacing[command.replaces.clone()] {
-            for tile in grid.inside(*rect) {
-                first[tile] = index;
-            }
-        }
+    if commands.is_empty() {
+        scratch.bytes.clear();
+        return Ok(Vec::new());
     }
-    let mut encoded = Encoded {
-        bytes: Vec::new(),
-        batches: Vec::new(),
-    };
-    let mut bins = Bins::new(grid.len());
+    scratch.bytes.clear();
+    let mut batches = Vec::new();
     let mut start = 0;
     while start < commands.len() {
         let (slots, firsts) = assign_slots(
@@ -144,24 +167,98 @@ pub(super) fn encode(
         );
         let end = start + slots.len();
         let batch = &commands[start..end];
-        bins.fill(&grid, batch, start, &first);
-        start = end;
-        if bins.listed.is_empty() {
+        // Fast path: a single-command batch (e.g. steady-state vsync window repaint) touches a
+        // single rectangle of tiles and every tile runs only command 0, sharing one list word.
+        if start == 0 && end == commands.len() && batch.len() == 1 {
+            let command = &batch[0];
+            let (tx0, tx1, ty0, ty1) = grid.touched_range(command.rect);
+            let tile_count = (tx1 - tx0) * (ty1 - ty0);
+            start = end;
+            if tile_count == 0 {
+                continue;
+            }
+            align(&mut scratch.bytes, alignment);
+            let commands_start = scratch.bytes.len();
+            write_command(&mut scratch.bytes, command, slots[0])?;
+            let commands_range = commands_start..scratch.bytes.len();
+            align(&mut scratch.bytes, alignment);
+            let tiles_start = scratch.bytes.len();
+            let header = tile_count
+                .checked_mul(u32::try_from(RECORD_WORDS).expect("small record size"))
+                .ok_or(Error::Invalid("tile record overflow"))?;
+            let total_words = (header as usize) + 1;
+            scratch.bytes.reserve(total_words * 4);
+            for ty in ty0..ty1 {
+                let y_bits = ty << 16;
+                for tx in tx0..tx1 {
+                    let record = [tx | y_bits, header, 1u32];
+                    for word in record {
+                        scratch.bytes.extend_from_slice(&word.to_ne_bytes());
+                    }
+                }
+            }
+            // Single shared command-list word holding [cmd 0, padding 0].
+            scratch.bytes.extend_from_slice(&0u32.to_ne_bytes());
+            batches.push(Batch {
+                commands: commands_range,
+                tiles: tiles_start..scratch.bytes.len(),
+                tile_count,
+                triangles: matches!(command.shape, Shape::Triangles { .. }),
+                textures: firsts
+                    .into_iter()
+                    .filter_map(|index| batch[index].texture)
+                    .collect(),
+            });
             continue;
         }
-        align(&mut encoded.bytes, alignment);
-        let commands_start = encoded.bytes.len();
-        for (command, slot) in batch.iter().zip(&slots) {
-            write_command(&mut encoded.bytes, command, *slot)?;
+        if start == 0 {
+            let mut union_rect = commands[0].rect;
+            for command in &commands[1..] {
+                union_rect[0] = union_rect[0].min(command.rect[0]);
+                union_rect[1] = union_rect[1].min(command.rect[1]);
+                union_rect[2] = union_rect[2].max(command.rect[2]);
+                union_rect[3] = union_rect[3].max(command.rect[3]);
+            }
+            // The first command each tile needs: the last one that replaces all of its pixels.
+            if scratch.first.len() < grid.len() {
+                scratch.first.resize(grid.len(), 0);
+            }
+            let (ux0, ux1, uy0, uy1) = grid.touched_range(union_rect);
+            let cols = grid.columns as usize;
+            for ty in uy0..uy1 {
+                let row = ty as usize * cols;
+                scratch.first[row + ux0 as usize..row + ux1 as usize].fill(0);
+            }
+            for (index, command) in commands.iter().enumerate() {
+                let index_u32 = u32::try_from(index).expect("command count fits u32");
+                for rect in &scratch.replacing[command.replaces.clone()] {
+                    let (ix0, ix1, iy0, iy1) = grid.inside_range(*rect);
+                    for ty in iy0..iy1 {
+                        let row = ty as usize * cols;
+                        scratch.first[row + ix0 as usize..row + ix1 as usize].fill(index_u32);
+                    }
+                }
+            }
+            scratch.bins.reset(grid.len());
         }
-        let commands_range = commands_start..encoded.bytes.len();
-        align(&mut encoded.bytes, alignment);
-        let tiles_start = encoded.bytes.len();
-        bins.write(&grid, &mut encoded.bytes)?;
-        encoded.batches.push(Batch {
+        scratch.bins.fill(&grid, batch, start, &scratch.first);
+        start = end;
+        if scratch.bins.listed.is_empty() {
+            continue;
+        }
+        align(&mut scratch.bytes, alignment);
+        let commands_start = scratch.bytes.len();
+        for (command, slot) in batch.iter().zip(&slots) {
+            write_command(&mut scratch.bytes, command, *slot)?;
+        }
+        let commands_range = commands_start..scratch.bytes.len();
+        align(&mut scratch.bytes, alignment);
+        let tiles_start = scratch.bytes.len();
+        scratch.bins.write(&mut scratch.bytes)?;
+        batches.push(Batch {
             commands: commands_range,
-            tiles: tiles_start..encoded.bytes.len(),
-            tile_count: u32::try_from(bins.listed.len()).expect("tile count fits u32"),
+            tiles: tiles_start..scratch.bytes.len(),
+            tile_count: u32::try_from(scratch.bins.listed.len()).expect("tile count fits u32"),
             triangles: batch
                 .iter()
                 .any(|command| matches!(command.shape, Shape::Triangles { .. })),
@@ -171,7 +268,7 @@ pub(super) fn encode(
                 .collect(),
         });
     }
-    Ok(encoded)
+    Ok(batches)
 }
 
 /// Gives each texture key a sampler slot until a new key would exceed `capacity`.
@@ -182,21 +279,43 @@ fn assign_slots<K: Eq + Hash>(
     keys: impl Iterator<Item = Option<K>>,
     capacity: usize,
 ) -> (Vec<Option<usize>>, Vec<usize>) {
-    let mut assigned = HashMap::new();
+    let mut small: Vec<K> = Vec::new();
+    let mut assigned: Option<HashMap<K, usize>> = None;
     let mut slots = Vec::new();
     let mut firsts = Vec::new();
     for key in keys {
         let slot = match key {
             None => None,
             Some(key) => {
-                if let Some(slot) = assigned.get(&key) {
-                    Some(*slot)
+                if let Some(map) = &mut assigned {
+                    if let Some(&slot) = map.get(&key) {
+                        Some(slot)
+                    } else if firsts.len() == capacity {
+                        break;
+                    } else {
+                        let slot = firsts.len();
+                        map.insert(key, slot);
+                        firsts.push(slots.len());
+                        Some(slot)
+                    }
+                } else if let Some(slot) = small.iter().position(|existing| *existing == key) {
+                    Some(slot)
                 } else if firsts.len() == capacity {
                     break;
                 } else {
-                    assigned.insert(key, firsts.len());
+                    let slot = firsts.len();
                     firsts.push(slots.len());
-                    Some(firsts.len() - 1)
+                    if small.len() < 16 {
+                        small.push(key);
+                    } else {
+                        let mut map = HashMap::with_capacity(small.len() + 8);
+                        for (idx, prev) in small.drain(..).enumerate() {
+                            map.insert(prev, idx);
+                        }
+                        map.insert(key, slot);
+                        assigned = Some(map);
+                    }
+                    Some(slot)
                 }
             }
         };
@@ -490,34 +609,44 @@ impl Grid {
     fn len(&self) -> usize {
         self.columns as usize * self.rows as usize
     }
-    /// Tiles sharing at least one pixel with the `[x0, y0, x1, y1)` rectangle.
-    fn touched(&self, rect: [u32; 4]) -> impl Iterator<Item = usize> + use<> {
-        self.tiles(
-            rect[0] / TILE..rect[2].div_ceil(TILE).min(self.columns),
-            rect[1] / TILE..rect[3].div_ceil(TILE).min(self.rows),
-        )
+    /// Inclusive-exclusive `(x0, x1, y0, y1)` tile range sharing at least one pixel with `rect`.
+    fn touched_range(&self, rect: [u32; 4]) -> (u32, u32, u32, u32) {
+        let x0 = rect[0] / TILE;
+        let x1 = rect[2].div_ceil(TILE).min(self.columns);
+        let y0 = rect[1] / TILE;
+        let y1 = rect[3].div_ceil(TILE).min(self.rows);
+        if x0 < x1 && y0 < y1 {
+            (x0, x1, y0, y1)
+        } else {
+            (0, 0, 0, 0)
+        }
     }
-    /// Tiles whose pixels inside the target all lie in the `[x0, y0, x1, y1)` rectangle.
-    /// Edge tiles extend past the target, so a rectangle reaching the far edge covers them.
-    fn inside(&self, rect: [u32; 4]) -> impl Iterator<Item = usize> + use<> {
+    /// Inclusive-exclusive `(x0, x1, y0, y1)` tile range whose in-target pixels all lie in `rect`.
+    fn inside_range(&self, rect: [u32; 4]) -> (u32, u32, u32, u32) {
         let end = |value: u32, extent: u32, count: u32| {
             if value >= extent { count } else { value / TILE }
         };
-        self.tiles(
-            rect[0].div_ceil(TILE)..end(rect[2], self.width, self.columns),
-            rect[1].div_ceil(TILE)..end(rect[3], self.height, self.rows),
-        )
+        let x0 = rect[0].div_ceil(TILE);
+        let x1 = end(rect[2], self.width, self.columns);
+        let y0 = rect[1].div_ceil(TILE);
+        let y1 = end(rect[3], self.height, self.rows);
+        if x0 < x1 && y0 < y1 {
+            (x0, x1, y0, y1)
+        } else {
+            (0, 0, 0, 0)
+        }
     }
-    fn tiles(&self, xs: Range<u32>, ys: Range<u32>) -> impl Iterator<Item = usize> + use<> {
+    #[cfg(test)]
+    fn touched(&self, rect: [u32; 4]) -> impl Iterator<Item = usize> + use<> {
+        let (x0, x1, y0, y1) = self.touched_range(rect);
         let columns = self.columns as usize;
-        ys.flat_map(move |y| xs.clone().map(move |x| y as usize * columns + x as usize))
+        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| y as usize * columns + x as usize))
     }
-    /// The shader's packed tile coordinate, `x | y << 16`.
-    fn coordinate(&self, tile: usize) -> u32 {
+    #[cfg(test)]
+    fn inside(&self, rect: [u32; 4]) -> impl Iterator<Item = usize> + use<> {
+        let (x0, x1, y0, y1) = self.inside_range(rect);
         let columns = self.columns as usize;
-        let x = u32::try_from(tile % columns).expect("tile column fits u32");
-        let y = u32::try_from(tile / columns).expect("tile row fits u32");
-        x | y << 16
+        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| y as usize * columns + x as usize))
     }
 }
 
@@ -527,65 +656,103 @@ const _: () = assert!(
 );
 
 /// Per-tile command lists for one batch, reused across batches.
+#[derive(Default)]
 struct Bins {
     counts: Vec<u32>,
     /// After [`Bins::fill`], the entry position just past each listed tile's list.
     ends: Vec<usize>,
-    /// Tiles with at least one command, in row-major order.
-    listed: Vec<usize>,
+    /// `(tile_index, packed_coord)` for tiles with at least one command, in row-major order.
+    listed: Vec<(usize, u32)>,
     /// Batch-local command indices; each list is padded to an even length.
     entries: Vec<u16>,
 }
 impl Bins {
-    fn new(tiles: usize) -> Self {
-        Self {
-            counts: vec![0; tiles],
-            ends: vec![0; tiles],
-            listed: Vec::new(),
-            entries: Vec::new(),
+    fn reset(&mut self, tiles: usize) {
+        if self.counts.len() < tiles {
+            self.counts.resize(tiles, 0);
         }
+        if self.ends.len() < tiles {
+            self.ends.resize(tiles, 0);
+        }
+        self.listed.clear();
+        self.entries.clear();
     }
     /// Lists each tile's commands from `batch`, whose first command has frame index
     /// `start`, skipping commands before the tile's `first` needed command.
-    fn fill(&mut self, grid: &Grid, batch: &[Command<'_>], start: usize, first: &[usize]) {
-        self.counts.fill(0);
+    fn fill(&mut self, grid: &Grid, batch: &[Command<'_>], start: usize, first: &[u32]) {
+        self.listed.clear();
+        let Some(first_cmd) = batch.first() else {
+            return;
+        };
+        let mut bounds = first_cmd.rect;
+        for command in &batch[1..] {
+            bounds[0] = bounds[0].min(command.rect[0]);
+            bounds[1] = bounds[1].min(command.rect[1]);
+            bounds[2] = bounds[2].max(command.rect[2]);
+            bounds[3] = bounds[3].max(command.rect[3]);
+        }
+        let cols = grid.columns as usize;
+        let (bx0, bx1, by0, by1) = grid.touched_range(bounds);
+        for ty in by0..by1 {
+            let row = ty as usize * cols;
+            self.counts[row + bx0 as usize..row + bx1 as usize].fill(0);
+        }
         for (local, command) in batch.iter().enumerate() {
-            for tile in grid.touched(command.rect) {
-                if start + local >= first[tile] {
-                    self.counts[tile] += 1;
+            let cmd_index = u32::try_from(start + local).expect("command count fits u32");
+            let (x0, x1, y0, y1) = grid.touched_range(command.rect);
+            for ty in y0..y1 {
+                let row = ty as usize * cols;
+                let counts = &mut self.counts[row + x0 as usize..row + x1 as usize];
+                let firsts = &first[row + x0 as usize..row + x1 as usize];
+                for (c, &f) in counts.iter_mut().zip(firsts) {
+                    *c += u32::from(cmd_index >= f);
                 }
             }
         }
-        self.listed.clear();
         let mut total = 0;
-        for (tile, count) in self.counts.iter().enumerate() {
-            if *count > 0 {
-                self.listed.push(tile);
-                self.ends[tile] = total;
-                total += (*count as usize).next_multiple_of(2);
+        for ty in by0..by1 {
+            let row = ty as usize * cols;
+            let y_bits = ty << 16;
+            for tx in bx0..bx1 {
+                let tile = row + tx as usize;
+                let count = self.counts[tile];
+                if count > 0 {
+                    self.listed.push((tile, tx | y_bits));
+                    self.ends[tile] = total;
+                    total += (count as usize).next_multiple_of(2);
+                }
             }
         }
         self.entries.clear();
         self.entries.resize(total, 0);
         for (local, command) in batch.iter().enumerate() {
+            let cmd_index = u32::try_from(start + local).expect("command count fits u32");
             let entry = u16::try_from(local).expect("a batch holds at most MAX_COMMANDS commands");
-            for tile in grid.touched(command.rect) {
-                if start + local >= first[tile] {
-                    self.entries[self.ends[tile]] = entry;
-                    self.ends[tile] += 1;
+            let (x0, x1, y0, y1) = grid.touched_range(command.rect);
+            for ty in y0..y1 {
+                let row = ty as usize * cols;
+                for tx in x0..x1 {
+                    let tile = row + tx as usize;
+                    if cmd_index >= first[tile] {
+                        let end = &mut self.ends[tile];
+                        self.entries[*end] = entry;
+                        *end += 1;
+                    }
                 }
             }
         }
     }
     /// Appends the tile records and packed lists described on [`Batch`].
-    fn write(&self, grid: &Grid, bytes: &mut Vec<u8>) -> Result<(), Error> {
+    fn write(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
         let header = self.listed.len() * RECORD_WORDS;
-        for &tile in &self.listed {
+        let list_words = self.entries.len() / 2;
+        bytes.reserve((header + list_words) * 4);
+        for &(tile, coord) in &self.listed {
             let count = self.counts[tile];
             let begin = self.ends[tile] - count as usize;
             let first = u32::try_from(header + begin / 2)
                 .map_err(|_| Error::Invalid("tile list offset"))?;
-            for word in [grid.coordinate(tile), first, count] {
+            for word in [coord, first, count] {
                 bytes.extend_from_slice(&word.to_ne_bytes());
             }
         }
@@ -617,8 +784,8 @@ mod tests {
                 [x1, y1, 1.0, 1.0],
             ],
             color: [1.0; 4],
-            scissors,
-            opaque: Vec::new(),
+            scissors: super::super::RectList::Heap(scissors),
+            opaque: super::super::RectList::new(),
             filter: TextureFilter::Linear,
         }
     }

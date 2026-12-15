@@ -116,6 +116,8 @@ pub(crate) struct Backdrops {
     inputs: Vec<Input>,
     /// Scratch: whether each backdrop in `indices` repaints its sample area this frame.
     dirty: Vec<bool>,
+    /// Scratch: accumulated opaque rectangles in front of the current element during `scope`.
+    opaque: Vec<Rectangle<i32, Physical>>,
     /// Whether the output suspends live blur; see [`Self::begin`].
     suspended: bool,
     /// When the current frame is drawn.
@@ -471,6 +473,9 @@ impl Backdrops {
     ) -> Vec<SceneElement> {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
+        if self.entries.is_empty() {
+            return elements;
+        }
         let elements = self.drop_covered_backdrops(elements);
         self.entries.retain(|entry| entry.frame == Some(frame));
         self.indices.clear();
@@ -503,15 +508,14 @@ impl Backdrops {
     /// Removes every backdrop whose whole region is hidden behind opaque elements in front of it,
     /// and forgets its entry, so a backdrop uncovered later starts with a full sample area.
     fn drop_covered_backdrops(&mut self, elements: Vec<SceneElement>) -> Vec<SceneElement> {
-        let covered: Vec<usize> = elements
-            .iter()
-            .enumerate()
-            .filter(|(index, element)| {
-                matches!(element, SceneElement::Backdrop(backdrop)
-                    if region_is_covered(backdrop.region, &elements[..*index]))
-            })
-            .map(|(index, _)| index)
-            .collect();
+        let mut covered: Vec<usize> = Vec::new();
+        for (index, element) in elements.iter().enumerate() {
+            if let SceneElement::Backdrop(backdrop) = element
+                && region_is_covered(backdrop.region, &elements[..index])
+            {
+                covered.push(index);
+            }
+        }
         if covered.is_empty() {
             return elements;
         }
@@ -545,6 +549,10 @@ impl Backdrops {
     /// Increments the commit of every backdrop whose region, radius, settings or inputs
     /// changed since its previous frame, and of every backdrop whose sample area overlaps one
     /// of those.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "backdrop signature comparison and overlap dirtiness propagation stay in one pass"
+    )]
     fn sign(
         &mut self,
         elements: &mut [SceneElement],
@@ -677,7 +685,7 @@ impl Backdrops {
             samples.push(sample);
         }
         self.layout.clear();
-        let mut opaque: Vec<Rectangle<i32, Physical>> = Vec::new();
+        self.opaque.clear();
         let mut next_z = 0;
         for (index, element) in elements.iter().enumerate() {
             let geometry = element.geometry(scale());
@@ -696,8 +704,16 @@ impl Backdrops {
             // Mirror OutputDamageTracker's occlusion skip so z-index shifts from uncovering an
             // occluded element elsewhere dirty affected backdrops instead of causing partial damage.
             let z = geometry.intersection(output).and_then(|clipped| {
-                let visible =
-                    !Rectangle::subtract_rects_many([clipped], opaque.iter().copied()).is_empty();
+                let visible = if self.opaque.is_empty() {
+                    true
+                } else if self.opaque.iter().any(|rect| rect.contains_rect(clipped)) {
+                    false
+                } else if !self.opaque.iter().any(|rect| rect.overlaps(clipped)) {
+                    true
+                } else {
+                    !Rectangle::subtract_rects_many([clipped], self.opaque.iter().copied())
+                        .is_empty()
+                };
                 if !visible {
                     return None;
                 }
@@ -710,14 +726,15 @@ impl Backdrops {
                         region.intersection(output)
                     });
                     if uncover == 0 {
-                        opaque.extend(shifted);
+                        self.opaque.extend(shifted);
                     } else {
                         let uncovered = samples
                             .iter()
                             .enumerate()
                             .filter(|(slot, _)| uncover & (1 << slot) != 0)
                             .filter_map(|(_, sample)| *sample);
-                        opaque.extend(Rectangle::subtract_rects_many(shifted, uncovered));
+                        self.opaque
+                            .extend(Rectangle::subtract_rects_many(shifted, uncovered));
                     }
                 }
                 let assigned = next_z;
@@ -732,28 +749,35 @@ impl Backdrops {
             });
         }
         self.sign(&mut elements, &samples);
-        let samples: Rc<[Option<Rectangle<i32, Physical>>]> = samples.into();
-        let layout = &self.layout;
-        elements
-            .into_iter()
-            .enumerate()
-            .map(|(index, element)| {
-                let placement = layout[index];
+        if self.layout.iter().any(|placement| placement.touches) {
+            let samples: Rc<[Option<Rectangle<i32, Physical>>]> = samples.into();
+            for (element, placement) in elements.iter_mut().zip(&self.layout) {
                 if !placement.touches {
-                    return element;
+                    continue;
                 }
                 // Cursors stay on their plane; a plane change that damages part of a sample area
                 // aborts before submission via Error::PartialBackdrop and retries in full.
                 let scanout = element.kind() == Kind::Cursor;
-                ScopedElement {
-                    inner: Box::new(element),
+                let placeholder = SceneElement::Solid(
+                    smithay::backend::renderer::element::solid::SolidColorRenderElement::new(
+                        Id::new(),
+                        Rectangle::default(),
+                        0usize,
+                        [0.0; 4],
+                        Kind::Unspecified,
+                    ),
+                );
+                let inner = std::mem::replace(element, placeholder);
+                *element = ScopedElement {
+                    inner: Box::new(inner),
                     samples: Rc::clone(&samples),
                     uncover: placement.uncover,
                     scanout,
                 }
-                .into()
-            })
-            .collect()
+                .into();
+            }
+        }
+        elements
     }
 }
 

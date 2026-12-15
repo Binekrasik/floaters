@@ -35,6 +35,11 @@ KEY_DOWN = 108
 CLEAR = (9, 11, 17)
 
 
+def is_clear(pixel):
+    """Compute composition dithers the clear colour by up to one step per channel."""
+    return all(abs(a - b) <= 1 for a, b in zip(pixel, CLEAR))
+
+
 def start_private_bus(artifacts, runtime, env):
     """visual-smoke.py's private session bus, so the shell never reaches the real one."""
     spec = importlib.util.spec_from_file_location("visual_smoke", REPOSITORY / "scripts/visual-smoke.py")
@@ -389,18 +394,20 @@ def run(profile, artifacts):
             compositor.wait_for(lambda: window_geometry() == half, f"portrait half {half}")
         compositor.chord(KEY_LEFTMETA, KEY_DOWN)
         compositor.wait_for(lambda: window_geometry()[2] < 1024, "restored window")
+        # A drag that starts mid-animation takes over the animated size.
+        compositor.wait_for(lambda: not compositor.snapshot()["animating"], "restore animation")
         print("portrait snapping: ok")
 
         # A window crossing into the next output shows on both.
         x, y, w, h = window_geometry()
         before = compositor.capture("Headless-1", "span-before.png")
-        assert before.getpixel((100, y + h // 2)) == CLEAR
+        assert is_clear(before.getpixel((100, y + h // 2)))
         grab = (x + w / 2, y + h / 2)
         compositor.drag(grab, (grab[0] + 200 - (x + w), grab[1]))
         compositor.wait_for(lambda: window_geometry()[0] + window_geometry()[2] == 200, "window across the edge")
         compositor.test_input({"type": "motion", "x": 1500.0, "y": 900.0})
         compositor.wait_for(
-            lambda: compositor.capture("Headless-1", "span-after.png").getpixel((100, y + h // 2)) != CLEAR,
+            lambda: not is_clear(compositor.capture("Headless-1", "span-after.png").getpixel((100, y + h // 2))),
             "the window's part on the neighbouring output",
         )
         print("window across outputs: ok")
@@ -421,8 +428,8 @@ def run(profile, artifacts):
             "overscan capture",
         )
         assert image.size == (1920, 1080), image.size
-        assert image.getpixel((40, 40)) == CLEAR, image.getpixel((40, 40))
-        assert image.getpixel((1880, 1040)) == CLEAR, image.getpixel((1880, 1040))
+        assert is_clear(image.getpixel((40, 40))), image.getpixel((40, 40))
+        assert is_clear(image.getpixel((1880, 1040))), image.getpixel((1880, 1040))
         print("overscan: ok")
 
         request = settings.apply(

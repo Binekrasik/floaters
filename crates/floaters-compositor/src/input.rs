@@ -795,7 +795,9 @@ impl State {
             let Some(managed) = self.windows.get(&window.id()) else {
                 continue;
             };
-            if let Some(focus) = window_popup_at(managed, window, position) {
+            if !self.tracked_popups.is_empty()
+                && let Some(focus) = window_popup_at(managed, window, position)
+            {
                 return Some(SurfaceTarget::Surface {
                     focus,
                     window: Some(window.id()),
@@ -910,7 +912,8 @@ impl State {
                 self.animations
                     .input_coordinates(window.id(), window.geometry(), position, now);
             if rect.contains(point.x, point.y)
-                || window_popup_at(managed, window, position).is_some()
+                || (!self.tracked_popups.is_empty()
+                    && window_popup_at(managed, window, position).is_some())
             {
                 break;
             }
@@ -970,14 +973,16 @@ impl State {
             if managed.surface.wl_surface() == &root {
                 return Some((origin + offset).to_f64());
             }
-            let popup_origin = window_geometry_origin(managed, rect, window.placement());
-            for (popup, popup_offset) in
-                PopupManager::popups_for_surface(managed.surface.wl_surface())
-            {
-                if popup.wl_surface() == &root {
-                    return Some(
-                        (popup_origin + popup_offset - popup.geometry().loc + offset).to_f64(),
-                    );
+            if !self.tracked_popups.is_empty() {
+                let popup_origin = window_geometry_origin(managed, rect, window.placement());
+                for (popup, popup_offset) in
+                    PopupManager::popups_for_surface(managed.surface.wl_surface())
+                {
+                    if popup.wl_surface() == &root {
+                        return Some(
+                            (popup_origin + popup_offset - popup.geometry().loc + offset).to_f64(),
+                        );
+                    }
                 }
             }
         }
@@ -1008,6 +1013,10 @@ impl State {
         self.update_pointer_cursor_with(None);
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
+    )]
     fn update_pointer_cursor_with(&mut self, known_target: Option<Option<&SurfaceTarget>>) {
         if self
             .popup_grab
@@ -1200,6 +1209,7 @@ impl State {
     pub(crate) fn cancel_pointer_input(&mut self) {
         if let Some(interaction) = self.interaction.take() {
             self.set_resizing(interaction.id, false);
+            self.mark_ipc_dirty();
         }
         if self.animations.tiling_preview.take().is_some() {
             self.request_redraw();
@@ -1267,6 +1277,10 @@ impl State {
         }
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
+    )]
     fn compositor_cursor_with(
         &self,
         known_target: Option<Option<&SurfaceTarget>>,
@@ -1295,12 +1309,11 @@ impl State {
             return None;
         }
         let computed;
-        let target = match known_target {
-            Some(target) => target,
-            None => {
-                computed = self.pointer_target();
-                computed.as_ref()
-            }
+        let target = if let Some(target) = known_target {
+            target
+        } else {
+            computed = self.pointer_target();
+            computed.as_ref()
         };
         match target {
             Some(SurfaceTarget::Decoration(_, hit)) => Some(hit.cursor()),
@@ -1319,7 +1332,10 @@ impl State {
         if !position.x.is_finite() || !position.y.is_finite() {
             return;
         }
-        self.sync_pointer_constraint();
+        let dragging = self.interaction.is_some() || self.secure.is_moving();
+        if !dragging || self.pointer_constraint.is_some() {
+            self.sync_pointer_constraint();
+        }
         let Some(position) = self.constrained_pointer_position(position) else {
             if let Some(pointer) = self.seat.get_pointer() {
                 pointer.frame(self);
@@ -1345,11 +1361,17 @@ impl State {
         self.update_interaction();
         self.update_toplevel_drag();
         self.update_prompt_move();
+        let dragging = self.interaction.is_some() || self.secure.is_moving();
         // Resolve surface hit-testing once per motion event and share it across pointer focus,
-        // compositor cursor selection, and caption hover tracking.
-        let target = self.pointer_target();
+        // compositor cursor selection, and caption hover tracking. During an active window or
+        // prompt drag, focus is always None, cursor is fixed by the drag, and captions don't hover.
+        let target = if dragging {
+            None
+        } else {
+            self.pointer_target()
+        };
         if let Some(pointer) = self.seat.get_pointer() {
-            let focus = if self.is_window_operation_active() {
+            let focus = if dragging || self.is_window_operation_active() {
                 None
             } else {
                 match &target {
@@ -1368,7 +1390,9 @@ impl State {
             );
             pointer.frame(self);
         }
-        self.sync_pointer_constraint();
+        if !dragging || self.pointer_constraint.is_some() {
+            self.sync_pointer_constraint();
+        }
         self.update_pointer_cursor_with(Some(target.as_ref()));
         self.request_cursor_update(old_cursor);
         let new_caption = caption_hover_from(target.as_ref());
@@ -1492,6 +1516,7 @@ impl State {
             }
             self.sync_animations();
             self.request_redraw();
+            self.mark_ipc_dirty();
             self.finish_interaction_grab(button, time);
             self.motion(self.pointer_location, time);
             return true;
@@ -1711,10 +1736,7 @@ impl State {
     }
 
     fn tiling_zone_at(&self, position: Point<f64, Logical>) -> Option<(Action, Rect)> {
-        let (output, area) = self
-            .output_areas()
-            .into_iter()
-            .find(|(_, area)| area.contains(position.x, position.y))?;
+        let (output, area) = self.output_at(position)?;
         let action = tiling_action(area, position)?;
         let work_area = self.policy.work_area(output)?;
         let target = match action {
@@ -1891,6 +1913,7 @@ impl State {
         let Some(dy) = rounded_i32(delta.y) else {
             return;
         };
+        let mut restored = false;
         if interaction.placement != Placement::Floating {
             if delta.x.hypot(delta.y) < RESTORE_DRAG_THRESHOLD {
                 return;
@@ -1909,29 +1932,40 @@ impl State {
             };
             interaction.geometry = geometry;
             interaction.placement = Placement::Floating;
+            restored = true;
         }
-        let Some(rect) = interaction_geometry(interaction.geometry, dx, dy, interaction.edge)
+        let edge = interaction.edge;
+        let Some(rect) = interaction_geometry(interaction.geometry, dx, dy, edge) else {
+            return;
+        };
+        let Some((old_output, old_geometry)) = self
+            .policy
+            .window(id)
+            .map(|window| (window.output(), window.geometry()))
         else {
             return;
         };
-        let Some(old_output) = self.policy.window(id).map(floaters_core::Window::output) else {
-            return;
-        };
-        let result = if let Some(edge) = interaction.edge {
+        let result = if let Some(edge) = edge {
+            if !restored && rect == old_geometry {
+                return;
+            }
             self.policy.resize(id, rect, edge)
         } else {
-            let Some(output) = self
-                .output_areas()
-                .into_iter()
-                .find(|(_, area)| area.contains(self.pointer_location.x, self.pointer_location.y))
-                .map(|(id, _)| id)
-            else {
+            let Some((output, _)) = self.output_at(self.pointer_location) else {
                 return;
             };
+            if !restored && output == old_output && rect == old_geometry {
+                self.sync_tiling_preview_and_timer(std::time::Instant::now());
+                return;
+            }
             self.policy.move_resize(id, output, rect)
         };
         match result {
-            Ok(()) => self.configure_interaction(id, old_output),
+            Ok(()) => self.configure_interaction_with(
+                id,
+                old_output,
+                (!restored && edge.is_none()).then_some(old_geometry),
+            ),
             Err(error) => {
                 tracing::debug!(?error, "interactive geometry rejected");
                 self.cancel_pointer_input();

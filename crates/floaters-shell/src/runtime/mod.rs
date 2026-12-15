@@ -476,6 +476,7 @@ impl ShellContext<'_> {
                 software: None,
                 effects,
                 session_name,
+                last_session_name: surface::LastSessionName::Unset,
                 viewport,
                 fractional,
                 a11y,
@@ -952,7 +953,21 @@ impl RuntimeState {
         let Some(surface) = self.inner.surfaces.get_mut(&id) else {
             return DrawOutcome::Skipped;
         };
-        apply_paint_metadata(&self.inner.globals.compositor, surface, &output);
+        let session_name_changed = match output.session_name {
+            SessionNameUpdate::Keep => false,
+            SessionNameUpdate::Set(chrome, selected) => {
+                surface.last_session_name != surface::LastSessionName::Set(chrome, selected)
+            }
+            SessionNameUpdate::Clear => {
+                surface.last_session_name != surface::LastSessionName::Cleared
+            }
+        };
+        apply_paint_metadata(
+            &self.inner.globals.compositor,
+            surface,
+            &output,
+            session_name_changed,
+        );
         if let Some(a11y_tree) = output.a11y
             && let Some(a11y) = &mut surface.a11y
         {
@@ -962,7 +977,7 @@ impl RuntimeState {
         surface.anim_retry = output.repaint_at.filter(|_| !output.animating);
 
         let unchanged = !surface.respond
-            && output.session_name == SessionNameUpdate::Keep
+            && !session_name_changed
             && surface.frames.presented == Some((output.clear, physical))
             && surface.frames.scene == scene;
         if unchanged {
@@ -1075,7 +1090,12 @@ fn finish_presented(surface: &mut Surface, scene: Scene, clear: Rgba, physical: 
     surface.respond = false;
 }
 
-fn apply_paint_metadata(compositor: &CompositorState, surface: &mut Surface, output: &PaintOutput) {
+fn apply_paint_metadata(
+    compositor: &CompositorState,
+    surface: &mut Surface,
+    output: &PaintOutput,
+    session_name_changed: bool,
+) {
     if let InputRegionUpdate::Set(new_region) = &output.input_region
         && &surface.input_region != new_region
     {
@@ -1098,11 +1118,17 @@ fn apply_paint_metadata(compositor: &CompositorState, surface: &mut Surface, out
             effects.set_previews(previews);
         }
     }
-    if let Some(session_name) = &surface.session_name {
+    if session_name_changed && let Some(session_name) = &surface.session_name {
         match output.session_name {
             SessionNameUpdate::Keep => {}
-            SessionNameUpdate::Set(chrome, selected) => session_name.set(chrome, selected),
-            SessionNameUpdate::Clear => session_name.clear(),
+            SessionNameUpdate::Set(chrome, selected) => {
+                session_name.set(chrome, selected);
+                surface.last_session_name = surface::LastSessionName::Set(chrome, selected);
+            }
+            SessionNameUpdate::Clear => {
+                session_name.clear();
+                surface.last_session_name = surface::LastSessionName::Cleared;
+            }
         }
     }
 }

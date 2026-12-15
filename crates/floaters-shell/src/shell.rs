@@ -169,6 +169,7 @@ pub(crate) struct Shell {
     /// The drawn contents for the sessions the next Alt+Tab and Alt+Shift+Tab would open.
     forecasts: Forecasts,
     prerender_timer: Option<TimerId>,
+    publish_retry_timer: Option<TimerId>,
     last_prerender: Option<Instant>,
     pending_launches: HashMap<String, PendingLaunch>,
     /// A launch failure that happened after Start closed, shown when it reopens.
@@ -231,6 +232,7 @@ impl Shell {
             icon_generation: 0,
             forecasts: Forecasts::default(),
             prerender_timer: None,
+            publish_retry_timer: None,
             last_prerender: None,
             pending_launches: HashMap::new(),
             deferred_error: None,
@@ -253,10 +255,25 @@ impl Shell {
         if self.mode == Mode::Full {
             self.poll_catalog(cx);
         }
-        cx.schedule_after(PUBLISH_RETRY, TimerAction::PublishRetry);
         self.schedule_prerender(cx);
         self.refresh_panels(cx);
         self.refresh_layout_switcher(cx);
+        self.ensure_publish_retry(cx);
+    }
+
+    fn needs_publish_retry(&self) -> bool {
+        !self.pending_launches.is_empty()
+            || self
+                .panels
+                .values()
+                .any(|panel| panel.width == 0 || panel.sent.is_none())
+    }
+
+    fn ensure_publish_retry(&mut self, cx: &mut ShellContext<'_>) {
+        if self.publish_retry_timer.is_none() && self.needs_publish_retry() {
+            self.publish_retry_timer =
+                Some(cx.schedule_after(PUBLISH_RETRY, TimerAction::PublishRetry));
+        }
     }
 
     fn poll_catalog(&mut self, cx: &mut ShellContext<'_>) {
@@ -320,11 +337,12 @@ impl Shell {
         match action {
             TimerAction::CatalogPoll => self.poll_catalog(cx),
             TimerAction::PublishRetry => {
+                self.publish_retry_timer = None;
                 if self.expire_pending_launches() {
                     self.refresh_panels(cx);
                 }
                 self.publish_taskbars(cx);
-                cx.schedule_after(PUBLISH_RETRY, TimerAction::PublishRetry);
+                self.ensure_publish_retry(cx);
             }
             TimerAction::Prerender => {
                 self.prerender_timer = None;
@@ -382,19 +400,65 @@ impl Shell {
             return;
         }
         let workspace_changed = snapshot.workspace != self.snapshot.workspace;
+        let outputs_changed = snapshot.outputs != self.snapshot.outputs;
+        let windows_changed = !windows_chrome_equal(&snapshot.windows, &self.snapshot.windows);
+        let focused_changed = snapshot.focused != self.snapshot.focused;
+        let blur_changed = snapshot.shell.blur_enabled != self.snapshot.shell.blur_enabled
+            || snapshot.shell.blur_namespaces != self.snapshot.shell.blur_namespaces;
+        let keyboard_changed = snapshot.keyboard != self.snapshot.keyboard;
+        let switcher_changed = snapshot.switcher != self.snapshot.switcher
+            || snapshot.next_switcher != self.snapshot.next_switcher
+            || snapshot.next_switcher_reverse != self.snapshot.next_switcher_reverse
+            || workspace_changed
+            || outputs_changed
+            || windows_changed;
+        let layers_changed = snapshot.layers != self.snapshot.layers;
+        let panels_changed = workspace_changed
+            || outputs_changed
+            || windows_changed
+            || focused_changed
+            || blur_changed;
         let compositor_answered = self.snapshot.shell.contract != 0;
         self.snapshot = snapshot;
         if workspace_changed {
             self.dismiss_all_popups(cx);
         }
-        self.schedule_prerender(cx);
-        self.queue_switcher_icons(cx);
-        self.expire_pending_launches();
-        self.refresh_panels(cx);
-        self.refresh_picker(cx);
-        self.refresh_layout_switcher(cx);
-        self.refresh_switcher_overlays(cx);
-        cx.mark_all_dirty();
+        if switcher_changed {
+            self.schedule_prerender(cx);
+            self.refresh_switcher_overlays(cx);
+        }
+        if windows_changed {
+            self.queue_switcher_icons(cx);
+            self.expire_pending_launches();
+        }
+        if panels_changed {
+            self.refresh_panels(cx);
+        }
+        if self.picker.is_some() && (panels_changed || layers_changed) {
+            self.refresh_picker(cx);
+        }
+        if keyboard_changed || outputs_changed || blur_changed {
+            self.refresh_layout_switcher(cx);
+        }
+        if outputs_changed {
+            for &surface in self.wallpapers.values() {
+                cx.mark_dirty(surface);
+            }
+        }
+        if blur_changed {
+            if let Some(start) = &self.start {
+                cx.mark_dirty(start.surface);
+            }
+            for menu in &self.menus {
+                cx.mark_dirty(menu.surface);
+            }
+            if let Some(drawer) = &self.tray.drawer {
+                cx.mark_dirty(drawer.surface);
+            }
+            if let Some(tooltip) = &self.bar_tooltip {
+                cx.mark_dirty(tooltip.surface);
+            }
+        }
         // Shortcuts run last, so a group shortcut sees the groups of this snapshot.
         self.handle_shortcuts(compositor_answered, cx);
     }
@@ -653,6 +717,7 @@ impl Shell {
                     && panel.sent.as_ref() == Some(&layout)
                 {
                     panel.sent = None;
+                    self.ensure_publish_retry(cx);
                 }
             }
             Event::Preferences(preferences) => self.replace_preferences(*preferences, cx),
@@ -1093,6 +1158,7 @@ impl Shell {
                 panel.sent = None;
             }
         }
+        self.ensure_publish_retry(cx);
     }
 
     pub(crate) fn surface_closed(&mut self, surface: SurfaceId, cx: &mut ShellContext<'_>) {
@@ -1607,6 +1673,36 @@ fn newest_shortcut(snapshot: &Snapshot) -> Option<u64> {
         .iter()
         .map(|event| event.sequence)
         .max()
+}
+
+/// Whether two window lists match on every field the shell renders or routes on (all except `geometry`).
+fn windows_chrome_equal(a: &[floaters_ipc::Window], b: &[floaters_ipc::Window]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            let floaters_ipc::Window {
+                id,
+                title,
+                app_id,
+                workspace,
+                output,
+                geometry: _,
+                minimized,
+                placement,
+                always_on_top,
+                icon_name,
+                icon_path,
+            } = lhs;
+            *id == rhs.id
+                && *title == rhs.title
+                && *app_id == rhs.app_id
+                && *workspace == rhs.workspace
+                && *output == rhs.output
+                && *minimized == rhs.minimized
+                && *placement == rhs.placement
+                && *always_on_top == rhs.always_on_top
+                && *icon_name == rhs.icon_name
+                && *icon_path == rhs.icon_path
+        })
 }
 
 /// Whether two scale factors draw the same.

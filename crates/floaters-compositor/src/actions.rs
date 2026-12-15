@@ -62,6 +62,7 @@ fn publish_shell_event(
     if state.shell_shortcuts.len() > floaters_ipc::MAX_RECENT_SHORTCUTS {
         state.shell_shortcuts.pop_front();
     }
+    state.mark_ipc_dirty();
 }
 
 impl State {

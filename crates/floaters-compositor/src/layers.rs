@@ -26,10 +26,19 @@ use smithay::{
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+#[expect(
+    clippy::struct_excessive_bools,
+    clippy::struct_field_names,
+    reason = "Layer caches independent surface flags and its protocol LayerKind"
+)]
 pub(crate) struct Layer {
     pub(crate) surface: LayerSurface,
     pub(crate) output: OutputId,
     pub(crate) location: Point<i32, Logical>,
+    pub(crate) bbox_size: smithay::utils::Size<i32, Logical>,
+    pub(crate) layer_kind: LayerKind,
+    pub(crate) is_prompt: bool,
+    pub(crate) click_through: bool,
     pub(crate) mapped: bool,
     configured: bool,
     closing: bool,
@@ -224,8 +233,10 @@ impl State {
                 map.arrange();
                 for entry in self.layers.iter_mut().filter(|entry| entry.output == id) {
                     if let Some(geometry) = map.layer_geometry(&entry.surface) {
-                        entry.location = geometry.loc - entry.surface.bbox().loc
-                            + Point::from((bounds.x(), bounds.y()));
+                        let bbox = entry.surface.bbox();
+                        entry.location =
+                            geometry.loc - bbox.loc + Point::from((bounds.x(), bounds.y()));
+                        entry.bbox_size = bbox.size;
                     }
                 }
                 map.non_exclusive_zone()
@@ -314,6 +325,9 @@ impl State {
         }
         let opened = buffered && !entry.mapped;
         entry.mapped = buffered;
+        entry.layer_kind = entry.surface.layer();
+        entry.bbox_size = entry.surface.bbox().size;
+        entry.click_through = is_click_through(&root);
         if opened {
             let surface_motion = shell_surface::effects(entry.surface.wl_surface()).motion;
             entry.transition = (surface_motion != Motion::None)
@@ -336,6 +350,7 @@ impl State {
         self.sync_animations();
         self.request_output_redraw(id);
         self.release_hidden_switcher_frames();
+        self.mark_ipc_dirty();
         true
     }
 
@@ -372,10 +387,10 @@ impl State {
     pub(crate) fn exclusive_layer_focus(&self) -> Option<WlSurface> {
         for kind in layer_kinds(true) {
             if let Some(entry) = self.layers.iter().rev().find(|entry| {
-                layer_visible(entry, &self.policy)
+                !entry.is_prompt
+                    && entry.layer_kind == kind
                     && entry.is_interactive()
-                    && !crate::secure::is_prompt_surface(entry.surface.wl_surface())
-                    && entry.surface.layer() == kind
+                    && layer_visible(entry, &self.policy)
                     && entry.surface.cached_state().keyboard_interactivity
                         == KeyboardInteractivity::Exclusive
             }) {
@@ -528,14 +543,28 @@ impl State {
         position: Point<f64, Logical>,
         foreground: bool,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let mut now: Option<Instant> = None;
         for kind in layer_kinds(foreground) {
             for entry in self.layers.iter().rev().filter(|entry| {
-                entry.surface.layer() == kind
-                    && layer_visible(entry, &self.policy)
+                !entry.click_through
+                    && !entry.is_prompt
+                    && entry.layer_kind == kind
                     && entry.is_interactive()
-                    && !crate::secure::is_prompt_surface(entry.surface.wl_surface())
+                    && layer_visible(entry, &self.policy)
             }) {
-                let location = entry.visual_location(self.animations.settings(), Instant::now());
+                let location = if entry.transition.is_some() {
+                    let instant = *now.get_or_insert_with(Instant::now);
+                    entry.visual_location(self.animations.settings(), instant)
+                } else {
+                    entry.location
+                };
+                if position.x < f64::from(location.x)
+                    || position.y < f64::from(location.y)
+                    || position.x >= f64::from(location.x.saturating_add(entry.bbox_size.w))
+                    || position.y >= f64::from(location.y.saturating_add(entry.bbox_size.h))
+                {
+                    continue;
+                }
                 if let Some((surface, origin)) = entry
                     .surface
                     .surface_under(position - location.to_f64(), WindowSurfaceType::ALL)
@@ -667,6 +696,38 @@ fn has_buffer(surface: &WlSurface) -> bool {
     })
 }
 
+/// Whether `surface` has an empty input region and no subsurfaces, so pointer hit-testing can
+/// skip it without locking surface state on every motion event.
+fn is_click_through(surface: &WlSurface) -> bool {
+    let mut surface_count = 0usize;
+    smithay::wayland::compositor::with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, ()| {
+            surface_count += 1;
+            if surface_count > 1 {
+                smithay::wayland::compositor::TraversalAction::Break
+            } else {
+                smithay::wayland::compositor::TraversalAction::DoChildren(())
+            }
+        },
+        |_, _, ()| {},
+        |_, _, ()| true,
+    );
+    if surface_count > 1 {
+        return false;
+    }
+    with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<smithay::wayland::compositor::SurfaceAttributes>()
+            .current()
+            .input_region
+            .as_ref()
+            .is_some_and(|region| region.rects.is_empty())
+    })
+}
+
 impl WlrLayerShellHandler for State {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.layer_shell
@@ -676,7 +737,7 @@ impl WlrLayerShellHandler for State {
         &mut self,
         surface: smithay::wayland::shell::wlr_layer::LayerSurface,
         requested: Option<WlOutput>,
-        _: LayerKind,
+        layer_kind: LayerKind,
         namespace: String,
     ) {
         let outputs = self.layer_outputs();
@@ -692,10 +753,15 @@ impl WlrLayerShellHandler for State {
             surface.send_close();
             return;
         }
+        let is_prompt = crate::secure::is_prompt_surface(surface.wl_surface());
         self.layers.push(Layer {
             surface: LayerSurface::new(surface, namespace.chars().take(128).collect()),
             output: *id,
             location: (0, 0).into(),
+            bbox_size: (0, 0).into(),
+            layer_kind,
+            is_prompt,
+            click_through: false,
             mapped: false,
             configured: false,
             closing: false,
@@ -729,6 +795,7 @@ impl WlrLayerShellHandler for State {
             tracing::warn!(?error, "release layer work area");
         }
         self.request_redraw();
+        self.mark_ipc_dirty();
     }
 }
 

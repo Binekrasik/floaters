@@ -49,6 +49,34 @@ impl WindowSurface {
         }
     }
 
+    pub(crate) fn with_title<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        match self {
+            Self::Wayland(window) => with_states(window.wl_surface(), |states| {
+                let guard = states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|data| data.lock().ok());
+                let raw = guard
+                    .as_deref()
+                    .and_then(|data| data.title.as_deref())
+                    .unwrap_or("");
+                let end = raw
+                    .char_indices()
+                    .nth(128)
+                    .map_or(raw.len(), |(idx, _)| idx);
+                f(&raw[..end])
+            }),
+            Self::X11 { window, .. } => {
+                let raw = window.title();
+                let end = raw
+                    .char_indices()
+                    .nth(128)
+                    .map_or(raw.len(), |(idx, _)| idx);
+                f(&raw[..end])
+            }
+        }
+    }
+
     pub(crate) fn metadata(&self) -> (String, String) {
         let (title, app_id) = match self {
             Self::Wayland(window) => with_states(window.wl_surface(), |states| {

@@ -6,10 +6,11 @@ use anyhow::{Context, Result};
 use floaters_core::{Placement, Snap, WorkspaceId};
 use floaters_ipc::{Command, Request, Response, Snapshot, TestInput, VERSION, WindowAction};
 use smithay::reexports::calloop::{
-    Interest, LoopHandle, Mode, PostAction,
+    Interest, LoopHandle, Mode, PostAction, RegistrationToken,
     generic::Generic,
     timer::{TimeoutAction, Timer},
 };
+use std::collections::HashMap;
 use std::os::unix::fs::FileTypeExt;
 use std::{
     ffi::OsStr,
@@ -71,42 +72,81 @@ fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socke
                         continue;
                     }
                     stream.set_nonblocking(true)?;
-                    state.ipc_connections.0.push_back(Connection {
-                        stream,
-                        received: Vec::new(),
-                        outgoing: Vec::new(),
-                        written: 0,
-                        owner: None,
-                        watch: None,
-                        event_sequence: 0,
-                        expires: Instant::now() + Duration::from_secs(2),
-                        responded: false,
-                    });
+                    let Ok(watch_fd) = stream.try_clone() else {
+                        continue;
+                    };
+                    let id = state.ipc_connections.next_id;
+                    state.ipc_connections.next_id = state.ipc_connections.next_id.wrapping_add(1);
+                    let token = match state.handle.insert_source(
+                        Generic::new(watch_fd, Interest::READ, Mode::Level),
+                        move |_, _, state| {
+                            state.non_drag_event = true;
+                            Ok(pump_ready_connection(state, id))
+                        },
+                    ) {
+                        Ok(token) => token,
+                        Err(error) => {
+                            tracing::warn!(error = ?error.error, "register IPC client");
+                            continue;
+                        }
+                    };
+                    state.ipc_connections.entries.insert(
+                        id,
+                        Connection {
+                            stream,
+                            token: Some(token),
+                            received: Vec::new(),
+                            outgoing: Vec::new(),
+                            written: 0,
+                            owner: None,
+                            watch: None,
+                            event_sequence: 0,
+                            expires: Instant::now() + Duration::from_secs(2),
+                            responded: false,
+                        },
+                    );
                     state.ipc_clients += 1;
+                    arm_expiry_timer(state);
                 }
                 Ok(PostAction::Continue)
             },
         )
         .map_err(|error| error.error)
         .context("register IPC listener")?;
-    handle
-        .insert_source(
-            Timer::from_duration(Duration::from_millis(4)),
-            |_, (), state| {
-                pump_connections(state);
-                TimeoutAction::ToDuration(Duration::from_millis(4))
-            },
-        )
-        .map_err(|error| error.error)
-        .context("register IPC connection pump")?;
     tracing::info!(path = %socket.path.display(), "private compositor IPC listening");
     Ok(socket)
 }
 
 #[derive(Default)]
-pub(crate) struct Connections(std::collections::VecDeque<Connection>);
+pub(crate) struct Connections {
+    entries: HashMap<u64, Connection>,
+    next_id: u64,
+    flush_armed: bool,
+    write_armed: bool,
+    expiry_armed: bool,
+}
+impl Connections {
+    fn has_subscribers(&self) -> bool {
+        self.entries
+            .values()
+            .any(|connection| connection.watch.is_some() || connection.owner.is_some())
+    }
+    fn has_pending_writes(&self) -> bool {
+        self.entries
+            .values()
+            .any(|connection| connection.written < connection.outgoing.len())
+    }
+    fn next_expiry(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter(|connection| connection.watch.is_none())
+            .map(|connection| connection.expires)
+            .min()
+    }
+}
 struct Connection {
     stream: std::os::unix::net::UnixStream,
+    token: Option<RegistrationToken>,
     received: Vec<u8>,
     outgoing: Vec<u8>,
     written: usize,
@@ -117,41 +157,196 @@ struct Connection {
     expires: Instant,
     responded: bool,
 }
-/// Snapshot watches accepted at once; each costs one snapshot comparison per IPC turn.
+/// Snapshot watches accepted at once; each costs one snapshot comparison per IPC flush.
 const MAX_WATCHES: usize = 8;
 
-fn pump_connections(state: &mut State) {
-    let mut connections = std::mem::take(&mut state.ipc_connections.0);
-    let started = Instant::now();
-    let mut current = None;
-    for _ in 0..connections.len().min(8) {
-        let mut connection = connections.pop_front().expect("bounded connection count");
-        let watches = connections
-            .iter()
-            .filter(|connection| connection.watch.is_some())
-            .count();
-        if connection.pump(state, &mut current, watches) {
-            connections.push_back(connection);
-        } else {
-            if let (Some(owner), Some(config)) = (&connection.owner, &mut state.config) {
-                config.disconnected(owner, Instant::now());
-                state.config_poll_due = true;
+/// Schedules a coalesced 4 ms flush to open snapshot watches and config subscriptions.
+/// Does nothing when no subscriber is connected or a flush is already pending.
+pub(crate) fn mark_dirty(state: &mut State) {
+    if state.ipc_connections.flush_armed || !state.ipc_connections.has_subscribers() {
+        return;
+    }
+    if state
+        .handle
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(4)),
+            |_, (), state| {
+                state.ipc_connections.flush_armed = false;
+                flush_subscribers(state);
+                TimeoutAction::Drop
+            },
+        )
+        .is_ok()
+    {
+        state.ipc_connections.flush_armed = true;
+    }
+}
+
+fn arm_write_timer(state: &mut State) {
+    if state.ipc_connections.write_armed || !state.ipc_connections.has_pending_writes() {
+        return;
+    }
+    if state
+        .handle
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(4)),
+            |_, (), state| {
+                drain_pending_writes(state);
+                if state.ipc_connections.has_pending_writes() {
+                    TimeoutAction::ToDuration(Duration::from_millis(4))
+                } else {
+                    state.ipc_connections.write_armed = false;
+                    TimeoutAction::Drop
+                }
+            },
+        )
+        .is_ok()
+    {
+        state.ipc_connections.write_armed = true;
+    }
+}
+
+fn arm_expiry_timer(state: &mut State) {
+    if state.ipc_connections.expiry_armed {
+        return;
+    }
+    let Some(next) = state.ipc_connections.next_expiry() else {
+        return;
+    };
+    if state
+        .handle
+        .insert_source(Timer::from_deadline(next), |_, (), state| {
+            expire_connections(state);
+            if let Some(next) = state.ipc_connections.next_expiry() {
+                TimeoutAction::ToInstant(next)
+            } else {
+                state.ipc_connections.expiry_armed = false;
+                TimeoutAction::Drop
             }
-            state.ipc_clients = state.ipc_clients.saturating_sub(1);
+        })
+        .is_ok()
+    {
+        state.ipc_connections.expiry_armed = true;
+    }
+}
+
+fn drop_connection(state: &mut State, mut connection: Connection, remove_source: bool) {
+    if remove_source && let Some(token) = connection.token.take() {
+        state.handle.remove(token);
+    }
+    if let (Some(owner), Some(config)) = (&connection.owner, &mut state.config) {
+        config.disconnected(owner, Instant::now());
+        state.config_poll_due = true;
+    }
+    state.ipc_clients = state.ipc_clients.saturating_sub(1);
+}
+
+fn pump_ready_connection(state: &mut State, id: u64) -> PostAction {
+    let Some(mut connection) = state.ipc_connections.entries.remove(&id) else {
+        return PostAction::Remove;
+    };
+    let watches = state
+        .ipc_connections
+        .entries
+        .values()
+        .filter(|entry| entry.watch.is_some())
+        .count();
+    let mut current = None;
+    let alive = connection.pump(state, &mut current, watches, true);
+    if alive {
+        let needs_write = connection.written < connection.outgoing.len();
+        state.ipc_connections.entries.insert(id, connection);
+        if needs_write {
+            arm_write_timer(state);
         }
-        if started.elapsed() >= Duration::from_millis(1) {
-            break;
+        PostAction::Continue
+    } else {
+        drop_connection(state, connection, false);
+        PostAction::Remove
+    }
+}
+
+fn flush_subscribers(state: &mut State) {
+    let ids: Vec<u64> = state
+        .ipc_connections
+        .entries
+        .iter()
+        .filter(|(_, connection)| connection.watch.is_some() || connection.owner.is_some())
+        .map(|(&id, _)| id)
+        .collect();
+    let mut current = None;
+    let mut any_pending_write = false;
+    for id in ids {
+        let Some(mut connection) = state.ipc_connections.entries.remove(&id) else {
+            continue;
+        };
+        let watches = state
+            .ipc_connections
+            .entries
+            .values()
+            .filter(|entry| entry.watch.is_some())
+            .count();
+        if connection.pump(state, &mut current, watches, false) {
+            any_pending_write |= connection.written < connection.outgoing.len();
+            state.ipc_connections.entries.insert(id, connection);
+        } else {
+            drop_connection(state, connection, true);
         }
     }
-    state.ipc_connections.0 = connections;
+    if any_pending_write {
+        arm_write_timer(state);
+    }
 }
+
+fn drain_pending_writes(state: &mut State) {
+    let ids: Vec<u64> = state
+        .ipc_connections
+        .entries
+        .iter()
+        .filter(|(_, connection)| connection.written < connection.outgoing.len())
+        .map(|(&id, _)| id)
+        .collect();
+    for id in ids {
+        let Some(mut connection) = state.ipc_connections.entries.remove(&id) else {
+            continue;
+        };
+        if connection.flush_outgoing() {
+            state.ipc_connections.entries.insert(id, connection);
+        } else {
+            drop_connection(state, connection, true);
+        }
+    }
+}
+
+fn expire_connections(state: &mut State) {
+    let now = Instant::now();
+    let expired: Vec<u64> = state
+        .ipc_connections
+        .entries
+        .iter()
+        .filter(|(_, connection)| connection.watch.is_none() && now >= connection.expires)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in expired {
+        if let Some(connection) = state.ipc_connections.entries.remove(&id) {
+            drop_connection(state, connection, true);
+        }
+    }
+}
+
 impl Connection {
     /// `current` caches this turn's snapshot for watches; `watches` counts the other open ones.
-    fn pump(&mut self, state: &mut State, current: &mut Option<Snapshot>, watches: usize) -> bool {
+    fn pump(
+        &mut self,
+        state: &mut State,
+        current: &mut Option<Snapshot>,
+        watches: usize,
+        read_socket: bool,
+    ) -> bool {
         if Instant::now() >= self.expires {
             return false;
         }
-        if !self.responded || self.owner.is_some() || self.watch.is_some() {
+        if read_socket && (!self.responded || self.owner.is_some() || self.watch.is_some()) {
             let mut buffer = [0u8; 4096];
             for _ in 0..17 {
                 match self.stream.read(&mut buffer) {
@@ -217,6 +412,12 @@ impl Connection {
                 self.watch = Some(snapshot.clone());
             }
         }
+        self.flush_outgoing()
+    }
+    fn flush_outgoing(&mut self) -> bool {
+        if Instant::now() >= self.expires {
+            return false;
+        }
         let limit = self.written.saturating_add(65_536).min(self.outgoing.len());
         while self.written < limit {
             match self.stream.write(&self.outgoing[self.written..limit]) {
@@ -260,6 +461,12 @@ impl Connection {
                 .unwrap_or(self.expires);
             return snapshot_line(snapshot);
         }
+        if state.config.is_none() {
+            return error_response("configuration is unavailable");
+        }
+        // Ensure topology and color profiles are fresh before answering a v2 config query.
+        state.config_topology_dirty = true;
+        state.poll_configuration();
         let Some(config) = &mut state.config else {
             return error_response("configuration is unavailable");
         };
@@ -310,6 +517,7 @@ impl Connection {
             .expect("fixed response serializes");
         }
         bytes.push(b'\n');
+        state.mark_ipc_dirty();
         bytes
     }
 }

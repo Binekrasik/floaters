@@ -390,7 +390,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .state
             .as_mut()
             .expect("nested state initialized");
-        state.popups.cleanup();
+        state.cleanup_popups();
         state.poll_configuration_if_due();
         display.flush_clients().context("flush nested input")?;
         state.render_nested()?;
@@ -457,6 +457,8 @@ impl State {
             self.cancel_stylus_input();
         }
         self.sync_pointer_constraint();
+        self.config_topology_dirty = true;
+        self.config_poll_due = true;
     }
 
     pub(crate) fn grab_nested_pointer(&mut self, grab: bool) -> bool {
@@ -548,6 +550,7 @@ impl State {
                     &config.active().layer_blur
                 }),
             windows: &mut self.windows,
+            has_popups: !self.tracked_popups.is_empty(),
             x11_popups: &self.xwayland.popups,
             cursor: &self.cursor,
             cursor_theme: &mut self.cursor_theme,

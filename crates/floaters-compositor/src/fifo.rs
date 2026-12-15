@@ -96,6 +96,9 @@ impl FifoState {
     /// Records `surface` if its newly applied commit carries an unsignaled FIFO barrier.
     pub(crate) fn on_commit(&mut self, surface: &WlSurface, now: Duration) {
         let has_unsignaled = with_states(surface, |states| {
+            if states.data_map.get::<RefCell<FifoMarker>>().is_none() {
+                return false;
+            }
             states
                 .cached_state
                 .get::<FifoBarrierCachedState>()
@@ -122,8 +125,16 @@ impl FifoState {
         }
     }
 
+    /// Whether any surface currently holds a tracked FIFO barrier.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
     /// Removes dead surfaces and entries whose current barrier has already been cleared.
     pub(crate) fn prune(&mut self) {
+        if self.active.is_empty() {
+            return;
+        }
         self.active.retain(|entry| {
             let Ok(surface) = entry.surface.upgrade() else {
                 return false;
@@ -241,6 +252,9 @@ fn clear_surface_barrier_data(
     data: &smithay::wayland::compositor::SurfaceData,
     signaled: &mut Vec<Client>,
 ) {
+    if data.data_map.get::<RefCell<FifoMarker>>().is_none() {
+        return;
+    }
     let Some(barrier) = data
         .cached_state
         .get::<FifoBarrierCachedState>()
