@@ -853,6 +853,8 @@ pub(crate) struct TaskbarAnim {
     desktop: ChromeAnim,
     /// The tray drawer's chevron; its selection turns it from pointing up to pointing down.
     chevron: ChromeAnim,
+    /// The status area; it lights on hover and has no press until quick settings open from it.
+    status: ChromeAnim,
     /// Tray icons by address, kept while they move or stay lit.
     tray: HashMap<String, ChromeAnim>,
     overflow_x: Option<Animated<f32>>,
@@ -1112,6 +1114,8 @@ impl TaskbarAnim {
             reduced_motion,
             now,
         );
+        self.status
+            .set_pointer(hovered == Some(&BarHit::Status), false, reduced_motion, now);
         if let Some(BarHit::Tray(address)) = hovered {
             self.tray.entry(address.clone()).or_default();
         }
@@ -1169,6 +1173,7 @@ impl TaskbarAnim {
         active |= self.overflow.settle(now);
         active |= self.desktop.settle(now);
         active |= self.chevron.settle(now);
+        active |= self.status.settle(now);
         // An icon at rest and unlit needs no state; it starts from rest when lit again.
         self.tray.retain(|_, icon| {
             let moving = icon.settle(now);
@@ -1197,6 +1202,7 @@ impl TaskbarAnim {
         self.overflow.snap();
         self.desktop.snap();
         self.chevron.snap();
+        self.status.snap();
         for icon in self.tray.values_mut() {
             icon.snap();
         }
@@ -1227,6 +1233,10 @@ impl TaskbarAnim {
     /// The chevron's highlight; its `selected` is how far it has turned toward pointing down.
     pub(crate) fn chevron_visual(&self, now: Instant) -> ChromeVisual {
         self.chevron.sample(self.density, now)
+    }
+
+    pub(crate) fn status_visual(&self, now: Instant) -> ChromeVisual {
+        self.status.sample(self.density, now)
     }
 
     pub(crate) fn tray_visual(&self, address: &str, now: Instant) -> ChromeVisual {

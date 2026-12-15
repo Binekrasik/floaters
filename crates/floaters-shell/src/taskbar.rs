@@ -116,6 +116,8 @@ pub(crate) enum BarHit {
     Search,
     App(GroupKey),
     Overflow,
+    /// The status area's indicators, which quick settings will open from.
+    Status,
     Clock,
     ShowDesktop,
     /// The chevron that opens the tray drawer.
@@ -524,7 +526,7 @@ impl Shell {
             (PointerButton::Left, BarHit::Search) => self.toggle_start(display, true, cx),
             (PointerButton::Left, BarHit::App(key)) => self.group_click(display, &key, cx),
             (PointerButton::Right, BarHit::App(key)) => self.open_group_menu(display, &key, cx),
-            (PointerButton::Right, BarHit::Background | BarHit::Clock) => {
+            (PointerButton::Right, BarHit::Background | BarHit::Status | BarHit::Clock) => {
                 self.open_taskbar_menu(display, layout::whole_pixels(x), cx);
             }
             (PointerButton::Middle, BarHit::App(key)) => self.group_new_instance(display, &key, cx),
@@ -579,6 +581,11 @@ impl Shell {
                 return Some((BarHit::Tray(item.address.clone()), *rect));
             }
         }
+        if let Some(rect) = panel.bar.status
+            && contains(rect)
+        {
+            return Some((BarHit::Status, rect));
+        }
         if let Some(rect) = panel.bar.clock
             && contains(rect)
         {
@@ -604,6 +611,7 @@ impl Shell {
             BarHit::Background => None,
             BarHit::ShowDesktop => Some(self.strings().show_desktop.clone()),
             BarHit::Chevron => Some(self.strings().show_hidden_icons.clone()),
+            BarHit::Status => self.status.describe(self.strings()),
             BarHit::Tray(address) => self
                 .tray
                 .item(address)
@@ -915,6 +923,44 @@ pub(crate) fn paint(
         node.add_action(Action::ShowContextMenu);
         tree.push(id, node);
         tree.bind_target(id, A11yTarget::TrayItem(item.address.clone()));
+        toolbar_children.push(id);
+    }
+
+    if let Some(rect) = bar.status {
+        let visual = panel.ui.anim.status_visual(now);
+        let gap = coordinate(density.gap());
+        let slot = Bounds::from(rect);
+        paint_tile(
+            scene,
+            Bounds::new(
+                slot.x + gap / 2.0,
+                gap,
+                slot.width - gap,
+                coordinate(density.tile()),
+            ),
+            &theme,
+            radius,
+            visual.selected,
+            visual.hover,
+            visual.press,
+            false,
+            1.0,
+        );
+        crate::status::paint(
+            scene,
+            text,
+            &theme,
+            shell.strings(),
+            &shell.status,
+            density,
+            mark_slot(rect, visual),
+        );
+        let id = tree.alloc();
+        let mut node = a11y::node(Role::Label, shell.strings().a11y_status.clone(), rect);
+        if let Some(value) = shell.status.describe(shell.strings()) {
+            node.set_value(value);
+        }
+        tree.push(id, node);
         toolbar_children.push(id);
     }
 

@@ -78,7 +78,7 @@ WAYLAND_DISPLAY=wayland-floaters ./target/release/floaters-shell
 
 ### Taskbar and window actions
 
-The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact taskbar** is enabled from the taskbar's right-click menu). It contains Start and Search on the left, centered application buttons (grouped by desktop entry), the notification area, clock, and a Show desktop strip on the right. Overflowed buttons collapse behind an overflow menu.
+The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact taskbar** is enabled from the taskbar's right-click menu). It contains Start and Search on the left, centered application buttons (grouped by desktop entry), the notification area, the status area, clock, and a Show desktop strip on the right. Overflowed buttons collapse behind an overflow menu.
 
 | Input on an app button | Result |
 | --- | --- |
@@ -91,6 +91,10 @@ The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact tas
 | Drag pinned button (8+ px) | Reorder pins |
 
 Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_window_menu`) opens a window menu at the pointer, including an **Always on top** toggle. `Super+T` focuses the taskbar for keyboard navigation; `Super+1`..`Super+9` activate the corresponding taskbar button.
+
+### Status area
+
+Between the notification area and the clock, the status area shows a white battery filled to its charge and the percentage. It follows UPower's display device on the system D-Bus (`PropertiesChanged` signals, no polling) and is left out when there is no battery, as on a desktop, or no UPower. Hovering shows the charge state ("Charging, 85%", "Fully charged"); right-click opens the taskbar menu. The area is one control so quick settings can open from it.
 
 ### System tray
 

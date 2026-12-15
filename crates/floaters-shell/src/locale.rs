@@ -77,6 +77,13 @@ pub(crate) struct Strings {
     pub(crate) a11y_switcher: String,
     pub(crate) a11y_layouts: String,
     pub(crate) a11y_tray: String,
+    pub(crate) a11y_status: String,
+    /// A percentage; `{value}` is the number.
+    pub(crate) percent: String,
+    pub(crate) battery_charging: String,
+    pub(crate) battery_discharging: String,
+    pub(crate) battery_full: String,
+    pub(crate) battery_plugged: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

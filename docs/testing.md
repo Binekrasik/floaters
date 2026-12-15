@@ -46,6 +46,7 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/configuration-smoke.py` | Live config IPC, slider previews, owner loss, rename-over edits, managed saves, `--supervisor` recovery | `cage`, `grim` |
 | `scripts/output-config-smoke.py` | Headless multi-output `config.outputs`, layout validation, confirmation trials, rotation, overscan, VRR, ICC profiles, capture | Vulkan render node, Pillow |
 | `scripts/output-scale-smoke.py` | Headless fractional scaling: refused fractional-pixel scales, scaled layout and capture size, `wp_fractional_scale_v1` / `wl_surface.enter` traffic, a client buffer drawn 1:1, and the shell on a scaled output | Vulkan render node, Pillow |
+| `scripts/battery-smoke.py` | Taskbar battery indicator at regular and compact heights against a fake UPower on a private system bus: placement, charge changes, removal | Vulkan render node, `dbus-broker-launch`, GI, Pillow |
 | `scripts/display-settings-smoke.py` | `floaters-display-settings` UI staging, layout drag, and apply flow | Vulkan render node, Pillow |
 | `scripts/screenshot-smoke.py` | Region/output capture, PNG and clipboard equality, popup preservation, open-file limit warning | Pillow, `wl-clipboard` |
 | `scripts/secure-prompt-smoke.py` | `floaters-warden` secure mode, input isolation, and test prompt flow | Vulkan render node, Pillow |

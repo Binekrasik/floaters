@@ -185,6 +185,8 @@ pub(crate) struct Shell {
     pub(crate) layout_popup: Option<LayoutPopup>,
     /// Notification-area icons and the drawer.
     pub(crate) tray: crate::tray::view::TrayState,
+    /// What the status area's indicators show.
+    pub(crate) status: crate::status::Status,
     pub(crate) next_layout_popup: u64,
 }
 
@@ -244,6 +246,7 @@ impl Shell {
             tooltip_timer: None,
             layout_popup: None,
             tray: crate::tray::view::TrayState::default(),
+            status: crate::status::Status::default(),
             next_layout_popup: 0,
         }
     }
@@ -722,6 +725,11 @@ impl Shell {
             }
             Event::Preferences(preferences) => self.replace_preferences(*preferences, cx),
             Event::Tray(event) => self.handle_tray_event(event, cx),
+            Event::Status(event) => {
+                if self.status.apply(event) {
+                    self.refresh_panels(cx);
+                }
+            }
             Event::Fatal(error) => cx.quit(Some(error)),
         }
     }
@@ -1072,6 +1080,13 @@ impl Shell {
                 .get(&display)
                 .map_or(preferred_density, |panel| panel.density(preferred_density));
             let clock_width = self.measure_clock_width(density, cx);
+            let status_width = crate::status::measure_width(
+                &self.theme,
+                &self.locale.strings,
+                &self.status,
+                density,
+                cx.text_mut(),
+            );
             let groups = groups::build(&groups::GroupSource {
                 snapshot: &self.snapshot,
                 catalog: &self.catalog,
@@ -1089,6 +1104,7 @@ impl Shell {
                 density,
                 tray_icons,
                 tray_drawer,
+                status_width,
             };
             let theme = self.surface_theme_for_output(output_id, "floaters-taskbar");
             let Some(panel) = self.panels.get_mut(&display) else {

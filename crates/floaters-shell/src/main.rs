@@ -22,6 +22,7 @@ mod runtime;
 mod service;
 mod shell;
 mod start;
+mod status;
 mod surface_protocols;
 mod switcher;
 mod taskbar;

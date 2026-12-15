@@ -12,6 +12,9 @@
 //!
 //! A third worker owns `shell.toml`: it saves the newest preferences atomically and watches the
 //! file for user edits, sending a valid new state or a notice that keeps the last valid one.
+//!
+//! The full shell also runs the notification area's D-Bus host and the status area's battery
+//! watcher, each on a thread of its own.
 use crate::{
     ipc::{self, Watch, WatchEvent},
     preferences::{self, FileStamp, Preferences},
@@ -124,6 +127,8 @@ pub(crate) enum Event {
     Preferences(Box<Preferences>),
     /// The notification area changed.
     Tray(TrayEvent),
+    /// A status indicator changed.
+    Status(crate::status::StatusEvent),
     /// The compositor IPC failed in a way the shell cannot recover from.
     Fatal(Error),
 }
@@ -187,12 +192,15 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    /// Starts the workers; `desktop` adds the notification area and battery threads of the full
+    /// shell.
+    ///
     /// # Errors
     /// Returns an error when the OS refuses to create a worker thread.
     pub(crate) fn start(
         socket: PathBuf,
         preferences_path: Option<PathBuf>,
-        with_tray: bool,
+        desktop: bool,
         ping: &Ping,
     ) -> anyhow::Result<(Self, Requests, ServiceChannels)> {
         let (request_sender, request_receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
@@ -207,11 +215,12 @@ impl Service {
         };
         let settings_events = event_sender.clone();
         let tray_events = event_sender.clone();
+        let status_events = event_sender.clone();
         let mut service = Self {
             stop: Arc::clone(&stop),
             threads: Vec::with_capacity(4),
         };
-        let tray = if with_tray {
+        let tray = if desktop {
             let (sender, receiver) = async_channel::bounded(REQUEST_CAPACITY);
             let stop = Arc::clone(&stop);
             service
@@ -231,6 +240,21 @@ impl Service {
         } else {
             None
         };
+        if desktop {
+            let stop = Arc::clone(&stop);
+            service
+                .threads
+                .push(
+                    thread::Builder::new()
+                        .name("shell-power".into())
+                        .spawn(move || {
+                            crate::status::power::run(
+                                |event| status_events.send(Event::Status(event)),
+                                &stop,
+                            );
+                        })?,
+                );
+        }
         service.threads.push({
             let socket = socket.clone();
             let stop = Arc::clone(&stop);
