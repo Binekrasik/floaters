@@ -237,25 +237,7 @@ impl State {
                 return;
             }
             Action::ShowDesktop => {
-                if self.desktop_windows.is_empty() {
-                    self.desktop_windows = self
-                        .policy
-                        .windows()
-                        .filter(|window| self.policy.is_visible(window.id()))
-                        .map(floaters_core::Window::id)
-                        .collect();
-                    for id in &self.desktop_windows {
-                        if let Err(error) = self.policy.minimize(*id) {
-                            tracing::debug!(?error, "show desktop");
-                        }
-                    }
-                } else {
-                    for id in std::mem::take(&mut self.desktop_windows) {
-                        if let Err(error) = self.policy.focus(id) {
-                            tracing::debug!(?error, "restore desktop window");
-                        }
-                    }
-                }
+                self.show_desktop.toggle(&mut self.policy);
                 self.configure_windows();
                 return;
             }

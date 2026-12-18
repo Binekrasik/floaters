@@ -306,7 +306,7 @@ pub(crate) struct State {
     pub(crate) nested: Option<crate::nested::NestedBackend>,
     pub(crate) headless: Option<crate::headless::HeadlessBackend>,
     pub(crate) running: bool,
-    pub(crate) desktop_windows: Vec<WindowId>,
+    pub(crate) show_desktop: crate::show_desktop::ShowDesktop,
     pub(crate) switcher: crate::switcher::WindowSwitcher,
     /// The shell child, absent only in unit tests.
     pub(crate) companion: Option<crate::companion::Companion>,
@@ -483,7 +483,7 @@ impl State {
             nested: None,
             headless: None,
             running: true,
-            desktop_windows: Vec::new(),
+            show_desktop: crate::show_desktop::ShowDesktop::default(),
             switcher: crate::switcher::WindowSwitcher::default(),
             companion: None,
             test_input: false,
@@ -1104,6 +1104,7 @@ impl State {
         }
     }
     pub(crate) fn configure_windows(&mut self) {
+        self.show_desktop.sync(&self.policy);
         if self.popup_workspace != self.policy.workspace() {
             self.popup_workspace = self.policy.workspace();
             self.close_shell_popups();

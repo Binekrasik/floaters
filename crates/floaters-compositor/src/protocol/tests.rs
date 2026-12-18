@@ -25,6 +25,7 @@ mod presentation_timing;
 mod resizing;
 mod responsiveness;
 mod shell_surface;
+mod show_desktop;
 mod stylus;
 mod surface_scale;
 mod switcher;

@@ -80,7 +80,7 @@ sudo ./scripts/install-portal.sh
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |
 | `Super+Left` / `Right` / `Up` / `Down` | Snap, maximize, restore, or minimize |
 | `Ctrl+Super+Left` / `Right` | Switch workspace |
-| `Super+D` | Toggle show desktop |
+| `Super+D` | Show the desktop, or bring its windows back if none was opened or restored since |
 | `Super+Shift+S` | Take a screenshot (clipboard and `~/Pictures/Screenshots`) |
 | `Alt+F4` / `Alt+F11` | Close window / toggle fullscreen |
 | `Super+Left/Right drag` | Move or resize window |

@@ -38,6 +38,7 @@ mod scheduling;
 mod screenshot;
 mod secure;
 mod shell_surface;
+mod show_desktop;
 mod stylus;
 mod surface_scale;
 mod switcher;
