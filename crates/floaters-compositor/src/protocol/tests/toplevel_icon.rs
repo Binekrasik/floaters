@@ -307,3 +307,37 @@ fn toplevel_icon_set_name_and_protocol_errors_do_not_panic() -> anyhow::Result<(
     );
     Ok(())
 }
+
+/// Wine replaces a window's icon by destroying the assigned icon's buffers first and the icon
+/// object after, which games do on every fullscreen change.
+#[test]
+fn destroying_the_buffer_of_an_assigned_icon_keeps_the_client() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _surface, _id) = window_client(&mut display, &mut state, false)?;
+    let global = discover_global(
+        &mut wire,
+        &mut display,
+        &mut state,
+        14,
+        "xdg_toplevel_icon_manager_v1",
+    )?;
+    bind_on_registry(&mut wire, 14, global, "xdg_toplevel_icon_manager_v1", 1, 15)?;
+    send_shm_buffer(&mut wire, 11, 16, 17, 16, 16, 0xff11_2233)?;
+    // create_icon(18), add_buffer(17), set_icon, commit.
+    wire.write_all(&words(&[15, (12 << 16) | 1, 18]))?;
+    wire.write_all(&words(&[18, (16 << 16) | 2, 17, 1]))?;
+    wire.write_all(&words(&[15, (16 << 16) | 2, 10, 18, 4, (8 << 16) | 6]))?;
+    // Destroy the buffer, then clear the icon and destroy its object.
+    wire.write_all(&words(&[17, 8 << 16]))?;
+    wire.write_all(&words(&[15, (16 << 16) | 2, 10, 0, 18, 8 << 16]))?;
+    display.dispatch_clients(&mut state)?;
+    display.flush_clients()?;
+    assert!(
+        !has_error(&drain(&mut wire)?, 18, 3),
+        "an assigned icon no longer needs its buffers"
+    );
+    assert_eq!(state.windows.len(), 1, "the client stays connected");
+    Ok(())
+}

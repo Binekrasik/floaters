@@ -276,6 +276,7 @@ impl<D: XdgToplevelIconHandler> Dispatch<XdgToplevelIconManagerV1, (), D> for Xd
             Request::SetIcon { toplevel, icon } => {
                 let data = toplevel.data::<XdgShellSurfaceUserData>().unwrap();
                 let wl_surface = data.wl_surface.clone();
+                let assigned = icon.clone();
 
                 compositor::with_states(&data.wl_surface, |states| {
                     let mut state = states.cached_state.get::<ToplevelIconCachedState>();
@@ -293,6 +294,14 @@ impl<D: XdgToplevelIconHandler> Dispatch<XdgToplevelIconManagerV1, (), D> for Xd
                 });
 
                 state.set_icon(toplevel, wl_surface);
+
+                // The handler has taken the pixels it needs, so the buffers are free to go.
+                // Wine destroys them just before the assigned icon when it replaces one.
+                if let Some(icon) = assigned {
+                    icon.data::<XdgToplevelIconUserData>()
+                        .unwrap()
+                        .unregister_all_hooks();
+                }
             }
             Request::Destroy => {}
             _ => unreachable!(),

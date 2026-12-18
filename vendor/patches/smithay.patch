@@ -1574,7 +1574,30 @@
          let mut guard = states.cached_state.get::<ViewportCachedState>();
 --- a/src/wayland/xdg_toplevel_icon.rs
 +++ b/src/wayland/xdg_toplevel_icon.rs
-@@ -323,6 +323,7 @@
+@@ -276,6 +276,7 @@
+             Request::SetIcon { toplevel, icon } => {
+                 let data = toplevel.data::<XdgShellSurfaceUserData>().unwrap();
+                 let wl_surface = data.wl_surface.clone();
++                let assigned = icon.clone();
+ 
+                 compositor::with_states(&data.wl_surface, |states| {
+                     let mut state = states.cached_state.get::<ToplevelIconCachedState>();
+@@ -293,6 +294,14 @@
+                 });
+ 
+                 state.set_icon(toplevel, wl_surface);
++
++                // The handler has taken the pixels it needs, so the buffers are free to go.
++                // Wine destroys them just before the assigned icon when it replaces one.
++                if let Some(icon) = assigned {
++                    icon.data::<XdgToplevelIconUserData>()
++                        .unwrap()
++                        .unregister_all_hooks();
++                }
+             }
+             Request::Destroy => {}
+             _ => unreachable!(),
+@@ -323,6 +332,7 @@
                          "Request made after the icon has been assigned to a toplevel via 'set_icon'"
                              .to_string(),
                      );
@@ -1582,7 +1605,7 @@
                  }
  
                  data.set_icon_name(icon_name);
-@@ -335,6 +336,7 @@
+@@ -335,6 +345,7 @@
                          "Request made after the icon has been assigned to a toplevel via 'set_icon'"
                              .to_string(),
                      );
@@ -1590,7 +1613,7 @@
                  }
  
                  let Some(shm) = buffer.data::<ShmBufferUserData>() else {
-@@ -346,11 +348,11 @@
+@@ -346,11 +357,11 @@
                      return;
                  };
  
@@ -1604,7 +1627,7 @@
                      );
                      return;
                  };
-@@ -368,7 +370,9 @@
+@@ -368,7 +379,9 @@
                  });
                  data.add_buffer(buffer.clone(), scale, shm);
              }
