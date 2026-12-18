@@ -377,9 +377,9 @@ color_bias = {bias!r}
 
         x, y = positions[0]
         session.motion(x + 60, y + 60)
-        session.wait_for(lambda: selected_card(0, "hover-selection"), "single mouse selection")
+        session.wait_for(lambda: selected_card(1, "hover-selection"), "hovering keeps the keyboard selection")
         tab(session)
-        session.wait_for(lambda: selected_card(1, "tab-after-hover"), "single keyboard selection after hover")
+        session.wait_for(lambda: selected_card(2, "tab-after-hover"), "single keyboard selection after hover")
         x, y = positions[2]
         session.motion(x + 263, y + 21)
         image = session.wait_for(lambda: selected_card(2, "close-selection", close_hover=True),

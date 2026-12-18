@@ -107,7 +107,7 @@ Click **Start** or tap `Super` to open Start. Typing anywhere searches installed
 
 ### Alt+Tab switcher
 
-`Alt+Tab` and `Alt+Shift+Tab` open a centered live-preview grid on the output under the pointer, covering all windows on the current workspace (including minimized windows and other outputs). Per-window icons resolve from `xdg_toplevel_icon_v1`, desktop entries, and icon themes.
+`Alt+Tab` and `Alt+Shift+Tab` open a centered live-preview grid on the output under the pointer, covering all windows on the current workspace (including minimized windows and other outputs). Per-window icons resolve from `xdg_toplevel_icon_v1`, desktop entries, and icon themes. Keys move the selection; hovering a card doesn't, and clicking one switches to its window.
 
 Selection and input handling stay inside the compositor so switching never waits on the shell. The shell paints the rounded acrylic panel, titles, icons, and close buttons on hidden pre-warmed `floaters-switcher` layer surfaces; if the shell exits or stalls for 150 ms, the compositor falls back to live previews with a plain selection tint.
 

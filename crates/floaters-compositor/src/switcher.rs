@@ -282,28 +282,11 @@ impl State {
     /// Keeps frames coming, and an overlay's callbacks answered, while its chrome is behind.
     pub(crate) fn follow_switcher_chrome(&mut self) {
         if self.switcher.visuals.take_drawn_changed() {
-            self.refresh_switcher_hover();
+            self.switcher_motion();
         }
         if self.switcher.chrome_waiting() {
             self.release_hidden_switcher_frames();
             self.request_redraw();
-        }
-    }
-
-    /// Re-aims the hover at what is now under a pointer that hasn't moved.
-    ///
-    /// Unlike pointer motion this leaves the selection alone, so a page turned from the keyboard
-    /// isn't undone by whatever card the idle pointer ends up over.
-    fn refresh_switcher_hover(&mut self) {
-        let hit = self
-            .switcher
-            .visible_hit(&self.policy, self.pointer_location);
-        if let Some(session) = &mut self.switcher.session
-            && session.hover != hit
-        {
-            session.hover = hit;
-            self.request_redraw();
-            self.mark_ipc_dirty();
         }
     }
 
@@ -338,6 +321,10 @@ impl State {
         }
     }
 
+    /// Aims the hover at what is under the pointer.
+    ///
+    /// The selection stays put: only keys and clicks move it, so a pointer resting on the grid
+    /// never changes which window releasing Alt activates.
     pub(crate) fn switcher_motion(&mut self) {
         let hit = self
             .switcher
@@ -346,9 +333,6 @@ impl State {
             && session.hover != hit
         {
             session.hover = hit;
-            if let Some(Hit::Window(id) | Hit::Close(id)) = hit {
-                session.select(id);
-            }
             self.request_redraw();
             self.mark_ipc_dirty();
         }

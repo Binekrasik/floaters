@@ -248,3 +248,61 @@ fn switcher_publishes_the_next_session_and_chrome_identity_ignores_only_the_sele
     key(&mut state, 56, false);
     Ok(())
 }
+
+#[test]
+fn hovering_a_card_keeps_the_selection_and_clicking_it_switches() -> anyhow::Result<()> {
+    use smithay::backend::input::ButtonState;
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, second) = window_client(&mut display, &mut state, true)?;
+    let (_c, _, third) = window_client(&mut display, &mut state, true)?;
+    for (external_id, window) in (100..).zip(state.windows.values_mut()) {
+        window.external_id = external_id;
+    }
+    for click in [false, true] {
+        state.focus(third);
+        key(&mut state, 56, true);
+        tab(&mut state);
+        let model = state
+            .switcher
+            .snapshot(&state.policy, &state.windows)
+            .expect("open session is published");
+        assert_eq!(model.selected, state.windows[&second].external_id);
+        let card = model
+            .cards
+            .iter()
+            .find(|card| card.window == state.windows[&first].external_id)
+            .expect("the first window has a card");
+        let area = state
+            .policy
+            .output_bounds(state.switcher.output().expect("open session"))
+            .expect("session output exists");
+        state.pointer_location = (
+            f64::from(area.x()) + f64::from(card.geometry[0]) + 4.0,
+            f64::from(area.y()) + f64::from(card.geometry[1]) + 4.0,
+        )
+            .into();
+        state.switcher_motion();
+        assert_eq!(
+            state
+                .switcher
+                .snapshot(&state.policy, &state.windows)
+                .expect("session stays open")
+                .selected,
+            model.selected,
+            "hovering leaves the selection to the keyboard"
+        );
+        if click {
+            state.switcher_button(0x110, ButtonState::Pressed);
+            state.switcher_button(0x110, ButtonState::Released);
+        }
+        key(&mut state, 56, false);
+        assert_eq!(
+            state.policy.focused(),
+            Some(if click { first } else { second })
+        );
+    }
+    Ok(())
+}
