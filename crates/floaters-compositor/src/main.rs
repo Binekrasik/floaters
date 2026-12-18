@@ -14,6 +14,7 @@ mod decorations;
 mod fd_limit;
 mod fifo;
 mod headless;
+mod initial_state;
 mod input;
 mod ipc;
 mod keyboard_layouts;

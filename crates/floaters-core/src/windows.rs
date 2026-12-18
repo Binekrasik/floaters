@@ -78,6 +78,10 @@ impl Window {
     pub fn geometry(&self) -> Rect {
         self.geometry
     }
+    /// The floating geometry the window has, or returns to from another placement.
+    pub fn restore_geometry(&self) -> Rect {
+        self.restore_geometry
+    }
     /// Current placement.
     pub fn placement(&self) -> Placement {
         self.placement
@@ -498,6 +502,30 @@ impl WindowManager {
         }
         Self::apply_placement(window, output);
         Ok(())
+    }
+    /// Enters fullscreen on `output`, which becomes the window's output. The geometry it returns
+    /// to keeps its position relative to the work area and fits the new one.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
+    pub fn fullscreen_on(&mut self, id: WindowId, output: OutputId) -> Result<(), PolicyError> {
+        let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
+        let window = self.window(id).ok_or(PolicyError::UnknownWindow)?;
+        if window.output != output {
+            let old = self.work_area(window.output);
+            let window = self.window_mut(id)?;
+            if let Some(old) = old {
+                let dx = i64::from(area.x()) - i64::from(old.x());
+                let dy = i64::from(area.y()) - i64::from(old.y());
+                window.restore_geometry =
+                    translated(window.restore_geometry, dx, dy).unwrap_or(window.restore_geometry);
+            }
+            window.restore_geometry = window
+                .size_constraints
+                .fit_to(window.restore_geometry, area);
+            window.output = output;
+        }
+        self.set_fullscreen(id, true)
     }
     /// Applies interactive geometry immediately and changes placement to floating.
     /// Client size limits apply; position and size are independent of output bounds.
@@ -920,6 +948,32 @@ mod tests {
             assert_eq!(m.window(id).unwrap().placement(), placement);
             assert_eq!(m.window(id).unwrap().geometry(), prior);
         }
+    }
+    #[test]
+    fn fullscreen_on_another_output_moves_the_window_there() {
+        let mut m = desktop();
+        let full = Rect::new(0, 0, 1920, 1080).unwrap();
+        let side = Rect::new(1920, -509, 1080, 1920).unwrap();
+        m.add_output(OutputId(1), full).unwrap();
+        m.add_output(OutputId(2), side).unwrap();
+        let id = create(&mut m);
+        m.move_resize(id, OutputId(1), Rect::new(100, 200, 800, 600).unwrap())
+            .unwrap();
+        m.fullscreen_on(id, OutputId(2)).unwrap();
+        assert_eq!(m.window(id).unwrap().output(), OutputId(2));
+        assert_eq!(m.window(id).unwrap().geometry(), side);
+        // A request for the other output moves a window that is already fullscreen.
+        m.fullscreen_on(id, OutputId(1)).unwrap();
+        assert_eq!(m.window(id).unwrap().geometry(), full);
+        m.fullscreen_on(id, OutputId(2)).unwrap();
+        m.set_fullscreen(id, false).unwrap();
+        let window = m.window(id).unwrap();
+        assert_eq!(window.placement(), Placement::Floating);
+        assert_eq!(window.geometry(), Rect::new(2020, -309, 800, 600).unwrap());
+        assert_eq!(
+            m.fullscreen_on(id, OutputId(9)),
+            Err(PolicyError::UnknownOutput)
+        );
     }
     #[test]
     fn headless_windows_retain_quota_workspace_and_constraints() {

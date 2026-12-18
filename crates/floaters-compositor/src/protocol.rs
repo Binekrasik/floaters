@@ -853,6 +853,24 @@ impl State {
             .filter(|output| crate::scene::shows_on(&self.policy, window.output(), visual, *output))
             .collect()
     }
+    /// The outputs a client is told its window is on: the window's own and any that its final
+    /// geometry overlaps. Shadows and animations don't count; clients pick a display mode, a
+    /// scale and a fullscreen output from this.
+    pub(crate) fn entered_outputs(
+        &self,
+        window: &floaters_core::Window,
+    ) -> Vec<floaters_core::OutputId> {
+        self.policy
+            .outputs()
+            .filter(|output| {
+                *output == window.output()
+                    || self
+                        .policy
+                        .output_bounds(*output)
+                        .is_some_and(|bounds| window.geometry().overlaps(bounds))
+            })
+            .collect()
+    }
     /// Outputs that show `surface`, covering toplevels, popups, subsurfaces and layers.
     fn surface_outputs(&self, surface: &WlSurface) -> Vec<floaters_core::OutputId> {
         let outputs = self.committed_outputs(surface);
@@ -1124,22 +1142,21 @@ impl State {
             self.configure_x11_window(id);
             return;
         };
+        let client_sized = crate::initial_state::client_sizes_window(surface.wl_surface(), window);
         surface.with_pending_state(|pending| {
             if matches!(window.placement(), floaters_core::Placement::Fullscreen) {
                 pending.states.set(xdg_toplevel::State::Fullscreen);
             } else {
                 pending.states.unset(xdg_toplevel::State::Fullscreen);
             }
-            pending.size = Some(
-                (
-                    i32::try_from(geometry.width()).expect("validated policy width"),
-                    i32::try_from(geometry.height())
-                        .expect("validated policy height")
-                        .saturating_sub(title_height)
-                        .max(1),
-                )
-                    .into(),
+            let size = (
+                i32::try_from(geometry.width()).expect("validated policy width"),
+                i32::try_from(geometry.height())
+                    .expect("validated policy height")
+                    .saturating_sub(title_height)
+                    .max(1),
             );
+            pending.size = (!client_sized).then_some(size.into());
             if self.policy.focused() == Some(managed.id) {
                 pending.states.set(xdg_toplevel::State::Activated);
             } else {
@@ -1333,6 +1350,7 @@ impl State {
                 };
                 let external_id = self.next_window_id;
                 self.next_window_id = next_id;
+                let wl_surface = surface.wl_surface().clone();
                 // The warden's windows (the ScreenCast source picker) answer a request another
                 // application is waiting on, so they stay above ordinary windows.
                 if surface
@@ -1359,6 +1377,7 @@ impl State {
                 );
                 self.register_foreign_toplevel(id);
                 self.update_constraints(id);
+                self.apply_initial_state(id, &wl_surface);
                 self.update_toplevel_drag();
                 self.focus(id);
             }
@@ -1517,7 +1536,14 @@ impl State {
             return;
         };
         let geometry = window.geometry();
-        let Ok(committed) = Rect::new(geometry.x(), geometry.y(), width, height) else {
+        let committed = if crate::initial_state::client_sizes_window(surface.wl_surface(), window) {
+            self.policy
+                .work_area(window.output())
+                .and_then(|area| crate::initial_state::centred(area, (width, height)))
+        } else {
+            Rect::new(geometry.x(), geometry.y(), width, height).ok()
+        };
+        let Some(committed) = committed else {
             return;
         };
         if committed == geometry {
@@ -2089,6 +2115,8 @@ impl XdgShellHandler for State {
                 tracing::debug!(?error);
             }
             self.configure_windows();
+        } else {
+            self.request_initial_state(&surface, |state| state.maximized = true);
         }
     }
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
@@ -2097,18 +2125,24 @@ impl XdgShellHandler for State {
                 tracing::debug!(?error);
             }
             self.configure_windows();
+        } else {
+            self.request_initial_state(&surface, |state| state.maximized = false);
         }
     }
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
-        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
+        let output = output.and_then(|output| self.requested_output(&output));
         if let Some(id) = self.window_id(surface.wl_surface()) {
-            if let Err(error) = self.policy.set_fullscreen(id, true) {
-                tracing::debug!(?error);
-            }
+            self.fullscreen_window(id, output);
             self.configure_windows();
+        } else {
+            self.request_initial_state(&surface, |state| {
+                state.fullscreen = true;
+                state.output = output;
+            });
         }
     }
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
@@ -2117,6 +2151,11 @@ impl XdgShellHandler for State {
                 tracing::debug!(?error);
             }
             self.configure_windows();
+        } else {
+            self.request_initial_state(&surface, |state| {
+                state.fullscreen = false;
+                state.output = None;
+            });
         }
     }
     fn minimize_request(&mut self, surface: ToplevelSurface) {
@@ -2200,7 +2239,10 @@ impl XdgDecorationHandler for State {
     }
     fn request_mode(&mut self, surface: ToplevelSurface, mode: Mode) {
         surface.with_pending_state(|pending| pending.decoration_mode = Some(mode));
-        if surface.is_initial_configure_sent() {
+        if self.window_id(surface.wl_surface()).is_none() {
+            // A maximized size leaves room for the title bar.
+            self.request_initial_state(&surface, |_| {});
+        } else if surface.is_initial_configure_sent() {
             surface.send_pending_configure();
         }
     }

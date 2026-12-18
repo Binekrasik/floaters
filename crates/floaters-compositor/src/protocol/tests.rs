@@ -15,6 +15,7 @@ use std::{
 type Globals = HashMap<Vec<u8>, u32>;
 
 mod decorations;
+mod initial_state;
 mod interaction_isolation;
 mod pointer_constraints;
 mod popups;

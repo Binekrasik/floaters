@@ -93,14 +93,15 @@ impl State {
         {
             (vec![layer.output], layer.output)
         } else if let Some(window) = self.window_of_root(root) {
+            let shown = self.entered_outputs(window);
             if self.is_x11_surface(root) {
                 // Xwayland draws at the X11 scale, which the client scale already accounts for.
                 return Some(Target {
-                    shown: self.committed_outputs(root),
+                    shown,
                     scale: Scale::ONE,
                 });
             }
-            (self.committed_outputs(root), window)
+            (shown, window.output())
         } else if self.is_pointer_surface(root) {
             let output = self.pointer_output()?;
             (vec![output], output)
@@ -113,8 +114,8 @@ impl State {
         })
     }
 
-    /// The policy output of the window that owns `root`, a toplevel or popup surface.
-    fn window_of_root(&self, root: &WlSurface) -> Option<OutputId> {
+    /// The window that owns `root`, a toplevel or popup surface.
+    fn window_of_root(&self, root: &WlSurface) -> Option<&floaters_core::Window> {
         let mut owner = root.clone();
         if let Some(popup) = self.popups.find_popup(root)
             && let Ok(parent) = find_popup_root_surface(&popup)
@@ -122,7 +123,7 @@ impl State {
             owner = parent;
         }
         let id = self.window_id(&owner)?;
-        Some(self.policy.window(id)?.output())
+        self.policy.window(id)
     }
 
     /// Whether `root` is the pointer's cursor or the drag icon.
