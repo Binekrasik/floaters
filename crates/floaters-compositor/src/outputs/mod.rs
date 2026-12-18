@@ -293,6 +293,9 @@ fn matching<'a, T>(
 }
 
 /// The mode an output uses without a rule naming one.
+///
+/// Televisions list a mode once per picture aspect ratio. Those entries share an id, and the
+/// first of them is the one every lookup by id finds.
 pub(crate) fn select_mode(
     modes: &[ModeDescription],
     policy: OutputPolicy,
@@ -301,7 +304,7 @@ pub(crate) fn select_mode(
         .iter()
         .find(|mode| mode.preferred)
         .or_else(|| modes.first())?;
-    match policy {
+    let selected = match policy {
         OutputPolicy::Preferred => Some(preferred),
         OutputPolicy::MaxRefreshRate => modes
             .iter()
@@ -310,7 +313,8 @@ pub(crate) fn select_mode(
                     == (preferred.width, preferred.height, preferred.interlaced)
             })
             .max_by_key(|mode| (mode.refresh_mhz, mode.id == preferred.id)),
-    }
+    }?;
+    modes.iter().find(|mode| mode.id == selected.id)
 }
 
 fn implicit_primary(outputs: &[Planned]) -> Option<String> {

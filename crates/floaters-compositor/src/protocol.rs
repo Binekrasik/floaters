@@ -352,6 +352,9 @@ pub(crate) struct State {
     pub(crate) warden: Option<crate::warden::Warden>,
     /// The last reason the configured output layout couldn't be shown, logged once.
     pub(crate) output_diagnostic: Option<String>,
+    /// The last output plan that applied without error but didn't take effect, and the plan the
+    /// outputs showed instead.
+    pub(crate) unreached_plan: Option<(crate::outputs::Plan, crate::outputs::Plan)>,
     /// The display confirmation card, shown while a display trial runs.
     pub(crate) confirm: Option<crate::confirm::Card>,
 }
@@ -515,6 +518,7 @@ impl State {
             secure: crate::secure::SecureMode::default(),
             warden: None,
             output_diagnostic: None,
+            unreached_plan: None,
             confirm: None,
         };
         state.arm_cursor_animation();

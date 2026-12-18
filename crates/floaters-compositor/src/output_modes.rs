@@ -21,8 +21,11 @@ impl ModeSelection {
             return Some(preferred);
         }
         let scan_flags = ModeFlags::INTERLACE | ModeFlags::DBLSCAN;
+        // `max_by_key` returns the last maximum; reversed, that is the first of the entries a
+        // television lists per picture aspect ratio, which the output plan selects too.
         modes
             .iter()
+            .rev()
             .filter(|mode| {
                 mode.size() == preferred.size()
                     && mode.flags() & scan_flags == preferred.flags() & scan_flags
@@ -110,6 +113,20 @@ mod tests {
             ModeSelection::MaxRefreshRate.select(&modes),
             modes.get(1).copied()
         );
+    }
+
+    #[test]
+    fn the_first_of_the_entries_a_mode_is_listed_as_is_selected() {
+        let first = mode((1920, 1080), 120_000, false);
+        // Picture aspect ratio 16:9, which `ModeFlags` doesn't know about.
+        let mut repeated = drm_ffi::drm_mode_modeinfo::from(first);
+        repeated.flags = 2 << 19;
+        let modes = [
+            mode((1920, 1080), 60_000, true),
+            first,
+            DrmMode::from(repeated),
+        ];
+        assert_eq!(ModeSelection::MaxRefreshRate.select(&modes), Some(first));
     }
 
     #[test]

@@ -68,6 +68,11 @@ impl State {
     fn sync_output_geometry(&mut self) -> anyhow::Result<()> {
         let areas = self.output_areas();
         let registered: Vec<_> = self.policy.outputs().collect();
+        // Whatever the pointer is dragging keeps its place unless the desktop under it changed.
+        let changed = registered.len() != areas.len()
+            || areas
+                .iter()
+                .any(|(id, area)| self.policy.output_bounds(*id) != Some(*area));
         for (id, area) in &areas {
             match self.policy.output_bounds(*id) {
                 Some(bounds) if bounds == *area => {}
@@ -82,7 +87,9 @@ impl State {
             }
         }
         self.update_xdg_outputs();
-        self.cancel_pointer_input();
+        if changed {
+            self.cancel_pointer_input();
+        }
         self.refresh_layers()?;
         self.configure_windows();
         if let Some(position) = self.clamp_pointer_position(self.pointer_location) {
@@ -123,12 +130,29 @@ impl State {
         };
         self.output_diagnostic = None;
         if plan == current {
+            self.unreached_plan = None;
             return;
         }
+        // Reconciliation runs several times a second, so a plan the display doesn't take is only
+        // applied again once the plan or the outputs change.
+        let attempt = (plan, current);
+        if self.unreached_plan.as_ref() == Some(&attempt) {
+            return;
+        }
+        let (plan, _) = attempt;
         match self.apply_output_plan(&plan) {
             Ok(()) => {
+                let reached = Plan::current(&self.describe_outputs(), plan.primary.as_deref());
                 if let Some(config) = &mut self.config {
-                    config.set_primary(plan.primary);
+                    config.set_primary(plan.primary.clone());
+                }
+                if reached != plan {
+                    tracing::warn!(
+                        ?plan,
+                        ?reached,
+                        "outputs don't show the plan applied to them"
+                    );
+                    self.unreached_plan = Some((plan, reached));
                 }
             }
             Err(diagnostic) => {

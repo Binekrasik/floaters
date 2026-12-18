@@ -353,3 +353,21 @@ fn descriptions_report_the_plans_settings_and_primary() {
     assert!(!described[0].primary);
     assert!(described[1].primary);
 }
+
+#[test]
+fn a_mode_listed_twice_resolves_to_the_plan_it_shows() {
+    let repeated = || vec![mode(1920, 1080, 60, true), mode(1920, 1080, 60, false)];
+    let topology = Topology::new(vec![output("HDMI-A-1", repeated())]);
+    for policy in [OutputPolicy::Preferred, OutputPolicy::MaxRefreshRate] {
+        let outputs = Outputs {
+            policy,
+            ..Outputs::default()
+        };
+        let plan = resolve(&outputs, &topology).unwrap();
+        assert_eq!(
+            plan,
+            Plan::current(&topology, plan.primary.as_deref()),
+            "{policy:?}"
+        );
+    }
+}
