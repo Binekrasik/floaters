@@ -178,6 +178,7 @@ pub(crate) struct Coordinator {
     safe_mode: bool,
     outputs: Value,
     emergency_requested: bool,
+    stall_recovery_requested: bool,
     /// Transaction that activates the file read at startup.
     startup_transaction: Option<u64>,
     cancellation: Option<Cancellation>,
@@ -292,6 +293,7 @@ impl Coordinator {
             safe_mode,
             outputs: json!([]),
             emergency_requested: false,
+            stall_recovery_requested: false,
             startup_transaction: None,
             cancellation: None,
             available_modes: json!([]),
@@ -898,6 +900,9 @@ impl Coordinator {
         if std::mem::take(&mut self.emergency_requested) {
             self.emergency_reset(now);
         }
+        if std::mem::take(&mut self.stall_recovery_requested) {
+            self.recover_from_stall(now);
+        }
         self.check_worker_deadline(now);
         for _ in 0..8 {
             match self.storage.poll() {
@@ -1263,6 +1268,22 @@ impl Coordinator {
         }
         self.changed();
     }
+    /// Rolls back an unconfirmed trial or preview after the event loop stalled. Confirmed settings
+    /// stay: a passing stall, such as a slow GPU or disk, must not change the user's display
+    /// layout, and the supervisor ends the process if the stall lasts.
+    fn recover_from_stall(&mut self, now: Instant) {
+        tracing::warn!(
+            trial = self.trial.is_some(),
+            preview = self.lease.is_some(),
+            "the event loop stalled for 2 seconds; unconfirmed settings are rolled back"
+        );
+        if self.trial.is_some() {
+            self.trial_revert("stalled", now);
+        } else {
+            self.cancel_lease("stalled", now);
+        }
+    }
+    /// Reverts an active trial, or drops every setting for safe defaults at the user's request.
     pub(crate) fn emergency_reset(&mut self, now: Instant) {
         if self.trial.is_some() {
             self.trial_revert("local_revert", now);
@@ -1293,6 +1314,7 @@ impl Coordinator {
                 now,
             );
         }
+        tracing::warn!("settings reset to safe defaults by the recovery shortcut");
         self.safe_mode = true;
         let mut defaults = Document::default();
         defaults.animations.enabled = false;
@@ -1305,6 +1327,9 @@ impl Coordinator {
     pub(crate) fn request_emergency_reset(&mut self) {
         self.emergency_requested = true;
     }
+    pub(crate) fn request_stall_recovery(&mut self) {
+        self.stall_recovery_requested = true;
+    }
     /// Whether configuration has in-flight work or timers that need short-cadence polling.
     pub(crate) fn has_active_work(&self) -> bool {
         !self.initialized
@@ -1314,6 +1339,7 @@ impl Coordinator {
             || self.output_change.is_some()
             || self.cancellation.is_some()
             || self.emergency_requested
+            || self.stall_recovery_requested
             || self.deferred_source.is_some()
             || self.deferred_startup.is_some()
     }
@@ -1422,7 +1448,7 @@ impl crate::protocol::State {
         if supervisor::progress()
             && let Some(config) = &mut self.config
         {
-            config.request_emergency_reset();
+            config.request_stall_recovery();
         }
         let topology_dirty = std::mem::take(&mut self.config_topology_dirty);
         let now = Instant::now();

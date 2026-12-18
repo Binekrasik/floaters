@@ -187,10 +187,18 @@ def main():
         (artifacts / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
         print(json.dumps(metrics, indent=2), flush=True)
         if args.supervisor:
+            settings = Settings(session)
+            session.wait_for(settings.settled, "state before the stall")
+            confirmed = settings.snapshot()
+            lease, expected = settings.acquire()
+            settings.preview(lease, expected, 1, "animations.enabled", True)
+            session.wait_for(lambda: settings.snapshot()["effective"]["animations"]["enabled"], "preview before the stall")
             os.kill(pid, signal.SIGSTOP)
             time.sleep(2.3)
             os.kill(pid, signal.SIGCONT)
-            session.wait_for(lambda: session.request(dict(type="config.get"), version=2)["result"]["safe_mode"], "supervisor rollback request")
+            session.wait_for(lambda: session.request(dict(type="config.get"), version=2)["result"]["preview"] is None, "supervisor rollback request")
+            recovered = session.request(dict(type="config.get"), version=2)["result"]
+            assert recovered["effective"] == confirmed["effective"] and not recovered["safe_mode"], "a stall changed confirmed settings"
             os.kill(pid, signal.SIGSTOP)
             session.processes[0].wait(timeout=7)
             assert not Path(f"/proc/{pid}").exists(), "supervisor did not terminate its stalled parent"

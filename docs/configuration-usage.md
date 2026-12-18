@@ -144,7 +144,7 @@ Tablets map onto the bounding box of all enabled outputs unless udev `WL_OUTPUT`
 - **Managed saves.** Preserve comments and formatting via a mode-0600 temp file, `fsync`, revision check, rename, and directory sync, keeping `.floaters-source-backup.toml` beside the file. Symlinks and newer schema versions require a manual save (`manual_save_required`).
 - **Recovery records.** Stored checksummed under `$XDG_STATE_HOME/floaters/<source-path-digest>/` (or `~/.local/state/floaters/...`). Unfinished trials or previews roll back to the last durable baseline on restart; session-only changes (`save = false`) never become a startup baseline.
 - **Durability states.** Runtime activation and disk durability are tracked separately (`active_generation`, `confirmed_generation`, `persisted_revision`, `durability`). A failed save keeps the candidate running (`active_not_saved`); a failure after rename reports `durability_uncertain`.
-- **Supervisor.** Starts before GPU initialization. Requests policy recovery after 2 seconds without event-loop progress and terminates the compositor after 5 seconds. It performs no DRM operations and does not restart the session.
+- **Supervisor.** Starts before GPU initialization. After 2 seconds without event-loop progress, reverts an active display trial or preview and logs a warning; confirmed settings stay. Terminates the compositor after 5 seconds. It performs no DRM operations and does not restart the session.
 
 ## Command-line client
 

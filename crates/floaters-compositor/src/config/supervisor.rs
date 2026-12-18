@@ -51,7 +51,8 @@ impl Drop for Supervisor {
         }
     }
 }
-/// Called at a dispatch boundary; true requests in-memory recovery after a stall.
+/// Called at a dispatch boundary; true asks for unconfirmed settings to be rolled back after a
+/// stall.
 pub(crate) fn progress() -> bool {
     let Some(channel) = CHANNEL.get() else {
         return false;

@@ -1327,6 +1327,36 @@ fn cancellation_and_local_recovery_publish_only_at_dispatch_boundaries() {
 }
 
 #[test]
+fn a_stall_rolls_back_a_preview_and_keeps_confirmed_settings() {
+    let (mut f, mut backend, now) = outputs_fixture();
+    let (id, _) = f.apply(output_rules(true, [2560, 360]), false);
+    pump(&mut f, &mut backend, now);
+    assert_eq!(state(&mut f, &id)["state"], "committed");
+    let confirmed = f.c().active.clone();
+    assert_eq!(confirmed.outputs.rules.len(), 2);
+    let generation = f.c().generation();
+    f.c().request_stall_recovery();
+    f.c().poll(Instant::now());
+    assert_eq!(f.c().generation(), generation);
+
+    let (lease, expected) = f.acquire();
+    f.preview(
+        &lease,
+        &expected,
+        1,
+        patch("animations.enabled", json!(false)),
+    );
+    f.settle();
+    assert!(!f.c().active.animations.enabled);
+    f.c().request_stall_recovery();
+    f.c().poll(Instant::now());
+    f.settle();
+    assert!(f.c().lease.is_none());
+    assert_eq!(f.c().active, confirmed);
+    assert!(!f.c().safe_mode);
+}
+
+#[test]
 fn semantic_diagnostics_have_field_paths_and_spans() {
     let diagnostic = schema::parse("schema_version=1\n[pointer]\nspeed=5\n").unwrap_err();
     assert_eq!(diagnostic.field, "pointer.speed");
@@ -2345,7 +2375,7 @@ fn confirmed_output_changes_save_after_confirmation() {
 #[test]
 fn trials_revert_on_every_failure_path() {
     type Trigger = fn(&mut Fixture, &mut crate::outputs::FakeBackend, Instant, &str) -> Instant;
-    let triggers: [(&str, Trigger); 7] = [
+    let triggers: [(&str, Trigger); 8] = [
         ("timeout", |f, _, now, _| {
             f.c().trial_presented(now);
             now + trial::TRIAL_LIFETIME
@@ -2385,6 +2415,10 @@ fn trials_revert_on_every_failure_path() {
         }),
         ("local_revert", |f, _, now, _| {
             f.c().request_emergency_reset();
+            now
+        }),
+        ("stalled", |f, _, now, _| {
+            f.c().request_stall_recovery();
             now
         }),
     ];

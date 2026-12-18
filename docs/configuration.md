@@ -118,7 +118,7 @@ Closing a one-shot receipt connection does not cancel admitted work. Closing the
 
 A small supervisor process starts before GPU initialization and tracks monotonic event-loop and presentation progress counters over a private channel:
 
-- **2 seconds** without event-loop progress (or missing required trial presentation): requests policy rollback.
+- **2 seconds** without event-loop progress (or missing required trial presentation): reverts an active trial or preview. Confirmed settings stay.
 - **5 seconds** without event-loop progress: terminates the compositor process.
 
 The supervisor never issues concurrent DRM operations and never enters a restart loop.
