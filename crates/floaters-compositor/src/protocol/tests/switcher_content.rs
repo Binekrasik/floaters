@@ -851,3 +851,68 @@ fn a_trailing_highlight_stays_on_the_surface_drawn_last() -> anyhow::Result<()> 
     key(&mut state, 56, false);
     Ok(())
 }
+
+#[test]
+fn leaving_a_close_button_keeps_the_highlight_while_the_shell_catches_up() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let _wires = windows(&mut display, &mut state, 4)?;
+    let reverse = state
+        .switcher
+        .upcoming_reverse(
+            &state.policy,
+            &state.windows,
+            false,
+            state.shortcut_output(),
+        )
+        .expect("windows exist");
+    let reverse = Some(buffer_of(&reverse, Instant::now()));
+    key(&mut state, 56, true);
+    tab(&mut state);
+    let idle = session(&state);
+    assert_ne!(
+        Some(idle.selected),
+        reverse.and_then(|buffer| buffer.selected)
+    );
+    let idle_buffer = Some(buffer_of(&idle, Instant::now()));
+    assert_eq!(
+        plan_overlays(&mut state, &[idle_buffer, reverse]),
+        Some((Decision::Shown, Some(0)))
+    );
+
+    state.pointer_location = point_in(idle.cards[0].close);
+    state.switcher_motion();
+    let hovered = session(&state);
+    assert_ne!(hovered.chrome, idle.chrome, "the close button lights up");
+    let hovered_buffer = Some(buffer_of(&hovered, Instant::now()));
+    assert_eq!(
+        plan_overlays(&mut state, &[hovered_buffer, reverse]),
+        Some((Decision::Shown, Some(0)))
+    );
+
+    state.pointer_location = point_in(idle.cards[0].geometry);
+    state.switcher_motion();
+    assert_eq!(session(&state).chrome, idle.chrome);
+    assert_eq!(
+        plan_overlays(&mut state, &[hovered_buffer, reverse]),
+        Some((Decision::Held, Some(0))),
+        "the reverse forecast has this layout but highlights another card"
+    );
+
+    // Tab clears the hover and moves the selection at once.
+    state.pointer_location = point_in(idle.cards[0].close);
+    state.switcher_motion();
+    plan_overlays(&mut state, &[hovered_buffer, reverse]);
+    tab(&mut state);
+    let moved = session(&state).selected;
+    assert_ne!(Some(moved), reverse.and_then(|buffer| buffer.selected));
+    assert_eq!(
+        plan_overlays(&mut state, &[hovered_buffer, reverse]),
+        Some((Decision::Held, Some(0)))
+    );
+    key(&mut state, 1, true);
+    key(&mut state, 1, false);
+    key(&mut state, 56, false);
+    Ok(())
+}

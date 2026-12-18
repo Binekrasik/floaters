@@ -351,10 +351,12 @@ impl FramePlan {
     }
 }
 
-/// The overlay whose buffer best fits the session: the exact state first, then this layout with a
-/// trailing highlight, then a layout the session drew. Within a tier, the buffer showing the
-/// highlight the last frame drew wins, so a trailing frame never moves the highlight elsewhere,
-/// such as to the last card of the frozen reverse forecast. The newest commit breaks what remains.
+/// The overlay whose buffer best fits the session: the exact state first, then one whose layout the
+/// session drew. Among those, the highlight counts before the layout: a buffer highlighting the
+/// selected card wins, then one repeating the highlight the last frame drew. So a frame that trails
+/// the shell never moves the highlight elsewhere, such as to the last card of the frozen reverse
+/// forecast, whose layout fits again whenever the pointer leaves a close button. This layout and
+/// then the newest commit break what remains.
 fn best_overlay(
     visuals: &Visuals,
     overlays: &[Option<CommittedContent>],
@@ -362,18 +364,14 @@ fn best_overlay(
     selected: u64,
 ) -> Option<usize> {
     let rank = |content: &CommittedContent| {
-        let tier = match (
-            content.chrome == Some(chrome),
-            content.selected == Some(selected),
-        ) {
-            (true, true) => 3,
-            (true, false) => 2,
-            (false, _) if visuals.layout_for(content.chrome).is_some() => 1,
-            (false, _) => 0,
-        };
+        let chrome_current = content.chrome == Some(chrome);
+        let selection_current = content.selected == Some(selected);
         (
-            tier,
+            chrome_current && selection_current,
+            visuals.layout_for(content.chrome).is_some(),
+            selection_current,
             content.selected.is_some() && content.selected == visuals.drawn_selection,
+            chrome_current,
             content.at,
         )
     };
