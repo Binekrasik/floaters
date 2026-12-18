@@ -477,6 +477,7 @@ impl State {
         {
             tracing::debug!(?error);
         }
+        self.adopt_window(id);
         self.focus(id);
     }
 
@@ -756,8 +757,11 @@ impl XwmHandler for State {
             self.request_redraw();
         }
     }
-    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, _property: WmWindowProperty) {
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         if let Some(id) = self.x11_id(&window) {
+            if property == WmWindowProperty::TransientFor {
+                self.sync_parent(id);
+            }
             self.sync_foreign_toplevel(id);
             self.update_x11_constraints(id, &window);
             self.configure_windows();

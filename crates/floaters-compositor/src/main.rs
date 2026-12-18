@@ -27,6 +27,7 @@ mod nested;
 mod output_modes;
 mod outputs;
 mod overlay;
+mod parents;
 mod pointer_constraints;
 mod preview;
 mod protocol;

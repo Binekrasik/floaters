@@ -1383,6 +1383,7 @@ impl State {
                 self.register_foreign_toplevel(id);
                 self.update_constraints(id);
                 self.apply_initial_state(id, &wl_surface);
+                self.adopt_window(id);
                 self.update_toplevel_drag();
                 self.focus(id);
             }
@@ -2202,6 +2203,12 @@ impl XdgShellHandler for State {
             && let Some(edge) = crate::input::resize_edge(edges)
         {
             self.start_client_interaction(surface.wl_surface(), serial, Some(edge));
+        }
+    }
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.window_id(surface.wl_surface()) {
+            self.sync_parent(id);
+            self.configure_windows();
         }
     }
     fn title_changed(&mut self, surface: ToplevelSurface) {

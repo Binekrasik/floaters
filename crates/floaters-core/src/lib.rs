@@ -25,6 +25,9 @@ pub enum PolicyError {
     /// The supplied window was removed or never existed.
     #[error("stale window handle")]
     UnknownWindow,
+    /// A window can't be its own ancestor.
+    #[error("window parents form a cycle")]
+    ParentCycle,
     /// Minimum or maximum window dimensions are inconsistent or exceed the coordinate range.
     #[error("invalid size constraints")]
     InvalidSizeConstraints,

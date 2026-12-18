@@ -59,6 +59,7 @@ pub struct Window {
     fullscreen_restore: Placement,
     minimized: bool,
     always_on_top: bool,
+    parent: Option<WindowId>,
     size_constraints: SizeConstraints,
 }
 impl Window {
@@ -98,6 +99,10 @@ impl Window {
     pub fn always_on_top(&self) -> bool {
         self.always_on_top
     }
+    /// The window this one is a dialog or tool window of.
+    pub fn parent(&self) -> Option<WindowId> {
+        self.parent
+    }
 }
 #[derive(Debug, Clone, Copy)]
 struct Output {
@@ -113,6 +118,10 @@ struct Slot {
 
 /// Owns policy state. Stacking order is bottom to top, with always-on-top windows in a band
 /// above the rest; focus never waits for animation.
+///
+/// A window stacks above its parent and shares its band. Applications ignore input, even close
+/// requests, on a window whose modal dialog is open, so a dialog must never end up hidden behind
+/// the window it blocks.
 #[derive(Debug)]
 pub struct WindowManager {
     slots: Vec<Slot>,
@@ -355,15 +364,18 @@ impl WindowManager {
             fullscreen_restore: Placement::Floating,
             minimized: false,
             always_on_top: false,
+            parent: None,
             size_constraints: SizeConstraints::default(),
         });
-        self.raise(id);
+        self.stack.push(id);
+        self.sort_bands();
         if workspace == self.workspace {
             self.focused = Some(id);
         }
         Ok(id)
     }
-    /// Removes a window and invalidates its handle.
+    /// Removes a window and invalidates its handle. Its children become children of its parent,
+    /// which takes over the focus if the window had it.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] for stale handles.
@@ -372,15 +384,87 @@ impl WindowManager {
         reason = "window lookup validates the slot immediately above"
     )]
     pub fn remove_window(&mut self, id: WindowId) -> Result<(), PolicyError> {
-        self.window_mut(id)?;
+        let parent = self.window_mut(id)?.parent;
         let slot = self.slots.get_mut(id.slot).expect("validated slot");
         slot.window = None;
         slot.generation = slot.generation.saturating_add(1);
         self.stack.retain(|candidate| *candidate != id);
+        for slot in &mut self.slots {
+            if let Some(window) = &mut slot.window
+                && window.parent == Some(id)
+            {
+                window.parent = parent;
+            }
+        }
+        self.sort_bands();
+        if self.focused == Some(id) && parent.is_some() {
+            self.focused = parent;
+        }
         self.repair_focus();
         Ok(())
     }
+    /// Makes `id` a dialog or tool window of `parent`, or a window of its own.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] for stale handles and [`PolicyError::ParentCycle`]
+    /// when `parent` is `id` or one of its descendants.
+    pub fn set_parent(
+        &mut self,
+        id: WindowId,
+        parent: Option<WindowId>,
+    ) -> Result<(), PolicyError> {
+        if let Some(parent) = parent {
+            self.window(parent).ok_or(PolicyError::UnknownWindow)?;
+            if self.lineage(parent).any(|ancestor| ancestor == id) {
+                return Err(PolicyError::ParentCycle);
+            }
+        }
+        self.window_mut(id)?.parent = parent;
+        let position = |id| self.stack.iter().position(|candidate| *candidate == id);
+        if let Some(parent) = parent
+            && position(id) < position(parent)
+        {
+            let family = self.take_family(id);
+            let above = self
+                .stack
+                .iter()
+                .position(|candidate| *candidate == parent)
+                .map_or(self.stack.len(), |index| index + 1);
+            self.stack.splice(above..above, family);
+        }
+        self.sort_bands();
+        Ok(())
+    }
+    /// `id` and its ancestors, nearest first. [`Self::set_parent`] keeps the chain free of cycles.
+    fn lineage(&self, id: WindowId) -> impl Iterator<Item = WindowId> + '_ {
+        std::iter::successors(Some(id), |id| self.window(*id)?.parent)
+    }
+    /// `id` and its descendants in stacking order.
+    fn family(&self, id: WindowId) -> Vec<WindowId> {
+        self.stack
+            .iter()
+            .copied()
+            .filter(|candidate| self.lineage(*candidate).any(|ancestor| ancestor == id))
+            .collect()
+    }
+    /// Removes the [family](Self::family) of `id` from the stack for reinsertion elsewhere.
+    fn take_family(&mut self, id: WindowId) -> Vec<WindowId> {
+        let family = self.family(id);
+        self.stack.retain(|candidate| !family.contains(candidate));
+        family
+    }
+    /// Lifts always-on-top windows and their descendants above the rest. Both bands keep their
+    /// order, so children stay above their parents.
+    fn sort_bands(&mut self) {
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.sort_by_cached_key(|id| {
+            self.lineage(*id)
+                .any(|id| self.window(id).is_some_and(|window| window.always_on_top))
+        });
+        self.stack = stack;
+    }
     /// Raises and focuses a window, restoring it from minimized state and selecting its workspace.
+    /// Its ancestors and descendants come back from minimized state and rise with it.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] for stale handles or [`PolicyError::UnknownOutput`]
@@ -390,9 +474,10 @@ impl WindowManager {
         if !self.outputs.contains_key(&output) {
             return Err(PolicyError::UnknownOutput);
         }
-        let window = self.window_mut(id)?;
-        window.minimized = false;
-        self.workspace = window.workspace;
+        self.workspace = self.window_mut(id)?.workspace;
+        for relative in self.lineage(id).chain(self.family(id)).collect::<Vec<_>>() {
+            self.window_mut(relative)?.minimized = false;
+        }
         self.raise(id);
         self.focused = Some(id);
         Ok(())
@@ -407,26 +492,26 @@ impl WindowManager {
         self.raise(id);
         Ok(())
     }
-    /// Moves `id` to the top of its stacking band.
+    /// Moves `id` to the top of its stacking band, below its own descendants. The window it
+    /// belongs to rises with it.
     fn raise(&mut self, id: WindowId) {
-        self.stack.retain(|candidate| *candidate != id);
-        let on_top = self.window(id).is_some_and(|window| window.always_on_top);
-        let index = if on_top {
-            self.stack.len()
-        } else {
-            self.stack
-                .iter()
-                .position(|candidate| self.window(*candidate).is_some_and(|w| w.always_on_top))
-                .unwrap_or(self.stack.len())
-        };
-        self.stack.insert(index, id);
+        let mut lineage: Vec<_> = self.lineage(id).collect();
+        while let Some(ancestor) = lineage.pop() {
+            let family = self.take_family(ancestor);
+            self.stack.extend(family);
+        }
+        self.sort_bands();
     }
-    /// Minimizes without changing placement or saved floating geometry.
+    /// Minimizes a window and its descendants without changing placement or saved floating
+    /// geometry.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] for stale handles.
     pub fn minimize(&mut self, id: WindowId) -> Result<(), PolicyError> {
-        self.window_mut(id)?.minimized = true;
+        self.window(id).ok_or(PolicyError::UnknownWindow)?;
+        for relative in self.family(id) {
+            self.window_mut(relative)?.minimized = true;
+        }
         self.repair_focus();
         Ok(())
     }
@@ -741,6 +826,72 @@ mod tests {
             Rect::new(10, 20, 800, 600).unwrap(),
         )
         .unwrap()
+    }
+    fn stack(m: &WindowManager) -> Vec<WindowId> {
+        m.windows().map(Window::id).collect()
+    }
+    #[test]
+    fn a_dialog_stays_above_its_parent_and_hands_it_the_focus() {
+        let mut m = desktop();
+        let [main, other, dialog] = [(); 3].map(|()| create(&mut m));
+        m.set_parent(dialog, Some(main)).unwrap();
+        assert_eq!(stack(&m), [main, other, dialog]);
+        m.focus(main).unwrap();
+        assert_eq!(stack(&m), [other, main, dialog]);
+        assert_eq!(m.focused(), Some(main));
+        m.focus(other).unwrap();
+        m.focus(dialog).unwrap();
+        assert_eq!(stack(&m), [other, main, dialog]);
+        // Another window on top doesn't take the focus the dialog leaves behind.
+        m.set_always_on_top(other, true).unwrap();
+        assert_eq!(stack(&m), [main, dialog, other]);
+        m.remove_window(dialog).unwrap();
+        assert_eq!(m.focused(), Some(main));
+    }
+    #[test]
+    fn a_dialog_minimizes_and_returns_with_its_parent() {
+        let mut m = desktop();
+        let [main, dialog, nested] = [(); 3].map(|()| create(&mut m));
+        m.set_parent(dialog, Some(main)).unwrap();
+        m.set_parent(nested, Some(dialog)).unwrap();
+        let visible = |m: &WindowManager| [main, dialog, nested].map(|id| m.is_visible(id));
+        m.minimize(main).unwrap();
+        assert_eq!(visible(&m), [false; 3]);
+        m.restore(nested).unwrap();
+        assert_eq!(visible(&m), [true; 3]);
+        // A dialog minimized on its own still blocks its parent, so using the parent brings it back.
+        m.minimize(dialog).unwrap();
+        assert_eq!(visible(&m), [true, false, false]);
+        assert_eq!(m.focused(), Some(main));
+        m.focus(main).unwrap();
+        assert_eq!(visible(&m), [true; 3]);
+    }
+    #[test]
+    fn parents_share_their_band_and_never_form_a_cycle() {
+        let mut m = desktop();
+        let [dialog, main, other, nested] = [(); 4].map(|()| create(&mut m));
+        // Adopting a window that sits below its new parent moves only that window.
+        m.set_parent(dialog, Some(main)).unwrap();
+        assert_eq!(stack(&m), [main, dialog, other, nested]);
+        m.set_parent(nested, Some(dialog)).unwrap();
+        m.set_always_on_top(main, true).unwrap();
+        assert_eq!(stack(&m), [other, main, dialog, nested]);
+        m.focus(other).unwrap();
+        assert_eq!(stack(&m), [other, main, dialog, nested]);
+        for parent in [main, nested] {
+            assert_eq!(
+                m.set_parent(main, Some(parent)),
+                Err(PolicyError::ParentCycle)
+            );
+        }
+        m.remove_window(dialog).unwrap();
+        assert_eq!(m.window(nested).unwrap().parent(), Some(main));
+        m.remove_window(main).unwrap();
+        assert_eq!(m.window(nested).unwrap().parent(), None);
+        assert_eq!(
+            m.set_parent(nested, Some(main)),
+            Err(PolicyError::UnknownWindow)
+        );
     }
     #[test]
     fn resize_constraints_keep_opposite_edges_and_fit_small_outputs() {
