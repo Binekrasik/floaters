@@ -96,7 +96,15 @@ fn a_window_enters_only_the_outputs_its_content_overlaps() -> anyhow::Result<()>
     assert_eq!(entered(&state), [own]);
     state
         .policy
-        .move_resize(id, own, Rect::new(1080, 100, 201, 200)?)?;
+        .move_resize(id, own, Rect::new(0, 0, 1288, 800)?)?;
+    assert_eq!(
+        entered(&state),
+        [own],
+        "a window border's worth is too little"
+    );
+    state
+        .policy
+        .move_resize(id, own, Rect::new(1080, 100, 300, 200)?)?;
     assert_eq!(entered(&state), [own, side]);
     state.fullscreen_window(id, Some(side));
     assert_eq!(entered(&state), [side]);

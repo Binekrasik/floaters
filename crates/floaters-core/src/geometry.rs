@@ -52,15 +52,15 @@ impl Rect {
             && x < f64::from(self.x) + f64::from(self.width)
             && y < f64::from(self.y) + f64::from(self.height)
     }
-    /// Whether the two rectangles share any area.
+    /// Whether the two rectangles share an area at least `least` wide and high.
     #[must_use]
-    pub fn overlaps(self, other: Self) -> bool {
-        let spans = |a: i32, a_len: u32, b: i32, b_len: u32| {
-            i64::from(a) < i64::from(b) + i64::from(b_len)
-                && i64::from(b) < i64::from(a) + i64::from(a_len)
+    pub fn overlaps_by(self, other: Self, least: u32) -> bool {
+        let shared = |a: i32, a_len: u32, b: i32, b_len: u32| {
+            let end = (i64::from(a) + i64::from(a_len)).min(i64::from(b) + i64::from(b_len));
+            end - i64::from(a.max(b)) >= i64::from(least.max(1))
         };
-        spans(self.x, self.width, other.x, other.width)
-            && spans(self.y, self.height, other.y, other.height)
+        shared(self.x, self.width, other.x, other.width)
+            && shared(self.y, self.height, other.y, other.height)
     }
     /// Restricts size and position to a work area.
     #[must_use]

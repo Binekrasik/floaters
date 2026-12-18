@@ -183,6 +183,11 @@ impl SentSizes {
     }
 }
 
+/// How far a window must reach onto an output to be told it is there, in logical pixels. Wine and
+/// SDL go fullscreen on the output entered last, and a windowed game as large as its monitor is a
+/// few pixels of border wider than it.
+const ENTER_OVERLAP: u32 = 16;
+
 /// Commits a toplevel may queue behind blockers; older records are dropped past this.
 const MAX_QUEUED_COMMITS: usize = 32;
 
@@ -854,8 +859,8 @@ impl State {
             .collect()
     }
     /// The outputs a client is told its window is on: the window's own and any that its final
-    /// geometry overlaps. Shadows and animations don't count; clients pick a display mode, a
-    /// scale and a fullscreen output from this.
+    /// geometry overlaps by [`ENTER_OVERLAP`]. Shadows and animations don't count; clients pick a
+    /// display mode, a scale and a fullscreen output from this.
     pub(crate) fn entered_outputs(
         &self,
         window: &floaters_core::Window,
@@ -867,7 +872,7 @@ impl State {
                     || self
                         .policy
                         .output_bounds(*output)
-                        .is_some_and(|bounds| window.geometry().overlaps(bounds))
+                        .is_some_and(|bounds| window.geometry().overlaps_by(bounds, ENTER_OVERLAP))
             })
             .collect()
     }
