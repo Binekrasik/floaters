@@ -146,7 +146,7 @@ pub(crate) enum TimerAction {
         rect: Rect,
     },
     PickerHide,
-    /// Ends the picker's move to another group's button, for the picker of this session.
+    /// Ends the panel move or resize of the picker with this session.
     PickerSettle(u64),
     DismissFallback(SurfaceId),
 }

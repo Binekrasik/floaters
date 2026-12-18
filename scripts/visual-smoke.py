@@ -467,8 +467,22 @@ class Session:
         self.combination(1)
         launched = next(window for window in self.snapshot()["windows"]
                         if window["title"] == "Floaters shell launch test")
+        # Closing one of its windows shrinks the open picker to the remaining one, still centred.
+        self.motion(600, 200)
+        time.sleep(SHELL_SETTLE)
+        self.click(self.app_x(0, 2), bar_y)
+        self.wait_for(lambda: len((self.layer("floaters-picker") or {}).get("previews") or []) == 2,
+                      "picker before closing a window")
+        wide = self.layer("floaters-picker")["geometry"][2]
         self.request(dict(type="action", action="close", window=launched["id"]))
         self.wait_for(lambda: len(self.snapshot()["windows"]) == 2, "closing the launched window")
+        self.wait_for(lambda: self.layer("floaters-picker")["geometry"][2] < wide * 3 / 4,
+                      "picker shrinking after a window closed", timeout=2)
+        self.check_picker_centred(0, bar_y)
+        assert len(self.layer("floaters-picker")["previews"]) == 1, self.layer("floaters-picker")
+        self.capture("shell-picker-shrunk")
+        self.combination(KEY_ESCAPE)
+        self.wait_for(lambda: not self.layer("floaters-picker"), "Escape closing the shrunk picker")
 
     def check_window_menu(self, bar_y):
         # A right click on a server-drawn title bar opens the window menu at the pointer. Close

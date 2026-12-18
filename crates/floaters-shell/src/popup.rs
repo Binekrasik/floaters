@@ -47,7 +47,7 @@ pub(crate) const HOVER_OPEN: std::time::Duration = std::time::Duration::from_mil
 pub(crate) const PICKER_SWITCH: std::time::Duration = std::time::Duration::from_millis(80);
 /// Travel allowance from a taskbar button into its picker.
 pub(crate) const HOVER_TRAVEL: std::time::Duration = std::time::Duration::from_millis(200);
-/// How long the picker takes to move and resize to another group's button.
+/// How long the picker takes to move to another group's button or to fit fewer windows.
 const PICKER_MOVE: Duration = Duration::from_millis(200);
 /// The picker move starts fast and settles slowly.
 const PICKER_MOVE_EASING: Easing = Easing::cubic_bezier(0.2, 0.0, 0.0, 1.0);
@@ -352,13 +352,14 @@ pub(crate) struct PickerState {
     pub(crate) pointer_inside: bool,
     pub(super) hovered: Option<PickerHit>,
     pressed: Option<PickerHit>,
-    /// The running move to another group's button. Meanwhile `placement` holds a surface large
+    /// The running move or resize of the panel. Meanwhile `placement` holds a surface large
     /// enough for the panel's old and new places, and the new panel inside it.
     motion: Option<PanelMotion>,
 }
 
-/// The picker moving to another group's button. The panel slides and resizes from where it was
-/// drawn while the cards past the earlier count fade in where they will stay.
+/// The picker moving to another group's button, or shrinking after one of its windows closed. The
+/// panel slides and resizes from where it was drawn while the cards past the earlier count fade in
+/// where they will stay.
 #[derive(Clone, Copy, Debug)]
 struct PanelMotion {
     /// The panel as drawn when the move began, surface-local.
@@ -1324,8 +1325,7 @@ impl Shell {
     /// Shows `key`'s windows in the open picker, moved above the button centred at `anchor`.
     ///
     /// The surface stays, so moving along the taskbar carries one picker from button to button
-    /// instead of closing and reopening it. For the move the surface grows to hold both the
-    /// panel's old and new places, and [`Self::settle_picker`] fits it to the new panel after.
+    /// instead of closing and reopening it.
     fn move_picker(
         &mut self,
         key: GroupKey,
@@ -1336,6 +1336,25 @@ impl Shell {
         if let Some(timer) = self.picker_hide_timer.take() {
             cx.cancel_timer(timer);
         }
+        if let Some(picker) = &mut self.picker {
+            picker.group = key;
+        }
+        let windows = windows.into_iter().take(MAX_PREVIEW_CARDS).collect();
+        self.refit_picker(windows, 0, 0, anchor, cx);
+    }
+
+    /// Shows `windows` in the open picker and fits its panel to them, centred at `anchor`.
+    ///
+    /// For the transition the surface grows to hold both the panel's old and new places, and
+    /// [`Self::settle_picker`] fits it to the new panel after. Reduced motion skips it.
+    fn refit_picker(
+        &mut self,
+        windows: Vec<u64>,
+        selected: usize,
+        first_visible: usize,
+        anchor: u32,
+        cx: &mut ShellContext<'_>,
+    ) {
         let title_row = self.theme.picker_title_height();
         let direction = self.locale.direction;
         let animate = !self.preferences.reduced_motion;
@@ -1347,9 +1366,21 @@ impl Shell {
             return;
         };
         let now = Instant::now();
-        let windows: Vec<u64> = windows.into_iter().take(MAX_PREVIEW_CARDS).collect();
-        let reflowed =
-            layout::picker_layout(picker.work_area, anchor, &windows, 0, title_row, direction);
+        let lay_out = |first| {
+            layout::picker_layout(
+                picker.work_area,
+                anchor,
+                &windows,
+                first,
+                title_row,
+                direction,
+            )
+        };
+        let mut reflowed = lay_out(first_visible);
+        let last_page = last_page_start(windows.len(), reflowed.columns, reflowed.capacity);
+        if first_visible > last_page {
+            reflowed = lay_out(last_page);
+        }
         let (output_width, output_height) =
             output_size.unwrap_or((picker.work_area.right(), picker.work_area.bottom()));
         let margin = if picker.shaped { SHADOW_MARGIN } else { 0 };
@@ -1374,10 +1405,9 @@ impl Shell {
             picker.placement = settled;
             picker.motion = None;
         }
-        picker.group = key;
         picker.windows = windows;
-        picker.selected = 0;
-        picker.first_visible = 0;
+        picker.selected = selected;
+        picker.first_visible = first_visible.min(last_page);
         picker.columns = reflowed.columns;
         picker.capacity = reflowed.capacity;
         picker.cards = reflowed.cards;
@@ -1471,7 +1501,7 @@ impl Shell {
         });
     }
 
-    /// Fits the picker's surface to its panel once its move to another button has ended.
+    /// Fits the picker's surface to its panel once its move or resize has ended.
     pub(crate) fn settle_picker(&mut self, session: u64, cx: &mut ShellContext<'_>) {
         let Some(picker) = &mut self.picker else {
             return;
@@ -1595,8 +1625,9 @@ impl Shell {
             .as_ref()
             .is_some_and(|picker| shown.iter().all(|id| picker.windows.contains(id)));
         if only_removals {
-            // The surface and panel stay, so closing one window doesn't reopen the picker.
-            self.picker_replace_cards(shown, selected, first_visible, cx);
+            // The surface stays, so closing one window resizes the picker without reopening it.
+            self.refit_picker(shown, selected, first_visible, anchor_centre, cx);
+            self.picker_reveal(cx);
         } else {
             self.close_picker(cx);
             self.build_picker(
@@ -1610,38 +1641,6 @@ impl Shell {
                 cx,
             );
         }
-    }
-
-    /// Reflows the picker's cards inside its existing panel and updates the preview session.
-    fn picker_replace_cards(
-        &mut self,
-        windows: Vec<u64>,
-        selected: usize,
-        first_visible: usize,
-        cx: &mut ShellContext<'_>,
-    ) {
-        let title_row = self.theme.picker_title_height();
-        let direction = self.locale.direction;
-        let Some(picker) = &mut self.picker else {
-            return;
-        };
-        let reflowed = layout::picker_layout(
-            picker.work_area,
-            picker.anchor_centre,
-            &windows,
-            first_visible,
-            title_row,
-            direction,
-        );
-        picker.first_visible = first_visible.min(windows.len().saturating_sub(1));
-        picker.columns = reflowed.columns;
-        picker.capacity = reflowed.capacity;
-        picker.cards = reflowed.cards;
-        picker.windows = windows;
-        picker.selected = selected;
-        let surface = picker.surface;
-        self.picker_reveal(cx);
-        cx.mark_dirty(surface);
     }
 
     /// Pages the cards so the selected window is among them.
@@ -1786,12 +1785,7 @@ impl Shell {
             return;
         };
         let columns = picker.columns.max(1);
-        let furthest = picker
-            .windows
-            .len()
-            .saturating_sub(picker.capacity)
-            .div_ceil(columns)
-            * columns;
+        let furthest = last_page_start(picker.windows.len(), columns, picker.capacity);
         let first = if down {
             (picker.first_visible + columns).min(furthest)
         } else {
@@ -1867,6 +1861,12 @@ impl Shell {
             _ => {}
         }
     }
+}
+
+/// Index of the first card on the picker's last page, so that page is as full as whole rows allow.
+fn last_page_start(windows: usize, columns: usize, capacity: usize) -> usize {
+    let columns = columns.max(1);
+    windows.saturating_sub(capacity).div_ceil(columns) * columns
 }
 
 /// `rect` moved from `surface`-local into output coordinates, or back when `outward` is false.
@@ -2170,6 +2170,14 @@ mod tests {
                 Some(true)
             ]
         );
+    }
+
+    #[test]
+    fn the_last_page_starts_on_a_row_and_fits_the_remaining_windows() {
+        assert_eq!(last_page_start(1, 1, 1), 0);
+        assert_eq!(last_page_start(2, 2, 2), 0);
+        assert_eq!(last_page_start(3, 2, 2), 2);
+        assert_eq!(last_page_start(7, 3, 6), 3);
     }
 
     #[test]
