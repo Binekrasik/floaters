@@ -53,14 +53,21 @@ pub(crate) struct TitleBar<'a> {
 }
 
 /// The physical size of a title bar `width` × `height` logical pixels drawn at `scale`.
+///
+/// The height rounds up: the window's content starts that many pixels below the bar's top edge
+/// or one fewer, depending on where the window sits, and covers the spare row.
 pub(crate) fn physical_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "title bars are at most 4096 logical pixels wide and scales at most 3"
     )]
-    let physical = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
-    (physical(width), physical(height))
+    let whole = |length: f64| length.max(1.0) as u32;
+    (
+        whole((f64::from(width) * scale).round()),
+        // A product that is whole but for float error must not gain a row.
+        whole((f64::from(height) * scale - 1e-6).ceil()),
+    )
 }
 
 /// Draws `bar` into premultiplied BGRA pixels of [`physical_size`].
@@ -208,16 +215,21 @@ impl Painter {
         let theme = &self.theme;
         let (width, height) = (bar.width as f32, bar.height as f32);
         let clipped = bar.rounded;
+        // Where the bitmap ends, which at a fractional scale can be past the bar's logical size.
+        let (pixel_width, _) = physical_size(bar.width, bar.height, bar.scale);
+        let right = width.max(pixel_width as f32 / scene.scale());
         if clipped {
             // Extending the clip past the bottom keeps the lower corners square.
             scene.push_rounded_clip(
-                Bounds::new(0.0, 0.0, width, height + 2.0 * WINDOW_RADIUS),
+                Bounds::new(0.0, 0.0, right, height + 2.0 * WINDOW_RADIUS),
                 WINDOW_RADIUS,
             );
         }
         let [red, green, blue, alpha] = bar.fill;
+        // Fills run a pixel past the bar, so the bitmap's last row and column are solid instead of
+        // blending with whatever is behind the window.
         scene.fill(
-            Bounds::new(0.0, 0.0, width, height),
+            Bounds::new(0.0, 0.0, width + 1.0, height + 1.0),
             Rgba {
                 red,
                 green,
@@ -252,8 +264,9 @@ impl Painter {
             let hovered = bar.hover == Some(action);
             let close = action == Action::Close;
             if hovered {
+                let spill = if close { 1.0 } else { 0.0 };
                 scene.fill(
-                    cell,
+                    Bounds::new(cell.x, 0.0, button + spill, height + 1.0),
                     if close {
                         theme.destructive
                     } else {
@@ -331,6 +344,51 @@ mod tests {
         assert_eq!(pixel(&rounded, width, 20, 20)[3], 255);
         let square = pixels(&bar(false, None));
         assert_eq!(pixel(&square, width, 0, 0)[3], 255);
+    }
+
+    #[test]
+    fn bars_reach_the_content_with_solid_pixels_at_every_scale() {
+        let title = crate::scene::TITLE_HEIGHT;
+        for units in 120..=360_u16 {
+            let scale = crate::config::schema::Scale::from_units(units).expect("valid scale");
+            let placement = crate::outputs::layout::ScenePlacement {
+                origin: (0, 0),
+                scale,
+                offset: (0, 0),
+            };
+            let bar = TitleBar {
+                title: "",
+                width: 301,
+                height: title.unsigned_abs(),
+                scale: scale.factor(),
+                ..bar(false, Some(Action::Close))
+            };
+            let (width, height) = physical_size(bar.width, bar.height, bar.scale);
+            let tallest = (0..120)
+                .map(|y| {
+                    let rect = smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
+                        (0, y).into(),
+                        (301, title).into(),
+                    );
+                    placement.rect(rect).size.h.unsigned_abs()
+                })
+                .max();
+            assert_eq!(tallest, Some(height), "at {units}/120");
+            let pixels = pixels(&bar);
+            for (x, y) in [(5, height - 1), (width - 1, height - 1), (width - 1, 5)] {
+                assert_eq!(
+                    pixel(&pixels, width, x, y)[3],
+                    255,
+                    "({x}, {y}) at {units}/120"
+                );
+            }
+            // The hovered button covers the edge rows too.
+            assert_eq!(
+                pixel(&pixels, width, width - 1, height - 1),
+                [0, 0, 255, 255],
+                "at {units}/120"
+            );
+        }
     }
 
     #[test]
