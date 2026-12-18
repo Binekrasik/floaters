@@ -25,6 +25,7 @@ mod resizing;
 mod responsiveness;
 mod shell_surface;
 mod stylus;
+mod surface_scale;
 mod switcher;
 mod switcher_content;
 mod toplevel_drag;

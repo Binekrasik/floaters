@@ -12,6 +12,10 @@
 //! [`State::sync_surface_outputs`] compares every window, layer, cursor and drag icon with what
 //! it last received and walks only trees whose outputs or scale changed, so a window dragged to
 //! another output or an output whose scale changed is told without waiting for a commit.
+//!
+//! A surface leaves and enters an output again when that output's scale changes. The `JetBrains`
+//! Runtime picks the size of a window's buffers only when the window enters an output, so without
+//! the new `enter` it keeps the old buffers and draws at the new scale into a corner of them.
 use crate::{config::schema::Scale, protocol::State};
 use floaters_core::OutputId;
 use smithay::{
@@ -33,9 +37,18 @@ pub(crate) struct SurfaceOutputs {
 
 /// The outputs that show a surface tree and the scale it should draw at.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Target {
-    shown: Vec<OutputId>,
-    scale: Scale,
+pub(crate) struct Target {
+    /// Each output with the scale the client sees on it.
+    pub(crate) shown: Vec<(OutputId, Scale)>,
+    pub(crate) scale: Scale,
+}
+
+impl Target {
+    fn scale_on(&self, output: OutputId) -> Option<Scale> {
+        self.shown
+            .iter()
+            .find_map(|(id, scale)| (*id == output).then_some(*scale))
+    }
 }
 
 /// The fractional scale protocol global.
@@ -46,11 +59,7 @@ pub(crate) fn init(display: &smithay::reexports::wayland_server::DisplayHandle) 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
         // A client asks for the object once it has a surface; tell it the scale at once.
-        let root = root_of(&surface);
-        if let Some(target) = self.surface_target(&root) {
-            let outputs = self.layer_outputs();
-            send(&root, &target, &outputs);
-        }
+        self.sync_committed_surface(&surface);
     }
 }
 smithay::delegate_fractional_scale!(State);
@@ -63,15 +72,24 @@ fn root_of(surface: &WlSurface) -> WlSurface {
     root
 }
 
-/// Sends `target` to every surface of the tree under `root`.
-fn send(root: &WlSurface, target: &Target, outputs: &[(OutputId, floaters_core::Rect, Output)]) {
+/// Sends `target` to every surface of the tree under `root`, which was last told `previous`.
+pub(crate) fn send(
+    root: &WlSurface,
+    previous: Option<&Target>,
+    target: &Target,
+    outputs: &[(OutputId, floaters_core::Rect, Output)],
+) {
     let fraction = target.scale.factor();
     let integer = i32::from(target.scale.units().div_ceil(120));
     // The tree walk holds each surface's data lock and passes the data in; nothing here may
     // call `with_states` again.
     with_surfaces_surface_tree(root, |surface, data| {
         for (id, _, output) in outputs {
-            if target.shown.contains(id) {
+            if let Some(scale) = target.scale_on(*id) {
+                let told = previous.and_then(|previous| previous.scale_on(*id));
+                if told.is_some_and(|told| told != scale) {
+                    output.leave(surface);
+                }
                 output.enter(surface);
             } else {
                 output.leave(surface);
@@ -97,7 +115,7 @@ impl State {
             if self.is_x11_surface(root) {
                 // Xwayland draws at the X11 scale, which the client scale already accounts for.
                 return Some(Target {
-                    shown,
+                    shown: shown.into_iter().map(|id| (id, Scale::ONE)).collect(),
                     scale: Scale::ONE,
                 });
             }
@@ -109,7 +127,10 @@ impl State {
             return None;
         };
         Some(Target {
-            shown,
+            shown: shown
+                .into_iter()
+                .map(|id| (id, self.output_scale(id)))
+                .collect(),
             scale: self.output_scale(own),
         })
     }
@@ -142,7 +163,8 @@ impl State {
             return;
         };
         let outputs = self.layer_outputs();
-        send(&root, &target, &outputs);
+        let previous = self.surface_outputs.sent.get(&root.id());
+        send(&root, previous, &target, &outputs);
         self.surface_outputs.sent.insert(root.id(), target);
     }
 
@@ -182,11 +204,12 @@ impl State {
                 continue;
             };
             live.push(root.id());
-            if self.surface_outputs.sent.get(&root.id()) == Some(&target) {
+            let previous = self.surface_outputs.sent.get(&root.id());
+            if previous == Some(&target) {
                 continue;
             }
             let outputs = outputs.get_or_insert_with(|| self.layer_outputs());
-            send(&root, &target, outputs);
+            send(&root, previous, &target, outputs);
             self.surface_outputs.sent.insert(root.id(), target);
         }
         if self.surface_outputs.sent.len() > live.len() {
