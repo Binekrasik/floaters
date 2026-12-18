@@ -126,11 +126,20 @@ impl ThemedCursor {
             scaled: HashMap::new(),
         }
     }
-    pub(crate) fn set_x11_cursor(&self, wm: &mut smithay::xwayland::X11Wm) -> anyhow::Result<()> {
-        let frame = self
-            .cursors
-            .get(&CursorIcon::Default)
-            .and_then(|frames| frames.first())
+    /// Sets the X11 root window's cursor to the theme's default pointer at `size` pixels.
+    pub(crate) fn set_x11_cursor(
+        &self,
+        wm: &mut smithay::xwayland::X11Wm,
+        size: u32,
+    ) -> anyhow::Result<()> {
+        let sized = (size != self.settings.size)
+            .then(|| theme::Theme::new(&self.settings.with_size(size)).load(CursorIcon::Default))
+            .flatten()
+            .and_then(|images| images.into_iter().next())
+            .map(CursorFrame::from_image);
+        let frame = sized
+            .as_ref()
+            .or_else(|| self.cursors.get(&CursorIcon::Default)?.first())
             .expect("default cursor is always loaded");
         wm.set_cursor(
             &frame.pixels,

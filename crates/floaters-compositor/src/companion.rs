@@ -104,7 +104,9 @@ impl Companion {
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "Floaters");
         if let Some(display) = &launch.x11_display {
-            command.env("DISPLAY", display);
+            // Launched apps inherit this environment. XCURSOR_SIZE overrides the Xcursor.size
+            // resource, which holds the size at the X11 scale.
+            command.env("DISPLAY", display).env_remove("XCURSOR_SIZE");
         }
         let child = command.spawn().with_context(|| {
             format!(

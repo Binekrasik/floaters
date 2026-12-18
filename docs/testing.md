@@ -57,7 +57,7 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/shell-locale-smoke.py` | Arabic RTL shell layout at 200% text scaling | `cage`, `grim`, Pillow |
 | `scripts/session-name-smoke.py` | Shell session naming (pass the `floaters-shell` test binary path) | `cargo test -p floaters-shell --no-run` |
 | `scripts/cursor-smoke.py` | GTK drag-preview placement, drop transfer, and disconnect cleanup | `cage`, `grim`, Pillow, GTK 3 |
-| `scripts/cursor-defaults-smoke.py` | Cursor theme inheritance, XSETTINGS/Xresources, and custom cursors in GTK 3/4, SDL2, and Xlib | `cage`, `grim`, Xwayland, GTK 3/4, SDL2, `xrdb`, `gsettings` |
+| `scripts/cursor-defaults-smoke.py` | Cursor theme inheritance, XSETTINGS/Xresources, and custom cursors in GTK 3/4, SDL2, and Xlib; X11 cursor size on an output at 1.2 | `cage`, `grim`, Xwayland, GTK 3/4, SDL2, `xrdb`, `gsettings` |
 | `scripts/touch-stylus-smoke.py` | Touch and stylus input, title-bar drags, and stylus acceleration | Vulkan render node |
 | `scripts/xwayland-smoke.py` | X11 launch, keyboard, menus, bidirectional clipboard, work areas, GLX acceleration, Xwayland crash cleanup | `cage`, `grim`, Xwayland, `glxinfo`, `glxgears`, `gio`, `xprop`, Pillow, GTK 3 |
 | `scripts/window-drag-smoke.py` | Wayland/X11 title-bar drags, tiling zones, retraction, offscreen drags, and hover suppression | `cage`, `grim`, Xwayland, Pillow, GTK 3 |

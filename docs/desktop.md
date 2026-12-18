@@ -53,7 +53,7 @@ Interrupted transitions continue from their current visual state, and hit testin
 
 ### Cursors, touchpads, and pointer lock
 
-- **Cursor themes.** Resolved from `XCURSOR_THEME` and `XCURSOR_SIZE`, then GTK 4 / GTK 3 preferences, then `default` at size 24. The shell, launched apps, and Xwayland inherit these defaults. Named cursors support `cursor-shape-v1`, hotspots, and animation.
+- **Cursor themes.** Resolved from `XCURSOR_THEME` and `XCURSOR_SIZE`, then GTK 4 / GTK 3 preferences, then `default` at size 24. The shell, launched apps, and Xwayland inherit these defaults. X11 apps get the size multiplied by the largest output scale through `Xcursor.size` and XSETTINGS. `XCURSOR_SIZE` would override that, so launched apps don't receive it while Xwayland runs; a Wayland app that loads its own cursor theme then uses its own default size, usually 24. Named cursors support `cursor-shape-v1`, hotspots, and animation.
 - **Touchpads (DRM).** Tap-to-click (1/2/3 fingers for left/right/middle) and two-finger natural scrolling enable automatically, including on hotplug.
 - **Pointer constraints.** Games can lock or confine the pointer via `pointer-constraints-unstable-v1` and read accelerated/unaccelerated deltas via `zwp_relative_pointer_manager_v1`. Xwayland translates both for X11 games.
 - **Surface limits.** Clients are capped at 1,024 surfaces each, 8,192 total, and 64 subsurface ancestors.

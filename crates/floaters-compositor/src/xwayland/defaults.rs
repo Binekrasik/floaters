@@ -46,7 +46,9 @@ pub(super) fn publish(
         .into_iter(),
     )
     .context("set XSETTINGS")?;
-    cursor.set_x11_cursor(wm).context("set X11 root cursor")?;
+    cursor
+        .set_x11_cursor(wm, cursor_size)
+        .context("set X11 root cursor")?;
 
     let (connection, screen) =
         smithay::reexports::x11rb::connect(Some(&format!(":{display_number}")))

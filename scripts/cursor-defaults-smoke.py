@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Check session cursor defaults with GTK, SDL and Xlib clients in headless Cage."""
+"""Check session cursor defaults with GTK, SDL and Xlib clients in headless Cage, and the size of
+X11 cursors on a headless output scaled to 1.2."""
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -116,14 +118,17 @@ else:
 '''
 
 
-def make_theme(home, name, color):
+def make_theme(home, name, color, images=((24, 8), (48, 16))):
     theme = home / ".local/share/icons" / name
     cursors = theme / "cursors"
     cursors.mkdir(parents=True)
     (theme / "index.theme").write_text(f"[Icon Theme]\nName={name}\nInherits=Adwaita\n")
     pixel = 0xff000000 | (color[0] << 16) | (color[1] << 8) | color[2]
-    words = [16, 0x10000, 2, 0xfffd0002, 24, 40, 0xfffd0002, 48, 40 + 36 + 8 * 8 * 4]
-    for nominal, width in [(24, 8), (48, 16)]:
+    words, offset = [16, 0x10000, len(images)], 16 + 12 * len(images)
+    for nominal, width in images:
+        words += [0xfffd0002, nominal, offset]
+        offset += 36 + width * width * 4
+    for nominal, width in images:
         words += [36, 0xfffd0002, nominal, 1, width, width, 2, 2, 0] + [pixel] * (width * width)
     (cursors / "default").write_bytes(b"Xcur" + struct.pack(f"<{len(words)}I", *words))
     for alias in ["left_ptr", "arrow", "top_left_arrow"]:
@@ -200,11 +205,14 @@ def check_session(smoke, repository, artifacts, profile, override):
         session.wait_for(report.exists, "launcher environment report")
         inherited = json.loads(report.read_text())
         assert inherited["XCURSOR_THEME"] == selected, inherited
-        assert inherited["XCURSOR_SIZE"] == str(size), inherited
+        # X11 clients would take it over the size at the X11 scale in the X resources.
+        assert inherited["XCURSOR_SIZE"] is None, inherited
         assert str(home / ".local/share/icons") in inherited["XCURSOR_PATH"].split(":"), inherited
         if override:
             assert inherited["XCURSOR_PATH"] == session.env["XCURSOR_PATH"], inherited
         assert inherited["DISPLAY"] == session.env["DISPLAY"], inherited
+        session.env.pop("XCURSOR_SIZE", None)
+        del inherited["XCURSOR_SIZE"]
         session.env.update(inherited)
         resources = subprocess.check_output(["xrdb", "-query"], env=session.env, text=True, timeout=10)
         (artifacts / "xresources.txt").write_text(resources)
@@ -237,7 +245,70 @@ def check_session(smoke, repository, artifacts, profile, override):
         session.close()
     for log in artifacts.glob("*.log"):
         content = log.read_text(errors="replace")
-        assert not any(marker in content for marker in ["Validation Error", "VUID-", "panicked at", "publish X11 cursor defaults"]), log
+        assert not any(marker in content for marker in ["Validation Error", "VUID-", "panicked at", "publish X11 defaults"]), log
+
+
+def check_scaled(repository, artifacts, profile):
+    """On an output at 1.2, X11 clients draw the 29 pixel cursor, the size the compositor draws."""
+    spec = importlib.util.spec_from_file_location("output_scale_smoke", repository / "scripts/output-scale-smoke.py")
+    scale_smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scale_smoke)
+    smoke = scale_smoke.load("output-config-smoke")
+    artifacts.mkdir(parents=True)
+    theme_home = artifacts / "theme"
+    make_theme(theme_home, THEME, COLORS[THEME], ((24, 8), (29, 13), (48, 16)))
+    (artifacts / "client.py").write_text(CLIENT)
+    os.environ.update(XCURSOR_THEME=THEME, XCURSOR_SIZE="24",
+                      XCURSOR_PATH=f"{theme_home}/.local/share/icons:/usr/share/icons")
+    compositor = smoke.Compositor(profile, artifacts, xwayland=True)
+    try:
+        log = artifacts / "floaters.log"
+        compositor.env["DISPLAY"] = ":" + compositor.wait_for(
+            lambda: re.search(r"Xwayland ready.*?:(\d+)", log.read_text(errors="replace")), "Xwayland ready").group(1)
+        first, second = (output["identity"] for output in compositor.outputs()["outputs"])
+        entry = smoke.rule(first)
+        entry["scale"] = 1.2
+        scale_smoke.apply_scale(compositor, smoke.Settings(compositor),
+                                [entry, smoke.rule(second, position=(1600, 0))])
+        # What the shell passes on to launched apps.
+        del compositor.env["XCURSOR_SIZE"]
+        compositor.env.update(GDK_BACKEND="x11", SDL_VIDEODRIVER="x11")
+
+        def check(name, x, y):
+            compositor.test_input({"type": "motion", "x": x, "y": y})
+            path = artifacts / f"{name}.png"
+            seen = []
+
+            def drawn():
+                subprocess.run(["grim", "-c", "-o", "Headless-1", str(path)], check=True, timeout=10,
+                               env=dict(compositor.env, WAYLAND_DISPLAY="wl-smoke"))
+                with Image.open(path).convert("RGB") as image:
+                    region = image.crop((round(x * 1.2) - 24, round(y * 1.2) - 24,
+                                         round(x * 1.2) + 48, round(y * 1.2) + 48))
+                seen[:] = [sum(count for count, pixel in region.getcolors(72 * 72)
+                                if all(abs(a - b) <= 1 for a, b in zip(pixel, COLORS[THEME])))]
+                return seen[0] == 13 * 13
+
+            try:
+                compositor.wait_for(drawn, name)
+            except TimeoutError as error:
+                raise AssertionError(f"{name}: {seen[0]} cursor pixels, expected {13 * 13}") from error
+
+        check("scaled-compositor", 100, 100)
+        for mode in ["xlib", "xlib-font", "xlib-inherited", "gtk3", "gtk4", "sdl"]:
+            name = "scaled-" + mode
+            client = compositor.launch(["/usr/bin/python3", str(artifacts / "client.py"), mode, name])
+            window = compositor.wait_for(
+                lambda: next((w for w in compositor.snapshot()["windows"] if w["title"] == name), None), name)
+            x, y, width, height = window["geometry"]
+            check(name, x + width // 2, y + height // 2)
+            client.terminate()
+            client.wait(timeout=5)
+            compositor.wait_for(lambda: not compositor.snapshot()["windows"], name + " disconnect")
+    finally:
+        compositor.close()
+    content = log.read_text(errors="replace")
+    assert not any(marker in content for marker in ["Validation Error", "VUID-", "panicked at", "publish X11 defaults"]), log
 
 
 def main():
@@ -257,6 +328,7 @@ def main():
     for override in [False, True]:
         check_session(smoke, repository, artifacts / ("env" if override else "gtk"),
                       "release" if args.release else "debug", override)
+    check_scaled(repository, artifacts / "scaled", "release" if args.release else "debug")
     print(f"PASS cursor defaults, search paths, X resources, GTK, SDL, Xlib and custom cursors. Artifacts: {artifacts}")
 
 
