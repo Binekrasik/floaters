@@ -952,7 +952,7 @@ impl State {
             .iter()
             .find(|popup| popup.surface == root && popup.visible(&self.policy, &self.windows))
         {
-            return Some((popup.window.geometry().loc + offset).to_f64());
+            return Some((popup.location() + offset).to_f64());
         }
         for window in self
             .policy
@@ -1002,7 +1002,7 @@ impl State {
                 under_from_surface_tree(
                     &popup.surface,
                     position,
-                    popup.window.geometry().loc,
+                    popup.location(),
                     WindowSurfaceType::ALL,
                 )
                 .map(|(surface, location)| (surface, location.to_f64()))

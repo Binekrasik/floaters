@@ -20,6 +20,7 @@ use smithay::{
             backend::ClientId, protocol::wl_output::WlOutput,
         },
     },
+    utils::{Logical, Point},
 };
 
 /// Version 3 ends each update with `wl_output.done` instead of `zxdg_output_v1.done`.
@@ -49,8 +50,7 @@ struct Instance {
 
 impl Instance {
     /// Sends what changed since the last update, then the event that closes the update.
-    fn update(&mut self, area: Rect, client_scale: f64) {
-        let area = client_rect(area, client_scale);
+    fn update(&mut self, area: Rect) {
         let previous = self.sent.replace(area);
         if previous == Some(area) {
             return;
@@ -78,9 +78,10 @@ fn side(length: u32) -> i32 {
     i32::try_from(length).unwrap_or(i32::MAX)
 }
 
-/// `area` in the coordinates of a client with `client_scale`. Both edges are scaled and
-/// rounded, so neighbouring areas still meet.
-pub(crate) fn client_rect(area: Rect, client_scale: f64) -> Rect {
+/// `area` in the coordinates of a client whose own start at `origin` on the desktop and are
+/// `client_scale` times as large. Both edges are scaled and rounded, so neighbouring areas still
+/// meet.
+pub(crate) fn client_rect(area: Rect, origin: Point<i32, Logical>, client_scale: f64) -> Rect {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the result is clamped to the i32 range first"
@@ -93,7 +94,8 @@ pub(crate) fn client_rect(area: Rect, client_scale: f64) -> Rect {
         let scaled = (value as f64 * client_scale).round();
         scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
     };
-    let (x, y) = (i64::from(area.x()), i64::from(area.y()));
+    let x = i64::from(area.x()) - i64::from(origin.x);
+    let y = i64::from(area.y()) - i64::from(origin.y);
     let left = edge(x);
     let top = edge(y);
     let right = edge(x + i64::from(area.width()));
@@ -169,12 +171,22 @@ impl State {
         None
     }
 
-    /// The client scale of the client that owns `resource`.
-    fn client_scale_of(&self, resource: &ZxdgOutputV1) -> f64 {
+    /// `area` in the coordinates of the client that owns `resource`. Xwayland gets X11 ones.
+    fn client_area(&self, resource: &ZxdgOutputV1, area: Rect) -> Rect {
         use smithay::wayland::compositor::CompositorHandler as _;
-        resource.client().map_or(1.0, |client| {
-            self.client_compositor_state(&client).client_scale()
-        })
+        let Some(client) = resource.client() else {
+            return area;
+        };
+        let origin = if self.xwayland.client.as_ref() == Some(&client) {
+            self.xwayland.origin
+        } else {
+            Point::default()
+        };
+        client_rect(
+            area,
+            origin,
+            self.client_compositor_state(&client).client_scale(),
+        )
     }
 
     /// Tells every `zxdg_output_v1` its output's desktop area where that changed.
@@ -185,8 +197,7 @@ impl State {
             if let Some(area) = Output::from_resource(&instance.output)
                 .and_then(|output| self.output_desktop_area(&output))
             {
-                let scale = self.client_scale_of(&instance.resource);
-                instance.update(area, scale);
+                instance.update(self.client_area(&instance.resource, area));
             }
         }
         self.xdg_outputs.instances = instances;
@@ -235,9 +246,8 @@ impl Dispatch<ZxdgOutputManagerV1, ManagerData> for State {
                 output: wl_output,
                 sent: None,
             };
-            let scale = state.client_scale_of(&instance.resource);
             match output.and_then(|output| state.output_desktop_area(&output)) {
-                Some(area) => instance.update(area, scale),
+                Some(area) => instance.update(state.client_area(&instance.resource, area)),
                 // A disabled or removed output has no area; close the update anyway.
                 None => instance.done(),
             }

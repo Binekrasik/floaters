@@ -4,19 +4,22 @@ use super::screen_change::ScreenChange;
 use crate::config::schema::Scale;
 use anyhow::{Context, Result};
 use floaters_core::{Rect, WindowManager};
-use smithay::reexports::x11rb::{
-    self,
-    connection::Connection,
-    protocol::xproto::{
-        Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, PropMode,
-        StackMode, Window, WindowClass,
+use smithay::{
+    reexports::x11rb::{
+        self,
+        connection::Connection,
+        protocol::xproto::{
+            Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, PropMode,
+            StackMode, Window, WindowClass,
+        },
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
     },
-    rust_connection::RustConnection,
-    wrapper::ConnectionExt as _,
+    utils::{Logical, Point},
 };
 
-/// Work areas in X11 root coordinates: desktop coordinates times the X11 scale. X11 clients see a
-/// single desktop.
+/// Work areas in X11 root coordinates, which start at the desktop's top left corner and are
+/// multiplied by the X11 scale. X11 clients see a single desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkAreas {
     /// `_NET_WORKAREA`: the primary output's work area. Chromium applies this rectangle only to
@@ -29,24 +32,27 @@ pub(crate) struct WorkAreas {
 
 impl WorkAreas {
     /// `None` without outputs.
-    pub(crate) fn new(policy: &WindowManager, scale: Scale) -> Option<Self> {
+    pub(crate) fn new(
+        policy: &WindowManager,
+        scale: Scale,
+        origin: Point<i32, Logical>,
+    ) -> Option<Self> {
         let primary = policy.work_area(policy.primary_output()?)?;
         let outputs = policy
             .outputs()
             .filter_map(|output| policy.work_area(output))
-            .flat_map(|rect| cardinals(rect, scale))
+            .flat_map(|rect| cardinals(rect, scale, origin))
             .collect();
         Some(Self {
-            primary: cardinals(primary, scale),
+            primary: cardinals(primary, scale, origin),
             outputs,
         })
     }
 }
 
-/// `rect` in X11 coordinates. X11 encodes the signed origin in CARDINAL fields, so a negative
-/// coordinate wraps.
-fn cardinals(rect: Rect, scale: Scale) -> [u32; 4] {
-    let rect = crate::xdg_output::client_rect(rect, scale.factor());
+/// `rect` in X11 coordinates, as the CARDINAL fields X11 encodes them in.
+fn cardinals(rect: Rect, scale: Scale, origin: Point<i32, Logical>) -> [u32; 4] {
+    let rect = crate::xdg_output::client_rect(rect, origin, scale.factor());
     [
         rect.x().cast_unsigned(),
         rect.y().cast_unsigned(),
@@ -207,8 +213,9 @@ impl RootProperties {
     }
 
     /// Writes the areas unless they are already on the root window. The per-output areas go
-    /// first, so a client woken by the `_NET_WORKAREA` change reads both new values.
-    pub(super) fn publish(&mut self, areas: WorkAreas) -> Result<()> {
+    /// first, so a client woken by the `_NET_WORKAREA` change reads both new values. `primary`
+    /// names the output that becomes the `RandR` primary.
+    pub(super) fn publish(&mut self, areas: WorkAreas, primary: Option<&str>) -> Result<()> {
         if self.published.as_ref() == Some(&areas) {
             return Ok(());
         }
@@ -227,9 +234,9 @@ impl RootProperties {
             &areas.primary,
         )?;
         self.connection.flush().context("flush work areas")?;
-        let changed = self.published.replace(areas).is_some();
-        if changed && let Some(screen_change) = &self.screen_change {
-            screen_change.announce();
+        self.published = Some(areas);
+        if let Some(screen_change) = &self.screen_change {
+            screen_change.announce(primary.map(ToOwned::to_owned));
         }
         Ok(())
     }
@@ -243,7 +250,8 @@ mod tests {
     #[test]
     fn work_areas_hold_the_primary_output_and_every_output() {
         let mut policy = WindowManager::new(1);
-        assert_eq!(WorkAreas::new(&policy, Scale::ONE), None);
+        let origin = (-1024, -200).into();
+        assert_eq!(WorkAreas::new(&policy, Scale::ONE, origin), None);
         policy
             .add_output(OutputId(1), Rect::new(-1024, -200, 1024, 1280).unwrap())
             .unwrap();
@@ -255,19 +263,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            WorkAreas::new(&policy, Scale::ONE),
+            WorkAreas::new(&policy, Scale::ONE, origin),
             Some(WorkAreas {
-                primary: [0, 0, 1920, 1040],
-                outputs: vec![
-                    (-1024_i32).cast_unsigned(),
-                    (-200_i32).cast_unsigned(),
-                    1024,
-                    1280,
-                    0,
-                    0,
-                    1920,
-                    1040,
-                ],
+                primary: [1024, 200, 1920, 1040],
+                outputs: vec![0, 0, 1024, 1280, 1024, 200, 1920, 1040,],
             })
         );
     }
@@ -286,11 +285,8 @@ mod tests {
             .add_output(OutputId(2), Rect::new(-1001, 0, 1001, 900).unwrap())
             .unwrap();
         let scale = Scale::from_units(144).expect("valid scale");
-        let areas = WorkAreas::new(&policy, scale).expect("outputs");
-        assert_eq!(areas.primary, [0, 0, 1920, 1024]);
-        assert_eq!(
-            areas.outputs[4..],
-            [(-1201_i32).cast_unsigned(), 0, 1201, 1080]
-        );
+        let areas = WorkAreas::new(&policy, scale, (-1001, 0).into()).expect("outputs");
+        assert_eq!(areas.primary, [1201, 0, 1920, 1024]);
+        assert_eq!(areas.outputs[4..], [0, 0, 1201, 1080]);
     }
 }

@@ -1103,7 +1103,7 @@ impl State {
             self.close_shell_popups();
         }
         self.refresh_switcher();
-        self.sync_x11_scale();
+        self.sync_x11_layout();
         self.publish_x11_work_areas();
         if let Some(config) = &self.config {
             for managed in self.windows.values_mut() {

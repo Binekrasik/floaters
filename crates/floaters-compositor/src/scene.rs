@@ -929,11 +929,10 @@ impl Scene<'_> {
             .rev()
             .filter(|popup| popup.visible(scene.policy, scene.windows))
         {
-            let geometry = popup.window.geometry();
             elements.extend(surface_elements(
                 renderer,
                 &popup.surface,
-                geometry.loc - Point::from(origin),
+                popup.location() - Point::from(origin),
                 (1.0, 1.0),
                 Kind::Unspecified,
             ));

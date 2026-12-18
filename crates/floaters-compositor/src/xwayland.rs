@@ -6,6 +6,11 @@
 //! between the two for the Xwayland client. A window's buffer then has the physical size it
 //! covers on an output of that scale and is drawn 1:1. Clients that scale their content follow
 //! `Xft.dpi`; the rest draw at 1x and look smaller, but sharp.
+//!
+//! X11 coordinates also start at the desktop's top left corner, not at the primary output. X11
+//! can't place the pointer left of or above its root window, so an app there would lose every
+//! pointer position up to the primary output's edge. Coordinates that cross between the desktop
+//! and an X11 window, the root window or an output are shifted by [`XwaylandState::origin`].
 use crate::config::schema::Scale;
 use crate::screenshot::SelectionOwner;
 use crate::{
@@ -21,7 +26,7 @@ use smithay::{
         calloop::RegistrationToken,
         wayland_server::{Client, DisplayHandle, protocol::wl_surface::WlSurface},
     },
-    utils::{Logical, Rectangle},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         compositor::{CompositorHandler as _, with_states},
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
@@ -48,19 +53,28 @@ pub(crate) struct XwaylandState {
     root: Option<work_area::RootProperties>,
     source: Option<RegistrationToken>,
     /// The Xwayland client, while it runs.
-    client: Option<Client>,
+    pub(crate) client: Option<Client>,
     display_number: Option<u32>,
     /// The scale of X11 coordinates over logical ones; see the module documentation.
     scale: Scale,
+    /// The desktop position of the X11 root window's origin.
+    pub(crate) origin: Point<i32, Logical>,
 }
 
 /// An override-redirect window: a menu, tooltip or notification that its client places itself.
 pub(crate) struct X11Popup {
     pub(crate) window: X11Surface,
     pub(crate) surface: WlSurface,
+    /// [`XwaylandState::origin`], which the scene and hit testing can't reach from a popup.
+    origin: Point<i32, Logical>,
 }
 
 impl X11Popup {
+    /// Where the popup is on the desktop.
+    pub(crate) fn location(&self) -> Point<i32, Logical> {
+        self.window.geometry().loc + self.origin
+    }
+
     /// X11 draws override-redirect windows whatever the window manager does, and clients unmap
     /// them when they're done, so they show on every workspace, even while their client has no
     /// visible window, as Steam's notifications do. The exception is one transient for a managed
@@ -83,6 +97,18 @@ impl X11Popup {
     }
 }
 
+/// The top left corner of the rectangle around every output. X11 clients can't be told a pointer
+/// position left of or above their root window, so X11 coordinates start here.
+fn desktop_origin(policy: &floaters_core::WindowManager) -> Point<i32, Logical> {
+    policy
+        .outputs()
+        .filter_map(|output| policy.output_bounds(output))
+        .map(|bounds| (bounds.x(), bounds.y()))
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+        .unwrap_or_default()
+        .into()
+}
+
 impl XwaylandState {
     pub(crate) fn new(display: &DisplayHandle) -> Self {
         Self {
@@ -95,6 +121,7 @@ impl XwaylandState {
             client: None,
             display_number: None,
             scale: Scale::ONE,
+            origin: Point::default(),
         }
     }
 }
@@ -132,7 +159,7 @@ impl State {
         self.xwayland.client = Some(client.clone());
         self.xwayland.display_number = Some(server.display_number());
         self.xwayland.scale = Scale::ONE;
-        self.sync_x11_scale();
+        self.sync_x11_layout();
         let source = self.handle.insert_source(server, move |event, (), state| {
             match event {
                 XWaylandEvent::Ready { x11_socket, display_number } => {
@@ -208,9 +235,10 @@ impl State {
         self.request_redraw();
     }
 
-    /// Keeps the X11 scale at the largest output scale. A change moves every X11 window to its
-    /// new X11 geometry and tells Xwayland the outputs' new X11 layout and the new DPI.
-    pub(crate) fn sync_x11_scale(&mut self) {
+    /// Keeps the X11 scale at the largest output scale and the X11 origin at the desktop's top
+    /// left corner. A change moves every X11 window to its new X11 geometry and tells Xwayland
+    /// the outputs' new X11 layout and the new DPI.
+    pub(crate) fn sync_x11_layout(&mut self) {
         let Some(client) = self.xwayland.client.clone() else {
             return;
         };
@@ -220,10 +248,15 @@ impl State {
             .map(|output| self.output_scale(output))
             .max()
             .unwrap_or(Scale::ONE);
-        if scale == self.xwayland.scale {
+        let origin = desktop_origin(&self.policy);
+        if scale == self.xwayland.scale && origin == self.xwayland.origin {
             return;
         }
         self.xwayland.scale = scale;
+        self.xwayland.origin = origin;
+        for popup in &mut self.xwayland.popups {
+            popup.origin = origin;
+        }
         self.client_compositor_state(&client)
             .set_client_scale(scale.factor());
         // wl_output's integer scale follows the client scale; the X11 layout comes from
@@ -232,11 +265,12 @@ impl State {
             output.change_current_state(None, None, None, None);
         }
         self.update_xdg_outputs();
-        for managed in self.windows.values() {
-            if let WindowSurface::X11 { window, .. } = &managed.surface
-                && let Err(error) = window.configure(window.geometry())
-            {
-                tracing::debug!(?error, "move X11 window to the new X11 scale");
+        for (id, managed) in &self.windows {
+            if let WindowSurface::X11 { window, .. } = &managed.surface {
+                let geometry = self.x11_geometry(*id).unwrap_or_else(|| window.geometry());
+                if let Err(error) = window.configure(geometry) {
+                    tracing::debug!(?error, "move X11 window to the new X11 layout");
+                }
             }
         }
         self.publish_x11_defaults();
@@ -259,21 +293,30 @@ impl State {
     }
 
     /// `point` in X11 root coordinates.
-    pub(crate) fn x11_point(&self, point: smithay::utils::Point<f64, Logical>) -> (f64, f64) {
+    pub(crate) fn x11_point(&self, point: Point<f64, Logical>) -> (f64, f64) {
         let factor = self.xwayland.scale.factor();
+        let point = point - self.xwayland.origin.to_f64();
         (point.x * factor, point.y * factor)
     }
 
     /// Keeps the X root window's work areas in step with the outputs and their panels.
     pub(crate) fn publish_x11_work_areas(&mut self) {
-        let scale = self.xwayland.scale;
+        let (scale, origin) = (self.xwayland.scale, self.xwayland.origin);
+        if self.xwayland.root.is_none() {
+            return;
+        }
+        let Some(areas) = work_area::WorkAreas::new(&self.policy, scale, origin) else {
+            return;
+        };
+        let primary = self.policy.primary_output().and_then(|primary| {
+            self.layer_outputs()
+                .into_iter()
+                .find_map(|(id, _, output)| (id == primary).then(|| output.name()))
+        });
         let Some(root) = &mut self.xwayland.root else {
             return;
         };
-        let Some(areas) = work_area::WorkAreas::new(&self.policy, scale) else {
-            return;
-        };
-        if let Err(error) = root.publish(areas) {
+        if let Err(error) = root.publish(areas, primary.as_deref()) {
             tracing::warn!(?error, "publish X11 work areas");
             self.xwayland.root = None;
         }
@@ -369,7 +412,12 @@ impl State {
                 .iter()
                 .any(|popup| popup.window == window)
             {
-                self.xwayland.popups.push(X11Popup { window, surface });
+                let origin = self.xwayland.origin;
+                self.xwayland.popups.push(X11Popup {
+                    window,
+                    surface,
+                    origin,
+                });
                 self.request_redraw();
             }
             return;
@@ -450,20 +498,20 @@ impl State {
         }
     }
 
-    pub(crate) fn configure_x11_window(&self, id: WindowId) {
-        let Some(managed) = self.windows.get(&id) else {
-            return;
-        };
-        let WindowSurface::X11 { window, .. } = &managed.surface else {
-            return;
-        };
-        let Some(policy) = self.policy.window(id) else {
-            return;
-        };
+    /// The X11 geometry of the client area of `id`, before the X11 scale.
+    fn x11_geometry(&self, id: WindowId) -> Option<Rectangle<i32, Logical>> {
+        let managed = self.windows.get(&id)?;
+        let policy = self.policy.window(id)?;
         let rect = policy.geometry();
         let title = crate::scene::title_height(&managed.surface, policy.placement());
-        let geometry = Rectangle::new(
-            (rect.x(), rect.y().saturating_add(title)).into(),
+        let location = Point::from((
+            rect.x().saturating_sub(self.xwayland.origin.x),
+            rect.y()
+                .saturating_add(title)
+                .saturating_sub(self.xwayland.origin.y),
+        ));
+        Some(Rectangle::new(
+            location,
             (
                 i32::try_from(rect.width()).expect("validated width"),
                 i32::try_from(rect.height())
@@ -472,7 +520,19 @@ impl State {
                     .max(1),
             )
                 .into(),
-        );
+        ))
+    }
+
+    pub(crate) fn configure_x11_window(&self, id: WindowId) {
+        let Some(managed) = self.windows.get(&id) else {
+            return;
+        };
+        let WindowSurface::X11 { window, .. } = &managed.surface else {
+            return;
+        };
+        let (Some(policy), Some(geometry)) = (self.policy.window(id), self.x11_geometry(id)) else {
+            return;
+        };
         let result = (|| -> Result<()> {
             if window.geometry() != geometry {
                 window.configure(geometry)?;
@@ -635,9 +695,10 @@ impl XwmHandler for State {
                     u32::try_from(crate::scene::TITLE_HEIGHT).expect("positive caption")
                 };
                 if let Ok(rect) = Rect::new(
-                    x.unwrap_or(rect.x()),
+                    x.map_or(rect.x(), |x| x.saturating_add(self.xwayland.origin.x)),
                     y.map_or(rect.y(), |y| {
-                        y.saturating_sub(i32::try_from(title).expect("caption fits i32"))
+                        y.saturating_add(self.xwayland.origin.y)
+                            .saturating_sub(i32::try_from(title).expect("caption fits i32"))
                     }),
                     w.unwrap_or(rect.width()).clamp(1, 32767),
                     h.map_or(rect.height(), |h| h.saturating_add(title))

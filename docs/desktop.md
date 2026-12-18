@@ -153,6 +153,7 @@ When `Xwayland` is on `PATH`, Floaters starts a private rootless X server by def
 
 - **Acceleration.** DMA-BUF v4 feedback advertises the Vulkan GPU and formats so Xwayland uses accelerated Glamor and direct-rendering GLX. X11 buffers follow the same sync, Vulkan import, and native scanout paths as Wayland buffers.
 - **Desktop integration.** Supports focus, taskbar titles/classes, caption controls, interactive move/resize, size limits, maximize, fullscreen, minimize, workspaces, close, and override-redirect menus.
+- **Coordinates.** X11 coordinates start at the top-left corner of the rectangle around all outputs, since X11 has no pointer positions left of or above its root window. The primary output is the RandR primary and may sit away from (0, 0).
 - **Work areas.** Publishes per-output work areas in `_GTK_WORKAREAS_D0` and the primary work area in `_NET_WORKAREA`, nudging RandR on work-area changes so clients such as Steam re-read them.
 - **Clipboard.** Bidirectional clipboard transfer between X11 and Wayland works. Primary-selection bridging and cross-protocol drag-and-drop are not yet implemented.
 - **Isolation.** If Xwayland exits unexpectedly, its windows are cleaned up while Wayland clients continue running. Restoring X11 support requires restarting Floaters.

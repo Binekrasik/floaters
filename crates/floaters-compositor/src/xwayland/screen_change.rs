@@ -1,4 +1,5 @@
-//! Announce work area changes to X11 clients that only re-read `_NET_WORKAREA` after a `RandR`
+//! Keep the `RandR` primary output on the desktop's primary one, which need not be at the X11
+//! origin, and announce work area changes to X11 clients that only re-read `_NET_WORKAREA` after a `RandR`
 //! event. Steam's display manager (`vgui2_s.so`) is one: it listens for `RandR` notifications but
 //! not for root property changes, so its popups keep the work area they saw at startup.
 //!
@@ -23,7 +24,7 @@ use std::{
 const COALESCE: Duration = Duration::from_millis(150);
 
 pub(super) struct ScreenChange {
-    sender: Sender<()>,
+    sender: Sender<Option<String>>,
 }
 
 impl ScreenChange {
@@ -38,18 +39,21 @@ impl ScreenChange {
         Ok(Self { sender })
     }
 
-    /// Queues one announcement. Never blocks.
-    pub(super) fn announce(&self) {
+    /// Queues one announcement that leaves the output named `primary` as the primary one, or the
+    /// current primary without a name. Never blocks.
+    pub(super) fn announce(&self, primary: Option<String>) {
         // A closed channel means the thread lost its X connection; nothing is left to tell.
-        let _ = self.sender.send(());
+        let _ = self.sender.send(primary);
     }
 }
 
-fn run(display_number: u32, receiver: &Receiver<()>) {
+fn run(display_number: u32, receiver: &Receiver<Option<String>>) {
     let mut connection = None;
-    while receiver.recv().is_ok() {
+    while let Ok(mut name) = receiver.recv() {
         thread::sleep(COALESCE);
-        while receiver.try_recv().is_ok() {}
+        while let Ok(newer) = receiver.try_recv() {
+            name = newer;
+        }
         if connection.is_none() {
             match connect(display_number) {
                 Ok(opened) => connection = Some(opened),
@@ -62,7 +66,7 @@ fn run(display_number: u32, receiver: &Receiver<()>) {
         let Some((connection, root)) = &connection else {
             return;
         };
-        if let Err(error) = pulse_primary(connection, *root) {
+        if let Err(error) = pulse_primary(connection, *root, name.as_deref()) {
             tracing::warn!(?error, "announce X11 work area change");
             return;
         }
@@ -85,12 +89,18 @@ fn connect(display_number: u32) -> Result<(RustConnection, Window)> {
     Ok((connection, root))
 }
 
-/// Moves the primary output to another value and straight back. The X server reports each
-/// change, and clients that refresh their display list on it read the new work area.
-fn pulse_primary(connection: &RustConnection, root: Window) -> Result<()> {
-    let primary = connection.randr_get_output_primary(root)?.reply()?.output;
+/// Takes the primary output away and makes the output called `name` primary, or the current one
+/// again. The X server reports each change, and clients that refresh their display list on it
+/// read the new work area.
+fn pulse_primary(connection: &RustConnection, root: Window, name: Option<&str>) -> Result<()> {
+    let current = connection.randr_get_output_primary(root)?.reply()?.output;
+    let named = match name {
+        Some(name) => active_output(connection, root, Some(name))?,
+        None => None,
+    };
+    let primary = named.unwrap_or(current);
     let away = if primary == x11rb::NONE {
-        let Some(output) = active_output(connection, root)? else {
+        let Some(output) = active_output(connection, root, None)? else {
             return Ok(());
         };
         output
@@ -101,12 +111,16 @@ fn pulse_primary(connection: &RustConnection, root: Window) -> Result<()> {
     connection
         .randr_set_output_primary(root, primary)?
         .check()
-        .context("restore RandR primary output")?;
+        .context("set RandR primary output")?;
     Ok(())
 }
 
-/// The first output that drives a CRTC.
-fn active_output(connection: &RustConnection, root: Window) -> Result<Option<u32>> {
+/// The first output that drives a CRTC and is called `name`, if one is given.
+fn active_output(
+    connection: &RustConnection,
+    root: Window,
+    name: Option<&str>,
+) -> Result<Option<u32>> {
     let resources = connection
         .randr_get_screen_resources_current(root)?
         .reply()?;
@@ -114,7 +128,7 @@ fn active_output(connection: &RustConnection, root: Window) -> Result<Option<u32
         let info = connection
             .randr_get_output_info(output, resources.config_timestamp)?
             .reply()?;
-        if info.crtc != x11rb::NONE {
+        if info.crtc != x11rb::NONE && name.is_none_or(|name| info.name == name.as_bytes()) {
             return Ok(Some(output));
         }
     }
