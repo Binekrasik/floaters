@@ -118,6 +118,18 @@ impl State {
     }
 }
 
+/// Whether the keys are Ctrl+Alt+Shift+Backspace, which reverts a display trial or resets the
+/// settings. Layouts with the `terminate` option report the key as `Terminate_Server`.
+pub(crate) fn is_recovery_shortcut(modifiers: &ModifiersState, symbol: u32) -> bool {
+    modifiers.ctrl
+        && modifiers.alt
+        && modifiers.shift
+        && matches!(
+            symbol,
+            keysyms::KEY_BackSpace | keysyms::KEY_Terminate_Server
+        )
+}
+
 pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action> {
     if modifiers.ctrl && modifiers.alt {
         let first = match symbol {
@@ -375,6 +387,21 @@ mod tests {
                 ));
             }
         }
+    }
+    #[test]
+    fn recovery_needs_shift_with_ctrl_and_alt() {
+        let mut modifiers = ModifiersState {
+            ctrl: true,
+            alt: true,
+            ..ModifiersState::default()
+        };
+        for symbol in [keysyms::KEY_BackSpace, keysyms::KEY_Terminate_Server] {
+            modifiers.shift = false;
+            assert!(!is_recovery_shortcut(&modifiers, symbol));
+            modifiers.shift = true;
+            assert!(is_recovery_shortcut(&modifiers, symbol));
+        }
+        assert!(!is_recovery_shortcut(&modifiers, keysyms::KEY_Delete));
     }
     #[test]
     fn emergency_exit_needs_both_modifiers_and_accepts_delete() {

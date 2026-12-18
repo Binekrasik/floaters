@@ -855,7 +855,9 @@ fn validate_bindings(document: &Document) -> Result<(), Diagnostic> {
         }
         if chord.iter().any(|s| s == "Ctrl") && chord.iter().any(|s| s == "Alt") {
             let key = chord.last().expect("validated chord is nonempty");
-            if matches!(key.as_str(), "BackSpace" | "Delete" | "Escape")
+            let shift = chord.iter().any(|s| s == "Shift");
+            if matches!(key.as_str(), "Delete" | "Escape")
+                || (shift && key == "BackSpace")
                 || (1..=12).any(|n| key == &format!("F{n}"))
             {
                 return Err(error(

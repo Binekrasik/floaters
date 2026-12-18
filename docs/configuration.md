@@ -17,7 +17,7 @@ Parser-validated but currently gated as `unsupported` for live mutations: pointe
 - **Atomic generations.** Every accepted edit produces one complete, coherent `ActiveConfig` generation published between event-loop dispatch batches. Invalid input leaves the active generation unchanged.
 - **No silent clamping.** Out-of-range values, unknown keys, or unsupported features reject the entire transaction with a stable error code, field path, and source span.
 - **Local confirmation for risky changes.** Changes that can hide the desktop or break interaction require a temporary trial and local input after presentation evidence.
-- **Hard safety limits.** Resource ceilings, supervisor timeouts, and recovery controls (`Ctrl+Alt+Backspace`, `Ctrl+Alt+Delete`, `Ctrl+Alt+Escape`, native VT switching) cannot be weakened by configuration.
+- **Hard safety limits.** Resource ceilings, supervisor timeouts, and recovery controls (`Ctrl+Alt+Shift+Backspace`, `Ctrl+Alt+Delete`, `Ctrl+Alt+Escape`, native VT switching) cannot be weakened by configuration.
 - **Explicit limits of recovery.** The system handles bad configs and bounded resource exhaustion, not kernel or GPU-driver hangs. Restarting a compositor disconnects clients and is never presented as seamless rollback.
 
 ## Compiled bounds

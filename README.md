@@ -74,7 +74,7 @@ sudo ./scripts/install-portal.sh
 | --- | --- |
 | `Ctrl+Alt+Delete` / `Ctrl+Alt+Escape` | Exit Floaters |
 | `Ctrl+Alt+F1`..`F12` | Switch virtual terminal (DRM backend) |
-| `Ctrl+Alt+Backspace` | Revert display trial or reset to safe defaults |
+| `Ctrl+Alt+Shift+Backspace` | Revert display trial or reset to safe defaults |
 | `Super` (tap) | Open or close Start (`--shell`) |
 | `Alt+Tab` / `Alt+Shift+Tab` | Open window switcher |
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |

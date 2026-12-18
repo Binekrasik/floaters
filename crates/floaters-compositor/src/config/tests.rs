@@ -496,7 +496,7 @@ fn parser_rejects_unknown_duplicate_nonfinite_and_extreme_values() {
         "[decorations]\nborder_active=[1,1,1,1.5]",
         "[outputs]\nscale=2",
         "[outputs]\nrules=[{identity={connector='DP-1'},enabled=false,position=[2147483648,0]}]",
-        "bindings=[{chord='Ctrl+Alt+BackSpace',action='close'}]",
+        "bindings=[{chord='Ctrl+Alt+Shift+BackSpace',action='close'}]",
         "bindings=[{chord='Ctrl+Alt+F1',action='close'}]",
         "bindings=[{chord='Alt+F4',action='launch'}]",
         "bindings=[{chord='Alt+F4',action='close'},{chord='Alt+F4',action='minimize'}]",

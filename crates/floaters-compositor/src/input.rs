@@ -580,14 +580,7 @@ impl State {
                     data.super_tap = None;
                     return FilterResult::Forward;
                 }
-                if modifiers.ctrl
-                    && modifiers.alt
-                    && matches!(
-                        key.modified_sym().raw(),
-                        smithay::input::keyboard::keysyms::KEY_BackSpace
-                            | smithay::input::keyboard::keysyms::KEY_Terminate_Server
-                    )
-                {
+                if crate::actions::is_recovery_shortcut(modifiers, key.modified_sym().raw()) {
                     configuration_recovery = true;
                     return FilterResult::Intercept(None);
                 }

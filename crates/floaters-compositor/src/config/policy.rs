@@ -201,6 +201,6 @@ pub(super) fn capabilities() -> Value {
         "risky_live_changes":true,"native_output_changes":"per_output","nested_outputs":"parent_controlled",
         "recovery_overlay":true,"trial_ms":15_000,"output_scale":"unsupported","output_transform":"unsupported",
         "actions":["close","minimize","maximize","restore","fullscreen","snap_left","snap_right","cycle","show_desktop"],
-        "reserved_controls":["Ctrl+Alt+BackSpace","Ctrl+Alt+Delete","Ctrl+Alt+Escape","Ctrl+Alt+F1..F12"]
+        "reserved_controls":["Ctrl+Alt+Shift+BackSpace","Ctrl+Alt+Delete","Ctrl+Alt+Escape","Ctrl+Alt+F1..F12"]
     })
 }

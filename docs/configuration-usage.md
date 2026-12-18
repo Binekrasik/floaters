@@ -37,7 +37,7 @@ border_inactive = [0.2, 0.2, 0.2, 1.0]
 - Limits: 64 KiB file size, 256 KiB expanded size, 16 nesting levels. No includes, substitutions, or executable values.
 - Explicit `--pointer-accel`, `--pointer-speed`, and `--max-refresh-rate` CLI flags lock those fields for the session; cursor environment variables lock cursor defaults. Patching a locked field returns `locked_by_launch_option`.
 - Pointer, cursor, decoration-dimension, and keybinding fields are validated by the parser but currently gated as `unsupported` for live changes. Query `floatersctl config capabilities` and `floatersctl config outputs` for live capability gates.
-- `Ctrl+Alt+Backspace` reverts an active display trial, or cancels any preview and resets policy settings to safe defaults (suspending automatic file reloads for that process).
+- `Ctrl+Alt+Shift+Backspace` reverts an active display trial, or cancels any preview and resets policy settings to safe defaults (suspending automatic file reloads for that process).
 
 ## Animations and decorations
 
@@ -104,7 +104,7 @@ hdr = false
 Risky (`confirm`) changes write a recovery marker, apply the new plan (running `TEST_ONLY` atomic commits per changed output on DRM first), and start a 15-second trial with a compositor-drawn **"Keep these display settings?"** card on every enabled output.
 
 - **Confirm:** Click **Keep changes** or press `Enter`.
-- **Revert:** Click **Revert**, press `Escape` or `Ctrl+Alt+Backspace`, wait for the countdown, disconnect the owning IPC subscription, or trigger hotplug / a new config file revision.
+- **Revert:** Click **Revert**, press `Escape` or `Ctrl+Alt+Shift+Backspace`, wait for the countdown, disconnect the owning IPC subscription, or trigger hotplug / a new config file revision.
 - Startup config applies without a trial because it was confirmed when saved. Previews cannot make `confirm` changes.
 
 ## Keyboard layouts

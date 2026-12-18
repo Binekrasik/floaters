@@ -3,7 +3,7 @@
 //! While the configuration coordinator runs a display trial, every enabled output shows this
 //! card centred above everything else, including fullscreen windows and shell layers. It is
 //! modal: pointer buttons and keys go to the card, except the reserved recovery and VT controls.
-//! "Keep changes" or Enter confirms; "Revert", Escape or Ctrl+Alt+Backspace reverts. Confirmation
+//! "Keep changes" or Enter confirms; "Revert", Escape or Ctrl+Alt+Shift+Backspace reverts. Confirmation
 //! only counts once the card has been presented on every enabled output.
 use crate::protocol::State;
 use floaters_core::{OutputId, Rect};
