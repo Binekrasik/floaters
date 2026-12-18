@@ -869,6 +869,22 @@ impl Scene<'_> {
         if pointer {
             elements.extend(scene.overlay.take());
         }
+        let mut prompt = scene
+            .recovery_prompt
+            .as_mut()
+            .filter(|prompt| prompt.output == output_id)
+            .and_then(|prompt| {
+                Some((
+                    prompt.kind,
+                    prompt.element(renderer, scene.title_font, origin)?,
+                ))
+            });
+        // The exit prompt answers before the display confirmation card, so it shows above it.
+        elements.extend(
+            prompt
+                .take_if(|(kind, _)| *kind == crate::responsiveness::PromptKind::Exit)
+                .map(|(_, element)| element),
+        );
         if let Some(card) = scene.confirm.as_mut()
             && let Some(area) = scene.policy.output_bounds(output_id)
             && let Some(element) = card.element(renderer, scene.title_font, area, origin)
@@ -907,12 +923,7 @@ impl Scene<'_> {
             &mut surfaces,
             &mut guards,
         );
-        if let Some(prompt) = scene.recovery_prompt.as_mut()
-            && prompt.output == output_id
-            && let Some(element) = prompt.element(renderer, scene.title_font, origin)
-        {
-            elements.push(element);
-        }
+        elements.extend(prompt.map(|(_, element)| element));
         scene.layer_elements(
             renderer,
             output_id,

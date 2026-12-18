@@ -284,6 +284,7 @@ pub(crate) struct State {
     pub(crate) recovery_prompt: Option<crate::responsiveness::Prompt>,
     /// The highest open-file pressure reported since the use was last low.
     pub(crate) file_limit_reported: crate::fd_limit::Pressure,
+    pub(crate) exit_presses: crate::lifecycle::ExitPresses,
     /// The rectangle screenshot being selected.
     pub(crate) screenshot: Option<crate::screenshot::Screenshot>,
     surface_count: usize,
@@ -463,6 +464,7 @@ impl State {
             animation_timer: None,
             recovery_prompt: None,
             file_limit_reported: crate::fd_limit::Pressure::Low,
+            exit_presses: crate::lifecycle::ExitPresses::default(),
             screenshot: None,
             surface_count: 0,
             pending_windows: Vec::new(),

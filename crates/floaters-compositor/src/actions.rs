@@ -190,7 +190,7 @@ impl State {
     pub(crate) fn apply_action(&mut self, action: Action, target: Option<WindowId>) {
         match action {
             Action::Exit => {
-                self.exit_session();
+                self.request_exit(std::time::Instant::now());
                 return;
             }
             Action::SwitchVt(vt) => {

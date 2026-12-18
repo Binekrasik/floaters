@@ -1,13 +1,17 @@
-//! How the compositor ends: on SIGTERM or SIGINT, and through uwsm when uwsm runs it.
+//! How the compositor ends: on SIGTERM or SIGINT, on the exit shortcut, and through uwsm when
+//! uwsm runs it.
 //!
-//! Termination signals stop the event loop like Ctrl+Alt+Delete does, so the console, DRM state
+//! Ctrl+Alt+Delete and Ctrl+Alt+Escape open a prompt that Enter confirms and Escape cancels.
+//! Pressing them repeatedly exits without an answer.
+//!
+//! Termination signals stop the event loop like a confirmed exit does, so the console, DRM state
 //! and clients get the same orderly shutdown when systemd or a terminal ends the compositor. The
 //! signal handler only writes to an eventfd that the event loop watches; handlers reset on exec,
 //! so children start with the default signal actions.
 //!
 //! uwsm runs the compositor as the `wayland-wm@*.service` user unit and expects the session to
 //! end with `uwsm stop`, which stops graphical-session units in order before the compositor.
-//! Ctrl+Alt+Delete under uwsm runs it; the unit's stop then delivers SIGTERM here.
+//! A confirmed exit under uwsm runs it; the unit's stop then delivers SIGTERM here.
 use crate::protocol::State;
 use anyhow::{Context as _, Result};
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
@@ -15,6 +19,7 @@ use std::{
     os::fd::{AsFd as _, OwnedFd},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// Ends the event loop when the process receives SIGTERM or SIGINT.
@@ -74,7 +79,44 @@ fn uwsm_unit_in(cgroup: &str) -> Option<String> {
     (unit.starts_with("wayland-wm@") && unit.ends_with(".service")).then(|| unit.to_owned())
 }
 
+/// Presses of the exit shortcut within [`EXIT_WINDOW`] that end the session without an answer to
+/// the prompt, for a desktop that can't show it or take the answer.
+const EXIT_PRESSES: usize = 5;
+const EXIT_WINDOW: Duration = Duration::from_secs(2);
+
+/// When the exit shortcut was pressed during the last [`EXIT_WINDOW`].
+#[derive(Debug, Default)]
+pub(crate) struct ExitPresses(Vec<Instant>);
+
+impl ExitPresses {
+    /// Counts a press; `true` for the one that completes [`EXIT_PRESSES`], which starts over.
+    fn press(&mut self, now: Instant) -> bool {
+        self.0
+            .retain(|press| now.saturating_duration_since(*press) <= EXIT_WINDOW);
+        self.0.push(now);
+        let complete = self.0.len() >= EXIT_PRESSES;
+        if complete {
+            self.0.clear();
+        }
+        complete
+    }
+}
+
 impl State {
+    /// Handles the exit shortcut: asks first, and ends the session when the shortcut is pressed
+    /// repeatedly or no output can show the prompt.
+    pub(crate) fn request_exit(&mut self, now: Instant) {
+        if self.exit_presses.press(now) || !self.show_exit_prompt() {
+            self.confirm_exit();
+        }
+    }
+    /// Closes the exit prompt and ends the session.
+    pub(crate) fn confirm_exit(&mut self) {
+        if self.exit_prompt_open() {
+            self.recovery_wait();
+        }
+        self.exit_session();
+    }
     /// Ends the session: through `uwsm stop` when uwsm runs the compositor, otherwise at once.
     pub(crate) fn exit_session(&mut self) {
         let Some(unit) = uwsm_unit() else {
@@ -119,6 +161,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn five_presses_within_two_seconds_end_the_session() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut presses = ExitPresses::default();
+        let fast = [0, 500, 1000, 1500, 2000].map(|millis| presses.press(at(millis)));
+        assert_eq!(fast, [false, false, false, false, true]);
+        assert!(!presses.press(at(2001)), "the count starts over");
+        let mut presses = ExitPresses::default();
+        let slow = [0, 501, 1002, 1503, 2004].map(|millis| presses.press(at(millis)));
+        assert_eq!(slow, [false; 5]);
+        assert!(presses.press(at(2400)), "any two seconds count");
+    }
 
     #[test]
     fn only_uwsm_compositor_units_count() {

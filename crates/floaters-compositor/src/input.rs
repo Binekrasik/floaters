@@ -533,9 +533,11 @@ impl State {
         let modal = self.recovery_prompt.is_some() || self.confirm.is_some();
         let shooting = self.screenshot.is_some();
         let mut screenshot_cancel = false;
-        let card = self.confirm.is_some();
+        let exit_prompt = self.exit_prompt_open();
+        let card = self.confirm.is_some() && !exit_prompt;
         let secure = self.secure.is_active();
         let mut wait = false;
+        let mut confirm_exit = false;
         let mut card_choice = None;
         let mut configuration_recovery = false;
         let switcher_open = self.switcher.is_open();
@@ -629,6 +631,13 @@ impl State {
                             }
                             _ => None,
                         };
+                    } else if exit_prompt {
+                        wait = symbol == smithay::input::keyboard::keysyms::KEY_Escape;
+                        confirm_exit = matches!(
+                            symbol,
+                            smithay::input::keyboard::keysyms::KEY_Return
+                                | smithay::input::keyboard::keysyms::KEY_KP_Enter
+                        );
                     } else {
                         wait = matches!(
                             symbol,
@@ -705,6 +714,9 @@ impl State {
         }
         if wait {
             self.recovery_wait();
+        }
+        if confirm_exit {
+            self.confirm_exit();
         }
         if state == KeyState::Pressed
             && let Some(choice) = card_choice
@@ -1557,7 +1569,11 @@ impl State {
         if self.screenshot_button(button, state) || self.switcher_button(button, state) {
             return;
         }
-        if self.confirm_button(button, state) || self.recovery_button(button, state) {
+        // The exit prompt shows above the display confirmation card.
+        if (self.exit_prompt_open() && self.recovery_button(button, state))
+            || self.confirm_button(button, state)
+            || self.recovery_button(button, state)
+        {
             return;
         }
         if !self.is_window_operation_active() {

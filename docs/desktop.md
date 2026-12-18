@@ -22,7 +22,7 @@ Useful launch options:
 
 ### Session managers and kmscon
 
-- **uwsm.** Run `uwsm start -- floaters --backend drm --shell`. Floaters exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=Floaters`, and `XDG_SESSION_TYPE=wayland` to the systemd and D-Bus activation environment. When running inside `wayland-wm@*.service`, `Ctrl+Alt+Delete` invokes `uwsm stop` so session units shut down cleanly.
+- **uwsm.** Run `uwsm start -- floaters --backend drm --shell`. Floaters exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=Floaters`, and `XDG_SESSION_TYPE=wayland` to the systemd and D-Bus activation environment. When running inside `wayland-wm@*.service`, exiting with `Ctrl+Alt+Delete` invokes `uwsm stop` so session units shut down cleanly.
 - **kmscon.** Floaters detects kmscon among its parent processes, asks it to release the display before opening DRM, and hands it back on exit. Under `tmux` on kmscon, launch via `kmscon-launch-gui floaters ...`.
 
 ## Window management

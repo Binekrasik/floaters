@@ -256,6 +256,11 @@ class Session:
         self.input("key", code=29, pressed=True)
         self.input("key", code=56, pressed=True)
         self.input("key", code=111, pressed=True)
+        for code in (111, 56, 29):
+            self.input("key", code=code, pressed=False)
+        self.capture("exit-prompt")
+        assert self.processes[0].poll() is None, "Ctrl+Alt+Delete exited without asking"
+        self.input("key", code=28, pressed=True)
         assert self.processes[0].wait(timeout=10) == 0, "Ctrl+Alt+Delete did not exit cleanly"
 
     def layer(self, namespace):

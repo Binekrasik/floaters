@@ -4,6 +4,9 @@
 //! The same prompt warns, with a single OK button, when the compositor runs short of open files
 //! and clients start losing their connections. That warning stays until it is dismissed, and an
 //! unresponsive window's prompt waits behind it.
+//!
+//! It also asks before Ctrl+Alt+Delete or Ctrl+Alt+Escape ends the session; see
+//! [`crate::lifecycle`].
 use crate::{fd_limit::Pressure, protocol::State, window::WindowSurface};
 use floaters_core::{OutputId, Rect, WindowId};
 use smithay::{
@@ -75,9 +78,10 @@ impl Probe {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
-    /// Wait for an unresponsive window, or acknowledge a warning.
-    Wait,
-    ForceQuit,
+    /// Wait for an unresponsive window, acknowledge a warning or stay in the session.
+    Dismiss,
+    /// Force an unresponsive window to quit, or end the session.
+    Confirm,
 }
 /// What the prompt is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +90,8 @@ pub(crate) enum PromptKind {
     Unresponsive(WindowId),
     /// The compositor came within [`crate::fd_limit::RESERVE`] descriptors of its limit.
     FileLimit,
+    /// The user pressed the exit shortcut.
+    Exit,
 }
 pub(crate) struct Prompt {
     pub(crate) kind: PromptKind,
@@ -96,7 +102,10 @@ pub(crate) struct Prompt {
     texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
     pressed: Option<Choice>,
 }
-/// The dialog's right button: "Force quit" for an unresponsive window, "OK" for a warning.
+/// The dialog's left button: "Wait" for an unresponsive window, "Cancel" for an exit.
+const LEFT_BUTTON: (usize, usize) = (160, 280);
+/// The dialog's right button: "Force quit" for an unresponsive window, "OK" for a warning and
+/// "Exit" for an exit.
 const RIGHT_BUTTON: (usize, usize) = (296, 424);
 impl Prompt {
     fn choice(&self, x: f64, y: f64) -> Option<Choice> {
@@ -106,54 +115,50 @@ impl Prompt {
         let x = (x - f64::from(self.rect.x())) * 440.0 / f64::from(self.rect.width());
         let y = (y - f64::from(self.rect.y())) * 156.0 / f64::from(self.rect.height());
         #[expect(clippy::cast_precision_loss, reason = "button edges are below 440")]
-        let right = (RIGHT_BUTTON.0 as f64..RIGHT_BUTTON.1 as f64).contains(&x);
+        let [left, right] = [LEFT_BUTTON, RIGHT_BUTTON]
+            .map(|button| (button.0 as f64..button.1 as f64).contains(&x));
         if !(100.0..140.0).contains(&y) {
             return None;
         }
         match self.kind {
-            PromptKind::Unresponsive(_) if (160.0..280.0).contains(&x) => Some(Choice::Wait),
-            PromptKind::Unresponsive(_) if right => Some(Choice::ForceQuit),
-            PromptKind::FileLimit if right => Some(Choice::Wait),
+            PromptKind::Unresponsive(_) | PromptKind::Exit if left => Some(Choice::Dismiss),
+            PromptKind::Unresponsive(_) | PromptKind::Exit if right => Some(Choice::Confirm),
+            PromptKind::FileLimit if right => Some(Choice::Dismiss),
             _ => None,
         }
     }
     fn pixels(&self, font: Option<&ab_glyph::FontArc>) -> Vec<u8> {
         use crate::text::DialogButton;
-        let (left, right) = RIGHT_BUTTON;
-        match self.kind {
-            PromptKind::Unresponsive(_) => crate::text::dialog_pixels(
-                font,
-                &self.title,
+        let button = |(left, right), label, destructive| DialogButton {
+            label,
+            left,
+            right,
+            destructive,
+        };
+        let (headline, detail, buttons) = match self.kind {
+            PromptKind::Unresponsive(_) => (
                 "Application is not responding",
                 "You can wait or force it to quit.",
-                &[
-                    DialogButton {
-                        label: "Wait",
-                        left: 160,
-                        right: 280,
-                        destructive: false,
-                    },
-                    DialogButton {
-                        label: "Force quit",
-                        left,
-                        right,
-                        destructive: true,
-                    },
+                vec![
+                    button(LEFT_BUTTON, "Wait", false),
+                    button(RIGHT_BUTTON, "Force quit", true),
                 ],
             ),
-            PromptKind::FileLimit => crate::text::dialog_pixels(
-                font,
-                &self.title,
+            PromptKind::FileLimit => (
                 "Out of open files",
                 "Some apps may have lost their windows.",
-                &[DialogButton {
-                    label: "OK",
-                    left,
-                    right,
-                    destructive: false,
-                }],
+                vec![button(RIGHT_BUTTON, "OK", false)],
             ),
-        }
+            PromptKind::Exit => (
+                "Press Enter to exit",
+                "This closes all apps. Unsaved work will be lost.",
+                vec![
+                    button(LEFT_BUTTON, "Cancel", false),
+                    button(RIGHT_BUTTON, "Exit", true),
+                ],
+            ),
+        };
+        crate::text::dialog_pixels(font, &self.title, headline, detail, &buttons)
     }
     pub(crate) fn element(
         &mut self,
@@ -286,27 +291,47 @@ impl State {
                 tracing::warn!(
                     "the compositor is out of open files; clients may lose their connections"
                 );
-                let Some(output) = self
-                    .shortcut_output()
-                    .or_else(|| self.policy.primary_output())
-                else {
-                    return;
-                };
-                let Some(rect) = self.prompt_rect(output) else {
-                    return;
-                };
-                self.show_prompt(Some(Prompt {
-                    kind: PromptKind::FileLimit,
-                    output,
-                    rect,
-                    title: "Floaters".to_owned(),
-                    texture: None,
-                    pressed: None,
-                }));
+                self.show_desktop_prompt(PromptKind::FileLimit);
             }
             Pressure::Low => self.file_limit_reported = Pressure::Low,
             Pressure::Exhausted | Pressure::Rising => {}
         }
+    }
+    /// Where a prompt about the whole desktop goes: the output in use, or the primary one.
+    fn desktop_prompt_place(&self) -> Option<(OutputId, Rect)> {
+        [self.shortcut_output(), self.policy.primary_output()]
+            .into_iter()
+            .flatten()
+            .find_map(|output| Some((output, self.prompt_rect(output)?)))
+    }
+    /// Shows a prompt about the whole desktop; `false` when no output can show it.
+    fn show_desktop_prompt(&mut self, kind: PromptKind) -> bool {
+        let Some((output, rect)) = self.desktop_prompt_place() else {
+            return false;
+        };
+        self.show_prompt(Some(Prompt {
+            kind,
+            output,
+            rect,
+            title: "Floaters".to_owned(),
+            texture: None,
+            pressed: None,
+        }));
+        true
+    }
+    /// Asks whether to end the session; `false` when no output can show the question.
+    pub(crate) fn show_exit_prompt(&mut self) -> bool {
+        if self.exit_prompt_open() {
+            return true;
+        }
+        self.cancel_screenshot();
+        self.finish_keyboard_layout(false);
+        self.show_desktop_prompt(PromptKind::Exit)
+    }
+    pub(crate) fn exit_prompt_open(&self) -> bool {
+        self.recovery_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.kind == PromptKind::Exit)
     }
     /// The prompt's rectangle, centred on `output`.
     fn prompt_rect(&self, output: OutputId) -> Option<Rect> {
@@ -335,11 +360,23 @@ impl State {
         self.request_redraw();
     }
     pub(crate) fn refresh_recovery_prompt(&mut self, now: Instant) {
-        if self
-            .recovery_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.kind == PromptKind::FileLimit)
+        if let Some(prompt) = &self.recovery_prompt
+            && matches!(prompt.kind, PromptKind::FileLimit | PromptKind::Exit)
         {
+            // These stay until answered, so they follow their output and leave one that is gone.
+            let place = self
+                .prompt_rect(prompt.output)
+                .map(|rect| (prompt.output, rect))
+                .or_else(|| self.desktop_prompt_place());
+            if let Some((output, rect)) = place
+                && (output, rect) != (prompt.output, prompt.rect)
+                && let Some(prompt) = &mut self.recovery_prompt
+            {
+                prompt.output = output;
+                prompt.rect = rect;
+                prompt.pressed = None;
+                self.request_redraw();
+            }
             return;
         }
         let candidate = self.policy.focused().filter(|id| {
@@ -381,7 +418,8 @@ impl State {
         });
         self.show_prompt(prompt);
     }
-    /// Closes the prompt: an unresponsive window gets more time, a warning is acknowledged.
+    /// Closes the prompt: an unresponsive window gets more time, a warning is acknowledged, and
+    /// the session goes on.
     pub(crate) fn recovery_wait(&mut self) {
         if let Some(prompt) = self.recovery_prompt.take() {
             match prompt.kind {
@@ -391,7 +429,9 @@ impl State {
                     }
                 }
                 // A window that stopped answering meanwhile gets its prompt now.
-                PromptKind::FileLimit => self.refresh_recovery_prompt(Instant::now()),
+                PromptKind::FileLimit | PromptKind::Exit => {
+                    self.refresh_recovery_prompt(Instant::now());
+                }
             }
             self.reconcile_focus();
             self.motion(self.pointer_location, self.clock.now().as_millis());
@@ -414,15 +454,15 @@ impl State {
         if choice.is_none() || choice != pressed {
             return true;
         }
-        let PromptKind::Unresponsive(id) = prompt.kind else {
-            self.recovery_wait();
-            return true;
-        };
-        if choice == Some(Choice::Wait) {
-            self.recovery_wait();
+        let kind = prompt.kind;
+        if choice == Some(Choice::Confirm) && kind == PromptKind::Exit {
+            self.confirm_exit();
             return true;
         }
-        if let Some(window) = self.windows.get(&id) {
+        if choice == Some(Choice::Confirm)
+            && let PromptKind::Unresponsive(id) = kind
+            && let Some(window) = self.windows.get(&id)
+        {
             match &window.surface {
                 WindowSurface::Wayland(surface) => {
                     if let Some(client) = surface.wl_surface().client() {

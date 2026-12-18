@@ -72,7 +72,7 @@ sudo ./scripts/install-portal.sh
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+Alt+Delete` / `Ctrl+Alt+Escape` | Exit Floaters |
+| `Ctrl+Alt+Delete` / `Ctrl+Alt+Escape` | Ask to exit Floaters: `Enter` exits, `Escape` cancels. Five presses within 2 seconds exit without asking |
 | `Ctrl+Alt+F1`..`F12` | Switch virtual terminal (DRM backend) |
 | `Ctrl+Alt+Shift+Backspace` | Revert display trial or reset to safe defaults |
 | `Super` (tap) | Open or close Start (`--shell`) |
