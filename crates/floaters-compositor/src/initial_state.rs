@@ -5,6 +5,9 @@
 //! surface and answers it with a configure, so the first buffer already has the final size, and
 //! [`State::apply_initial_state`] hands it to the window policy once the window maps.
 //!
+//! Without such a request the configure leaves the size to the client. Java clients depend on it:
+//! a dialog that has just sized itself ignores any other size, and then never draws its first frame.
+//!
 //! The policy then has no floating size to restore, because the client never had one. Until the
 //! client picks it, [`client_sizes_window`] makes the configure leave the size open.
 use crate::{protocol::State, scene::TITLE_HEIGHT};
@@ -20,9 +23,6 @@ use smithay::{
     wayland::{compositor, shell::xdg::ToplevelSurface},
 };
 use std::cell::Cell;
-
-/// The size offered to a client that asked for no particular state.
-const DEFAULT_SIZE: (i32, i32) = (800, 600);
 
 /// What a toplevel without a window has asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,7 +104,7 @@ impl State {
                 let height = i32::try_from(area.height()).ok()?;
                 Some((width, height.saturating_sub(title).max(1)))
             });
-            pending.size = Some(size.unwrap_or(DEFAULT_SIZE).into());
+            pending.size = size.map(Into::into);
             for (state, on) in [
                 (xdg_toplevel::State::Fullscreen, requested.fullscreen),
                 (

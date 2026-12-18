@@ -1303,25 +1303,7 @@ impl State {
                 .is_some_and(|state| state.lock().is_ok_and(|state| state.buffer().is_some()))
         });
         if !mapped {
-            if let Some(id) = self.window_id(surface) {
-                self.toplevel_drags.detach(surface);
-                if !self.toplevel_drags.is_active() {
-                    self.cancel_window_pointer_input(id);
-                }
-                self.cancel_window_touch(id);
-                self.cancel_surface_stylus(surface);
-                self.remove_foreign_toplevel(id);
-                self.retire_window(id);
-                let window = self.windows.remove(&id).expect("mapped window");
-                if let Err(error) = self.policy.remove_window(window.id) {
-                    tracing::error!(?error, "unmap policy failed");
-                }
-                match window.surface {
-                    WindowSurface::Wayland(surface) => self.pending_windows.push(surface),
-                    WindowSurface::X11 { window, .. } => self.xwayland.pending.push(window),
-                }
-                self.configure_windows();
-            }
+            self.unmap_window(surface);
             return;
         }
         let Some(index) = self
@@ -1396,6 +1378,34 @@ impl State {
                 surface.send_close();
             }
         }
+    }
+    /// Drops the window of a toplevel whose buffer went away, and waits for the client to map it anew.
+    fn unmap_window(&mut self, surface: &WlSurface) {
+        let Some(id) = self.window_id(surface) else {
+            return;
+        };
+        self.toplevel_drags.detach(surface);
+        if !self.toplevel_drags.is_active() {
+            self.cancel_window_pointer_input(id);
+        }
+        self.cancel_window_touch(id);
+        self.cancel_surface_stylus(surface);
+        self.remove_foreign_toplevel(id);
+        self.retire_window(id);
+        let window = self.windows.remove(&id).expect("mapped window");
+        if let Err(error) = self.policy.remove_window(window.id) {
+            tracing::error!(?error, "unmap policy failed");
+        }
+        match window.surface {
+            WindowSurface::Wayland(surface) => {
+                self.request_initial_state(&surface, |requested| {
+                    *requested = crate::initial_state::InitialState::default();
+                });
+                self.pending_windows.push(surface);
+            }
+            WindowSurface::X11 { window, .. } => self.xwayland.pending.push(window),
+        }
+        self.configure_windows();
     }
     pub(crate) fn register_foreign_toplevel(&mut self, id: WindowId) {
         let Some((title, app_id)) = self
@@ -2054,9 +2064,6 @@ impl XdgShellHandler for State {
             surface.send_close();
             return;
         }
-        surface.with_pending_state(|pending| {
-            pending.size = Some((800, 600).into());
-        });
         self.pending_windows.push(surface);
     }
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {

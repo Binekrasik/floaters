@@ -39,7 +39,11 @@ fn a_toplevel_is_configured_for_the_state_it_asks_for_before_it_maps() -> anyhow
         Rect::new(0, 0, 1280, 752)?,
     )?;
     let (mut wire, toplevel) = unmapped_toplevel(&mut display, &mut state)?;
-    assert_eq!(pending(&toplevel), (Some((800, 600)), false, false));
+    assert_eq!(
+        pending(&toplevel),
+        (None, false, false),
+        "the client chooses its size"
+    );
     // xdg_toplevel.set_maximized
     wire.write_all(&words(&[8, (8 << 16) | 9]))?;
     display.dispatch_clients(&mut state)?;
@@ -77,6 +81,27 @@ fn a_window_that_opens_fullscreen_chooses_its_floating_size() -> anyhow::Result<
         .move_resize(id, floaters_core::OutputId(1), Rect::new(50, 60, 500, 400)?)?;
     state.configure_window(id);
     assert_eq!(pending(&toplevel), (Some((500, 400)), false, false));
+    Ok(())
+}
+
+#[test]
+fn a_hidden_window_chooses_its_size_again() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _surface, id) = window_client(&mut display, &mut state, false)?;
+    let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+        unreachable!("xdg toplevel");
+    };
+    let toplevel = toplevel.clone();
+    state.fullscreen_window(id, None);
+    state.configure_window(id);
+    assert_eq!(pending(&toplevel), (Some((1280, 800)), true, false));
+    // wl_surface.attach(null), wl_surface.commit
+    wire.write_all(&words(&[4, (20 << 16) | 1, 0, 0, 0, 4, (8 << 16) | 6]))?;
+    display.dispatch_clients(&mut state)?;
+    assert!(!state.windows.contains_key(&id));
+    assert_eq!(pending(&toplevel), (None, false, false));
     Ok(())
 }
 

@@ -212,7 +212,8 @@ def check_delayed_resize(session, process):
     try:
         session.capture("delayed-original")
         with Image.open(session.artifacts / "delayed-original.png") as image:
-            border = image.convert("RGB").getpixel((x + width, y + title_height + 12))
+            outline, desktop = (image.convert("RGB").getpixel((x + width + offset, y + title_height + 12))
+                                for offset in (-1, 0))
             original = image.convert("RGB").crop((x, y + title_height, x + width, y + height))
         # The outline covers the window's outermost pixels and the bottom corners are rounded.
         # The client keeps a plain margin there, so rebuild those pixels from their neighbours.
@@ -239,8 +240,10 @@ def check_delayed_resize(session, process):
                 session.capture(name)
                 with Image.open(session.artifacts / f"{name}.png") as image:
                     image = image.convert("RGB")
-                    edge = image.getpixel((x + target_width, y + title_height + 12))
-                    if max(abs(a - b) for a, b in zip(edge, border)) <= 1:
+                    edge = [image.getpixel((x + target_width + offset, y + title_height + 12))
+                            for offset in (-1, 0)]
+                    if all(max(abs(a - b) for a, b in zip(*pair)) <= 1
+                           for pair in zip(edge, (outline, desktop))):
                         return image
                 return None
 

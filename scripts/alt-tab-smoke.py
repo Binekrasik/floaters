@@ -25,7 +25,8 @@ identity, title = sys.argv[1:]
 GLib.set_prgname(identity)
 Gdk.set_program_class(identity)
 window = Gtk.Window(title=title)
-window.set_default_size(420, 240)
+# The Wayland windows reach under the panel's edge, where its shadow is sampled.
+window.set_default_size(*(420, 240) if identity == "SwitcherX11" else (800, 600))
 button = Gtk.Button(label="Window preview: " + title)
 button.connect("clicked", lambda *args: print("clicked", flush=True))
 window.add(button)
