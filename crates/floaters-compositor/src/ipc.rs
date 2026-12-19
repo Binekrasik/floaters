@@ -937,7 +937,9 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
     state
         .layers
         .iter()
-        .filter(|entry| entry.mapped && crate::layers::layer_visible(entry, &state.policy))
+        .filter(|entry| {
+            entry.mapped && crate::layers::layer_visible(entry, &state.layers, &state.policy)
+        })
         .map(|entry| {
             let size = entry.surface.bbox().size;
             // A prompt shows where the user moved it.

@@ -390,7 +390,7 @@ impl State {
                 !entry.is_prompt
                     && entry.layer_kind == kind
                     && entry.is_interactive()
-                    && layer_visible(entry, &self.policy)
+                    && layer_visible(entry, &self.layers, &self.policy)
                     && entry.surface.cached_state().keyboard_interactivity
                         == KeyboardInteractivity::Exclusive
             }) {
@@ -407,7 +407,7 @@ impl State {
             .find(|entry| {
                 entry.surface.wl_surface() == focus
                     && entry.is_interactive()
-                    && layer_visible(entry, &self.policy)
+                    && layer_visible(entry, &self.layers, &self.policy)
             })
             .map(|entry| entry.surface.wl_surface().clone())
     }
@@ -550,7 +550,7 @@ impl State {
                     && !entry.is_prompt
                     && entry.layer_kind == kind
                     && entry.is_interactive()
-                    && layer_visible(entry, &self.policy)
+                    && layer_visible(entry, &self.layers, &self.policy)
             }) {
                 let location = if entry.transition.is_some() {
                     let instant = *now.get_or_insert_with(Instant::now);
@@ -583,7 +583,7 @@ impl State {
         }
         self.layers.iter().find_map(|entry| {
             (entry.surface.wl_surface() == &root
-                && layer_visible(entry, &self.policy)
+                && layer_visible(entry, &self.layers, &self.policy)
                 && entry.is_interactive())
             .then(|| {
                 entry
@@ -671,12 +671,29 @@ pub(crate) fn layer_kinds(foreground: bool) -> [LayerKind; 2] {
     }
 }
 
-pub(crate) fn layer_visible(entry: &Layer, policy: &floaters_core::WindowManager) -> bool {
+/// Whether `entry` shows, given every layer in `layers`.
+///
+/// A fullscreen window covers the top layer, except the taskbar while a popup that opens from it
+/// shows on the same output.
+pub(crate) fn layer_visible(
+    entry: &Layer,
+    layers: &[Layer],
+    policy: &floaters_core::WindowManager,
+) -> bool {
     entry.mapped
         && !entry.closing
         && !entry.is_switcher_overlay()
         && (entry.surface.layer() != LayerKind::Top
-            || !fullscreen_covers_output(policy, entry.output))
+            || !fullscreen_covers_output(policy, entry.output)
+            || (entry.surface.namespace() == TASKBAR_NAMESPACE
+                && popup_shown(layers, entry.output)))
+}
+
+/// Whether a shell popup shows on `output`, including one fading out.
+fn popup_shown(layers: &[Layer], output: OutputId) -> bool {
+    layers
+        .iter()
+        .any(|entry| entry.output == output && entry.mapped && !entry.closing && entry.is_popup())
 }
 
 fn fullscreen_covers_output(policy: &floaters_core::WindowManager, output: OutputId) -> bool {

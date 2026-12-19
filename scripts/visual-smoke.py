@@ -299,6 +299,13 @@ class Session:
         self.action("activate")
         assert not self.layer("floaters-taskbar")
         self.capture("shell-fullscreen")
+        self.combination(KEY_SUPER)
+        self.wait_for(lambda: self.layer("floaters-launcher"), "Start over a fullscreen window")
+        assert self.layer("floaters-taskbar"), "Start opened over a fullscreen window without the taskbar"
+        self.capture("shell-fullscreen-start")
+        self.click(START_X, bar_y)
+        self.wait_for(lambda: not self.layer("floaters-launcher"), "the taskbar's Start button closing Start")
+        self.wait_for(lambda: not self.layer("floaters-taskbar"), "the taskbar leaving with Start")
         self.action("fullscreen")
         self.action("restore")
         self.check_popups(bar_y)

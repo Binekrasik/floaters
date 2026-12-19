@@ -1205,7 +1205,7 @@ impl Scene<'_> {
                 entry.output == output_id
                     && !entry.is_prompt
                     && entry.layer_kind == kind
-                    && crate::layers::layer_visible(entry, self.policy)
+                    && crate::layers::layer_visible(entry, self.layers, self.policy)
             }) {
                 let visual = entry.visual(motion, now);
                 let location = entry.location + Point::from((0, visual.y_offset));

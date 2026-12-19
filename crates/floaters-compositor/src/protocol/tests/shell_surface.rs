@@ -19,17 +19,29 @@ const DISMISS: u32 = 7;
 const CLEAR_PREVIEWS: u32 = 4;
 const ADD_PREVIEW: u32 = 5;
 
+const TOP_LAYER: u32 = 2;
+const OVERLAY_LAYER: u32 = 3;
+
 struct Popup {
     wire: UnixStream,
     surface: WlSurface,
 }
 
 impl Popup {
-    /// A layer surface in `namespace` with an effects object, on its own wire.
+    /// An overlay layer surface in `namespace` with an effects object, on its own wire.
     fn new(
         display: &mut Display<State>,
         state: &mut State,
         namespace: &str,
+    ) -> anyhow::Result<Self> {
+        Self::on_layer(display, state, namespace, OVERLAY_LAYER)
+    }
+
+    fn on_layer(
+        display: &mut Display<State>,
+        state: &mut State,
+        namespace: &str,
+        layer: u32,
     ) -> anyhow::Result<Self> {
         let (mut wire, surface, globals) = client_surface(display, state)?;
         bind_global(&mut wire, &globals, "zwlr_layer_shell_v1", 4, LAYER_SHELL)?;
@@ -45,14 +57,14 @@ impl Popup {
         let length = u32::try_from(text.len())?;
         text.resize(text.len().next_multiple_of(4), 0);
         let size = 28 + u32::try_from(text.len())?;
-        // get_layer_surface: new id, surface, no output, overlay layer, namespace.
+        // get_layer_surface: new id, surface, no output, layer, namespace.
         let mut request = words(&[
             LAYER_SHELL,
             size << 16,
             LAYER_SURFACE,
             SURFACE,
             0,
-            3,
+            layer,
             length,
         ]);
         request.extend_from_slice(&text);
@@ -343,5 +355,53 @@ fn whole_surface_blur_can_be_restored_after_opaque_mode() -> anyhow::Result<()> 
         shell_surface::effects(&panel.surface).blur,
         shell_surface::Blur::Surface
     );
+    Ok(())
+}
+
+#[test]
+fn start_brings_the_taskbar_back_over_a_fullscreen_window() -> anyhow::Result<()> {
+    let mut display = Display::<State>::new()?;
+    let (_event_loop, mut state) = state_with_output(&display)?;
+    let output = floaters_core::OutputId(1);
+    let bounds = Rect::new(0, 0, 1280, 720)?;
+    state.policy.add_output(output, bounds)?;
+    let workspace = state.policy.workspace();
+    let window = state.policy.create_window(output, workspace, bounds)?;
+
+    let mut layer = |namespace| -> anyhow::Result<Popup> {
+        let mut popup = Popup::on_layer(&mut display, &mut state, namespace, TOP_LAYER)?;
+        popup.commit()?;
+        display.dispatch_clients(&mut state)?;
+        mark_mapped(&mut state, &popup);
+        Ok(popup)
+    };
+    let taskbar = layer("floaters-taskbar")?;
+    let panel = layer("other-panel")?;
+    let visible = |state: &State, popup: &Popup| {
+        crate::layers::layer_visible(popup_entry(state, popup), &state.layers, &state.policy)
+    };
+    assert!(visible(&state, &taskbar));
+
+    state.policy.set_fullscreen(window, true)?;
+    assert!(!visible(&state, &taskbar));
+
+    let mut start = Popup::new(&mut display, &mut state, "floaters-launcher")?;
+    assert!(
+        !visible(&state, &taskbar),
+        "Start has nothing to show before it maps"
+    );
+    mark_mapped(&mut state, &start);
+    assert!(visible(&state, &taskbar));
+    assert!(!visible(&state, &panel), "other panels stay covered");
+
+    start.request(DISMISS, &[])?;
+    display.dispatch_clients(&mut state)?;
+    assert!(!interactive(&state, &start));
+    assert!(
+        visible(&state, &taskbar),
+        "the taskbar stays while Start fades out"
+    );
+    state.close_shell_popups();
+    assert!(!visible(&state, &taskbar));
     Ok(())
 }

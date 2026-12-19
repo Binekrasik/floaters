@@ -105,7 +105,7 @@ The shell serves `org.kde.StatusNotifierWatcher` on the session D-Bus (or regist
 
 ### Start menu
 
-Click **Start** or tap `Super` to open Start. Typing anywhere searches installed desktop entries by name and keyword (`Enter` launches, `Escape` clears the query then closes). On wide outputs, the left column lists apps alphabetically and the right column shows named groups of resizable tiles; narrow outputs switch to Apps and Pinned tabs. Desktop entries launch via `gio launch`.
+Click **Start** or tap `Super` to open Start. Over a fullscreen window, the taskbar shows for as long as Start, or a menu or preview opened from the taskbar, is open on that output. Typing anywhere searches installed desktop entries by name and keyword (`Enter` launches, `Escape` clears the query then closes). On wide outputs, the left column lists apps alphabetically and the right column shows named groups of resizable tiles; narrow outputs switch to Apps and Pinned tabs. Desktop entries launch via `gio launch`.
 
 ### Alt+Tab switcher
 
