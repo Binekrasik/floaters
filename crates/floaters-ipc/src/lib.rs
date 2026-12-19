@@ -371,6 +371,10 @@ pub enum ShellShortcut {
         /// Where the menu opens, as for `x`.
         y: i32,
     },
+    /// The volume up key, or a headphone's button or wheel. Repeats while held.
+    VolumeUp,
+    /// The volume down key, as for [`ShellShortcut::VolumeUp`].
+    VolumeDown,
 }
 /// Window metadata without buffer contents or compositor internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

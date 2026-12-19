@@ -38,6 +38,21 @@ pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Opti
     }))
 }
 
+/// The shell's shortcut for an evdev key that changes the volume, with any modifiers held.
+///
+/// Headphone buttons and wheels send the same keys as a keyboard's volume keys.
+pub(crate) fn volume_shortcut(evdev_key: u32) -> Option<Action> {
+    /// `KEY_VOLUMEDOWN`, XKB keycode 122.
+    const VOLUME_DOWN: u32 = 114;
+    /// `KEY_VOLUMEUP`, XKB keycode 123.
+    const VOLUME_UP: u32 = 115;
+    match evdev_key {
+        VOLUME_DOWN => Some(Action::Shell(floaters_ipc::ShellShortcut::VolumeDown)),
+        VOLUME_UP => Some(Action::Shell(floaters_ipc::ShellShortcut::VolumeUp)),
+        _ => None,
+    }
+}
+
 /// Publishes `shortcut` for the shell on the output it applies to, bounded to the newest
 /// [`floaters_ipc::MAX_RECENT_SHORTCUTS`] events.
 fn publish_shell_shortcut(state: &mut State, shortcut: floaters_ipc::ShellShortcut) {
@@ -312,6 +327,13 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn volume_keys_are_the_headphones_xkb_codes() {
+        use floaters_ipc::ShellShortcut::{VolumeDown, VolumeUp};
+        assert_eq!(volume_shortcut(123 - 8), Some(Action::Shell(VolumeUp)));
+        assert_eq!(volume_shortcut(122 - 8), Some(Action::Shell(VolumeDown)));
+        assert_eq!(volume_shortcut(121 - 8), None);
+    }
     #[test]
     fn digit_shortcuts_need_super_alone_and_cover_one_through_nine() {
         let logo = ModifiersState {

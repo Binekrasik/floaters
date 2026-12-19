@@ -4,6 +4,7 @@ use crate::{
     groups::{GroupKey, TaskGroup},
     runtime::{DisplayId, ShellContext},
     service::Request,
+    status::audio::AudioRequest,
 };
 use floaters_ipc::{ShellShortcut, Snapshot, WindowAction};
 
@@ -226,6 +227,11 @@ impl Shell {
             }
             return;
         }
+        if let ShellShortcut::VolumeUp | ShellShortcut::VolumeDown = shortcut {
+            let up = shortcut == ShellShortcut::VolumeUp;
+            self.requests.audio(AudioRequest::Step { up });
+            return;
+        }
         let Some(display) = exact.or_else(|| self.panels.keys().next().copied()) else {
             return;
         };
@@ -242,7 +248,9 @@ impl Shell {
                     self.group_click(display, &key, cx);
                 }
             }
-            ShellShortcut::WindowMenu { .. } => {}
+            ShellShortcut::WindowMenu { .. }
+            | ShellShortcut::VolumeUp
+            | ShellShortcut::VolumeDown => {}
         }
     }
 

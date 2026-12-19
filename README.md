@@ -8,7 +8,7 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 - **Vulkan composition.** Adaptive compute and graphics composition, explicit synchronization (`linux-drm-syncobj-v1`), `fifo-v1`, `commit-timing-v1`, `wp_tearing_control_v1`, `wp_viewporter`, hardware cursor fast path, VRR, and per-output ICC gamma calibration.
 - **Fractional scaling.** Per-output scales in 1/120 steps from 1 to 3 that divide the mode into whole logical pixels, `wp_fractional_scale_v1` with `wl_surface` output enter/leave and preferred buffer scale, so clients draw 1:1 at 1.25, 1.5 or 4/3. Xwayland works in physical pixels at the largest output scale with `Xft.dpi` to match, so X11 windows draw 1:1 too; X11 apps that ignore the DPI draw at 1x and look smaller but sharp.
 - **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, workspaces, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
-- **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
+- **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), volume, microphone and battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
 - **Display and live config.** Graphical display settings (`floaters-display-settings`), live-reloading `config.toml` with 15-second confirmation trials for risky display changes, and private JSON IPC (`floatersctl`).
 - **X11 support.** Rootless Xwayland with Glamor/GLX acceleration, bidirectional clipboard, work-area publishing, and desktop controls.
@@ -24,7 +24,7 @@ cargo build --release --locked --workspace --bins --examples
 cargo test --workspace --locked
 ```
 
-For maximum optimization, `cargo build --profile dist --locked --workspace --bins` builds with fat LTO and `panic = "abort"`. Optional runtime tools are `Xwayland` (X11 apps) and `gio` (desktop entry launching).
+For maximum optimization, `cargo build --profile dist --locked --workspace --bins` builds with fat LTO and `panic = "abort"`. Building the shell needs the `libpulse` development files (`pulseaudio-libs-devel` on Fedora, `libpulse-dev` on Debian). Optional runtime tools are `Xwayland` (X11 apps) and `gio` (desktop entry launching).
 
 ## Quick start
 
@@ -77,6 +77,7 @@ sudo ./scripts/install-portal.sh
 | `Ctrl+Alt+Shift+Backspace` | Revert display trial or reset to safe defaults |
 | `Super` (tap) | Open or close Start (`--shell`) |
 | `Alt+Tab` / `Alt+Shift+Tab` | Open window switcher |
+| Volume up / down keys, headphone buttons or wheel | Change the output volume by 5% (`--shell`) |
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |
 | `Super+Left` / `Right` / `Up` / `Down` | Snap, maximize, restore, or minimize |
 | `Ctrl+Super+Left` / `Right` | Switch workspace |

@@ -1,16 +1,18 @@
-//! The status area between the notification area and the clock: system indicators, starting
-//! with the battery.
+//! The status area between the notification area and the clock: the microphone, the volume and
+//! the battery.
 //!
 //! [`Status`] holds what the indicators show. Worker threads report changes as
-//! [`StatusEvent`]s; [`power`] follows `UPower`'s display device. The taskbar gives the area one
-//! slot, [`measure_width`] wide, and draws it with [`paint`]. It hides when no indicator has
-//! anything to show, as on a desktop without a battery. The slot highlights and takes the
-//! pointer as one control, so quick settings can open from it later.
+//! [`StatusEvent`]s; [`power`] follows `UPower`'s display device and [`audio`] the default sound
+//! devices. The taskbar gives the area one slot, [`measure_width`] wide, and draws it with
+//! [`paint`]. It hides when no indicator has anything to show. The slot highlights and takes the
+//! pointer as one control.
+pub(crate) mod audio;
 pub(crate) mod power;
 
-use crate::{layout::BarDensity, locale::Strings};
+use crate::{icons, layout::BarDensity, locale::Strings};
+use audio::{AudioEvent, Device, Level};
 use thornyui::{
-    Bounds, Corners, FontWeight, Quad, Rgba, Scene, TextSystem, Theme,
+    Bounds, Corners, FontWeight, Glyphs, Icon, Quad, Rgba, Scene, TextSystem, Theme,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL},
 };
 
@@ -38,12 +40,18 @@ pub(crate) enum Charge {
 pub(crate) enum StatusEvent {
     /// The battery changed, or `None` when there is none to show.
     Battery(Option<Battery>),
+    /// A default sound device changed.
+    Audio(AudioEvent),
 }
 
 /// What the status area shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Status {
     pub(crate) battery: Option<Battery>,
+    /// The output's volume, or `None` without an output.
+    pub(crate) volume: Option<Level>,
+    /// The microphone's volume, or `None` without a microphone.
+    pub(crate) microphone: Option<Level>,
 }
 
 impl Status {
@@ -55,13 +63,43 @@ impl Status {
                 self.battery = battery;
                 changed
             }
+            StatusEvent::Audio(AudioEvent { device, level }) => {
+                let shown = match device {
+                    Device::Sink => &mut self.volume,
+                    Device::Source => &mut self.microphone,
+                };
+                let changed = *shown != level;
+                *shown = level;
+                changed
+            }
         }
     }
 
-    /// The tooltip, which also serves as the accessible value: "Charging, 85%".
+    /// The tooltip, which also serves as the accessible value: "Volume 40% · Charging, 85%".
     pub(crate) fn describe(&self, strings: &Strings) -> Option<String> {
+        let parts: Vec<String> = [
+            self.microphone.map(|level| {
+                describe_level(
+                    strings,
+                    level,
+                    &strings.microphone_level,
+                    &strings.microphone_muted,
+                )
+            }),
+            self.volume.map(|level| {
+                describe_level(strings, level, &strings.volume_level, &strings.volume_muted)
+            }),
+            self.describe_battery(strings),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    fn describe_battery(&self, strings: &Strings) -> Option<String> {
         let battery = self.battery?;
-        let percent = percent(strings, battery.percent);
+        let percent = percent(strings, battery.percent.into());
         let template = match battery.charge {
             Charge::Charging => &strings.battery_charging,
             Charge::Discharging => &strings.battery_discharging,
@@ -70,14 +108,51 @@ impl Status {
         };
         Some(Strings::fill(template, &[("percent", &percent)]))
     }
+
+    /// The sound devices' icons in reading order.
+    fn icons(&self) -> impl Iterator<Item = Icon> {
+        self.microphone
+            .map(microphone_icon)
+            .into_iter()
+            .chain(self.volume.map(volume_icon))
+    }
+}
+
+/// `level` filled into `template`, or `muted` as it is.
+fn describe_level(strings: &Strings, level: Level, template: &str, muted: &str) -> String {
+    if level.muted {
+        return muted.to_owned();
+    }
+    let percent = percent(strings, level.percent);
+    Strings::fill(template, &[("percent", &percent)])
+}
+
+/// The speaker for an output at `level`, with more waves the louder it is.
+pub(crate) fn volume_icon(level: Level) -> Icon {
+    match level.percent {
+        _ if level.muted => icons::VOLUME_OFF,
+        0 => icons::VOLUME_OFF,
+        1..=35 => icons::VOLUME_LOW,
+        36..=75 => icons::VOLUME_MEDIUM,
+        _ => icons::VOLUME_HIGH,
+    }
+}
+
+/// The microphone at `level`, struck through when it records nothing.
+pub(crate) fn microphone_icon(level: Level) -> Icon {
+    if level.muted || level.percent == 0 {
+        icons::MICROPHONE_MUTED
+    } else {
+        icons::MICROPHONE
+    }
 }
 
 /// `value` as a percentage in the shell's language: "85%" or "85 %".
-pub(crate) fn percent(strings: &Strings, value: u8) -> String {
+pub(crate) fn percent(strings: &Strings, value: u16) -> String {
     Strings::fill(&strings.percent, &[("value", &value.to_string())])
 }
 
-/// Sizes of the battery mark at one taskbar density, in logical pixels.
+/// Sizes of the indicators at one taskbar density, in logical pixels.
 struct Metrics {
     /// The body's outer width and height.
     body: (f32, f32),
@@ -89,6 +164,10 @@ struct Metrics {
     inset: f32,
     /// Space between the mark and the percentage.
     spacing: f32,
+    /// Side of the microphone and volume icons.
+    icon: f32,
+    /// Space between neighbouring indicators.
+    gap: f32,
     /// Space between the slot's edges and its content.
     padding: f32,
     /// Text size of the percentage.
@@ -105,6 +184,8 @@ impl Metrics {
                 terminal: (2.0, 4.0),
                 inset: 1.0,
                 spacing: 6.0,
+                icon: 16.0,
+                gap: 8.0,
                 padding: 8.0,
                 text: |theme| theme.text(TEXT_CONTROL),
             },
@@ -115,6 +196,8 @@ impl Metrics {
                 terminal: (2.0, 4.0),
                 inset: 1.0,
                 spacing: 4.0,
+                icon: 16.0,
+                gap: 6.0,
                 padding: 6.0,
                 text: |theme| {
                     let fits = (density_height(BarDensity::Compact) - 2.0) / LINE_HEIGHT;
@@ -144,16 +227,21 @@ pub(crate) fn measure_width(
     density: BarDensity,
     text: &mut TextSystem,
 ) -> u32 {
-    let Some(battery) = status.battery else {
+    let metrics = Metrics::of(density);
+    let battery = status.battery.map(|battery| {
+        let label = text.measure(
+            &percent(strings, battery.percent.into()),
+            (metrics.text)(theme),
+            FontWeight::MEDIUM,
+        );
+        metrics.mark_width() + metrics.spacing + label
+    });
+    let widths = status.icons().map(|_| metrics.icon).chain(battery);
+    // Every indicator but the first has a gap before it.
+    let Some(content) = widths.reduce(|total, width| total + metrics.gap + width) else {
         return 0;
     };
-    let metrics = Metrics::of(density);
-    let label = text.measure(
-        &percent(strings, battery.percent),
-        (metrics.text)(theme),
-        FontWeight::MEDIUM,
-    );
-    let width = metrics.padding * 2.0 + metrics.mark_width() + metrics.spacing + label;
+    let width = metrics.padding * 2.0 + content;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -163,40 +251,86 @@ pub(crate) fn measure_width(
     width
 }
 
-/// Draws the indicators centred in `bounds`: a white battery filled to its charge, then its
-/// percentage.
+/// Draws the indicators centred in `bounds`: the microphone, the volume, then a white battery
+/// filled to its charge and its percentage.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the paint context, the state and where it goes"
+)]
 pub(crate) fn paint(
     scene: &mut Scene,
     text: &mut TextSystem,
+    glyphs: &mut Glyphs,
     theme: &Theme,
     strings: &Strings,
     status: &Status,
     density: BarDensity,
     bounds: Bounds,
 ) {
-    let Some(battery) = status.battery else {
-        return;
-    };
     let metrics = Metrics::of(density);
     let size = (metrics.text)(theme);
-    let label = text.shape(
-        &percent(strings, battery.percent),
-        size,
-        FontWeight::MEDIUM,
-        scene.scale(),
-    );
-    let content = metrics.mark_width() + metrics.spacing + label.width();
+    let battery = status.battery.map(|battery| {
+        let label = text.shape(
+            &percent(strings, battery.percent.into()),
+            size,
+            FontWeight::MEDIUM,
+            scene.scale(),
+        );
+        (battery, label)
+    });
+    let icons: Vec<Icon> = status.icons().collect();
+    let battery_width = battery
+        .as_ref()
+        .map(|(_, label)| metrics.mark_width() + metrics.spacing + label.width());
+    let Some(content) = icons
+        .iter()
+        .map(|_| metrics.icon)
+        .chain(battery_width)
+        .reduce(|total, width| total + metrics.gap + width)
+    else {
+        return;
+    };
     let rtl = theme.is_rtl();
     let left = bounds.x + (bounds.width - content) / 2.0;
-    let (mark_x, label_x) = if rtl {
-        (left + label.width() + metrics.spacing, left)
-    } else {
-        (left, left + metrics.mark_width() + metrics.spacing)
+    // Where an indicator `width` wide goes when `before` already sits between it and the start.
+    let place = |before: f32, width: f32| {
+        if rtl {
+            left + content - before - width
+        } else {
+            left + before
+        }
     };
     let centre = bounds.y + bounds.height / 2.0;
-    // The mark's straight edges sit on whole physical pixels, so its outline stays sharp.
+    // Straight edges sit on whole physical pixels, so outlines stay sharp.
     let scale = scene.scale();
     let snap = |value: f32| (value * scale).round() / scale;
+    let mut before = 0.0;
+    for icon in icons {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "icon sizes are small and scale factors positive"
+        )]
+        let physical = (metrics.icon * scale).ceil() as u32;
+        if let Some(mask) = glyphs.icon(icon, physical.max(1)) {
+            let at = Bounds::new(
+                snap(place(before, metrics.icon)),
+                snap(centre - metrics.icon / 2.0),
+                metrics.icon,
+                metrics.icon,
+            );
+            scene.mask(at, &mask, WHITE);
+        }
+        before += metrics.icon + metrics.gap;
+    }
+    let Some((battery, label)) = battery else {
+        return;
+    };
+    let mark_x = place(before, metrics.mark_width());
+    let label_x = place(
+        before + metrics.mark_width() + metrics.spacing,
+        label.width(),
+    );
     let mark_top = snap(centre - metrics.body.1 / 2.0);
     paint_battery(
         scene,
@@ -315,6 +449,7 @@ mod tests {
                     percent: 42,
                     charge,
                 }),
+                ..Status::default()
             }
             .describe(&strings)
         };
@@ -328,5 +463,67 @@ mod tests {
         assert_eq!(Status::default().describe(&strings), None);
         let czech = Locale::resolve("cs").strings;
         assert_eq!(percent(&czech, 7), "7\u{a0}%");
+    }
+    fn level(percent: u16) -> Level {
+        Level {
+            percent,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn the_volume_icon_has_four_steps_and_the_microphone_two() {
+        for (percent, icon) in [
+            (0, icons::VOLUME_OFF),
+            (1, icons::VOLUME_LOW),
+            (35, icons::VOLUME_LOW),
+            (36, icons::VOLUME_MEDIUM),
+            (75, icons::VOLUME_MEDIUM),
+            (76, icons::VOLUME_HIGH),
+            (100, icons::VOLUME_HIGH),
+            (150, icons::VOLUME_HIGH),
+        ] {
+            assert_eq!(volume_icon(level(percent)).name(), icon.name(), "{percent}");
+        }
+        let muted = Level {
+            percent: 80,
+            muted: true,
+        };
+        assert_eq!(volume_icon(muted).name(), icons::VOLUME_OFF.name());
+        assert_eq!(microphone_icon(level(1)).name(), icons::MICROPHONE.name());
+        for silent in [level(0), muted] {
+            assert_eq!(
+                microphone_icon(silent).name(),
+                icons::MICROPHONE_MUTED.name()
+            );
+        }
+    }
+
+    #[test]
+    fn the_slot_holds_every_indicator_and_the_tooltip_names_them() {
+        let strings = strings();
+        let theme = Theme::new(thornyui::ThemeOptions::default());
+        let mut text = TextSystem::bundled_only();
+        let mut width = |status: &Status| {
+            measure_width(&theme, &strings, status, BarDensity::Regular, &mut text)
+        };
+        let mut status = Status::default();
+        assert_eq!(width(&status), 0);
+        status.volume = Some(level(40));
+        assert_eq!(width(&status), 16 + 16);
+        status.microphone = Some(Level {
+            percent: 70,
+            muted: true,
+        });
+        assert_eq!(width(&status), 16 + 16 + 8 + 16);
+        status.battery = Some(Battery {
+            percent: 85,
+            charge: Charge::Charging,
+        });
+        assert!(width(&status) > 16 + 16 + 8 + 16 + 8 + 22);
+        assert_eq!(
+            status.describe(&strings).as_deref(),
+            Some("Microphone muted · Volume 40% · Charging, 85%")
+        );
     }
 }

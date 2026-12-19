@@ -320,6 +320,8 @@ pub(crate) struct State {
     pub(crate) last_caption_hover: Option<(WindowId, crate::actions::Action)>,
     pub(crate) title_bar_click: Option<crate::input::TitleBarClick>,
     pub(crate) shortcut_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// Repeats the volume key that was pressed last while it stays held.
+    pub(crate) key_repeat: Option<RegistrationToken>,
     /// A Super key held since nothing else was pressed; its release opens Start.
     pub(crate) super_tap: Option<smithay::backend::input::Keycode>,
     /// Pressed buttons whose release belongs to the popup dismissal that consumed the press.
@@ -499,6 +501,7 @@ impl State {
             last_caption_hover: None,
             title_bar_click: None,
             shortcut_keys: std::collections::HashSet::new(),
+            key_repeat: None,
             super_tap: None,
             consumed_buttons: std::collections::HashSet::new(),
             shell_shortcuts: std::collections::VecDeque::new(),

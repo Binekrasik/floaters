@@ -97,7 +97,12 @@ Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_windo
 
 ### Status area
 
-Between the notification area and the clock, the status area shows a white battery filled to its charge and the percentage. It follows UPower's display device on the system D-Bus (`PropertiesChanged` signals, no polling) and is left out when there is no battery, as on a desktop, or no UPower. Hovering shows the charge state ("Charging, 85%", "Fully charged"); right-click opens the taskbar menu. The area is one control so quick settings can open from it.
+Between the notification area and the clock, the status area shows the microphone, the volume and the battery. It is one control; hovering describes everything in it ("Microphone muted · Volume 40% · Charging, 85%") and right-click opens the taskbar menu.
+
+- **Volume and microphone.** The speaker has four icons: muted or 0%, 1-35%, 36-75% and above 75%. The microphone has two: recording, and muted or at 0%. Both follow the default devices of the PulseAudio or PipeWire server through `libpulse`, which reports changes made by any program. A device that doesn't exist is left out; without a server both are, and the shell connects again every 2 seconds.
+- **Battery.** A white battery filled to its charge and the percentage, from UPower's display device on the system D-Bus (`PropertiesChanged` signals, no polling). It is left out when there is no battery, as on a desktop, or no UPower.
+
+The volume keys (XKB keycodes 123 and 122), which headphone buttons and wheels send too, turn the default output up and down in steps of 5%, up to 100%, and repeat while held. Turning up also unmutes. They work with any modifier held, over fullscreen windows and Alt+Tab, but not over a secure prompt. The compositor only takes them while a taskbar is on screen; otherwise applications get them.
 
 ### System tray
 

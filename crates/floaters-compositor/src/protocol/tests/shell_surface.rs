@@ -405,3 +405,53 @@ fn start_brings_the_taskbar_back_over_a_fullscreen_window() -> anyhow::Result<()
     assert!(!visible(&state, &taskbar));
     Ok(())
 }
+
+#[test]
+fn volume_keys_go_to_the_shell_only_while_it_has_a_taskbar() -> anyhow::Result<()> {
+    use floaters_ipc::ShellShortcut::{VolumeDown, VolumeUp};
+    use smithay::backend::input::KeyState;
+
+    let mut display = Display::<State>::new()?;
+    let (mut event_loop, mut state) = state_with_output(&display)?;
+    let press = |state: &mut State, code: u32| {
+        state.keyboard_input(code.into(), KeyState::Pressed, 0);
+    };
+    let release = |state: &mut State, code: u32| {
+        state.keyboard_input(code.into(), KeyState::Released, 0);
+    };
+    press(&mut state, 123);
+    release(&mut state, 123);
+    assert!(state.shell_shortcuts.is_empty(), "applications get the key");
+
+    let mut taskbar = Popup::on_layer(&mut display, &mut state, "floaters-taskbar", TOP_LAYER)?;
+    taskbar.commit()?;
+    display.dispatch_clients(&mut state)?;
+    mark_mapped(&mut state, &taskbar);
+    press(&mut state, 123);
+    release(&mut state, 123);
+    press(&mut state, 122);
+    let sent = |state: &State| -> Vec<floaters_ipc::ShellShortcut> {
+        state
+            .shell_shortcuts
+            .iter()
+            .map(|event| event.shortcut)
+            .collect()
+    };
+    assert_eq!(sent(&state), [VolumeUp, VolumeDown]);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.shell_shortcuts.len() < 4 && std::time::Instant::now() < deadline {
+        event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state)?;
+    }
+    assert_eq!(
+        sent(&state),
+        [VolumeUp, VolumeDown, VolumeDown, VolumeDown],
+        "a held key repeats"
+    );
+    release(&mut state, 122);
+    while state.key_repeat.is_some() && std::time::Instant::now() < deadline {
+        event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state)?;
+    }
+    assert_eq!(state.shell_shortcuts.len(), 4, "release ends the repeats");
+    Ok(())
+}

@@ -1,4 +1,4 @@
-//! The shell's menu icons.
+//! The shell's menu and status icons.
 //!
 //! Every icon follows [`thornyui::menu`]'s icon style: a 16-unit SVG of 1-unit outlines with round
 //! caps and joins. Axis-aligned strokes sit on half units, so they cover whole pixels at 16
@@ -48,6 +48,18 @@ pub(crate) const RENAME: Icon = icon!("rename");
 pub(crate) const PLUS: Icon = icon!("plus");
 /// The taskbar's own settings.
 pub(crate) const TASKBAR: Icon = icon!("taskbar");
+/// An output that is muted or at 0 %.
+pub(crate) const VOLUME_OFF: Icon = icon!("volume-off");
+/// An output from 1 to 35 %.
+pub(crate) const VOLUME_LOW: Icon = icon!("volume-low");
+/// An output from 36 to 75 %.
+pub(crate) const VOLUME_MEDIUM: Icon = icon!("volume-medium");
+/// An output above 75 %.
+pub(crate) const VOLUME_HIGH: Icon = icon!("volume-high");
+/// A microphone that records.
+pub(crate) const MICROPHONE: Icon = icon!("microphone");
+/// A microphone that is muted or at 0 %.
+pub(crate) const MICROPHONE_MUTED: Icon = icon!("microphone-muted");
 
 #[cfg(test)]
 mod tests {
@@ -58,8 +70,28 @@ mod tests {
     fn every_icon_rasterizes_with_visible_coverage() {
         let mut glyphs = Glyphs::new();
         for icon in [
-            LAUNCH, NEW_WINDOW, PIN, UNPIN, MINIMIZE, MAXIMIZE, RESTORE, CLOSE, ON_TOP, WINDOWS,
-            REPLACE, TRASH, MOVE, RENAME, PLUS, TASKBAR,
+            LAUNCH,
+            NEW_WINDOW,
+            PIN,
+            UNPIN,
+            MINIMIZE,
+            MAXIMIZE,
+            RESTORE,
+            CLOSE,
+            ON_TOP,
+            WINDOWS,
+            REPLACE,
+            TRASH,
+            MOVE,
+            RENAME,
+            PLUS,
+            TASKBAR,
+            VOLUME_OFF,
+            VOLUME_LOW,
+            VOLUME_MEDIUM,
+            VOLUME_HIGH,
+            MICROPHONE,
+            MICROPHONE_MUTED,
         ] {
             let mask = glyphs.icon(icon, 16).expect("a bundled icon parses");
             let covered = (0..16)

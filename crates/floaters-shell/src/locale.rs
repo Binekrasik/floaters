@@ -84,6 +84,10 @@ pub(crate) struct Strings {
     pub(crate) battery_discharging: String,
     pub(crate) battery_full: String,
     pub(crate) battery_plugged: String,
+    pub(crate) volume_level: String,
+    pub(crate) volume_muted: String,
+    pub(crate) microphone_level: String,
+    pub(crate) microphone_muted: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

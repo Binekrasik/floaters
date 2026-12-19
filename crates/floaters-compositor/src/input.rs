@@ -30,15 +30,21 @@ use smithay::{
         },
     },
     reexports::{
+        calloop::timer::{TimeoutAction, Timer},
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
     wayland::tablet_manager::TabletDescriptor,
 };
+use std::time::Duration;
 
 const RESTORE_DRAG_THRESHOLD: f64 = 8.0;
 const DOUBLE_CLICK_INTERVAL_MS: u32 = 400;
+/// How long a volume key is held before it repeats.
+const KEY_REPEAT_DELAY: Duration = Duration::from_millis(400);
+/// Time between repeats of a held volume key.
+const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 
 pub(crate) struct TitleBarClick {
     id: WindowId,
@@ -544,6 +550,7 @@ impl State {
         let mut switcher_key = None;
         let layouts_open = self.keyboard_layouts.is_open();
         let mut layout_key = None;
+        let mut volume_key = false;
         let action = keyboard.input(
             self,
             keycode,
@@ -585,6 +592,19 @@ impl State {
                 if crate::actions::is_recovery_shortcut(modifiers, key.modified_sym().raw()) {
                     configuration_recovery = true;
                     return FilterResult::Intercept(None);
+                }
+                // The volume keys work over everything but a secure prompt.
+                // XKB keycodes are evdev codes offset by 8.
+                let volume = key
+                    .raw_code()
+                    .raw()
+                    .checked_sub(8)
+                    .and_then(crate::actions::volume_shortcut)
+                    .filter(|_| data.taskbar_mapped());
+                if volume.is_some() {
+                    data.super_tap = None;
+                    volume_key = true;
+                    return FilterResult::Intercept(volume);
                 }
                 let action = crate::actions::shortcut(modifiers, key.modified_sym().raw()).filter(
                     |action| {
@@ -727,6 +747,9 @@ impl State {
             && let Some(Some(action)) = action
         {
             self.shortcut_keys.insert(keycode);
+            if volume_key {
+                self.repeat_while_held(keycode, action);
+            }
             self.apply_action(action, None);
         }
         if !keyboard.modifier_state().alt {
@@ -739,6 +762,28 @@ impl State {
             self.publish_super_tap();
         }
     }
+
+    /// Runs `action` again and again until `keycode` is released or another volume key takes over.
+    fn repeat_while_held(&mut self, keycode: smithay::backend::input::Keycode, action: Action) {
+        if let Some(token) = self.key_repeat.take() {
+            self.handle.remove(token);
+        }
+        let timer = Timer::from_duration(KEY_REPEAT_DELAY);
+        match self.handle.insert_source(timer, move |_, (), state| {
+            if !state.shortcut_keys.contains(&keycode) {
+                state.key_repeat = None;
+                return TimeoutAction::Drop;
+            }
+            state.apply_action(action, None);
+            TimeoutAction::ToDuration(KEY_REPEAT_INTERVAL)
+        }) {
+            Ok(token) => self.key_repeat = Some(token),
+            Err(error) => {
+                tracing::warn!(error = ?error.error, "register volume key repeat timer");
+            }
+        }
+    }
+
     pub(crate) fn release_keyboard_input(&mut self) {
         self.super_tap = None;
         self.finish_switcher(false);

@@ -949,6 +949,7 @@ pub(crate) fn paint(
         crate::status::paint(
             scene,
             text,
+            glyphs,
             &theme,
             shell.strings(),
             &shell.status,

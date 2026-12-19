@@ -18,6 +18,7 @@ floaters-protocols = { workspace = true, features = ["client"] }
 floaters-icons = { path = "../floaters-icons" }
 futures-lite = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libpulse-binding = "2.30"
 pollster = "1"
 pure-rust-locales = "0.8"
 raw-window-handle = "0.6"

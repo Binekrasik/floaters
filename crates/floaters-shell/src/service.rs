@@ -13,11 +13,15 @@
 //! A third worker owns `shell.toml`: it saves the newest preferences atomically and watches the
 //! file for user edits, sending a valid new state or a notice that keeps the last valid one.
 //!
-//! The full shell also runs the notification area's D-Bus host and the status area's battery
-//! watcher, each on a thread of its own.
+//! The full shell also runs the notification area's D-Bus host and the status area's battery and
+//! volume watchers, each on a thread of its own.
 use crate::{
     ipc::{self, Watch, WatchEvent},
     preferences::{self, FileStamp, Preferences},
+    status::{
+        self,
+        audio::{self, AudioRequest, AudioRequests},
+    },
     tray::{self, TrayEvent, TrayRequest},
 };
 use anyhow::Error;
@@ -128,7 +132,7 @@ pub(crate) enum Event {
     /// The notification area changed.
     Tray(TrayEvent),
     /// A status indicator changed.
-    Status(crate::status::StatusEvent),
+    Status(status::StatusEvent),
     /// The compositor IPC failed in a way the shell cannot recover from.
     Fatal(Error),
 }
@@ -140,6 +144,8 @@ pub(crate) struct Requests {
     saves: Latest<String>,
     /// The notification area's requests; `None` when the shell runs without one.
     tray: Option<async_channel::Sender<TrayRequest>>,
+    /// The audio server's requests; `None` when the shell runs without a status area.
+    audio: Option<AudioRequests>,
 }
 
 impl Requests {
@@ -160,6 +166,13 @@ impl Requests {
     pub(crate) fn tray(&self, request: TrayRequest) {
         if let Some(tray) = &self.tray {
             let _ = tray.try_send(request);
+        }
+    }
+
+    /// Queues `request` for the audio server. A full queue drops it, as for the tray.
+    pub(crate) fn audio(&self, request: AudioRequest) {
+        if let Some(audio) = &self.audio {
+            audio.send(request);
         }
     }
 }
@@ -192,11 +205,11 @@ pub(crate) struct Service {
 }
 
 impl Service {
-    /// Starts the workers; `desktop` adds the notification area and battery threads of the full
-    /// shell.
+    /// Starts the workers; `desktop` adds the notification area, battery and volume threads of
+    /// the full shell.
     ///
     /// # Errors
-    /// Returns an error when the OS refuses to create a worker thread.
+    /// Returns an error when the OS refuses to create a worker thread or the audio queue.
     pub(crate) fn start(
         socket: PathBuf,
         preferences_path: Option<PathBuf>,
@@ -215,80 +228,71 @@ impl Service {
         };
         let settings_events = event_sender.clone();
         let tray_events = event_sender.clone();
-        let status_events = event_sender.clone();
+        let power_events = event_sender.clone();
+        let audio_events = event_sender.clone();
         let mut service = Self {
             stop: Arc::clone(&stop),
-            threads: Vec::with_capacity(4),
+            threads: Vec::with_capacity(6),
         };
-        let tray = if desktop {
-            let (sender, receiver) = async_channel::bounded(REQUEST_CAPACITY);
-            let stop = Arc::clone(&stop);
-            service
-                .threads
-                .push(
-                    thread::Builder::new()
-                        .name("shell-tray".into())
-                        .spawn(move || {
-                            tray::host::run(
-                                |event| tray_events.send(Event::Tray(event)),
-                                &receiver,
-                                &stop,
-                            );
-                        })?,
-                );
-            Some(sender)
-        } else {
-            None
-        };
+        let (mut tray, mut audio) = (None, None);
         if desktop {
-            let stop = Arc::clone(&stop);
-            service
-                .threads
-                .push(
-                    thread::Builder::new()
-                        .name("shell-power".into())
-                        .spawn(move || {
-                            crate::status::power::run(
-                                |event| status_events.send(Event::Status(event)),
-                                &stop,
-                            );
-                        })?,
-                );
+            let (sender, receiver) = async_channel::bounded(REQUEST_CAPACITY);
+            tray = Some(sender);
+            service.spawn("shell-tray", {
+                let stop = Arc::clone(&stop);
+                move || {
+                    tray::host::run(
+                        |event| tray_events.send(Event::Tray(event)),
+                        &receiver,
+                        &stop,
+                    );
+                }
+            })?;
+            service.spawn("shell-power", {
+                let stop = Arc::clone(&stop);
+                move || {
+                    status::power::run(|event| power_events.send(Event::Status(event)), &stop);
+                }
+            })?;
+            let (sender, inbox) = audio::channel()?;
+            audio = Some(sender);
+            service.spawn("shell-audio", {
+                let stop = Arc::clone(&stop);
+                move || {
+                    audio::run(
+                        |event| audio_events.send(Event::Status(event)),
+                        &inbox,
+                        &stop,
+                    );
+                }
+            })?;
         }
-        service.threads.push({
+        service.spawn("shell-requests", {
             let socket = socket.clone();
             let stop = Arc::clone(&stop);
             let events = event_sender.clone();
-            thread::Builder::new()
-                .name("shell-requests".into())
-                .spawn(move || run_requests(&socket, &request_receiver, &stop, &events))?
-        });
-        service
-            .threads
-            .push(thread::Builder::new().name("shell-watch".into()).spawn({
-                let stop = Arc::clone(&stop);
-                let snapshots = snapshots.clone();
-                let ping = ping.clone();
-                move || {
-                    let watcher = Watcher {
-                        socket: &socket,
-                        stop: &stop,
-                        snapshots: &snapshots,
-                        ping: &ping,
-                        events: &event_sender,
-                    };
-                    watcher.run();
-                }
-            })?);
-        if let Some(path) = preferences_path {
+            move || run_requests(&socket, &request_receiver, &stop, &events)
+        })?;
+        service.spawn("shell-watch", {
             let stop = Arc::clone(&stop);
+            let snapshots = snapshots.clone();
+            let ping = ping.clone();
+            move || {
+                let watcher = Watcher {
+                    socket: &socket,
+                    stop: &stop,
+                    snapshots: &snapshots,
+                    ping: &ping,
+                    events: &event_sender,
+                };
+                watcher.run();
+            }
+        })?;
+        if let Some(path) = preferences_path {
             let saves = saves.clone();
-            let events = settings_events;
-            service.threads.push(
-                thread::Builder::new()
-                    .name("shell-settings".into())
-                    .spawn(move || run_settings(&path, &saves, &stop, &events))?,
-            );
+            service.spawn("shell-settings", move || {
+                run_settings(&path, &saves, &stop, &settings_events);
+            })?;
         }
         Ok((
             service,
@@ -296,9 +300,17 @@ impl Service {
                 queue: request_sender,
                 saves,
                 tray,
+                audio,
             },
             ServiceChannels { snapshots, events },
         ))
+    }
+
+    /// Runs `body` on a thread this service joins.
+    fn spawn(&mut self, name: &str, body: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        let thread = thread::Builder::new().name(name.to_owned()).spawn(body)?;
+        self.threads.push(thread);
+        Ok(())
     }
 }
 
