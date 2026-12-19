@@ -4,7 +4,9 @@
 //! paints. Incoming AT-SPI actions cross from the D-Bus thread on a bounded channel (capacity
 //! [`ACTION_CAPACITY`], dropping newest when full so assistive traffic can never stall or grow
 //! without bound) and wake the main `calloop` loop.
-use crate::{groups::GroupKey, layout::StartTab, runtime::SurfaceId, start::TileRef};
+use crate::{
+    groups::GroupKey, layout::StartTab, runtime::SurfaceId, start::TileRef, status::audio::Device,
+};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Live, Node,
     NodeId, Rect as A11yRect, Role, Tree, TreeId, TreeUpdate,
@@ -38,6 +40,12 @@ pub(crate) enum A11yTarget {
     TaskbarShowDesktop,
     /// The chevron that opens the tray drawer.
     TrayChevron,
+    /// The status area, which opens the sound panel.
+    TaskbarStatus,
+    /// A device's mute button in the sound panel.
+    SoundMute(Device),
+    /// A device's volume slider.
+    SoundSlider(Device),
     /// A tray icon, by its address.
     TrayItem(String),
     MenuRow {

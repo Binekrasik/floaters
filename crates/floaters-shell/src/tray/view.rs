@@ -332,6 +332,7 @@ impl Shell {
             return;
         }
         self.close_tray_drawer(cx);
+        self.close_sound_panel(cx);
         self.hide_bar_tooltip(cx);
         self.close_all_menus(cx);
         self.close_picker(cx);

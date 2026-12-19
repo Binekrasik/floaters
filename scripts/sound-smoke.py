@@ -4,9 +4,10 @@
 Starts PipeWire and its PulseAudio server in the isolated headless compositor's own runtime
 directory, with a null output and a null microphone. Its WirePlumber has every hardware monitor
 turned off, so nothing opens a real sound device, and the running desktop's server is never
-reached. It checks that the status
-area shows the devices, that the icons follow changes other programs make, and that the volume
-keys turn the output up and down. Captures of the taskbar's end land in the artifacts directory.
+reached. It checks that the status area shows the devices, that the icons follow changes other
+programs make, that the volume keys turn the output up and down, that the volume slider comes and
+goes with changes, and that the sound panel's sliders and mute buttons work. Captures land in the
+artifacts directory.
 """
 import argparse
 import importlib.util
@@ -20,8 +21,20 @@ import tempfile
 import time
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+KEY_ESCAPE = 1
+KEY_T = 20
+KEY_ENTER = 28
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_END = 107
 KEY_VOLUMEDOWN = 114
 KEY_VOLUMEUP = 115
+KEY_LEFTMETA = 125
+# The panel's measures in the shell's sound.rs, at the default text size.
+MARGIN = 24
+PADDING = 8
+GAP = 8
+ROW = 36
 NO_HARDWARE = """
 wireplumber.profiles = {
   main = {
@@ -95,6 +108,157 @@ def differs(a, b):
     return a.size != b.size or a.tobytes() != b.tobytes()
 
 
+def popup(compositor, namespace):
+    """The geometry of the layer surface called `namespace` on the first output, or None."""
+    return next(
+        (
+            layer["geometry"]
+            for layer in compositor.snapshot()["layers"]
+            if (layer["namespace"], layer["output"]) == (namespace, 1)
+        ),
+        None,
+    )
+
+
+def check_slider(compositor, sound):
+    """The volume slider shows for a change and leaves by itself, but not from under the pointer."""
+
+    def gone():
+        return popup(compositor, "floaters-volume") is None
+
+    compositor.wait_for(gone, "the slider leaves after the last key")
+    sound.pactl("set-source-volume", "mic", "45%")
+    time.sleep(0.5)
+    assert gone(), "the microphone doesn't show the slider"
+    sound.pactl("set-sink-volume", "out", "62%")
+    x, y, width, height = compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "slider for a change")
+    shown = time.monotonic()
+    time.sleep(0.4)
+    compositor.capture("Headless-1", "slider.png")
+    compositor.wait_for(gone, "the slider leaves")
+    assert 1.0 < time.monotonic() - shown < 3.0, "the slider stays about 1.5 s"
+
+    # At the top of the range a key moves nothing and still shows the slider.
+    sound.pactl("set-sink-volume", "out", "100%")
+    compositor.wait_for(lambda: not gone(), "slider at 100 %")
+    compositor.wait_for(gone, "the slider leaves again")
+    compositor.key(KEY_VOLUMEUP)
+    compositor.wait_for(lambda: not gone(), "slider for a key at the limit")
+    compositor.test_input({"type": "motion", "x": x + width / 2, "y": y + height / 2})
+    time.sleep(2.5)
+    assert not gone(), "the slider stays under the pointer"
+    compositor.click(x + width / 2, y + height / 2)
+    compositor.wait_for(lambda: 35 < sound.volume("sink", "out") < 65, "a click on the slider")
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    compositor.wait_for(gone, "the slider leaves after the pointer")
+    print("volume slider: ok")
+
+
+def check_panel(compositor, sound):
+    """Clicking the status area opens both sliders with their mute buttons."""
+    screen_width, screen_height = compositor.capture("Headless-1", "before-panel.png").size
+    status = (screen_width - 125, screen_height - 22)
+
+    def panel():
+        return popup(compositor, "floaters-sound")
+
+    def open_panel():
+        compositor.click(*status)
+        return compositor.wait_for(panel, "the panel opens")
+
+    x, y, _, _ = open_panel()
+    time.sleep(0.5)
+    compositor.capture("Headless-1", "panel.png")
+    # The shadow margin is the same on the left, right and top.
+    left, top = x + MARGIN, y + MARGIN
+    rows = [("sink", "out", top + PADDING + ROW / 2), ("source", "mic", top + PADDING + ROW * 1.5 + GAP)]
+    for kind, name, row in rows:
+        before = sound.muted(kind, name)
+        for expected in (not before, before):
+            compositor.click(left + PADDING + ROW / 2, row)
+            compositor.wait_for(lambda: sound.muted(kind, name) == expected, f"{name} mute button")
+            time.sleep(0.3)
+            compositor.capture("Headless-1", f"panel-{name}-{'muted' if expected else 'on'}.png")
+
+        # A drag with many steps ends where the pointer does, with no reading pulling it back.
+        sound.pactl(f"set-{kind}-mute", name, "1")
+        time.sleep(0.3)
+        start = left + PADDING + ROW + GAP + 40
+        compositor.test_input({"type": "motion", "x": start, "y": row})
+        compositor.test_input({"type": "button", "code": 0x110, "pressed": True})
+        for step in range(60):
+            compositor.test_input({"type": "motion", "x": start + step * 2, "y": row})
+        time.sleep(0.5)
+        held = sound.volume(kind, name)
+        assert 50 < held < 100, f"{name} dragged to {held} %"
+        compositor.test_input({"type": "motion", "x": start - 400, "y": row})
+        compositor.wait_for(lambda: sound.volume(kind, name) == 0, f"{name} dragged to 0")
+        compositor.test_input({"type": "motion", "x": start + 60, "y": row})
+        compositor.test_input({"type": "button", "code": 0x110, "pressed": False})
+        compositor.wait_for(lambda: 20 < sound.volume(kind, name) < 80, f"{name} dragged back")
+        # Dragging unmutes the output and leaves the microphone muted.
+        assert sound.muted(kind, name) == (kind == "source")
+        assert popup(compositor, "floaters-volume") is None, "the panel already shows the change"
+    time.sleep(0.5)
+    compositor.capture("Headless-1", "panel-dragged.png")
+
+    compositor.key(KEY_ESCAPE)
+    compositor.wait_for(lambda: panel() is None, "Escape closes the panel")
+    open_panel()
+    compositor.click(*status)
+    compositor.wait_for(lambda: panel() is None, "the status area closes the panel")
+    open_panel()
+    compositor.click(600.0, 300.0)
+    compositor.wait_for(lambda: panel() is None, "a click elsewhere closes the panel")
+    compositor.key(KEY_VOLUMEUP)
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "slider before the panel")
+    open_panel()
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "the panel replaces the slider")
+    compositor.key(KEY_ESCAPE)
+    compositor.wait_for(lambda: panel() is None, "Escape closes the panel again")
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    sound.pactl("set-source-mute", "mic", "0")
+    print("sound panel: ok")
+
+
+def check_keyboard(compositor, sound):
+    """Super+T reaches the status area, and the panel's first slider takes the arrow keys."""
+    sound.pactl("set-sink-volume", "out", "50%")
+    compositor.chord(KEY_LEFTMETA, KEY_T)
+    time.sleep(0.3)
+    # Last comes the show-desktop button, then the status area before it.
+    compositor.key(KEY_END)
+    compositor.key(KEY_LEFT)
+    compositor.key(KEY_ENTER)
+    compositor.wait_for(lambda: popup(compositor, "floaters-sound"), "Enter opens the panel")
+    time.sleep(0.7)
+    compositor.key(KEY_RIGHT)
+    compositor.wait_for(lambda: sound.volume("sink", "out") == 51, "an arrow key moves the slider")
+    compositor.capture("Headless-1", "panel-keyboard.png")
+    compositor.key(KEY_ESCAPE)
+    compositor.wait_for(lambda: popup(compositor, "floaters-sound") is None, "Escape closes the panel")
+    print("keyboard: ok")
+
+
+def check_fullscreen(compositor, profile):
+    """The slider shows over a fullscreen window, without the taskbar."""
+    client = compositor.launch([str(REPOSITORY / "target" / profile / "examples" / "window")])
+    window = compositor.wait_for(lambda: compositor.snapshot()["windows"], "a window")[0]["id"]
+    response = compositor.request({"type": "action", "action": "fullscreen", "window": window})
+    assert response["error"] is None, response
+    compositor.wait_for(lambda: popup(compositor, "floaters-taskbar") is None, "the taskbar leaves")
+    compositor.key(KEY_VOLUMEDOWN)
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "slider over fullscreen")
+    assert popup(compositor, "floaters-taskbar") is None
+    time.sleep(0.5)
+    compositor.capture("Headless-1", "slider-fullscreen.png")
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "the slider leaves fullscreen")
+    client.terminate()
+    compositor.wait_for(lambda: not compositor.snapshot()["windows"], "the window closes")
+    compositor.wait_for(lambda: popup(compositor, "floaters-taskbar"), "the taskbar comes back")
+    print("fullscreen: ok")
+
+
 def run(profile, artifacts):
     smoke = load("output-config-smoke")
     os.environ.pop("PULSE_SERVER", None)
@@ -153,6 +317,11 @@ def run(profile, artifacts):
         compositor.wait_for(lambda: sound.volume("sink", "out") == 100, "a held key repeats")
         compositor.test_input({"type": "key", "code": KEY_VOLUMEUP, "pressed": False})
         print("volume keys: ok")
+
+        check_fullscreen(compositor, profile)
+        check_slider(compositor, sound)
+        check_panel(compositor, sound)
+        check_keyboard(compositor, sound)
 
         last = settle("before-restart")
         sound.close()

@@ -53,7 +53,12 @@ const TASKBAR_NAMESPACE: &str = "floaters-taskbar";
 /// Namespace of the window-picker surface, over which the compositor draws preview sessions.
 pub(crate) const PICKER_NAMESPACE: &str = "floaters-picker";
 /// Shell popups that close on outside clicks, Alt+Tab and workspace changes.
-const POPUP_NAMESPACES: [&str; 3] = ["floaters-launcher", "floaters-menu", PICKER_NAMESPACE];
+const POPUP_NAMESPACES: [&str; 4] = [
+    "floaters-launcher",
+    "floaters-menu",
+    PICKER_NAMESPACE,
+    "floaters-sound",
+];
 /// Layers the shell may give keyboard focus without an exclusive grab.
 const FOCUSABLE_NAMESPACES: [&str; 2] = [TASKBAR_NAMESPACE, PICKER_NAMESPACE];
 /// Period of the frames driving popup transitions.
@@ -450,15 +455,15 @@ impl State {
         })
     }
 
-    /// Runs the close transition of the popup on `surface`; only that surface is affected.
+    /// Runs the close transition of the shell surface on `surface`; only that surface is affected.
+    ///
+    /// This covers every surface with a transition: popups, tooltips and the volume slider.
     pub(crate) fn dismiss_layer(&mut self, surface: &WlSurface) {
         let settings = self.animations.settings().clone();
         let now = Instant::now();
-        let Some(entry) = self
-            .layers
-            .iter_mut()
-            .find(|entry| entry.surface.wl_surface() == surface && entry.is_popup())
-        else {
+        let Some(entry) = self.layers.iter_mut().find(|entry| {
+            entry.surface.wl_surface() == surface && Style::of(entry.surface.namespace()).is_some()
+        }) else {
             return;
         };
         entry.dismiss(&settings, now);

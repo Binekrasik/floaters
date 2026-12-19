@@ -149,6 +149,8 @@ pub(crate) enum TimerAction {
     /// Ends the panel move or resize of the picker with this session.
     PickerSettle(u64),
     DismissFallback(SurfaceId),
+    /// Hides the volume slider after the last change.
+    VolumeHide,
 }
 
 /// Result produced by an owned background worker thread.

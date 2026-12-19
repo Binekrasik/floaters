@@ -2,8 +2,9 @@
 //!
 //! `PipeWire` serves the same protocol, so one client covers both servers. The thread subscribes
 //! to the server's changes, reads a default device again whenever it or the choice of default
-//! changes, and reports what it read. Only changes are reported. Without a server both devices
-//! read as `None`, and the thread connects again every [`RETRY`].
+//! changes, and reports what it read. Only changes are reported, each with the serial of the last
+//! request it includes, so the shell can ignore readings older than what it asked for. Without a
+//! server both devices read as `None`, and the thread connects again every [`RETRY`].
 //!
 //! Threading: `libpulse` objects never leave the thread. [`AudioRequests::send`] queues a request
 //! and writes a byte to a socket in the `libpulse` main loop, so it never blocks and the thread
@@ -23,7 +24,7 @@ use libpulse_binding::{
     volume::{ChannelVolumes, Volume},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::{Read as _, Write as _},
     os::{fd::AsRawFd as _, unix::net::UnixStream},
     rc::Rc,
@@ -32,7 +33,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How often the thread looks for the service stopping.
@@ -43,6 +44,9 @@ const RETRY: Duration = Duration::from_secs(2);
 const REQUEST_CAPACITY: usize = 64;
 /// How far one press of a volume key moves the volume, in percent.
 const STEP: u8 = 5;
+/// How long a new default device may still settle on its stored volume before a change counts as
+/// an adjustment.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// One of the two default devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +71,10 @@ pub(crate) struct AudioEvent {
     pub(crate) device: Device,
     /// `None` when there is no such device or no server.
     pub(crate) level: Option<Level>,
+    /// The last request this reading includes.
+    pub(crate) serial: u64,
+    /// Whether something adjusted the device, as opposed to another one taking its place.
+    pub(crate) adjusted: bool,
 }
 
 /// What the shell asks of the audio server.
@@ -74,21 +82,30 @@ pub(crate) struct AudioEvent {
 pub(crate) enum AudioRequest {
     /// Moves the output's volume one [`STEP`], up to 100 %. Turning it up also unmutes it.
     Step { up: bool },
+    /// Sets `device` to `percent`, from 0 to 100. Any volume but 0 unmutes the output; the
+    /// microphone stays muted until it is asked to record.
+    SetVolume { device: Device, percent: u8 },
+    /// Mutes or unmutes a device.
+    ToggleMute(Device),
 }
 
 /// The shell's end of the request queue.
 pub(crate) struct AudioRequests {
     queue: SyncSender<AudioRequest>,
     wake: UnixStream,
+    /// Requests queued so far.
+    sent: Cell<u64>,
 }
 
 impl AudioRequests {
-    /// Queues `request` without blocking; a full queue drops it.
-    pub(crate) fn send(&self, request: AudioRequest) {
-        if self.queue.try_send(request).is_ok() {
-            // A full socket already has a wake-up waiting in it.
-            let _ = (&self.wake).write(&[1]);
-        }
+    /// Queues `request` without blocking and returns its serial, counting from 1. A full queue
+    /// drops the request and returns `None`.
+    pub(crate) fn send(&self, request: AudioRequest) -> Option<u64> {
+        self.queue.try_send(request).ok()?;
+        // A full socket already has a wake-up waiting in it.
+        let _ = (&self.wake).write(&[1]);
+        self.sent.set(self.sent.get() + 1);
+        Some(self.sent.get())
     }
 }
 
@@ -111,6 +128,7 @@ pub(crate) fn channel() -> std::io::Result<(AudioRequests, AudioInbox)> {
         AudioRequests {
             queue,
             wake: sender,
+            sent: Cell::new(0),
         },
         AudioInbox {
             queue: requests,
@@ -127,6 +145,7 @@ pub(crate) fn run(send: impl Fn(StatusEvent), inbox: &AudioInbox, stop: &AtomicB
         stop,
         sink: Tracked::default(),
         source: Tracked::default(),
+        handled: 0,
     };
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
@@ -225,6 +244,8 @@ struct Answer<T> {
     /// A question is on its way to the server.
     asked: bool,
     reply: Option<T>,
+    /// Changes the worker asked for that the server has not confirmed.
+    changing: u32,
 }
 
 impl<T> Default for Answer<T> {
@@ -233,15 +254,17 @@ impl<T> Default for Answer<T> {
             stale: false,
             asked: false,
             reply: None,
+            changing: 0,
         }
     }
 }
 
 impl<T> Answer<T> {
     /// Whether to ask now; one question per subject is on its way at a time, so a burst of
-    /// changes costs one or two readings.
+    /// changes costs one or two readings. Nothing is asked while a change is on its way, since
+    /// the answer would already be out of date.
     fn take_question(&mut self) -> bool {
-        let ask = self.stale && !self.asked;
+        let ask = self.stale && !self.asked && self.changing == 0;
         if ask {
             self.stale = false;
             self.asked = true;
@@ -251,7 +274,15 @@ impl<T> Answer<T> {
 
     fn answer(&mut self, reply: T) {
         self.asked = false;
-        self.reply = Some(reply);
+        if self.changing == 0 {
+            self.reply = Some(reply);
+        }
+    }
+
+    /// Notes that the server has answered a change, whether or not it made it.
+    fn confirm(&mut self) {
+        self.changing = self.changing.saturating_sub(1);
+        self.stale = true;
     }
 }
 
@@ -280,6 +311,10 @@ struct Tracked {
     /// The server's name for the default device.
     name: Option<String>,
     endpoint: Option<Endpoint>,
+    /// When `endpoint` became another device than before.
+    since: Option<Instant>,
+    /// A key asked for a step, so the next reading is an adjustment even if nothing moved.
+    stepped: bool,
     /// The last reading sent to the shell, or `None` before the first.
     reported: Option<AudioEvent>,
 }
@@ -290,6 +325,8 @@ struct Worker<'a, S> {
     stop: &'a AtomicBool,
     sink: Tracked,
     source: Tracked,
+    /// Requests taken from the queue so far.
+    handled: u64,
 }
 
 impl<S: Fn(StatusEvent)> Worker<'_, S> {
@@ -335,6 +372,7 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
             }
             self.adopt_answers(&answers);
             while let Ok(request) = self.inbox.queue.try_recv() {
+                self.handled += 1;
                 self.handle(request, &context, &answers);
             }
             self.ask(&context, &answers);
@@ -344,7 +382,9 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
 
     /// Forgets both devices after the connection ended.
     fn disconnected(&mut self) {
-        while self.inbox.queue.try_recv().is_ok() {}
+        while self.inbox.queue.try_recv().is_ok() {
+            self.handled += 1;
+        }
         for device in [Device::Sink, Device::Source] {
             self.tracked(device).name = None;
             self.adopt(device, None);
@@ -391,13 +431,31 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         }
     }
 
-    /// Makes `endpoint` the current reading of `device` and reports it if its level is new.
+    /// Makes `endpoint` the current reading of `device` and reports it if it says anything new.
     fn adopt(&mut self, device: Device, endpoint: Option<Endpoint>) {
+        let serial = self.handled;
+        let now = Instant::now();
         let tracked = self.tracked(device);
+        let name = |endpoint: &Option<Endpoint>| endpoint.as_ref().map(|it| it.name.clone());
+        let same_device = endpoint.is_some() && name(&tracked.endpoint) == name(&endpoint);
+        if !same_device {
+            tracked.since = Some(now);
+        }
+        let settled = tracked
+            .since
+            .is_none_or(|since| now.saturating_duration_since(since) >= SETTLE);
         let level = endpoint.as_ref().map(Endpoint::level);
         tracked.endpoint = endpoint;
-        let reading = AudioEvent { device, level };
-        if tracked.reported != Some(reading) {
+        let last = tracked.reported;
+        let moved = last.is_none_or(|last| last.level != level);
+        let stepped = std::mem::take(&mut tracked.stepped);
+        let reading = AudioEvent {
+            device,
+            level,
+            serial,
+            adjusted: level.is_some() && (stepped || (moved && same_device && settled)),
+        };
+        if moved || stepped || last.is_none_or(|last| last.serial != serial) {
             tracked.reported = Some(reading);
             (self.send)(StatusEvent::Audio(reading));
         }
@@ -452,11 +510,35 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
                 let Some(level) = self.sink.endpoint.as_ref().map(Endpoint::level) else {
                     return;
                 };
+                self.sink.stepped = true;
+                // Even a step that moves nothing is worth showing.
+                answers.borrow_mut().sink.stale = true;
                 if up && level.muted {
                     self.set_muted(Device::Sink, false, context, answers);
                 }
                 if let Some(percent) = stepped(level.percent, up) {
                     self.set_volume(Device::Sink, percent, context, answers);
+                }
+            }
+            AudioRequest::SetVolume { device, percent } => {
+                let muted = self
+                    .tracked(device)
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| endpoint.muted);
+                if muted && device == Device::Sink && percent > 0 {
+                    self.set_muted(device, false, context, answers);
+                }
+                self.set_volume(device, percent, context, answers);
+            }
+            AudioRequest::ToggleMute(device) => {
+                let muted = self
+                    .tracked(device)
+                    .endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.muted);
+                if let Some(muted) = muted {
+                    self.set_muted(device, !muted, context, answers);
                 }
             }
         }
@@ -478,7 +560,7 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         if endpoint.volume.scale(volume_of(percent)).is_none() {
             return;
         }
-        let done = Some(reread(device, answers));
+        let done = Some(begin_change(device, answers));
         let mut introspector = context.introspect();
         match device {
             Device::Sink => {
@@ -501,7 +583,7 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
             return;
         };
         endpoint.muted = muted;
-        let done = Some(reread(device, answers));
+        let done = Some(begin_change(device, answers));
         let mut introspector = context.introspect();
         match device {
             Device::Sink => {
@@ -521,12 +603,11 @@ fn describe(error: PAErr) -> String {
         .unwrap_or_else(|| format!("libpulse error {}", error.0))
 }
 
-/// A completion callback that reads `device` again, whether or not the change succeeded.
-fn reread(device: Device, answers: &SharedAnswers) -> Box<dyn FnMut(bool)> {
+/// Holds readings of `device` back until the returned completion callback has run.
+fn begin_change(device: Device, answers: &SharedAnswers) -> Box<dyn FnMut(bool)> {
+    answers.borrow_mut().device(device).changing += 1;
     let answers = Rc::clone(answers);
-    Box::new(move |_| {
-        answers.borrow_mut().device(device).stale = true;
-    })
+    Box::new(move |_| answers.borrow_mut().device(device).confirm())
 }
 
 /// Marks what changes as stale from now on, and everything once to begin with.
@@ -600,7 +681,25 @@ mod tests {
     }
 
     #[test]
-    fn readings_are_reported_only_when_their_level_changes() {
+    fn a_change_on_its_way_holds_readings_back() {
+        let mut answer = Answer::<u8> {
+            stale: true,
+            ..Answer::default()
+        };
+        assert!(answer.take_question());
+        answer.changing = 2;
+        answer.answer(1);
+        assert_eq!(answer.reply, None, "the answer predates the change");
+        answer.confirm();
+        assert!(!answer.take_question(), "one change is still on its way");
+        answer.confirm();
+        assert!(answer.take_question());
+        answer.answer(2);
+        assert_eq!(answer.reply, Some(2));
+    }
+
+    #[test]
+    fn readings_tell_an_adjustment_from_another_device() {
         let sent = RefCell::new(Vec::new());
         let (_requests, inbox) = channel().expect("a socket pair");
         let stop = AtomicBool::new(false);
@@ -610,21 +709,49 @@ mod tests {
             stop: &stop,
             sink: Tracked::default(),
             source: Tracked::default(),
+            handled: 0,
+        };
+        let settle = |worker: &mut Worker<'_, _>| {
+            worker.sink.since = Instant::now().checked_sub(SETTLE);
         };
         worker.adopt(Device::Source, None);
         worker.adopt(Device::Sink, Some(endpoint("a", 40, false)));
-        worker.adopt(Device::Sink, Some(endpoint("b", 40, false)));
-        worker.adopt(Device::Sink, Some(endpoint("b", 40, true)));
+        worker.adopt(Device::Sink, Some(endpoint("a", 45, false)));
+        settle(&mut worker);
+        worker.adopt(Device::Sink, Some(endpoint("a", 45, false)));
+        worker.adopt(Device::Sink, Some(endpoint("a", 45, true)));
+        worker.adopt(Device::Sink, Some(endpoint("b", 60, true)));
+        worker.sink.stepped = true;
+        worker.handled = 1;
+        worker.adopt(Device::Sink, Some(endpoint("b", 60, true)));
+        worker.adopt(Device::Sink, Some(endpoint("b", 60, true)));
         worker.disconnected();
-        let event = |device, level| StatusEvent::Audio(AudioEvent { device, level });
-        let level = |muted| Some(Level { percent: 40, muted });
+        let readings: Vec<_> = sent
+            .borrow()
+            .iter()
+            .map(|event| match event {
+                StatusEvent::Audio(event) => (
+                    event.device,
+                    event.level.map(|level| (level.percent, level.muted)),
+                    event.serial,
+                    event.adjusted,
+                ),
+                StatusEvent::Battery(_) => panic!("the worker reports sound only"),
+            })
+            .collect();
         assert_eq!(
-            *sent.borrow(),
+            readings,
             [
-                event(Device::Source, None),
-                event(Device::Sink, level(false)),
-                event(Device::Sink, level(true)),
-                event(Device::Sink, None),
+                (Device::Source, None, 0, false),
+                (Device::Sink, Some((40, false)), 0, false),
+                // Still settling on its stored volume.
+                (Device::Sink, Some((45, false)), 0, false),
+                (Device::Sink, Some((45, true)), 0, true),
+                (Device::Sink, Some((60, true)), 0, false),
+                // A key at the end of the range moves nothing and still shows.
+                (Device::Sink, Some((60, true)), 1, true),
+                (Device::Sink, None, 1, false),
+                (Device::Source, None, 1, false),
             ]
         );
     }

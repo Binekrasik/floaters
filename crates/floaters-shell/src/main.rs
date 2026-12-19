@@ -21,6 +21,7 @@ mod preferences;
 mod runtime;
 mod service;
 mod shell;
+mod sound;
 mod start;
 mod status;
 mod surface_protocols;

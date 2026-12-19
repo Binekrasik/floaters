@@ -477,14 +477,16 @@ impl Shell {
             .map(|menu| menu.display)
             .or_else(|| self.picker.as_ref().map(|picker| picker.display))
             .or_else(|| self.tray.drawer.as_ref().map(|drawer| drawer.display))
+            .or_else(|| self.sound.panel_display())
     }
 
-    /// Closes every menu, picker and tooltip; the compositor runs each close transition.
+    /// Closes every menu, picker, panel and tooltip; the compositor runs each close transition.
     pub(crate) fn dismiss_all_popups(&mut self, cx: &mut ShellContext<'_>) {
         self.hide_bar_tooltip(cx);
         self.close_all_menus(cx);
         self.close_picker(cx);
         self.close_tray_drawer(cx);
+        self.close_sound_panel(cx);
     }
 
     pub(crate) fn close_all_menus(&mut self, cx: &mut ShellContext<'_>) {
@@ -527,6 +529,7 @@ impl Shell {
         {
             self.bar_tooltip = None;
         }
+        self.sound_window_closed(surface, cx);
         if self
             .tray
             .drawer
@@ -549,7 +552,7 @@ impl Shell {
         cx: &mut ShellContext<'_>,
     ) {
         self.hide_bar_tooltip(cx);
-        if self.picker.is_some() || !self.menus.is_empty() {
+        if self.picker.is_some() || !self.menus.is_empty() || self.sound.is_open() {
             return;
         }
         let Some(work_area) = self.work_area(display, cx) else {

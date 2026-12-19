@@ -4,7 +4,6 @@ use crate::{
     groups::{GroupKey, TaskGroup},
     runtime::{DisplayId, ShellContext},
     service::Request,
-    status::audio::AudioRequest,
 };
 use floaters_ipc::{ShellShortcut, Snapshot, WindowAction};
 
@@ -229,7 +228,7 @@ impl Shell {
         }
         if let ShellShortcut::VolumeUp | ShellShortcut::VolumeDown = shortcut {
             let up = shortcut == ShellShortcut::VolumeUp;
-            self.requests.audio(AudioRequest::Step { up });
+            self.volume_key(up, exact);
             return;
         }
         let Some(display) = exact.or_else(|| self.panels.keys().next().copied()) else {
@@ -306,6 +305,7 @@ impl Shell {
             BarTarget::Search => self.toggle_start(display, true, cx),
             BarTarget::App(key) => self.group_click(display, &key, cx),
             BarTarget::Overflow => self.open_overflow_menu(display, cx),
+            BarTarget::Status => self.toggle_sound_panel(display, true, cx),
             BarTarget::ShowDesktop => {
                 self.dismiss_all_popups(cx);
                 self.window_action(WindowAction::ShowDesktop, None, cx);
@@ -323,7 +323,7 @@ impl Shell {
         let Some(panel) = self.panels.get_mut(&display) else {
             return;
         };
-        let targets = bar_targets(panel);
+        let targets = bar_targets(panel, self.status.has_sound());
         let Some(current) = panel
             .keyboard
             .as_ref()
@@ -348,7 +348,7 @@ impl Shell {
         cx: &mut ShellContext<'_>,
     ) {
         if let Some(panel) = self.panels.get_mut(&display) {
-            let targets = bar_targets(panel);
+            let targets = bar_targets(panel, self.status.has_sound());
             panel.keyboard = if end {
                 targets.last().cloned()
             } else {
@@ -359,8 +359,9 @@ impl Shell {
     }
 }
 
-/// The focusable taskbar controls in visual order.
-fn bar_targets(panel: &super::Panel) -> Vec<BarTarget> {
+/// The focusable taskbar controls in visual order; the status area counts while it has `sound`
+/// to control.
+fn bar_targets(panel: &super::Panel, sound: bool) -> Vec<BarTarget> {
     let mut targets = Vec::new();
     if panel.bar.start.is_some() {
         targets.push(BarTarget::Start);
@@ -378,6 +379,9 @@ fn bar_targets(panel: &super::Panel) -> Vec<BarTarget> {
     );
     if panel.bar.overflow.is_some() {
         targets.push(BarTarget::Overflow);
+    }
+    if sound && panel.bar.status.is_some() {
+        targets.push(BarTarget::Status);
     }
     if panel.bar.desktop.is_some() {
         targets.push(BarTarget::ShowDesktop);

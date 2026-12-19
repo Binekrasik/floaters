@@ -170,10 +170,9 @@ impl Requests {
     }
 
     /// Queues `request` for the audio server. A full queue drops it, as for the tray.
-    pub(crate) fn audio(&self, request: AudioRequest) {
-        if let Some(audio) = &self.audio {
-            audio.send(request);
-        }
+    /// Returns the queued request's serial.
+    pub(crate) fn audio(&self, request: AudioRequest) -> Option<u64> {
+        self.audio.as_ref()?.send(request)
     }
 }
 

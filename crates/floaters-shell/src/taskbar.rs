@@ -116,7 +116,7 @@ pub(crate) enum BarHit {
     Search,
     App(GroupKey),
     Overflow,
-    /// The status area's indicators, which quick settings will open from.
+    /// The status area's indicators, which open the sound panel.
     Status,
     Clock,
     ShowDesktop,
@@ -214,6 +214,7 @@ impl Shell {
             Some(BarTarget::Start) => bar.start,
             Some(BarTarget::Search) => bar.search,
             Some(BarTarget::Overflow) => bar.overflow,
+            Some(BarTarget::Status) => bar.status,
             Some(BarTarget::ShowDesktop) => bar.desktop,
             Some(BarTarget::App(_)) | None => bar.clock,
         };
@@ -412,6 +413,10 @@ impl Shell {
         if !keep_drawer {
             self.close_tray_drawer(cx);
         }
+        // Releasing over the status area toggles the panel, so it stays until then.
+        if !(button == PointerButton::Left && hit == Some(BarHit::Status)) {
+            self.close_sound_panel(cx);
+        }
         if button == PointerButton::Left
             && let Some(BarHit::Tray(address)) = &hit
         {
@@ -506,6 +511,7 @@ impl Shell {
         }
         match (button, target) {
             (PointerButton::Left, BarHit::Chevron) => self.toggle_tray_drawer(display, cx),
+            (PointerButton::Left, BarHit::Status) => self.toggle_sound_panel(display, false, cx),
             (button, BarHit::Tray(address)) => {
                 let slot = self
                     .taskbar_hit(display, x, y)
@@ -676,6 +682,7 @@ pub(crate) fn paint(
     let reduced_motion = shell.preferences.reduced_motion;
     let start_open = shell.start.is_some();
     let drawer_open = shell.tray_drawer_open(display);
+    let sound_open = shell.sound.panel_open(display);
     let (density, animating) = {
         let Some(panel) = shell.panels.get_mut(&display) else {
             return PaintOutput::default();
@@ -689,6 +696,10 @@ pub(crate) fn paint(
             .ui
             .anim
             .set_drawer_open(drawer_open, reduced_motion, now);
+        panel
+            .ui
+            .anim
+            .set_sound_open(sound_open, reduced_motion, now);
         let animating = panel.ui.anim.settle(now, reduced_motion);
         (density, animating)
     };
@@ -927,6 +938,7 @@ pub(crate) fn paint(
     }
 
     if let Some(rect) = bar.status {
+        let focused = keyboard == Some(&BarTarget::Status);
         let visual = panel.ui.anim.status_visual(now);
         let gap = coordinate(density.gap());
         let slot = Bounds::from(rect);
@@ -943,7 +955,7 @@ pub(crate) fn paint(
             visual.selected,
             visual.hover,
             visual.press,
-            false,
+            focused,
             1.0,
         );
         crate::status::paint(
@@ -957,7 +969,14 @@ pub(crate) fn paint(
             mark_slot(rect, visual),
         );
         let id = tree.alloc();
-        let mut node = a11y::node(Role::Label, shell.strings().a11y_status.clone(), rect);
+        let sound = shell.status.has_sound();
+        let role = if sound { Role::Button } else { Role::Label };
+        let mut node = a11y::node(role, shell.strings().a11y_status.clone(), rect);
+        if sound {
+            node.set_expanded(sound_open);
+            a11y::clickable(&mut node);
+            tree.bind_target(id, A11yTarget::TaskbarStatus);
+        }
         if let Some(value) = shell.status.describe(shell.strings()) {
             node.set_value(value);
         }

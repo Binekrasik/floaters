@@ -1,0 +1,769 @@
+//! The two sound popups above the status area: a volume slider that appears when the output's
+//! volume changes, and a panel with a slider and a mute button for each default device.
+//!
+//! One popup is open at a time, so opening either closes the other. The volume slider takes no
+//! keyboard focus and leaves [`VOLUME_SHOWN`] after the last change, unless the pointer is over
+//! it. The panel behaves like a menu: it takes the keyboard and closes on `Escape` or a click
+//! elsewhere. Both show the levels in [`crate::status::Status`], which a moving slider updates
+//! at once, before the audio server answers.
+use crate::{
+    a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
+    glass,
+    layout::{self, PopupSurface, SHADOW_MARGIN},
+    locale::Strings,
+    popup::{popup_layer_spec, rounded_rect_region},
+    runtime::{
+        DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
+        TimerAction, TimerId,
+        input::{KeyEvent, PointerEvent},
+    },
+    shell::{Shell, SurfaceRole},
+    status::{
+        self,
+        audio::{AudioEvent, AudioRequest, Device, Level},
+    },
+    surface_protocols::BlurRequest,
+    widget_host::WidgetHost,
+};
+use accesskit::{Action, Role};
+use std::time::Duration;
+use thornyui::{
+    Bounds, Rect, Scene, TextAlign, TextSystem, Theme,
+    geometry::coordinate,
+    theme::{PANEL_RADIUS, Transparency},
+};
+use thornyui_widgets::{
+    Element, WidgetExt,
+    widgets::{Align, Insets, container, hstack, icon, icon_button, slider, text, vstack},
+};
+
+/// Namespace of the volume slider. The compositor slides it in as it does window previews.
+const VOLUME_NAMESPACE: &str = "floaters-volume";
+/// Namespace of the panel, which slides in too and closes like a menu.
+const PANEL_NAMESPACE: &str = "floaters-sound";
+/// How long the volume slider stays after the last change.
+const VOLUME_SHOWN: Duration = Duration::from_millis(1500);
+/// Width of both popups at the default text size.
+const WIDTH: u32 = 300;
+/// Space between a popup's edge and its rows.
+const PADDING: u32 = 8;
+/// Space between rows, and between the controls in one.
+const GAP: u32 = 8;
+/// Side of the volume slider's icon, as large as the icon in a button.
+const ICON: f32 = 20.0;
+/// Width of the percentage at the default text size; fits "100 %".
+const PERCENT_WIDTH: u32 = 40;
+/// How far assistive technology moves a slider at a time, in percent.
+const A11Y_STEP: u8 = 5;
+
+/// What the widgets send.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SoundMessage {
+    Volume(Device, f32),
+    ToggleMute(Device),
+}
+
+/// Which popup is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// The output's slider, shown because its volume changed.
+    Volume,
+    /// Both devices with their mute buttons.
+    Panel,
+}
+
+impl Kind {
+    const fn namespace(self) -> &'static str {
+        match self {
+            Self::Volume => VOLUME_NAMESPACE,
+            Self::Panel => PANEL_NAMESPACE,
+        }
+    }
+}
+
+struct SoundPopup {
+    id: u64,
+    kind: Kind,
+    display: DisplayId,
+    surface: SurfaceId,
+    placement: PopupSurface,
+    shaped: bool,
+    host: WidgetHost<SoundMessage>,
+    /// The surface's size and scale in the last frame.
+    size: (u32, u32),
+    scale: f32,
+    pointer_inside: bool,
+    /// The element the next frame gives the keyboard to.
+    focus: Option<&'static str>,
+}
+
+/// The shell's sound popup state.
+#[derive(Default)]
+pub(crate) struct SoundState {
+    popup: Option<SoundPopup>,
+    next_id: u64,
+    hide_timer: Option<TimerId>,
+    /// The display a volume key was pressed on, for the change it causes.
+    key_display: Option<DisplayId>,
+}
+
+impl SoundState {
+    /// Whether the panel is open on `display`.
+    pub(crate) fn panel_open(&self, display: DisplayId) -> bool {
+        self.panel_display() == Some(display)
+    }
+
+    /// Where the panel is open.
+    pub(crate) fn panel_display(&self) -> Option<DisplayId> {
+        self.popup
+            .as_ref()
+            .filter(|popup| popup.kind == Kind::Panel)
+            .map(|popup| popup.display)
+    }
+
+    /// Whether either popup is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.popup.is_some()
+    }
+
+    /// The open popup's surface.
+    pub(crate) fn surface(&self) -> Option<SurfaceId> {
+        self.popup.as_ref().map(|popup| popup.surface)
+    }
+
+    fn with_id(&mut self, id: u64) -> Option<&mut SoundPopup> {
+        self.popup.as_mut().filter(|popup| popup.id == id)
+    }
+}
+
+/// The devices `kind` shows, with their levels.
+fn rows(kind: Kind, status: &status::Status) -> Vec<(Device, Level)> {
+    let microphone = status
+        .microphone
+        .filter(|_| kind == Kind::Panel)
+        .map(|level| (Device::Source, level));
+    status
+        .volume
+        .map(|level| (Device::Sink, level))
+        .into_iter()
+        .chain(microphone)
+        .collect()
+}
+
+/// The size of a popup with `rows` rows.
+fn panel_size(theme: &Theme, rows: usize) -> (u32, u32) {
+    let rows = u32::try_from(rows).unwrap_or(1).max(1);
+    (
+        theme.scaled_width(WIDTH),
+        rows * theme.control_height() + (rows - 1) * GAP + 2 * PADDING,
+    )
+}
+
+const fn button_name(device: Device) -> &'static str {
+    match device {
+        Device::Sink => "sound-mute-output",
+        Device::Source => "sound-mute-microphone",
+    }
+}
+
+const fn slider_name(device: Device) -> &'static str {
+    match device {
+        Device::Sink => "sound-output",
+        Device::Source => "sound-microphone",
+    }
+}
+
+/// What a device's button does now.
+fn button_label(strings: &Strings, device: Device, muted: bool) -> &str {
+    match (device, muted) {
+        (Device::Sink, false) => &strings.mute_output,
+        (Device::Sink, true) => &strings.unmute_output,
+        (Device::Source, false) => &strings.mute_microphone,
+        (Device::Source, true) => &strings.unmute_microphone,
+    }
+}
+
+/// A slider's value as a whole percentage.
+fn whole_percent(value: f32) -> u8 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=100 first"
+    )]
+    let percent = value.round().clamp(0.0, 100.0) as u8;
+    percent
+}
+
+/// The popup's widgets on a `size` surface: per row an icon, a slider and the percentage. The
+/// panel's icons are buttons.
+fn view(
+    kind: Kind,
+    rows: &[(Device, Level)],
+    theme: &Theme,
+    strings: &Strings,
+    size: (u32, u32),
+    panel: Rect,
+) -> Element<SoundMessage> {
+    let button = coordinate(theme.control_height());
+    let lines = rows.iter().map(|&(device, level)| {
+        let mark = match device {
+            Device::Sink => status::volume_icon(level),
+            Device::Source => status::microphone_icon(level),
+        };
+        let mark = match kind {
+            Kind::Volume => container(icon(mark, ICON))
+                .width(button)
+                .height(button)
+                .align_x(Align::Center)
+                .align_y(Align::Center)
+                .key("icon"),
+            Kind::Panel => icon_button(mark)
+                .on_press(SoundMessage::ToggleMute(device))
+                .name(button_name(device)),
+        };
+        let level_slider = slider(0.0..=100.0, f32::from(level.percent))
+            .step(1.0)
+            .on_change(move |value| SoundMessage::Volume(device, value))
+            .name(slider_name(device));
+        let percent =
+            container(text(status::percent(strings, level.percent)).align(TextAlign::End))
+                .width(coordinate(theme.scaled_width(PERCENT_WIDTH)))
+                .key("percent");
+        hstack([mark, level_slider, percent])
+            .spacing(coordinate(GAP))
+            .align(Align::Center)
+            .key(slider_name(device))
+    });
+    let inset = |edge: u32| coordinate(edge + PADDING);
+    container(vstack(lines).spacing(coordinate(GAP)).align(Align::Stretch))
+        .padding(Insets {
+            top: inset(panel.y),
+            right: inset(size.0.saturating_sub(panel.right())),
+            bottom: inset(size.1.saturating_sub(panel.bottom())),
+            left: inset(panel.x),
+        })
+        .into()
+}
+
+impl Shell {
+    /// Shows what a new reading of a device changed, sliding the volume in when something
+    /// adjusted the output.
+    pub(crate) fn sound_changed(&mut self, event: AudioEvent, cx: &mut ShellContext<'_>) {
+        self.refresh_sound_popup(cx);
+        if event.device != Device::Sink || !event.adjusted || event.level.is_none() {
+            return;
+        }
+        let pressed_on = self.sound.key_display.take();
+        if self.sound.panel_display().is_some() {
+            return;
+        }
+        let Some(display) = pressed_on.or_else(|| self.sound_display(cx)) else {
+            return;
+        };
+        let shown_there = self
+            .sound
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.display == display);
+        if !shown_there {
+            self.open_sound_popup(Kind::Volume, display, cx);
+        }
+        self.schedule_volume_hide(cx);
+    }
+
+    /// Asks for one volume step because of a key pressed on `display`.
+    pub(crate) fn volume_key(&mut self, up: bool, display: Option<DisplayId>) {
+        if self.requests.audio(AudioRequest::Step { up }).is_some() {
+            self.sound.key_display = display.filter(|display| self.panels.contains_key(display));
+        }
+    }
+
+    /// Where a change no key caused shows: with the focused window, or on the first output.
+    fn sound_display(&self, cx: &ShellContext<'_>) -> Option<DisplayId> {
+        let focused = self.snapshot.focused;
+        self.snapshot
+            .windows
+            .iter()
+            .find(|window| Some(window.id) == focused)
+            .and_then(|window| self.display_of_output(window.output, cx))
+            .into_iter()
+            .chain(cx.displays().iter().map(|display| display.id))
+            .find(|display| self.panels.contains_key(display))
+    }
+
+    /// Opens the panel above `display`'s status area, or closes it when it is open there.
+    /// `keyboard` gives the first slider the keyboard.
+    pub(crate) fn toggle_sound_panel(
+        &mut self,
+        display: DisplayId,
+        keyboard: bool,
+        cx: &mut ShellContext<'_>,
+    ) {
+        if self.sound.panel_open(display) {
+            self.close_sound_popup(cx);
+            return;
+        }
+        self.close_all_menus(cx);
+        self.close_picker(cx);
+        self.close_tray_drawer(cx);
+        self.open_sound_popup(Kind::Panel, display, cx);
+        if keyboard
+            && let Some(popup) = &mut self.sound.popup
+            && let Some((device, _)) = rows(popup.kind, &self.status).first()
+        {
+            popup.focus = Some(slider_name(*device));
+        }
+    }
+
+    fn open_sound_popup(&mut self, kind: Kind, display: DisplayId, cx: &mut ShellContext<'_>) {
+        self.close_sound_popup(cx);
+        self.hide_bar_tooltip(cx);
+        let Some(placement) = self.sound_placement(kind, display, cx) else {
+            return;
+        };
+        let shaped = self.shaped_panels() && self.theme.transparency != Transparency::Opaque;
+        let radius = if shaped { PANEL_RADIUS } else { 0 };
+        let keyboard = match kind {
+            Kind::Volume => LayerKeyboard::None,
+            Kind::Panel => LayerKeyboard::Exclusive,
+        };
+        let surface = cx.open_layer(popup_layer_spec(
+            display,
+            kind.namespace(),
+            placement.surface,
+            keyboard,
+            Some(rounded_rect_region(placement.panel, radius)),
+            self.strings().a11y_sound.clone(),
+            true,
+            true,
+        ));
+        self.sound.next_id = self.sound.next_id.wrapping_add(1);
+        let id = self.sound.next_id;
+        self.surface_roles.insert(surface, SurfaceRole::Sound(id));
+        self.sound.popup = Some(SoundPopup {
+            id,
+            kind,
+            display,
+            surface,
+            placement,
+            shaped,
+            host: WidgetHost::new(
+                self.surface_theme(display, kind.namespace(), cx),
+                self.preferences.reduced_motion,
+            ),
+            size: (placement.surface.width, placement.surface.height),
+            scale: 1.0,
+            pointer_inside: false,
+            focus: None,
+        });
+        self.refresh_status_tiles(cx);
+    }
+
+    pub(crate) fn close_sound_popup(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(popup) = self.sound.popup.take() {
+            self.dismiss_surface(popup.surface, cx);
+            self.refresh_status_tiles(cx);
+        }
+    }
+
+    /// Closes the panel and leaves a volume slider alone.
+    pub(crate) fn close_sound_panel(&mut self, cx: &mut ShellContext<'_>) {
+        if self.sound.panel_display().is_some() {
+            self.close_sound_popup(cx);
+        }
+    }
+
+    /// Forgets the popup when the compositor closed its surface.
+    pub(crate) fn sound_window_closed(&mut self, surface: SurfaceId, cx: &mut ShellContext<'_>) {
+        if self
+            .sound
+            .popup
+            .take_if(|popup| popup.surface == surface)
+            .is_some()
+        {
+            self.refresh_status_tiles(cx);
+        }
+    }
+
+    /// Lets each taskbar light its status area while the panel is open above it.
+    fn refresh_status_tiles(&self, cx: &mut ShellContext<'_>) {
+        for panel in self.panels.values() {
+            cx.mark_dirty(panel.surface);
+        }
+    }
+
+    /// Hides the volume slider unless the pointer is using it.
+    pub(crate) fn volume_hide_due(&mut self, cx: &mut ShellContext<'_>) {
+        self.sound.hide_timer = None;
+        if self
+            .sound
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.kind == Kind::Volume && !popup.pointer_inside)
+        {
+            self.close_sound_popup(cx);
+        }
+    }
+
+    fn schedule_volume_hide(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(timer) = self.sound.hide_timer.take() {
+            cx.cancel_timer(timer);
+        }
+        self.sound.hide_timer = Some(cx.schedule_after(VOLUME_SHOWN, TimerAction::VolumeHide));
+    }
+
+    /// Where a popup goes: centred above the volume icon, inside the work area. `None` when it
+    /// would have nothing to show.
+    fn sound_placement(
+        &self,
+        kind: Kind,
+        display: DisplayId,
+        cx: &ShellContext<'_>,
+    ) -> Option<PopupSurface> {
+        let rows = rows(kind, &self.status).len();
+        if rows == 0 {
+            return None;
+        }
+        let bar = self.panels.get(&display)?;
+        let density = bar.density(self.bar_density());
+        let work_area = self.work_area(display, cx)?;
+        let (output_width, output_height) = self.output_size(display, cx)?;
+        let rtl = self.theme.is_rtl();
+        // A bar too narrow for the status area leaves the popup at the end the area belongs to.
+        let centre = bar.bar.status.map_or_else(
+            || if rtl { 0 } else { work_area.right() },
+            |slot| status::volume_centre(&self.status, density, slot, rtl),
+        );
+        let (width, height) = panel_size(&self.theme, rows);
+        let panel = layout::menu_above(work_area, centre.saturating_sub(width / 2), width, height);
+        let shaped = self.shaped_panels() && self.theme.transparency != Transparency::Opaque;
+        let margin = if shaped { SHADOW_MARGIN } else { 0 };
+        Some(layout::popup_surface(
+            panel,
+            margin,
+            output_width,
+            output_height,
+        ))
+    }
+
+    /// Fits the open popup to the devices there are and redraws it.
+    fn refresh_sound_popup(&mut self, cx: &mut ShellContext<'_>) {
+        let Some((kind, display)) = self
+            .sound
+            .popup
+            .as_ref()
+            .map(|popup| (popup.kind, popup.display))
+        else {
+            return;
+        };
+        let Some(placement) = self.sound_placement(kind, display, cx) else {
+            self.close_sound_popup(cx);
+            return;
+        };
+        if let Some(popup) = &mut self.sound.popup {
+            if popup.placement != placement {
+                popup.placement = placement;
+                cx.place_layer(popup.surface, placement.surface);
+            }
+            cx.mark_dirty(popup.surface);
+        }
+    }
+
+    pub(crate) fn sound_pointer(
+        &mut self,
+        id: u64,
+        event: PointerEvent,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(popup) = self.sound.with_id(id) else {
+            return;
+        };
+        let left = matches!(event, PointerEvent::Leave);
+        popup.pointer_inside = !left;
+        popup.host.pointer(event, cx.text_mut());
+        if popup.host.needs_paint() {
+            cx.mark_dirty(popup.surface);
+        }
+        if left && popup.kind == Kind::Volume {
+            self.schedule_volume_hide(cx);
+        }
+        self.sound_messages(id, cx);
+    }
+
+    pub(crate) fn sound_key(&mut self, id: u64, event: &KeyEvent, cx: &mut ShellContext<'_>) {
+        if event.key == "escape" {
+            self.close_sound_popup(cx);
+            return;
+        }
+        let Some(popup) = self.sound.with_id(id) else {
+            return;
+        };
+        popup.host.key(event, cx.text_mut());
+        if popup.host.needs_paint() {
+            cx.mark_dirty(popup.surface);
+        }
+        self.sound_messages(id, cx);
+    }
+
+    /// Runs the messages the widgets sent, then shows them what came of it.
+    fn sound_messages(&mut self, id: u64, cx: &mut ShellContext<'_>) {
+        let messages = self
+            .sound
+            .with_id(id)
+            .map(|popup| popup.host.take_messages())
+            .unwrap_or_default();
+        if messages.is_empty() {
+            return;
+        }
+        for message in messages {
+            match message {
+                SoundMessage::Volume(device, value) => {
+                    self.set_volume(device, whole_percent(value), cx);
+                }
+                SoundMessage::ToggleMute(device) => {
+                    self.requests.audio(AudioRequest::ToggleMute(device));
+                }
+            }
+        }
+        self.sound_rebuild(id);
+    }
+
+    /// Sets `device` to `percent`, showing it before the server answers.
+    fn set_volume(&mut self, device: Device, percent: u8, cx: &mut ShellContext<'_>) {
+        let request = AudioRequest::SetVolume { device, percent };
+        let Some(serial) = self.requests.audio(request) else {
+            return;
+        };
+        self.status.expect_volume(device, percent, serial);
+        self.refresh_panels(cx);
+        self.refresh_sound_popup(cx);
+    }
+
+    /// Runs an assistive technology's `action` on `device`'s slider.
+    pub(crate) fn sound_slider_a11y(
+        &mut self,
+        device: Device,
+        action: Action,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let level = match device {
+            Device::Sink => self.status.volume,
+            Device::Source => self.status.microphone,
+        };
+        let Some(level) = level else {
+            return;
+        };
+        let percent = u8::try_from(level.percent.min(100)).unwrap_or(100);
+        let target = match action {
+            Action::Increment => percent.saturating_add(A11Y_STEP).min(100),
+            Action::Decrement => percent.saturating_sub(A11Y_STEP),
+            _ => return,
+        };
+        self.set_volume(device, target, cx);
+    }
+
+    /// Toggles mute for an assistive technology's click on `device`'s button.
+    pub(crate) fn sound_mute_a11y(&mut self, device: Device) {
+        self.requests.audio(AudioRequest::ToggleMute(device));
+    }
+
+    /// Rebuilds the popup's widgets from the levels, so input before the next frame meets them.
+    fn sound_rebuild(&mut self, id: u64) {
+        let Some(popup) = self.sound.popup.as_ref().filter(|popup| popup.id == id) else {
+            return;
+        };
+        let theme = self.surface_theme_for_display(popup.display, popup.kind.namespace());
+        let root = view(
+            popup.kind,
+            &rows(popup.kind, &self.status),
+            &theme,
+            self.strings(),
+            popup.size,
+            popup.placement.panel,
+        );
+        let reduced_motion = self.preferences.reduced_motion;
+        if let Some(popup) = self.sound.with_id(id) {
+            popup
+                .host
+                .view(root, &theme, popup.size, popup.scale, reduced_motion);
+        }
+    }
+
+    /// Paints the popup and builds its accessibility tree.
+    pub(crate) fn paint_sound(
+        &mut self,
+        id: u64,
+        logical_size: (u32, u32),
+        scale: f32,
+        scene: &mut Scene,
+        text: &mut TextSystem,
+    ) -> PaintOutput {
+        let Some(popup) = self.sound.with_id(id) else {
+            return PaintOutput::default();
+        };
+        popup.size = logical_size;
+        popup.scale = scale;
+        let (display, kind, panel, shaped) = (
+            popup.display,
+            popup.kind,
+            popup.placement.panel,
+            popup.shaped,
+        );
+        let theme = self.surface_theme_for_display(display, kind.namespace());
+        let radius = if shaped { PANEL_RADIUS } else { 0 };
+        if shaped {
+            glass::popup_shadow(scene, panel, radius);
+        }
+        glass::panel(scene, panel, &theme, theme.menu_fill, radius);
+        let blur = if theme.transparency == Transparency::Opaque {
+            BlurRequest::Off
+        } else {
+            self.popup_blur(panel, radius, shaped)
+        };
+        self.sound_rebuild(id);
+        let Some(popup) = self.sound.with_id(id) else {
+            return PaintOutput::default();
+        };
+        if let Some(name) = popup.focus.take() {
+            popup.host.focus_named(name, text);
+        }
+        let frame = popup.host.paint(scene, text);
+        let tree = self.sound_tree(logical_size, panel);
+        PaintOutput {
+            blur: Some(blur),
+            reduced_motion: self.preferences.reduced_motion,
+            animating: frame.animating,
+            repaint_at: frame.repaint_at,
+            input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
+            a11y: tree,
+            ..PaintOutput::default()
+        }
+    }
+
+    fn sound_tree(&self, logical_size: (u32, u32), panel: Rect) -> Option<BuiltTree> {
+        let popup = self.sound.popup.as_ref()?;
+        let strings = self.strings();
+        let mut tree = TreeBuilder::new(strings.a11y_sound.clone(), logical_size);
+        let group_id = tree.alloc();
+        tree.add_root_child(group_id);
+        let mut children = Vec::new();
+        for (device, level) in rows(popup.kind, &self.status) {
+            if let Some(bounds) = popup.host.bounds_of(button_name(device)) {
+                let label = button_label(strings, device, level.muted);
+                let mut button = a11y::node(Role::Button, label, whole_rect(bounds));
+                a11y::clickable(&mut button);
+                let id = tree.alloc();
+                tree.push(id, button);
+                tree.bind_target(id, A11yTarget::SoundMute(device));
+                children.push(id);
+            }
+            if let Some(bounds) = popup.host.bounds_of(slider_name(device)) {
+                let label = match device {
+                    Device::Sink => strings.volume.as_str(),
+                    Device::Source => strings.microphone.as_str(),
+                };
+                let mut node = a11y::node(Role::Slider, label, whole_rect(bounds));
+                node.set_min_numeric_value(0.0);
+                node.set_max_numeric_value(100.0);
+                node.set_numeric_value(f64::from(level.percent));
+                node.set_value(status::percent(strings, level.percent));
+                node.add_action(Action::Increment);
+                node.add_action(Action::Decrement);
+                if popup.kind == Kind::Volume {
+                    a11y::set_live_polite(&mut node);
+                }
+                let id = tree.alloc();
+                tree.push(id, node);
+                tree.bind_target(id, A11yTarget::SoundSlider(device));
+                children.push(id);
+            }
+        }
+        let mut group = a11y::node(Role::Group, strings.a11y_sound.clone(), panel);
+        group.set_children(children);
+        tree.push(group_id, group);
+        Some(tree.finish())
+    }
+}
+
+fn whole_rect(bounds: Bounds) -> Rect {
+    Rect::new(
+        layout::whole_pixels(bounds.x),
+        layout::whole_pixels(bounds.y),
+        layout::whole_pixels(bounds.width),
+        layout::whole_pixels(bounds.height),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{locale::Locale, runtime::input::PointerButton, status::Status};
+
+    fn level(percent: u16) -> Level {
+        Level {
+            percent,
+            muted: false,
+        }
+    }
+
+    fn status() -> Status {
+        let mut status = Status::default();
+        status.volume = Some(level(40));
+        status.microphone = Some(level(70));
+        status
+    }
+
+    #[test]
+    fn the_volume_slider_shows_the_output_and_the_panel_both_devices() {
+        let devices = |kind, status: &Status| -> Vec<Device> {
+            rows(kind, status)
+                .into_iter()
+                .map(|(device, _)| device)
+                .collect()
+        };
+        assert_eq!(devices(Kind::Volume, &status()), [Device::Sink]);
+        assert_eq!(
+            devices(Kind::Panel, &status()),
+            [Device::Sink, Device::Source]
+        );
+        let mut no_output = status();
+        no_output.volume = None;
+        assert_eq!(devices(Kind::Volume, &no_output), []);
+        assert_eq!(devices(Kind::Panel, &no_output), [Device::Source]);
+    }
+
+    #[test]
+    fn the_panels_controls_stay_inside_it_and_name_their_device() {
+        let theme = Theme::new(thornyui::ThemeOptions::default());
+        let strings = Locale::resolve("en").strings;
+        let mut text = TextSystem::bundled_only();
+        let rows = rows(Kind::Panel, &status());
+        let (width, height) = panel_size(&theme, rows.len());
+        let panel = Rect::new(20, 12, width, height);
+        let size = (width + 40, height + 30);
+        let mut host = WidgetHost::new(theme.clone(), true);
+        let root = view(Kind::Panel, &rows, &theme, &strings, size, panel);
+        host.view(root, &theme, size, 1.0, true);
+        host.paint(&mut Scene::new(1.0), &mut text);
+        let mut click = |name: &str, at: f32| {
+            let bounds = host.bounds_of(name).expect("the control is laid out");
+            assert!(bounds.x >= 20.0 && bounds.right() <= coordinate(panel.right()));
+            assert!(bounds.y >= 12.0 && bounds.bottom() <= coordinate(panel.bottom()));
+            let (x, y) = (bounds.x + bounds.width * at, bounds.y + bounds.height / 2.0);
+            let button = PointerButton::Left;
+            host.pointer(PointerEvent::Press { button, x, y }, &mut text);
+            host.pointer(PointerEvent::Release { button, x, y }, &mut text);
+            host.take_messages()
+        };
+        for device in [Device::Sink, Device::Source] {
+            assert_eq!(
+                click(button_name(device), 0.5),
+                [SoundMessage::ToggleMute(device)]
+            );
+            assert_eq!(
+                click(slider_name(device), 0.5),
+                [SoundMessage::Volume(device, 50.0)]
+            );
+        }
+    }
+}

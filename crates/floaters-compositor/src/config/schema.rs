@@ -195,6 +195,8 @@ impl Default for LayerBlur {
                 "floaters-menu".into(),
                 "floaters-picker".into(),
                 "floaters-layouts".into(),
+                "floaters-volume".into(),
+                "floaters-sound".into(),
             ],
             size: 12.0,
             passes: 3,

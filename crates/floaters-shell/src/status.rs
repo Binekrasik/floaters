@@ -52,6 +52,9 @@ pub(crate) struct Status {
     pub(crate) volume: Option<Level>,
     /// The microphone's volume, or `None` without a microphone.
     pub(crate) microphone: Option<Level>,
+    /// The last volume request for the output and the microphone; older readings are stale.
+    volume_serial: u64,
+    microphone_serial: u64,
 }
 
 impl Status {
@@ -63,15 +66,44 @@ impl Status {
                 self.battery = battery;
                 changed
             }
-            StatusEvent::Audio(AudioEvent { device, level }) => {
-                let shown = match device {
-                    Device::Sink => &mut self.volume,
-                    Device::Source => &mut self.microphone,
-                };
+            StatusEvent::Audio(AudioEvent {
+                device,
+                level,
+                serial,
+                ..
+            }) => {
+                let (shown, expected) = self.device(device);
+                // While a slider moves, readings from before its last position would pull it
+                // back. A device that went away is gone either way.
+                if level.is_some() && serial < *expected {
+                    return false;
+                }
                 let changed = *shown != level;
                 *shown = level;
                 changed
             }
+        }
+    }
+
+    fn device(&mut self, device: Device) -> (&mut Option<Level>, &mut u64) {
+        match device {
+            Device::Sink => (&mut self.volume, &mut self.volume_serial),
+            Device::Source => (&mut self.microphone, &mut self.microphone_serial),
+        }
+    }
+
+    /// Whether there is a device for the sound panel to control.
+    pub(crate) fn has_sound(&self) -> bool {
+        self.volume.is_some() || self.microphone.is_some()
+    }
+
+    /// Shows `device` at `percent` until a reading that includes request `serial` arrives.
+    pub(crate) fn expect_volume(&mut self, device: Device, percent: u8, serial: u64) {
+        let (shown, expected) = self.device(device);
+        *expected = serial;
+        if let Some(level) = shown {
+            level.percent = percent.into();
+            level.muted &= device == Device::Source || percent == 0;
         }
     }
 
@@ -249,6 +281,29 @@ pub(crate) fn measure_width(
     )]
     let width = width.ceil() as u32;
     width
+}
+
+/// The middle of the volume icon in the status area at `slot`, or of the slot when it shows no
+/// volume.
+pub(crate) fn volume_centre(
+    status: &Status,
+    density: BarDensity,
+    slot: thornyui::Rect,
+    rtl: bool,
+) -> u32 {
+    if status.volume.is_none() {
+        return slot.x + slot.width / 2;
+    }
+    let metrics = Metrics::of(density);
+    let microphone = status
+        .microphone
+        .map_or(0.0, |_| metrics.icon + metrics.gap);
+    let offset = crate::layout::whole_pixels(metrics.padding + microphone + metrics.icon / 2.0);
+    if rtl {
+        slot.right().saturating_sub(offset)
+    } else {
+        slot.x + offset
+    }
 }
 
 /// Draws the indicators centred in `bounds`: the microphone, the volume, then a white battery
@@ -497,6 +552,47 @@ mod tests {
                 icons::MICROPHONE_MUTED.name()
             );
         }
+    }
+
+    #[test]
+    fn a_moving_slider_ignores_readings_from_before_it_moved() {
+        let reading = |percent, serial| {
+            StatusEvent::Audio(AudioEvent {
+                device: Device::Sink,
+                level: Some(level(percent)),
+                serial,
+                adjusted: true,
+            })
+        };
+        let mut status = Status::default();
+        assert!(status.apply(reading(40, 0)));
+        status.expect_volume(Device::Sink, 55, 3);
+        assert!(!status.apply(reading(45, 2)));
+        assert_eq!(status.volume, Some(level(55)));
+        assert!(!status.apply(reading(55, 3)));
+        assert!(status.apply(reading(20, 3)));
+        status.expect_volume(Device::Sink, 30, 4);
+        let gone = AudioEvent {
+            device: Device::Sink,
+            level: None,
+            serial: 3,
+            adjusted: false,
+        };
+        assert!(status.apply(StatusEvent::Audio(gone)));
+    }
+
+    #[test]
+    fn popups_rise_from_the_volume_icon_in_either_direction() {
+        let slot = thornyui::Rect::new(1000, 0, 120, 44);
+        let mut status = Status {
+            volume: Some(level(40)),
+            ..Status::default()
+        };
+        let centre = |status: &Status, rtl| volume_centre(status, BarDensity::Regular, slot, rtl);
+        assert_eq!(centre(&status, false), 1000 + 8 + 8);
+        assert_eq!(centre(&status, true), 1120 - 8 - 8);
+        status.microphone = Some(level(70));
+        assert_eq!(centre(&status, false), 1000 + 8 + 16 + 8 + 8);
     }
 
     #[test]

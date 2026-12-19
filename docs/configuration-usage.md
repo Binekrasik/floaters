@@ -16,7 +16,7 @@ curve = [0.143, 0.737, 0.397, 1.0]
 
 [layer_blur]
 enabled = true
-namespaces = ["floaters-taskbar", "floaters-launcher", "floaters-menu", "floaters-picker", "floaters-layouts"]
+namespaces = ["floaters-taskbar", "floaters-launcher", "floaters-menu", "floaters-picker", "floaters-layouts", "floaters-volume", "floaters-sound"]
 size = 12.0
 passes = 3
 saturation = 1.0

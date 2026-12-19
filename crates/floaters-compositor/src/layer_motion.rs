@@ -24,7 +24,8 @@ pub(crate) enum Style {
     Rise,
     /// Opacity plus a 3 px upward movement, for taskbar tooltips.
     Float,
-    /// Opacity plus a 12 px upward movement out of the taskbar, for window previews.
+    /// Opacity plus a 12 px upward movement out of the taskbar, for window previews and the sound
+    /// popups.
     Slide,
 }
 
@@ -35,7 +36,7 @@ impl Style {
             "floaters-launcher" => Some(Self::Lift),
             "floaters-menu" => Some(Self::Rise),
             "floaters-tooltip" => Some(Self::Float),
-            "floaters-picker" => Some(Self::Slide),
+            "floaters-picker" | "floaters-volume" | "floaters-sound" => Some(Self::Slide),
             _ => None,
         }
     }
@@ -194,7 +195,9 @@ mod tests {
         assert_eq!(Style::of("floaters-launcher"), Some(Style::Lift));
         assert_eq!(Style::of("floaters-menu"), Some(Style::Rise));
         assert_eq!(Style::of("floaters-tooltip"), Some(Style::Float));
-        assert_eq!(Style::of("floaters-picker"), Some(Style::Slide));
+        for slides in ["floaters-picker", "floaters-volume", "floaters-sound"] {
+            assert_eq!(Style::of(slides), Some(Style::Slide));
+        }
         assert_eq!(Style::of("floaters-taskbar"), None);
         assert_eq!(Style::of("floaters-switcher"), None);
     }

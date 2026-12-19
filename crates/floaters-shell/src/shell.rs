@@ -67,6 +67,8 @@ pub(crate) enum BarTarget {
     Search,
     App(GroupKey),
     Overflow,
+    /// The status area, when it has a sound panel to open.
+    Status,
     ShowDesktop,
 }
 
@@ -82,6 +84,7 @@ pub(crate) enum SurfaceRole {
     BarTooltip(u64),
     Layouts(u64),
     TrayDrawer(u64),
+    Sound(u64),
 }
 
 pub(crate) struct Panel {
@@ -187,6 +190,8 @@ pub(crate) struct Shell {
     pub(crate) tray: crate::tray::view::TrayState,
     /// What the status area's indicators show.
     pub(crate) status: crate::status::Status,
+    /// The volume slider or the sound panel.
+    pub(crate) sound: crate::sound::SoundState,
     pub(crate) next_layout_popup: u64,
 }
 
@@ -247,6 +252,7 @@ impl Shell {
             layout_popup: None,
             tray: crate::tray::view::TrayState::default(),
             status: crate::status::Status::default(),
+            sound: crate::sound::SoundState::default(),
             next_layout_popup: 0,
         }
     }
@@ -391,6 +397,7 @@ impl Shell {
                     self.close_picker(cx);
                 }
             }
+            TimerAction::VolumeHide => self.volume_hide_due(cx),
             TimerAction::DismissFallback(surface) => {
                 self.surface_roles.remove(&surface);
                 cx.close_layer(surface);
@@ -457,6 +464,9 @@ impl Shell {
             }
             if let Some(drawer) = &self.tray.drawer {
                 cx.mark_dirty(drawer.surface);
+            }
+            if let Some(surface) = self.sound.surface() {
+                cx.mark_dirty(surface);
             }
             if let Some(tooltip) = &self.bar_tooltip {
                 cx.mark_dirty(tooltip.surface);
@@ -728,6 +738,9 @@ impl Shell {
             Event::Status(event) => {
                 if self.status.apply(event) {
                     self.refresh_panels(cx);
+                }
+                if let crate::status::StatusEvent::Audio(event) = event {
+                    self.sound_changed(event, cx);
                 }
             }
             Event::Fatal(error) => cx.quit(Some(error)),
@@ -1260,6 +1273,7 @@ impl Shell {
             {
                 self.tray_drawer_key(event, cx);
             }
+            SurfaceRole::Sound(id) => self.sound_key(id, event, cx),
             _ => {}
         }
     }
@@ -1299,6 +1313,7 @@ impl Shell {
             {
                 self.tray_drawer_pointer(event, cx);
             }
+            SurfaceRole::Sound(id) => self.sound_pointer(id, event, cx),
             _ => {}
         }
     }
@@ -1347,6 +1362,15 @@ impl Shell {
             }
             (SurfaceRole::Taskbar(display), A11yTarget::TrayChevron, A11yAction::Click) => {
                 self.toggle_tray_drawer(display, cx);
+            }
+            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarStatus, A11yAction::Click) => {
+                self.toggle_sound_panel(display, false, cx);
+            }
+            (SurfaceRole::Sound(_), A11yTarget::SoundMute(device), A11yAction::Click) => {
+                self.sound_mute_a11y(device);
+            }
+            (SurfaceRole::Sound(_), A11yTarget::SoundSlider(device), action) => {
+                self.sound_slider_a11y(device, action, cx);
             }
             (SurfaceRole::Taskbar(display), A11yTarget::TrayItem(address), A11yAction::Click) => {
                 self.tray_a11y(display, &address, PointerButton::Left, cx);
@@ -1475,6 +1499,7 @@ impl Shell {
                 layouts::paint(self, generation, logical_size, scene, text, glyphs)
             }
             SurfaceRole::TrayDrawer(id) => self.paint_tray_drawer(id, logical_size, scale, scene),
+            SurfaceRole::Sound(id) => self.paint_sound(id, logical_size, scale, scene, text),
         }
     }
 

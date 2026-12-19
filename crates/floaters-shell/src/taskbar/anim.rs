@@ -853,7 +853,7 @@ pub(crate) struct TaskbarAnim {
     desktop: ChromeAnim,
     /// The tray drawer's chevron; its selection turns it from pointing up to pointing down.
     chevron: ChromeAnim,
-    /// The status area; it lights on hover and has no press until quick settings open from it.
+    /// The status area, selected while the sound panel is open.
     status: ChromeAnim,
     /// Tray icons by address, kept while they move or stay lit.
     tray: HashMap<String, ChromeAnim>,
@@ -1114,8 +1114,12 @@ impl TaskbarAnim {
             reduced_motion,
             now,
         );
-        self.status
-            .set_pointer(hovered == Some(&BarHit::Status), false, reduced_motion, now);
+        self.status.set_pointer(
+            hovered == Some(&BarHit::Status),
+            active_press(&BarHit::Status),
+            reduced_motion,
+            now,
+        );
         if let Some(BarHit::Tray(address)) = hovered {
             self.tray.entry(address.clone()).or_default();
         }
@@ -1157,6 +1161,13 @@ impl TaskbarAnim {
     pub(crate) fn set_drawer_open(&mut self, open: bool, reduced_motion: bool, now: Instant) {
         if (self.chevron.selected.target() > 0.5) != open {
             self.chevron.set_selected(open, reduced_motion, 0.0, now);
+        }
+    }
+
+    /// Lights the status area while the sound panel is open above it.
+    pub(crate) fn set_sound_open(&mut self, open: bool, reduced_motion: bool, now: Instant) {
+        if (self.status.selected.target() > 0.5) != open {
+            self.status.set_selected(open, reduced_motion, 0.0, now);
         }
     }
 

@@ -88,6 +88,13 @@ pub(crate) struct Strings {
     pub(crate) volume_muted: String,
     pub(crate) microphone_level: String,
     pub(crate) microphone_muted: String,
+    pub(crate) volume: String,
+    pub(crate) microphone: String,
+    pub(crate) mute_output: String,
+    pub(crate) unmute_output: String,
+    pub(crate) mute_microphone: String,
+    pub(crate) unmute_microphone: String,
+    pub(crate) a11y_sound: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
