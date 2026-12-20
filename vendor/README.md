@@ -18,6 +18,7 @@ Keep the vendored sources, `.patch` files, and tests in sync whenever updating t
 - **Xwayland and XWM.** Reports an error if Xwayland's display pipe closes before startup completes; flushes XWM clipboard offers immediately; exposes EWMH ping support, root-window ping replies, and client disconnect; holds weak event-loop handles in XWM callbacks so shutdown releases seat/device sources; converts a new X11 window's geometry with the exact fractional client scale instead of one truncated to a whole number.
 - **Session and pointer grabs.** Acknowledges libseat suspension only after input and DRM devices pause. Implicit pointer grabs update target origins during motion. Pointer focus departure deactivates only active constraints (preserving inactive one-shot constraints).
 - **Viewporter.** Leaves surfaces without a viewport unmarked and installs the fractional-crop commit hook when attaching a viewport to an already-buffered surface.
+- **Drag-and-drop offers.** Sends `wl_data_offer.source_actions` only to clients that bound version 3 of the data device manager. Wine binds version 2, and libwayland aborts a client on an event its listener has no handler for.
 - **`xdg_toplevel_icon_v1` and SHM hooks.** Returns immediately after posting `immutable` on `set_name`/`add_buffer`, rejects non-positive extents or `scale < 1` with `invalid_buffer`, cleans up SHM destruction hooks on icon destroy and once `set_icon` has handed the pixels to the compositor (Wine destroys an assigned icon's buffers before the icon, which would otherwise be a fatal `no_buffer`), and fixes `ShmBufferUserData::remove_destruction_hook` (`hook.id == hook_id` instead of `!=`).
 
 Run the standalone cursor-copy regression test:
@@ -30,6 +31,7 @@ rustc --edition 2021 --test vendor/smithay-0.7.0/src/backend/drm/compositor/curs
 ## `wayland-backend` 0.3.17
 
 - Adds `Backend::dispatch_all_clients_bounded` for the Linux Rust backend, bounding per-turn requests and elapsed time, rotating clients after 64 requests, and tracking clients with buffered unread messages so callers re-dispatch without sleeping on epoll.
+- Withholds events newer than the version the client bound, for every interface, and logs each kind once per client. A logged event means its sender is missing a version check.
 
 ## Naga 30.0.2
 

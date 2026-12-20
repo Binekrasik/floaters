@@ -53,6 +53,8 @@ pub(crate) struct Client<D: 'static> {
     pub(crate) id: InnerClientId,
     pub(crate) killed: bool,
     pub(crate) data: Arc<dyn ClientData>,
+    /// Withheld events that were already logged for this client, as (interface, event).
+    withheld_events: Vec<(&'static str, &'static str)>,
 }
 
 impl<D> Client<D> {
@@ -84,7 +86,7 @@ impl<D> Client<D> {
 
         data.initialized(ClientId { id: id.clone() });
 
-        Self { socket, map, debug, id, killed: false, last_serial: 0, data }
+        Self { socket, map, debug, id, killed: false, last_serial: 0, data, withheld_events: Vec::new() }
     }
 
     pub(crate) fn create_object(
@@ -137,6 +139,24 @@ impl<D> Client<D> {
                 );
             }
         };
+
+        // libwayland aborts a client that gets an event its listener has no handler for, which is
+        // how clients handle events newer than the version they bound.
+        if message_desc.since > object.version {
+            let event = (object.interface.name, message_desc.name);
+            if !self.withheld_events.contains(&event) {
+                self.withheld_events.push(event);
+                crate::log_error!(
+                    "Withholding event {}@{}.{} (since version {}) from a client that bound version {}.",
+                    object.interface.name,
+                    object_id.id,
+                    message_desc.name,
+                    message_desc.since,
+                    object.version
+                );
+            }
+            return Ok(());
+        }
 
         if !check_for_signature(message_desc.signature, &args) {
             panic!(

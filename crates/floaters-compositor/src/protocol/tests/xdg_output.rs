@@ -3,7 +3,7 @@ use super::*;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 
 /// Splits `bytes` into `(object, opcode, payload)` events.
-fn events(bytes: &[u8]) -> anyhow::Result<Vec<(u32, u16, Vec<u8>)>> {
+pub(super) fn events(bytes: &[u8]) -> anyhow::Result<Vec<(u32, u16, Vec<u8>)>> {
     let mut remaining = bytes;
     let mut events = Vec::new();
     while remaining.len() >= 8 {

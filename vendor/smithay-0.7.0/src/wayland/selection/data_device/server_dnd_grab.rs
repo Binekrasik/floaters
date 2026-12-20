@@ -180,7 +180,9 @@ where
                     for mime_type in self.metadata.mime_types.iter().cloned() {
                         offer.offer(mime_type);
                     }
-                    offer.source_actions(self.metadata.dnd_action);
+                    if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
+                        offer.source_actions(self.metadata.dnd_action);
+                    }
                     device.enter(serial.into(), &surface, x, y, Some(&offer));
                     self.pending_offers.push(offer);
                 }
