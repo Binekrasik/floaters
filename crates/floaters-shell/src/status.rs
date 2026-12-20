@@ -11,8 +11,9 @@ pub(crate) mod power;
 
 use crate::{icons, layout::BarDensity, locale::Strings};
 use audio::{AudioEvent, Device, Level};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use thornyui::{
-    Bounds, Corners, FontWeight, Icon, Quad, Rgba, Scene, TextSystem, Theme,
+    Bounds, FontWeight, Icon, Image, Quad, Rgba, Scene, TextSystem, Theme,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL},
 };
 
@@ -220,7 +221,7 @@ impl Metrics {
                 text: |theme| theme.text(TEXT_CONTROL),
             },
             BarDensity::Compact => Self {
-                body: (16.0, 8.0),
+                body: (16.0, 9.0),
                 radius: 3.5,
                 terminal: (2.0, 4.0),
                 inset: 1.0,
@@ -414,8 +415,11 @@ pub(crate) fn paint(
         before + metrics.mark_width() + metrics.spacing,
         label.width(),
     );
-    paint_battery(scene, &metrics, battery, mark_x, centre, rtl, stroke, WHITE);
-    scene.text(&label, label_x, centre - size * LINE_HEIGHT / 2.0, WHITE);
+    let label_y = centre - size * LINE_HEIGHT / 2.0;
+    // The mark ends where the digits' ink does, in physical pixels.
+    let bottom = (label_y * scale).round() + digit_bottom(text, size, scale);
+    paint_battery(scene, &metrics, battery, mark_x, bottom, rtl, stroke, WHITE);
+    scene.text(&label, label_x, label_y, WHITE);
 }
 
 const WHITE: Rgba = Rgba {
@@ -425,7 +429,7 @@ const WHITE: Rgba = Rgba {
     alpha: 1.0,
 };
 
-/// The battery mark with its left edge near `x` and its middle near `centre`, outlined `stroke`
+/// The battery mark with its left edge near `x` and its bottom edge on physical row `bottom`, outlined `stroke`
 /// physical pixels wide; right to left, the terminal points left and the level fills from the
 /// right. Every edge sits on a whole physical pixel.
 #[expect(
@@ -437,7 +441,7 @@ fn paint_battery(
     metrics: &Metrics,
     battery: Battery,
     x: f32,
-    centre: f32,
+    bottom: f32,
     rtl: bool,
     stroke: u32,
     color: Rgba,
@@ -452,10 +456,10 @@ fn paint_battery(
     if (height - terminal_height) % 2.0 != 0.0 {
         terminal_height += 1.0;
     }
-    // A third as wide as it is tall, with a fully rounded end.
+    // A third as wide as it is tall.
     let terminal_width = (terminal_height / 3.0).round().max(2.0);
     let left = (x * scale).round();
-    let top = (centre * scale - height / 2.0).round();
+    let top = bottom - height;
     let body_x = if rtl { left + terminal_width } else { left };
     scene.quad(
         Quad::filled(
@@ -471,33 +475,16 @@ fn paint_battery(
         .rounded(metrics.radius),
     );
     let terminal_x = if rtl { left } else { body_x + width };
-    let outer = logical(terminal_width);
-    let corners = if rtl {
-        Corners {
-            top_left: outer,
-            top_right: 0.0,
-            bottom_right: 0.0,
-            bottom_left: outer,
-        }
-    } else {
-        Corners {
-            top_left: 0.0,
-            top_right: outer,
-            bottom_right: outer,
-            bottom_left: 0.0,
-        }
-    };
-    scene.quad(
-        Quad::filled(
-            Bounds::new(
-                logical(terminal_x),
-                logical(top + (height - terminal_height) / 2.0),
-                logical(terminal_width),
-                logical(terminal_height),
-            ),
-            color,
-        )
-        .corners(corners),
+    let cap = cap_mask(terminal_width, terminal_height, rtl);
+    scene.mask(
+        Bounds::new(
+            logical(terminal_x),
+            logical(top + (height - terminal_height) / 2.0),
+            logical(terminal_width),
+            logical(terminal_height),
+        ),
+        &cap,
+        color,
     );
     let inner = thornyui::geometry::coordinate(stroke) + pixels(metrics.inset);
     let full = width - inner * 2.0;
@@ -523,9 +510,111 @@ fn paint_battery(
     }
 }
 
+/// How far below the origin of `size` text at `scale` its digits' ink ends, in physical pixels:
+/// below the last row a digit mostly covers. Rendered once per size and scale, because glyphs
+/// sit on the baseline to a fraction of a pixel and the font metrics alone miss that by a row.
+fn digit_bottom(text: &mut TextSystem, size: f32, scale: f32) -> f32 {
+    use thornyui::geometry::coordinate;
+    let key = (size.to_bits(), scale.to_bits());
+    if let Some(bottom) = DIGIT_BOTTOMS.with(|cache| cache.borrow().get(&key).copied()) {
+        return bottom;
+    }
+    let line = text.shape("0", size, FontWeight::MEDIUM, scale);
+    let mut scene = Scene::new(scale);
+    scene.text(&line, 0.0, 0.0, WHITE);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a digit is a few dozen pixels"
+    )]
+    let (width, height) = (
+        (line.width() * scale).ceil() as u32 + 2,
+        (line.height() * scale).ceil() as u32 + 2,
+    );
+    let bottom = thornyui::software::render(&scene, width, height, Rgba::TRANSPARENT)
+        .and_then(|image| {
+            (0..height).rev().find(|&y| {
+                (0..width).any(|x| image.pixel(x, y).is_some_and(|pixel| pixel[3] >= 128))
+            })
+        })
+        .map_or((size * scale).round(), |row| coordinate(row) + 1.0);
+    DIGIT_BOTTOMS.with(|cache| cache.borrow_mut().insert(key, bottom));
+    bottom
+}
+
+thread_local! {
+    /// [`digit_bottom`] by text size and scale.
+    static DIGIT_BOTTOMS: RefCell<HashMap<(u32, u32), f32>> = RefCell::new(HashMap::new());
+    /// Battery cap masks by width, height and direction.
+    static CAPS: RefCell<HashMap<(u32, u32, bool), Arc<Image>>> = RefCell::new(HashMap::new());
+}
+
+/// The battery's cap, `width` by `height` physical pixels: half an ellipse whose flat side meets
+/// the body, on the left, or on the right when `rtl`.
+fn cap_mask(width: f32, height: f32, rtl: bool) -> Arc<Image> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the cap is a few whole pixels"
+    )]
+    let (columns, rows) = (
+        width.clamp(1.0, 64.0) as u32,
+        height.clamp(1.0, 64.0) as u32,
+    );
+    CAPS.with(|cache| {
+        Arc::clone(
+            cache
+                .borrow_mut()
+                .entry((columns, rows, rtl))
+                .or_insert_with(|| Arc::new(half_ellipse(columns, rows, rtl))),
+        )
+    })
+}
+
+fn half_ellipse(columns: u32, rows: u32, rtl: bool) -> Image {
+    use thornyui::geometry::coordinate;
+    // Coverage from an 8 by 8 grid of samples per pixel.
+    const SAMPLES: u16 = 8;
+    let (radius_x, radius_y) = (coordinate(columns), coordinate(rows) / 2.0);
+    let mut pixels = Vec::with_capacity(usize::try_from(columns * rows * 4).unwrap_or(0));
+    for row in 0..rows {
+        for column in 0..columns {
+            let from_flat = if rtl { columns - 1 - column } else { column };
+            let mut inside = 0_u16;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let x = coordinate(from_flat) + (f32::from(sx) + 0.5) / f32::from(SAMPLES);
+                    let y = coordinate(row) + (f32::from(sy) + 0.5) / f32::from(SAMPLES) - radius_y;
+                    if (x / radius_x).powi(2) + (y / radius_y).powi(2) <= 1.0 {
+                        inside += 1;
+                    }
+                }
+            }
+            let alpha = u8::try_from(inside * 255 / (SAMPLES * SAMPLES)).unwrap_or(u8::MAX);
+            pixels.extend_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    Image::from_rgba(columns, rows, pixels).expect("pixels match the size")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_battery_cap_is_a_half_ellipse_flat_against_the_body() {
+        let alpha = |image: &Image, x: u32, y: u32| image.pixel(x, y).expect("in the cap")[3];
+        let cap = half_ellipse(2, 6, false);
+        // Full along the flat side's middle, fading toward the rounded end's corners.
+        assert_eq!((alpha(&cap, 0, 2), alpha(&cap, 0, 3)), (255, 255));
+        assert!(alpha(&cap, 1, 0) < alpha(&cap, 0, 0));
+        assert!(alpha(&cap, 0, 0) < 255 && alpha(&cap, 1, 0) < 64);
+        // Right to left, it is the mirror image.
+        let mirrored = half_ellipse(2, 6, true);
+        for y in 0..6 {
+            assert_eq!(alpha(&cap, 0, y), alpha(&mirrored, 1, y));
+        }
+    }
     use crate::locale::Locale;
 
     fn strings() -> std::sync::Arc<Strings> {
