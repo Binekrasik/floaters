@@ -1,5 +1,5 @@
-//! The two sound popups above the status area: a volume slider that appears when the output's
-//! volume changes, and a panel with a slider and a mute button for each default device.
+//! The two sound popups above the status area: a volume slider for one device, which appears when
+//! the output's volume changes or the wheel turns the microphone, and a panel with a slider and a mute button for each default device.
 //!
 //! One popup is open at a time, so opening either closes the other. The volume slider takes no
 //! keyboard focus and leaves [`VOLUME_SHOWN`] after the last change, unless the pointer is over
@@ -72,8 +72,8 @@ pub(crate) enum SoundMessage {
 /// Which popup is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// The output's slider, shown because its volume changed.
-    Volume,
+    /// One device's slider, shown because its volume changed.
+    Volume(Device),
     /// Both devices with their mute buttons.
     Panel,
 }
@@ -81,7 +81,7 @@ enum Kind {
 impl Kind {
     const fn namespace(self) -> &'static str {
         match self {
-            Self::Volume => VOLUME_NAMESPACE,
+            Self::Volume(_) => VOLUME_NAMESPACE,
             Self::Panel => PANEL_NAMESPACE,
         }
     }
@@ -109,8 +109,9 @@ pub(crate) struct SoundState {
     popup: Option<SoundPopup>,
     next_id: u64,
     hide_timer: Option<TimerId>,
-    /// The display a volume key was pressed or the wheel turned on, for the change it causes.
-    step_display: Option<DisplayId>,
+    /// The device a volume key or the wheel turned last and on which display, for the change it
+    /// causes.
+    stepped: Option<(Device, DisplayId)>,
     scrolled: Scrolled,
 }
 
@@ -177,16 +178,14 @@ impl SoundState {
 
 /// The devices `kind` shows, with their levels.
 fn rows(kind: Kind, status: &status::Status) -> Vec<(Device, Level)> {
-    let microphone = status
-        .microphone
-        .filter(|_| kind == Kind::Panel)
-        .map(|level| (Device::Source, level));
-    status
-        .volume
-        .map(|level| (Device::Sink, level))
-        .into_iter()
-        .chain(microphone)
-        .collect()
+    [
+        (Device::Sink, status.volume),
+        (Device::Source, status.microphone),
+    ]
+    .into_iter()
+    .filter(|(device, _)| kind == Kind::Panel || kind == Kind::Volume(*device))
+    .filter_map(|(device, level)| Some((device, level?)))
+    .collect()
 }
 
 /// The size of a popup with `rows` rows.
@@ -250,7 +249,7 @@ fn view(
             Device::Source => status::microphone_icon(level),
         };
         let mark = match kind {
-            Kind::Volume => container(icon(mark, ICON))
+            Kind::Volume(_) => container(icon(mark, ICON))
                 .width(button)
                 .height(button)
                 .align_x(Align::Center)
@@ -293,53 +292,59 @@ fn view(
 
 impl Shell {
     /// Shows what a new reading of a device changed, sliding the volume in when something
-    /// adjusted the output.
+    /// adjusted the output or the wheel turned the microphone. Programs that adjust the
+    /// microphone, as calls do all the time, don't bring it up.
     pub(crate) fn sound_changed(&mut self, event: AudioEvent, cx: &mut ShellContext<'_>) {
         self.refresh_sound_popup(cx);
-        if event.device != Device::Sink || !event.adjusted || event.level.is_none() {
+        if !event.adjusted || event.level.is_none() {
             return;
         }
-        let stepped_on = self.sound.step_display.take();
-        if self.sound.panel_display().is_some() {
+        let device = event.device;
+        let stepped_on = self
+            .sound
+            .stepped
+            .take_if(|(stepped, _)| *stepped == device)
+            .map(|(_, display)| display);
+        if self.sound.panel_display().is_some()
+            || (device == Device::Source && stepped_on.is_none())
+        {
             return;
         }
         let Some(display) = stepped_on.or_else(|| self.sound_display(cx)) else {
             return;
         };
-        let shown_there = self
-            .sound
-            .popup
-            .as_ref()
-            .is_some_and(|popup| popup.display == display);
-        if !shown_there {
-            self.open_sound_popup(Kind::Volume, display, cx);
+        let kind = Kind::Volume(device);
+        match &mut self.sound.popup {
+            Some(popup) if popup.display == display => {
+                if popup.kind != kind {
+                    // The slider under the pointer stays the one it is.
+                    if popup.pointer_inside {
+                        return;
+                    }
+                    popup.kind = kind;
+                    self.refresh_sound_popup(cx);
+                }
+            }
+            _ => self.open_sound_popup(kind, display, cx),
         }
         self.schedule_volume_hide(cx);
     }
 
-    /// Asks for one step of the output's volume because of a key or the wheel on `display`.
-    pub(crate) fn step_volume(&mut self, up: bool, display: Option<DisplayId>) {
-        let device = Device::Sink;
+    /// Asks for one step of `device`'s volume because of a key or the wheel on `display`.
+    pub(crate) fn step_volume(&mut self, device: Device, up: bool, display: Option<DisplayId>) {
         if self
             .requests
             .audio(AudioRequest::Step { device, up })
             .is_some()
         {
-            self.sound.step_display = display.filter(|display| self.panels.contains_key(display));
+            self.sound.stepped = display
+                .filter(|display| self.panels.contains_key(display))
+                .map(|display| (device, display));
         }
     }
 
     /// Turns the device whose icon is under the pointer in `display`'s status area, at `slot`.
-    ///
-    /// The output's changes bring up the volume slider. The microphone has none, so the tooltip
-    /// shows at once and follows its volume.
-    pub(crate) fn status_scrolled(
-        &mut self,
-        display: DisplayId,
-        slot: Rect,
-        scroll: &Scroll,
-        cx: &mut ShellContext<'_>,
-    ) {
+    pub(crate) fn status_scrolled(&mut self, display: DisplayId, slot: Rect, scroll: &Scroll) {
         let Some(density) = self
             .panels
             .get(&display)
@@ -352,20 +357,8 @@ impl Shell {
             return;
         };
         let (steps, up) = self.sound.scrolled.steps(device, scroll);
-        if steps == 0 {
-            return;
-        }
         for _ in 0..steps {
-            match device {
-                Device::Sink => self.step_volume(up, Some(display)),
-                Device::Source => {
-                    self.requests.audio(AudioRequest::Step { device, up });
-                }
-            }
-        }
-        if device == Device::Source && self.sound.panel_display().is_none() {
-            self.close_sound_popup(cx);
-            self.show_status_tooltip(display, cx);
+            self.step_volume(device, up, Some(display));
         }
     }
 
@@ -415,7 +408,7 @@ impl Shell {
         let shaped = self.shaped_panels() && self.theme.transparency != Transparency::Opaque;
         let radius = if shaped { PANEL_RADIUS } else { 0 };
         let keyboard = match kind {
-            Kind::Volume => LayerKeyboard::None,
+            Kind::Volume(_) => LayerKeyboard::None,
             Kind::Panel => LayerKeyboard::Exclusive,
         };
         let surface = cx.open_layer(popup_layer_spec(
@@ -490,7 +483,7 @@ impl Shell {
             .sound
             .popup
             .as_ref()
-            .is_some_and(|popup| popup.kind == Kind::Volume && !popup.pointer_inside)
+            .is_some_and(|popup| matches!(popup.kind, Kind::Volume(_)) && !popup.pointer_inside)
         {
             self.close_sound_popup(cx);
         }
@@ -503,7 +496,7 @@ impl Shell {
         self.sound.hide_timer = Some(cx.schedule_after(VOLUME_SHOWN, TimerAction::VolumeHide));
     }
 
-    /// Where a popup goes: centred above the volume icon, inside the work area. `None` when it
+    /// Where a popup goes: centred above its device's icon, or the speaker for the panel, inside the work area. `None` when it
     /// would have nothing to show.
     fn sound_placement(
         &self,
@@ -520,10 +513,14 @@ impl Shell {
         let work_area = self.work_area(display, cx)?;
         let (output_width, output_height) = self.output_size(display, cx)?;
         let rtl = self.theme.is_rtl();
+        let device = match kind {
+            Kind::Volume(device) => device,
+            Kind::Panel => Device::Sink,
+        };
         // A bar too narrow for the status area leaves the popup at the end the area belongs to.
         let centre = bar.bar.status.map_or_else(
             || if rtl { 0 } else { work_area.right() },
-            |slot| status::volume_centre(&self.status, density, slot, rtl),
+            |slot| status::icon_centre(&self.status, device, density, slot, rtl),
         );
         let (width, height) = panel_size(&self.theme, rows);
         let panel = layout::menu_above(work_area, centre.saturating_sub(width / 2), width, height);
@@ -575,7 +572,7 @@ impl Shell {
         if popup.host.needs_paint() {
             cx.mark_dirty(popup.surface);
         }
-        if left && popup.kind == Kind::Volume {
+        if left && matches!(popup.kind, Kind::Volume(_)) {
             self.schedule_volume_hide(cx);
         }
         self.sound_messages(id, cx);
@@ -760,7 +757,7 @@ impl Shell {
                 node.set_value(status::percent(strings, level.percent));
                 node.add_action(Action::Increment);
                 node.add_action(Action::Decrement);
-                if popup.kind == Kind::Volume {
+                if matches!(popup.kind, Kind::Volume(_)) {
                     a11y::set_live_polite(&mut node);
                 }
                 let id = tree.alloc();
@@ -849,21 +846,28 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_slider_shows_the_output_and_the_panel_both_devices() {
+    fn the_volume_slider_shows_one_device_and_the_panel_both() {
         let devices = |kind, status: &Status| -> Vec<Device> {
             rows(kind, status)
                 .into_iter()
                 .map(|(device, _)| device)
                 .collect()
         };
-        assert_eq!(devices(Kind::Volume, &status()), [Device::Sink]);
+        assert_eq!(
+            devices(Kind::Volume(Device::Sink), &status()),
+            [Device::Sink]
+        );
+        assert_eq!(
+            devices(Kind::Volume(Device::Source), &status()),
+            [Device::Source]
+        );
         assert_eq!(
             devices(Kind::Panel, &status()),
             [Device::Sink, Device::Source]
         );
         let mut no_output = status();
         no_output.volume = None;
-        assert_eq!(devices(Kind::Volume, &no_output), []);
+        assert_eq!(devices(Kind::Volume(Device::Sink), &no_output), []);
         assert_eq!(devices(Kind::Panel, &no_output), [Device::Source]);
     }
 

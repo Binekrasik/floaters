@@ -283,22 +283,29 @@ pub(crate) fn measure_width(
     width
 }
 
-/// The middle of the volume icon in the status area at `slot`, or of the slot when it shows no
-/// volume.
-pub(crate) fn volume_centre(
+/// The middle of `device`'s icon in the status area at `slot`, or of the slot when it doesn't show
+/// the device.
+pub(crate) fn icon_centre(
     status: &Status,
+    device: Device,
     density: BarDensity,
     slot: thornyui::Rect,
     rtl: bool,
 ) -> u32 {
-    if status.volume.is_none() {
+    let (shown, microphone_first) = match device {
+        Device::Sink => (status.volume, status.microphone.is_some()),
+        Device::Source => (status.microphone, false),
+    };
+    if shown.is_none() {
         return slot.x + slot.width / 2;
     }
     let metrics = Metrics::of(density);
-    let microphone = status
-        .microphone
-        .map_or(0.0, |_| metrics.icon + metrics.gap);
-    let offset = crate::layout::whole_pixels(metrics.padding + microphone + metrics.icon / 2.0);
+    let before = if microphone_first {
+        metrics.icon + metrics.gap
+    } else {
+        0.0
+    };
+    let offset = crate::layout::whole_pixels(metrics.padding + before + metrics.icon / 2.0);
     if rtl {
         slot.right().saturating_sub(offset)
     } else {
@@ -615,17 +622,22 @@ mod tests {
     }
 
     #[test]
-    fn popups_rise_from_the_volume_icon_in_either_direction() {
+    fn popups_rise_from_their_devices_icon_in_either_direction() {
         let slot = thornyui::Rect::new(1000, 0, 120, 44);
         let mut status = Status {
             volume: Some(level(40)),
             ..Status::default()
         };
-        let centre = |status: &Status, rtl| volume_centre(status, BarDensity::Regular, slot, rtl);
+        let centre_of = |status: &Status, device, rtl| {
+            icon_centre(status, device, BarDensity::Regular, slot, rtl)
+        };
+        let centre = |status: &Status, rtl| centre_of(status, Device::Sink, rtl);
         assert_eq!(centre(&status, false), 1000 + 8 + 8);
         assert_eq!(centre(&status, true), 1120 - 8 - 8);
         status.microphone = Some(level(70));
         assert_eq!(centre(&status, false), 1000 + 8 + 16 + 8 + 8);
+        assert_eq!(centre_of(&status, Device::Source, false), 1000 + 8 + 8);
+        assert_eq!(centre_of(&status, Device::Source, true), 1120 - 8 - 8);
     }
 
     #[test]

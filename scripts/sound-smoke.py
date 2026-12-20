@@ -180,16 +180,17 @@ def check_scrolling(compositor, sound):
     compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "no slider before scrolling")
     wheel(speaker - 24, -120, -120, -120)
     compositor.wait_for(lambda: volumes() == (50, 56), "microphone up")
-    compositor.wait_for(lambda: popup(compositor, "floaters-tooltip"), "the tooltip shows the microphone")
+    over_microphone = compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "the microphone's slider")
     time.sleep(0.4)
     compositor.capture("Headless-1", "scroll-microphone.png")
-    assert popup(compositor, "floaters-volume") is None, "the microphone doesn't show the slider"
     wheel(speaker - 24, 240)
     compositor.wait_for(lambda: volumes() == (50, 52), "microphone down")
 
     wheel(speaker, -120, -120)
     compositor.wait_for(lambda: volumes() == (54, 52), "output up")
-    compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "the slider shows the output")
+    compositor.wait_for(
+        lambda: popup(compositor, "floaters-volume") not in (None, over_microphone), "the slider moves to the output"
+    )
     time.sleep(0.4)
     compositor.capture("Headless-1", "scroll-output.png")
     wheel(speaker, 30, 30, 30)
@@ -209,7 +210,16 @@ def check_scrolling(compositor, sound):
     assert sound.muted("source", "mic")
     sound.pactl("set-source-mute", "mic", "0")
     compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
-    compositor.wait_for(lambda: popup(compositor, "floaters-tooltip") is None, "the tooltip leaves")
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "the slider leaves")
+
+    # The microphone's slider works like the output's.
+    wheel(speaker - 24, -120)
+    x, y, width, height = compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "the slider again")
+    compositor.click(x + width / 2 + 30, y + height / 2)
+    compositor.wait_for(lambda: volumes()[1] > 60, "a click on the microphone's slider")
+    assert volumes()[0] == 54, "the output stays"
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "the slider leaves after the pointer")
     print("scrolling: ok")
 
 

@@ -228,7 +228,7 @@ impl Shell {
         }
         if let ShellShortcut::VolumeUp | ShellShortcut::VolumeDown = shortcut {
             let up = shortcut == ShellShortcut::VolumeUp;
-            self.step_volume(up, exact);
+            self.step_volume(crate::status::audio::Device::Sink, up, exact);
             return;
         }
         let Some(display) = exact.or_else(|| self.panels.keys().next().copied()) else {
