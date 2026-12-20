@@ -452,8 +452,8 @@ fn paint_battery(
     if (height - terminal_height) % 2.0 != 0.0 {
         terminal_height += 1.0;
     }
-    // A half disc: half as wide as it is tall.
-    let terminal_width = (terminal_height / 2.0).round().max(1.0);
+    // A third as wide as it is tall, with a fully rounded end.
+    let terminal_width = (terminal_height / 3.0).round().max(2.0);
     let left = (x * scale).round();
     let top = (centre * scale - height / 2.0).round();
     let body_x = if rtl { left + terminal_width } else { left };
