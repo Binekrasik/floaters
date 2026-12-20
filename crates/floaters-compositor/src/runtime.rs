@@ -188,6 +188,11 @@ fn start_session(state: &mut State, options: &Options, socket: &std::ffi::OsStr)
         x11_display.as_deref(),
         &state.cursor_theme.settings,
     )?);
+    state.locker = Some(crate::locker::Locker::new(
+        socket,
+        &state.cursor_theme.settings,
+    ));
+    state.logind = Some(crate::logind::start(&state.handle)?);
     state.start_warden(crate::warden::Warden::new("all", options.test_prompt)?)
 }
 
@@ -252,6 +257,8 @@ fn run_native_loop(
         }
         state.poll_configuration_if_due();
         state.cleanup_popups();
+        // Page flips arrive in the dispatch above, so this is the turn that sees the last one.
+        state.confirm_lock();
         if dispatched_clients {
             display
                 .flush_clients()

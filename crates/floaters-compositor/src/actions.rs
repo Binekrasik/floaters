@@ -25,6 +25,8 @@ pub(crate) enum Action {
     Shell(floaters_ipc::ShellShortcut),
     /// Starts a rectangle screenshot.
     Screenshot,
+    /// Locks the session and starts the lock screen.
+    Lock,
 }
 /// The shell's Super+digit shortcut for an evdev key, which stays layout-independent.
 pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Option<Action> {
@@ -187,6 +189,9 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
                 _ => None,
             };
         }
+        if !modifiers.shift && !modifiers.alt && matches!(symbol, keysyms::KEY_l | keysyms::KEY_L) {
+            return Some(Action::Lock);
+        }
         return match symbol {
             keysyms::KEY_Left => Some(Action::Snap(Snap::Left)),
             keysyms::KEY_Right => Some(Action::Snap(Snap::Right)),
@@ -202,8 +207,16 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
     None
 }
 impl State {
+    /// Applies `action`. A locked session only takes [`Action::SwitchVt`] and [`Action::Lock`].
     pub(crate) fn apply_action(&mut self, action: Action, target: Option<WindowId>) {
+        if self.is_locked() && !matches!(action, Action::SwitchVt(_) | Action::Lock) {
+            return;
+        }
         match action {
+            Action::Lock => {
+                self.lock_and_start_locker();
+                return;
+            }
             Action::Exit => {
                 self.request_exit(std::time::Instant::now());
                 return;
@@ -316,7 +329,8 @@ impl State {
             | Action::Workspace(_)
             | Action::ShowDesktop
             | Action::Shell(_)
-            | Action::Screenshot => return,
+            | Action::Screenshot
+            | Action::Lock => return,
         };
         if let Err(error) = result {
             tracing::debug!(?error, "window action rejected");

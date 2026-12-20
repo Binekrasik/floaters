@@ -363,6 +363,12 @@ pub(crate) struct State {
     pub(crate) overlay: Option<crate::overlay::Overlay>,
     /// Secure mode, on while a floaters-warden prompt is active.
     pub(crate) secure: crate::secure::SecureMode,
+    /// The session lock, which outranks secure mode.
+    pub(crate) session_lock: crate::lock::SessionLock,
+    /// The lock screen started for Super+L and logind, absent in unit tests.
+    pub(crate) locker: Option<crate::locker::Locker>,
+    /// The logind listener, absent in unit tests, nested and most headless sessions.
+    pub(crate) logind: Option<crate::logind::Logind>,
     /// The floaters-warden child, absent in unit tests and headless sessions.
     pub(crate) warden: Option<crate::warden::Warden>,
     /// The last reason the configured output layout couldn't be shown, logged once.
@@ -410,6 +416,7 @@ impl State {
         crate::switcher::content::init(&display);
         crate::shell_surface::init(&display);
         crate::secure::init(&display);
+        crate::lock::init(&display);
         crate::capture::init(&display);
         crate::fifo::init(&display);
         crate::tearing::init(&display);
@@ -533,6 +540,9 @@ impl State {
             stylus_cursor_timer: None,
             overlay: None,
             secure: crate::secure::SecureMode::default(),
+            session_lock: crate::lock::SessionLock::default(),
+            locker: None,
+            logind: None,
             warden: None,
             output_diagnostic: None,
             unreached_plan: None,
@@ -783,6 +793,13 @@ impl State {
         }
     }
 
+    /// Drops the icon of a drag whose grab the caller cancelled.
+    pub(crate) fn cancel_drag_icon(&mut self) {
+        self.dnd_cursor = DndCursor::Inactive;
+        if self.drag_icon.take().is_some() {
+            self.request_cursor_update(self.cursor_bounds);
+        }
+    }
     pub(crate) fn update_cursor(&mut self) {
         let pointer_image = self
             .cursor_override
@@ -911,6 +928,7 @@ impl State {
             .iter()
             .filter(|layer| layer.surface.wl_surface() == &root)
             .map(|layer| layer.output)
+            .chain(self.session_lock.output_of(&root))
             .collect()
     }
     /// Runs Smithay's `blocker_cleared` once per unique client in `clients`.
@@ -986,10 +1004,11 @@ impl State {
         fifo.into_iter().chain(commit_timing).min()
     }
     /// Whether `output_id` is currently showing a fullscreen window that requested tearing and has
-    /// no compositor overlays (switcher, secure prompt, screenshot, confirmation card or recovery
+    /// no compositor overlays (session lock, switcher, secure prompt, screenshot, confirmation card or recovery
     /// prompt) covering it.
     pub(crate) fn output_allows_tearing(&self, output_id: floaters_core::OutputId) -> bool {
-        if self.secure.is_active()
+        if self.is_locked()
+            || self.secure.is_active()
             || self.screenshot.is_some()
             || self.confirm.is_some()
             || self.switcher.is_open()
@@ -1098,7 +1117,9 @@ impl State {
         self.configure_windows();
     }
     pub(crate) fn reconcile_focus(&mut self) {
-        let focused = if self.secure.is_active() {
+        let focused = if self.is_locked() {
+            self.session_lock.focus().cloned().map(KeyboardFocus::from)
+        } else if self.secure.is_active() {
             self.secure.surface().cloned().map(KeyboardFocus::from)
         } else if self.recovery_prompt.is_some() || self.switcher.is_open() {
             None
@@ -1807,6 +1828,7 @@ impl CompositorHandler for State {
     }
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surface_count = self.surface_count.saturating_sub(1);
+        self.lock_surface_destroyed(surface);
         self.cancel_surface_touch(surface);
         self.cancel_surface_stylus(surface);
         if self
@@ -1884,7 +1906,7 @@ impl CompositorHandler for State {
         self.sync_committed_surface(surface);
         self.fifo
             .on_commit(surface, Duration::from(self.clock.now()));
-        if self.commit_layer(surface) {
+        if self.commit_lock_surface(surface) || self.commit_layer(surface) {
             return;
         }
         if !self.tracked_popups.is_empty() {
@@ -1974,10 +1996,12 @@ impl SeatHandler for State {
     }
     fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&KeyboardFocus>) {
         use smithay::wayland::seat::WaylandFocus;
+        // Whoever is at a lock screen must not paste the user's clipboard into it.
         set_data_device_focus(
             &self.display,
             &self.seat,
             focused
+                .filter(|_| !self.is_locked())
                 .and_then(WaylandFocus::wl_surface)
                 .and_then(|surface| surface.client()),
         );
@@ -2171,9 +2195,10 @@ impl XdgShellHandler for State {
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
-        if self.recovery_prompt.is_some() {
+        // A grab takes the keyboard, so none may start over a lock screen or prompt.
+        if self.is_locked() || self.secure.is_active() || self.recovery_prompt.is_some() {
             if let Err(error) = PopupManager::dismiss_popup(&root, &popup) {
-                tracing::debug!(?error, "dismiss popup during app recovery");
+                tracing::debug!(?error, "dismiss popup that may not grab input");
             }
             return;
         }
@@ -2387,8 +2412,9 @@ impl XdgActivationHandler for State {
         surface: WlSurface,
     ) {
         self.activation.remove_token(&token);
-        // Nothing may take focus from a prompt.
-        if !self.secure.is_active()
+        // Nothing may take focus from a lock screen or prompt.
+        if !self.is_locked()
+            && !self.secure.is_active()
             && data.timestamp.elapsed() < Duration::from_secs(5)
             && let Some(id) = self.window_id(&surface)
         {
@@ -2453,6 +2479,8 @@ pub(crate) enum Role {
     Ordinary,
     /// floaters-warden, the only client that sees `floaters_prompt_manager_v1`.
     Prompter,
+    /// The lock screen the compositor started, the only client that may take over a lock.
+    Locker,
 }
 #[derive(Default)]
 pub(crate) struct ClientState {
@@ -2465,6 +2493,13 @@ impl ClientState {
     pub(crate) fn prompter() -> Self {
         Self {
             role: Role::Prompter,
+            ..Self::default()
+        }
+    }
+    /// State for the connection of the lock screen the compositor starts.
+    pub(crate) fn locker() -> Self {
+        Self {
+            role: Role::Locker,
             ..Self::default()
         }
     }

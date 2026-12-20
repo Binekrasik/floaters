@@ -10,6 +10,7 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 - **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, workspaces, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
 - **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), volume, microphone and battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
+- **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L` or `loginctl lock-session`. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/desktop.md#session-lock).
 - **Display and live config.** Graphical display settings (`floaters-display-settings`), live-reloading `config.toml` with 15-second confirmation trials for risky display changes, and private JSON IPC (`floatersctl`).
 - **X11 support.** Rootless Xwayland with Glamor/GLX acceleration, bidirectional clipboard, work-area publishing, and desktop controls.
 
@@ -82,6 +83,7 @@ sudo ./scripts/install-portal.sh
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |
 | `Super+Left` / `Right` / `Up` / `Down` | Snap, maximize, restore, or minimize |
 | `Ctrl+Super+Left` / `Right` | Switch workspace |
+| `Super+L` | Lock the session |
 | `Super+D` | Show the desktop, or bring its windows back if none was opened or restored since |
 | `Super+Shift+S` | Take a screenshot (clipboard and `~/Pictures/Screenshots`) |
 | `Alt+F4` / `Alt+F11` | Close window / toggle fullscreen |

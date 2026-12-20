@@ -49,8 +49,14 @@ pub(crate) struct NestedBackend {
     callback_deadline: Duration,
     /// Rendered frames that showed the display confirmation card.
     pub(crate) card_frames: u64,
+    /// The first frame rendered since the session was locked.
+    pub(crate) lock_frame: Option<SyncPoint>,
 }
 impl NestedBackend {
+    /// Whether the host got a finished frame of the locked session.
+    pub(crate) fn shows_lock(&self) -> bool {
+        self.lock_frame.as_ref().is_some_and(SyncPoint::is_reached)
+    }
     pub(crate) fn area(&self) -> Rect {
         let mode = self
             .output
@@ -317,6 +323,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         pending: Vec::with_capacity(2),
         callback_deadline: Duration::ZERO,
         card_frames: 0,
+        lock_frame: None,
     });
     let size = state
         .nested
@@ -342,6 +349,10 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         x11_display.as_deref(),
         &state.cursor_theme.settings,
     )?);
+    state.locker = Some(crate::locker::Locker::new(
+        listener.socket_name(),
+        &state.cursor_theme.settings,
+    ));
     // The host desktop's polkit agent and keyring prompter already hold their registrations.
     state.start_warden(crate::warden::Warden::new(
         "access,screencast,askpass",
@@ -398,6 +409,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         state.service_commit_timing_and_fifo(now);
         state.service_captures();
         state.follow_switcher_chrome();
+        state.confirm_lock();
         display
             .flush_clients()
             .context("flush nested frame events")?;
@@ -561,6 +573,7 @@ impl State {
             drag_icon: self.drag_icon.as_ref(),
             pointer_location: self.pointer_location,
             stylus: &mut self.stylus,
+            lock: self.session_lock.scene(),
             secure: self.secure.scene(),
             screenshot: self.screenshot.as_mut(),
             overlay: None,
@@ -599,7 +612,11 @@ impl State {
             age = 0;
         }?;
         crate::runtime::watch_sync(&self.handle, &result.sync)?;
-        nested.card_frames += u64::from(self.confirm.is_some());
+        let locked = self.session_lock.is_locked();
+        if locked && nested.lock_frame.is_none() {
+            nested.lock_frame = Some(result.sync.clone());
+        }
+        nested.card_frames += u64::from(self.confirm.is_some() && !locked);
         let guards = guards
             .into_iter()
             .filter(|guard| result.states.element_was_presented(&guard.surface))

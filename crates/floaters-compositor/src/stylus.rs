@@ -980,6 +980,9 @@ impl State {
                 if let Some(id) = window {
                     self.focus(id);
                 }
+                if self.is_locked() {
+                    self.lock_surface_pressed(&surface);
+                }
                 if let Some(active) = &mut self.stylus.active {
                     active.grab = Some(surface);
                 }

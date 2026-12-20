@@ -133,6 +133,58 @@ pub(crate) struct DialogButton<'a> {
     pub(crate) destructive: bool,
 }
 
+/// Draws one 32-pixel-high line of `text` at `at` over an opaque picture `stride` pixels wide,
+/// cut off after `width` pixels.
+fn draw_line(
+    pixels: &mut [u8],
+    stride: usize,
+    font: Option<&FontArc>,
+    text: &str,
+    at: (usize, usize),
+    width: usize,
+) {
+    let (x, y) = at;
+    // The title raster reserves 132 pixels for caption controls; the extra width leaves this line untruncated.
+    let line = title_pixels(font, text, width + 132, true, 1.0);
+    for row in 0..32 {
+        for column in 0..width.min(stride - x) {
+            let source = (row * (width + 132) + column) * 4;
+            let target = ((row + y) * stride + column + x) * 4;
+            let alpha = u16::from(line[source + 3]);
+            for channel in 0..3 {
+                pixels[target + channel] = u8::try_from(
+                    u16::from(line[source + channel])
+                        + u16::from(pixels[target + channel]) * (255 - alpha) / 255,
+                )
+                .expect("premultiplied composition fits");
+            }
+        }
+    }
+}
+
+/// Pixels of the card on a locked session without a lock screen, premultiplied BGRA, sized
+/// [`crate::lock::NOTICE`]. `session` is the logind session to name in the instructions.
+pub(crate) fn lock_notice_pixels(font: Option<&FontArc>, session: Option<&str>) -> Vec<u8> {
+    const W: usize = crate::lock::NOTICE.0 as usize;
+    const H: usize = crate::lock::NOTICE.1 as usize;
+    let mut pixels = [35, 29, 24, 255].repeat(W * H);
+    let unlock = format!(
+        "To unlock, log in on another terminal and run: loginctl unlock-session {}",
+        session.unwrap_or("ID")
+    );
+    for (text, y) in [
+        ("This session is locked", 10),
+        (
+            "The lock screen isn't running. Floaters keeps trying to start it.",
+            44,
+        ),
+        (unlock.as_str(), 78),
+    ] {
+        draw_line(&mut pixels, W, font, text, (16, y), W - 32);
+    }
+    pixels
+}
+
 /// Opaque 440 by 156 compositor dialog pixels in premultiplied BGRA order: a title, a headline,
 /// one line of detail and buttons in the row from y 100 to 140.
 pub(crate) fn dialog_pixels(
@@ -169,22 +221,7 @@ pub(crate) fn dialog_pixels(
         )
     });
     for (text, x, y, width) in lines.into_iter().chain(labels) {
-        // The title raster reserves 132 pixels for caption controls; the extra width leaves this line untruncated.
-        let line = title_pixels(font, text, width + 132, true, 1.0);
-        for row in 0..32 {
-            for column in 0..width.min(440 - x) {
-                let source = (row * (width + 132) + column) * 4;
-                let target = ((row + y) * 440 + column + x) * 4;
-                let alpha = u16::from(line[source + 3]);
-                for channel in 0..3 {
-                    pixels[target + channel] = u8::try_from(
-                        u16::from(line[source + channel])
-                            + u16::from(pixels[target + channel]) * (255 - alpha) / 255,
-                    )
-                    .expect("premultiplied composition fits");
-                }
-            }
-        }
+        draw_line(&mut pixels, 440, font, text, (x, y), width);
     }
     pixels
 }
@@ -224,21 +261,7 @@ pub(crate) fn confirm_pixels(font: Option<&FontArc>, seconds: u64) -> Vec<u8> {
         ("Revert", 264, 104, 76),
         ("Keep changes", 366, 104, 100),
     ] {
-        let line = title_pixels(font, text, width + 132, true, 1.0);
-        for row in 0..32 {
-            for column in 0..width.min(W - x) {
-                let source = (row * (width + 132) + column) * 4;
-                let target = ((row + y) * W + column + x) * 4;
-                let alpha = u16::from(line[source + 3]);
-                for channel in 0..3 {
-                    pixels[target + channel] = u8::try_from(
-                        u16::from(line[source + channel])
-                            + u16::from(pixels[target + channel]) * (255 - alpha) / 255,
-                    )
-                    .expect("premultiplied composition fits");
-                }
-            }
-        }
+        draw_line(&mut pixels, W, font, text, (x, y), width);
     }
     pixels
 }

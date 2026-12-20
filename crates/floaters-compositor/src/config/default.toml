@@ -31,6 +31,13 @@ schema_version = 1
 # model = "pc105"
 # options = ""
 
+# The lock screen Super+L and loginctl lock-session start: an ext-session-lock-v1
+# client and its arguments. The default runs hyprlock with its own configuration.
+# Without a working one the session locks and stays locked until
+# loginctl unlock-session.
+# [lock]
+# command = ["swaylock"]
+
 # Outputs use each display's preferred mode and sit left to right until the
 # Display settings app saves rules here. "max_refresh_rate" picks the fastest
 # mode at the preferred size instead.

@@ -553,6 +553,14 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
         error: None,
         snapshot: None,
     };
+    if state.is_locked()
+        && matches!(
+            request.command,
+            Command::Exit | Command::Action { .. } | Command::Workspace { .. }
+        )
+    {
+        return error_response("the session is locked");
+    }
     match request.command {
         Command::Snapshot => response.snapshot = Some(snapshot(state)),
         Command::Watch => return error_response("snapshot watches need their own connection"),

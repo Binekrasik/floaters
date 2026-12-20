@@ -501,8 +501,11 @@ impl State {
         tracing::info!("secure mode on");
         self.finish_switcher(false);
         self.finish_keyboard_layout(false);
-        self.cancel_pointer_input();
-        self.touch_cancel();
+        // On a locked session input belongs to the lock screen, and the prompt waits beneath.
+        if !self.is_locked() {
+            self.cancel_pointer_input();
+            self.touch_cancel();
+        }
         self.close_shell_popups();
         self.reconcile_focus();
         let time = self.clock.now().as_millis();
@@ -521,8 +524,10 @@ impl State {
         self.secure.offset = Point::default();
         self.secure.drag = None;
         // Keys still held were pressed for the prompt; their releases must not reach the
-        // client that gets focus back.
-        if let Some(keyboard) = self.seat.get_keyboard() {
+        // client that gets focus back. On a locked session they belong to the lock screen.
+        if !self.is_locked()
+            && let Some(keyboard) = self.seat.get_keyboard()
+        {
             self.shortcut_keys.extend(keyboard.pressed_keys());
         }
         self.reconcile_focus();
@@ -532,10 +537,18 @@ impl State {
         self.mark_ipc_dirty();
     }
 
+    /// Forgets a move of the prompt, whose input the caller cancels.
+    pub(crate) fn cancel_prompt_move(&mut self) {
+        self.secure.drag = None;
+    }
+
     /// Starts moving `prompt` when it is the active prompt and `serial` is the press of a
     /// pointer button still held or of a finger still down on it. A stylus tip presses the
     /// pointer's primary button on the prompt, which takes no tablet input.
     fn start_prompt_move(&mut self, prompt: &FloatersPromptV1, serial: Serial) {
+        if self.is_locked() {
+            return;
+        }
         let Some(surface) = self
             .secure
             .active

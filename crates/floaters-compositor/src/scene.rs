@@ -568,6 +568,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) stylus: &'a mut crate::stylus::StylusState,
     /// The performance overlay, on the primary output while `--perf-overlay` is set.
     pub(crate) overlay: Option<SceneElement>,
+    /// The locked session, which replaces everything else, secure mode included.
+    pub(crate) lock: Option<crate::lock::LockScene<'a>>,
     /// Secure mode, which replaces everything above with the prompt alone.
     pub(crate) secure: Option<crate::secure::SecureScene<'a>>,
     /// A screenshot selection, which replaces the desktop with its frozen picture.
@@ -584,6 +586,9 @@ impl Scene<'_> {
         backdrops: &mut blur::Backdrops,
     ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
         backdrops.place(placement);
+        if let Some(lock) = self.lock.take() {
+            return self.lock_elements(renderer, output_id, placement, backdrops, lock);
+        }
         if let Some(mut secure) = self.secure.take() {
             if secure.needs_backdrop(output_id) {
                 let snapshot = self.secure_snapshot(renderer, output_id, placement);
@@ -1016,6 +1021,43 @@ impl Scene<'_> {
         }
         if let Some(output) = self.output_local(output_id) {
             elements.push(secure.backdrop(output_id, (output.size.w, output.size.h)));
+        }
+        let elements = scaled::wrap(elements, placement);
+        let output = self.output_rect(output_id, placement);
+        let elements = backdrops.finish(elements, blur::BackdropMode::of(renderer), output);
+        Ok((elements, surfaces, guards))
+    }
+
+    /// What an output shows while the session is locked, front to back: the cursor of the lock
+    /// client, its lock surface, or without one the notice, and the opaque backdrop.
+    fn lock_elements(
+        mut self,
+        renderer: &mut VulkanRenderer,
+        output_id: floaters_core::OutputId,
+        placement: ScenePlacement,
+        backdrops: &mut blur::Backdrops,
+        mut lock: crate::lock::LockScene<'_>,
+    ) -> Result<(Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>)> {
+        let (mut elements, mut surfaces, mut guards) = self.cursors(renderer, placement)?;
+        let size = self
+            .output_local(output_id)
+            .map(|output| (output.size.w, output.size.h));
+        if let Some(surface) = lock.surface(output_id) {
+            // The surface starts at its output's corner, which is the scene's origin.
+            elements.extend(surface_elements(
+                renderer,
+                surface,
+                (0, 0).into(),
+                (1.0, 1.0),
+                Kind::Unspecified,
+            ));
+            retain_buffers(surface, &mut guards);
+            surfaces.push(surface.clone());
+        } else if let Some(size) = size {
+            elements.extend(lock.notice(renderer, self.title_font, size));
+        }
+        if let Some(size) = size {
+            elements.push(lock.backdrop(output_id, size));
         }
         let elements = scaled::wrap(elements, placement);
         let output = self.output_rect(output_id, placement);
@@ -1478,6 +1520,7 @@ impl State {
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
+                    lock: self.session_lock.scene(),
                     secure: self.secure.scene(),
                     screenshot: self.screenshot.as_mut(),
                     overlay,
@@ -1620,6 +1663,11 @@ fn present_vblank_feedback(
         output.displayed_buffers = std::mem::take(&mut output.pending_buffers);
     }
     let timing = output.timing.take();
+    if !output.cursor_only
+        && let Some(timing) = &timing
+    {
+        output.shows_lock = timing.locked;
+    }
     if timing.as_ref().is_some_and(|timing| timing.trial_card) {
         output.card_frames = output.card_frames.saturating_add(1);
     }
@@ -2047,7 +2095,8 @@ impl NativeOutput {
         fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
     ) -> Result<bool> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
-        let trial_card = scene.confirm.is_some();
+        let locked = scene.lock.is_some();
+        let trial_card = scene.confirm.is_some() && !locked;
         let has_drag_icon = scene.drag_icon.is_some();
         self.backdrops
             .begin(self.effects.suspended(), std::time::Instant::now());
@@ -2225,6 +2274,7 @@ impl NativeOutput {
             timing.overlap = overlap;
             timing.scanout = scanout;
             timing.trial_card = trial_card;
+            timing.locked = locked;
             timing.watched_sync = watched_sync;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(crate::backend::PreparedDesktop {

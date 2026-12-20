@@ -131,6 +131,33 @@ The shell renders with `thornyui` over `wgpu` (Vulkan first, OpenGL ES and CPU f
 
 The shell exports roles, names, selection, and actions over AT-SPI via AccessKit.
 
+## Session lock
+
+Three things lock the session: `Super+L`, `loginctl lock-session`, and any client that takes the lock through `ext-session-lock-v1`. For the first two Floaters starts the lock screen named by `lock.command` (see [configuration](configuration-usage.md#session-lock)), which is hyprlock by default.
+
+Only two things unlock it:
+
+- The lock screen that holds the lock sends `unlock_and_destroy`, after the compositor told it that the session is locked.
+- logind sends `Unlock` for this session, which `loginctl unlock-session ID` and `loginctl unlock-sessions` ask for. Floaters ignores the signal from any other sender.
+
+While locked, every output shows its lock surface over an opaque background. Windows, layers, notifications and secure prompts are not drawn and get no input. The compositor keeps two kinds of shortcut for itself, switching the virtual terminal and the keyboard layout. `Ctrl+Alt+Delete` doesn't exit, and IPC refuses `exit`, window actions and workspace changes; it still answers snapshots and takes configuration changes.
+
+Screen captures and casts keep running with a black picture and without the pointer position. They show real frames again after the unlock.
+
+### When the lock screen fails
+
+A lock screen that crashes, exits, breaks the protocol or never starts leaves the session locked. Floaters starts `lock.command` again at most every 2 seconds, and replaces a process that hasn't taken the lock after 10 seconds. Only the process it started itself can take over, so another application can't grab the lock and release it. After 3 seconds without a lock screen, the outputs show a card with the command that unlocks.
+
+If no lock screen can run, log in on another virtual terminal or over SSH and run `loginctl unlock-session ID`. Without that access the only way on is to end the session, which loses unsaved work.
+
+### What the lock doesn't cover
+
+- `Ctrl+Alt+F1`..`F12` still switch terminals. A terminal where you are already logged in is open to anyone at the keyboard.
+- Processes of your own user can run `loginctl unlock-session` or kill the compositor. Killing it ends the session and closes its windows.
+- When you start `floaters` from a login shell, start it with `exec floaters`. Otherwise that shell is waiting on the terminal if the compositor ends.
+- Nothing locks on idle or before suspend by itself.
+- Nested sessions lock only their own window, and follow no logind signals.
+
 ## Secure prompts and portals (`floaters-warden`)
 
 Floaters starts `floaters-warden` next to the shell and gives it a private Wayland socket exposing `floaters_prompt_manager_v1`. While a prompt is active, the compositor enters secure mode: every output displays a heavily blurred, darkened snapshot of the desktop, the compositor cursor, and the prompt card. Client output is hidden and all input goes to the prompt (only VT and keyboard layout switching remain active).

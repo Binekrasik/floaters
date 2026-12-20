@@ -327,6 +327,7 @@ impl State {
     /// Freezes the outputs for a rectangle screenshot.
     pub(crate) fn start_screenshot(&mut self) {
         if self.screenshot.is_some()
+            || self.is_locked()
             || self.secure.is_active()
             || self.confirm.is_some()
             || self.recovery_prompt.is_some()

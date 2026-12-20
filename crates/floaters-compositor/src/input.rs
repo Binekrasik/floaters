@@ -234,6 +234,18 @@ fn caption_hover_from(target: Option<&SurfaceTarget>) -> Option<(WindowId, Actio
     }
 }
 
+/// The shortcut for a key. Locking also works on layouts whose L key types another script.
+fn key_action(
+    modifiers: &smithay::input::keyboard::ModifiersState,
+    key: &smithay::input::keyboard::KeysymHandle<'_>,
+) -> Option<Action> {
+    crate::actions::shortcut(modifiers, key.modified_sym().raw()).or_else(|| {
+        key.raw_latin_sym_or_raw_current_sym()
+            .and_then(|symbol| crate::actions::shortcut(modifiers, symbol.raw()))
+            .filter(|action| *action == Action::Lock)
+    })
+}
+
 pub(crate) fn resize_edge(edge: xdg_toplevel::ResizeEdge) -> Option<ResizeEdge> {
     match edge {
         xdg_toplevel::ResizeEdge::Top => Some(ResizeEdge::Top),
@@ -306,9 +318,10 @@ impl State {
             InputEvent::PointerAxis { event } => {
                 self.reveal_pointer();
                 self.super_tap = None;
-                if self.recovery_prompt.is_some()
-                    || self.screenshot.is_some()
-                    || self.is_window_operation_active()
+                if !self.is_locked()
+                    && (self.recovery_prompt.is_some()
+                        || self.screenshot.is_some()
+                        || self.is_window_operation_active())
                 {
                     return;
                 }
@@ -553,12 +566,14 @@ impl State {
         if state == KeyState::Released {
             self.super_tap = None;
         }
-        let modal = self.recovery_prompt.is_some() || self.confirm.is_some();
-        let shooting = self.screenshot.is_some();
+        // The lock screen or a secure prompt gets every key; whatever waits beneath gets none.
+        let locked = self.is_locked();
+        let isolated = locked || self.secure.is_active();
+        let modal = !isolated && (self.recovery_prompt.is_some() || self.confirm.is_some());
+        let shooting = !isolated && self.screenshot.is_some();
         let mut screenshot_cancel = false;
         let exit_prompt = self.exit_prompt_open();
         let card = self.confirm.is_some() && !exit_prompt;
-        let secure = self.secure.is_active();
         let mut wait = false;
         let mut confirm_exit = false;
         let mut card_choice = None;
@@ -582,11 +597,13 @@ impl State {
                         FilterResult::Forward
                     };
                 }
-                if secure {
-                    // Only VT and keyboard layout switching work over a prompt; every other key
-                    // goes to the prompt, which holds keyboard focus.
-                    let action = crate::actions::shortcut(modifiers, key.modified_sym().raw());
+                if isolated {
+                    // Only VT and keyboard layout switching work over the lock screen or a
+                    // prompt, and locking over a prompt; every other key goes to the lock
+                    // screen or the prompt, which holds keyboard focus.
+                    let action = key_action(modifiers, &key);
                     if matches!(action, Some(Action::SwitchVt(_))) && data.native_session.is_some()
+                        || !locked && action == Some(Action::Lock)
                     {
                         return FilterResult::Intercept(action);
                     }
@@ -623,11 +640,9 @@ impl State {
                     volume_key = true;
                     return FilterResult::Intercept(volume);
                 }
-                let action = crate::actions::shortcut(modifiers, key.modified_sym().raw()).filter(
-                    |action| {
-                        !matches!(action, Action::SwitchVt(_)) || data.native_session.is_some()
-                    },
-                );
+                let action = key_action(modifiers, &key).filter(|action| {
+                    !matches!(action, Action::SwitchVt(_)) || data.native_session.is_some()
+                });
                 let action = action
                     .filter(|action| !matches!(action, Action::Shell(_)) || data.taskbar_mapped())
                     .or_else(|| {
@@ -653,7 +668,10 @@ impl State {
                     && data.shortcut_keys.is_empty())
                 .then_some(keycode);
                 if modal {
-                    if matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
+                    if matches!(
+                        action,
+                        Some(Action::Exit | Action::SwitchVt(_) | Action::Lock)
+                    ) {
                         return FilterResult::Intercept(action);
                     }
                     let symbol = key.modified_sym().raw();
@@ -685,7 +703,10 @@ impl State {
                     return FilterResult::Intercept(None);
                 }
                 if shooting {
-                    if matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
+                    if matches!(
+                        action,
+                        Some(Action::Exit | Action::SwitchVt(_) | Action::Lock)
+                    ) {
                         return FilterResult::Intercept(action);
                     }
                     screenshot_cancel =
@@ -698,6 +719,7 @@ impl State {
                         Some(
                             Action::Exit
                                 | Action::SwitchVt(_)
+                                | Action::Lock
                                 | Action::Workspace(_)
                                 | Action::Screenshot
                         )
@@ -708,7 +730,12 @@ impl State {
                     return FilterResult::Intercept(None);
                 }
                 if layouts_open || data.keyboard_layouts.switchable() {
-                    if layouts_open && matches!(action, Some(Action::Exit | Action::SwitchVt(_))) {
+                    if layouts_open
+                        && matches!(
+                            action,
+                            Some(Action::Exit | Action::SwitchVt(_) | Action::Lock)
+                        )
+                    {
                         return FilterResult::Intercept(action);
                     }
                     // XKB keycodes are evdev codes offset by 8.
@@ -828,6 +855,9 @@ impl State {
     }
 
     pub(crate) fn target_at(&self, position: Point<f64, Logical>) -> Option<SurfaceTarget> {
+        if self.is_locked() {
+            return self.lock_target_at(position);
+        }
         if self.secure.is_active() {
             return self.secure_target_at(position);
         }
@@ -931,6 +961,9 @@ impl State {
     /// invisible band outside their edges, and server-side borders resize diagonally further
     /// from each corner. The band of a window yields to anything stacked above it.
     pub(crate) fn coarse_target_at(&self, position: Point<f64, Logical>) -> Option<SurfaceTarget> {
+        if self.is_locked() {
+            return self.lock_target_at(position);
+        }
         if self.secure.is_active() {
             return self.secure_target_at(position);
         }
@@ -1009,6 +1042,11 @@ impl State {
             });
             offset += delta;
             root = parent;
+        }
+        if self.is_locked() {
+            return self
+                .lock_surface_origin(&root)
+                .map(|origin| origin + offset.to_f64());
         }
         if let Some(origin) = self.layer_surface_origin(&root) {
             return Some(origin + offset.to_f64());
@@ -1249,6 +1287,23 @@ impl State {
             }
             return;
         }
+        self.isolated_button(button, state, time);
+    }
+
+    /// A button while the session is locked: it reaches the lock surface beneath the pointer,
+    /// which also gets keyboard focus, and nothing otherwise.
+    fn lock_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if state == ButtonState::Pressed
+            && let Some((surface, _)) = self.pointer_focus()
+        {
+            self.lock_surface_pressed(&surface);
+        }
+        self.isolated_button(button, state, time);
+    }
+
+    /// Sends a button to the surface beneath the pointer alone. No window, decoration or popup
+    /// reacts.
+    fn isolated_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.motion(self.pointer_location, time);
         let changed = match state {
             ButtonState::Pressed => self.pointer_buttons.insert(button),
@@ -1631,6 +1686,10 @@ impl State {
         if state == ButtonState::Released && self.consumed_buttons.remove(&button) {
             return;
         }
+        if self.is_locked() {
+            self.lock_button(button, state, time);
+            return;
+        }
         if self.secure.is_active() {
             self.secure_button(button, state, time);
             return;
@@ -1927,7 +1986,8 @@ impl State {
             return;
         };
         let placement = window.placement();
-        if self.is_window_operation_active()
+        if self.is_locked()
+            || self.is_window_operation_active()
             || placement == floaters_core::Placement::Fullscreen
             || (edge.is_some() && placement != floaters_core::Placement::Floating)
         {

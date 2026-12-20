@@ -25,6 +25,7 @@ mod popups;
 mod presentation_timing;
 mod resizing;
 mod responsiveness;
+mod session_lock;
 mod shell_surface;
 mod show_desktop;
 mod stylus;
@@ -82,9 +83,17 @@ fn client_surface(
     display: &mut Display<State>,
     state: &mut State,
 ) -> anyhow::Result<(UnixStream, WlSurface, Globals)> {
+    client_surface_as(display, state, client_data())
+}
+
+fn client_surface_as(
+    display: &mut Display<State>,
+    state: &mut State,
+    data: Arc<ClientState>,
+) -> anyhow::Result<(UnixStream, WlSurface, Globals)> {
     let (server, mut wire) = UnixStream::pair()?;
     wire.set_nonblocking(true)?;
-    let client = display.handle().insert_client(server, client_data())?;
+    let client = display.handle().insert_client(server, data)?;
     wire.write_all(&words(&[1, (12 << 16) | 1, 2]))?;
     display.dispatch_clients(state)?;
     display.flush_clients()?;

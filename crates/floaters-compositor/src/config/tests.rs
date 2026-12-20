@@ -520,6 +520,26 @@ fn decoration_outlines_may_be_translucent() {
 }
 
 #[test]
+fn the_lock_command_names_a_program_with_bounded_arguments() {
+    let lock = |command: &str| {
+        schema::parse(&format!("schema_version=1\n[lock]\ncommand={command}"))
+            .map(|document| document.lock.command)
+    };
+    let default = schema::parse("schema_version=1").unwrap().lock.command;
+    assert_eq!(default[..2], ["sh", "-c"]);
+    assert_eq!(lock(&json!(default).to_string()).unwrap(), default);
+    assert_eq!(
+        lock("['swaylock','-c','']").unwrap(),
+        ["swaylock", "-c", ""]
+    );
+    for invalid in ["'hyprlock'", "[]", "['']", "[\"a\\u0000b\"]"] {
+        assert!(lock(invalid).is_err(), "accepted {invalid}");
+    }
+    assert!(lock(&format!("['a'{}]", ",'b'".repeat(40))).is_err());
+    assert!(lock(&format!("['{}']", "a".repeat(2000))).is_err());
+}
+
+#[test]
 fn keyboard_names_must_build_a_keymap_and_fit_four_layouts() {
     let keyboard = |fields: &str| schema::parse(&format!("schema_version=1\n[keyboard]\n{fields}"));
     let parsed =

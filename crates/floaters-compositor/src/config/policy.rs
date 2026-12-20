@@ -175,6 +175,7 @@ pub(super) fn live_field(path: &str) -> bool {
             | "animations.enabled"
             | "animations.duration_scale"
             | "animations.curve"
+            | "lock.command"
             | "stylus.acceleration.enabled"
             | "stylus.acceleration.threshold"
             | "stylus.acceleration.floor"

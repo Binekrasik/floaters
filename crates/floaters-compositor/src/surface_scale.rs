@@ -4,7 +4,7 @@
 //! and the scale of the output it belongs to: the exact fraction through
 //! `wp_fractional_scale_v1.preferred_scale`, and the scale rounded up through
 //! `wl_surface.preferred_buffer_scale`. A window belongs to its policy output, a layer to the
-//! output it was created for, a popup to its parent window, and cursor and drag icon surfaces to
+//! output it was created for, a lock surface to the output it covers, a popup to its parent window, and cursor and drag icon surfaces to
 //! the output under the pointer. Xwayland surfaces are told scale 1: Xwayland draws in X11
 //! coordinates, which [`crate::xwayland`] already scales.
 //!
@@ -110,6 +110,8 @@ impl State {
             .find(|layer| layer.surface.wl_surface() == root)
         {
             (vec![layer.output], layer.output)
+        } else if let Some(output) = self.session_lock.output_of(root) {
+            (vec![output], output)
         } else if let Some(window) = self.window_of_root(root) {
             let shown = self.entered_outputs(window);
             if self.is_x11_surface(root) {
@@ -179,6 +181,11 @@ impl State {
                 self.layers
                     .iter()
                     .map(|layer| layer.surface.wl_surface().clone()),
+            )
+            .chain(
+                self.session_lock
+                    .surfaces()
+                    .map(|(_, surface)| surface.clone()),
             )
             .collect();
         if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &self.cursor {

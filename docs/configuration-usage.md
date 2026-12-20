@@ -120,6 +120,19 @@ options = "ctrl:nocaps,compose:ralt"
 - Validation compiles the keymap against installed XKB data; unknown layouts or variants reject the document.
 - All three fields reload live, rebuild and send the keymap to clients, select the first layout, and reset the `Super+Space` MRU order.
 
+## Session lock
+
+```toml
+[lock]
+command = ["swaylock", "--color", "102030"]
+```
+
+- `command`: The lock screen for `Super+L` and `loginctl lock-session`, as a program and up to 31 arguments of at most 1024 bytes. A change applies the next time Floaters starts a lock screen, also while the session is locked.
+- The program must be an `ext-session-lock-v1` client. It inherits its connection through `WAYLAND_SOCKET`, so a wrapper script has to `exec` it, and it must not fork into the background.
+- The default runs hyprlock with your `hypr/hyprlock.conf` and adds `general:disable_screencopy = true` in `$XDG_RUNTIME_DIR/floaters-hyprlock-$WAYLAND_DISPLAY.conf`. Set that option yourself if you name `hyprlock` here or start it from an idle daemon, because hyprlock 0.9.8 crashes without it on Floaters, which has no wlr-screencopy.
+
+See [what unlocks a session](desktop.md#session-lock).
+
 ## Stylus
 
 ```toml

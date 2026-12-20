@@ -351,7 +351,10 @@ impl State {
         self.recovery_prompt = prompt;
         if self.recovery_prompt.is_some() {
             self.finish_switcher(false);
-            self.cancel_pointer_input();
+            // On a locked session the pointer belongs to the lock screen above the prompt.
+            if !self.is_locked() {
+                self.cancel_pointer_input();
+            }
         }
         self.reconcile_focus();
         if self.recovery_prompt.is_none() {

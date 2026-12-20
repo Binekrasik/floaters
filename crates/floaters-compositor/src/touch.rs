@@ -122,11 +122,14 @@ impl State {
             return;
         }
         self.super_tap = None;
-        let covered = self.recovery_prompt.is_some()
-            || self.screenshot.is_some()
-            || self.confirm.is_some()
-            || self.is_window_operation_active();
-        if !covered && self.switcher.is_open() {
+        // Nothing covers the lock surfaces of a locked session.
+        let locked = self.is_locked();
+        let covered = !locked
+            && (self.recovery_prompt.is_some()
+                || self.screenshot.is_some()
+                || self.confirm.is_some()
+                || self.is_window_operation_active());
+        if !locked && !covered && self.switcher.is_open() {
             self.touch.slots.insert(
                 slot,
                 ActiveTouch {
@@ -168,6 +171,7 @@ impl State {
                         origin = updated;
                     }
                 }
+                self.lock_surface_pressed(&surface);
                 let serial = SERIAL_COUNTER.next_serial();
                 self.record_input_serial(serial, Some(surface.clone()));
                 if let Some(touch) = self.seat.get_touch() {
@@ -507,7 +511,8 @@ impl State {
             return TouchSlotTarget::Consumed;
         };
         let placement = window.placement();
-        if self.is_window_operation_active()
+        if self.is_locked()
+            || self.is_window_operation_active()
             || placement == Placement::Fullscreen
             || (edge.is_some() && placement != Placement::Floating)
         {

@@ -84,6 +84,8 @@ const MAX_SESSIONS: usize = 64;
 const MAX_DAMAGE_RECTS: usize = 128;
 /// Background color matching the compositor's desktop clear color.
 const DESKTOP_CLEAR: Color32F = Color32F::new(0.035, 0.045, 0.065, 1.0);
+/// What output and toplevel captures show while the session is locked.
+const LOCKED_CLEAR: Color32F = Color32F::new(0.0, 0.0, 0.0, 1.0);
 /// Transparent clear color for isolated toplevel and cursor captures.
 const TRANSPARENT_CLEAR: Color32F = Color32F::new(0.0, 0.0, 0.0, 0.0);
 /// SHM formats advertised to capture clients.
@@ -179,6 +181,8 @@ impl SessionLifecycle {
         }
     }
 
+    /// Notes that a capture of the current content started. Damage that arrives while it is in
+    /// flight, such as locking the session, makes the next frame due.
     fn mark_captured(&mut self) {
         if let Self::Active {
             first_frame_sent,
@@ -894,7 +898,8 @@ impl State {
         self.capture.cursor_meta_dirty = false;
         self.capture.last_cursor_meta_flush = Some(now);
         let pointer = self.pointer_location.to_i32_round::<i32>();
-        let cursor_visible = !matches!(self.cursor, CursorImageStatus::Hidden);
+        // A locked session doesn't tell captures where the pointer is.
+        let cursor_visible = !self.is_locked() && !matches!(self.cursor, CursorImageStatus::Hidden);
         let (cursor_size, hotspot) = self.current_cursor_size_and_hotspot();
         let cursor_rect: Rectangle<i32, Logical> = Rectangle::new(
             (
@@ -1097,13 +1102,17 @@ impl State {
             ) {
                 session.in_flight = None;
             }
+            let mut delivered = false;
             if let Some(frame) = &mut session.frame
                 && frame.id == done.frame_id
                 && !frame.done
             {
                 frame.done = true;
                 match done.result {
-                    Ok(()) => complete_frame(session, now, size),
+                    Ok(()) => {
+                        delivered = true;
+                        complete_frame(session, now, size);
+                    }
                     Err(error) => {
                         tracing::warn!(
                             error,
@@ -1113,6 +1122,9 @@ impl State {
                         frame.resource.failed(FailureReason::Unknown);
                     }
                 }
+            }
+            if !delivered {
+                session.lifecycle.mark_dirty();
             }
         }
 
@@ -1160,6 +1172,8 @@ impl State {
             {
                 frame.done = true;
                 complete_frame(session, now, size);
+            } else {
+                session.lifecycle.mark_dirty();
             }
         }
         any_finished
@@ -1236,6 +1250,7 @@ impl State {
             );
             let direct_output = matches!(item.target, CaptureTarget::Output(_))
                 && !self.secure.is_active()
+                && !self.is_locked()
                 && (self.backend.is_some() || self.headless.is_some());
             if !self.capture_slot_headroom(!direct_output, needs_capture_copy) {
                 self.capture.waiting_for_capacity = true;
@@ -1281,6 +1296,7 @@ impl State {
                             }
                         }
                         if let Some(session) = self.capture.sessions.get_mut(&item.session_id) {
+                            session.lifecycle.mark_captured();
                             session.last_submitted = Some(now);
                             session.in_flight = Some(in_flight);
                         }
@@ -1309,6 +1325,7 @@ impl State {
                             continue;
                         }
                         if let Some(session) = self.capture.sessions.get_mut(&item.session_id) {
+                            session.lifecycle.mark_captured();
                             session.last_submitted = Some(now);
                             session.in_flight = Some(in_flight);
                         }
@@ -1524,6 +1541,7 @@ impl State {
     ) -> Result<StartedCapture> {
         if let CaptureTarget::Output(output_id) = target
             && !self.secure.is_active()
+            && !self.is_locked()
             && (paint_cursors || !self.cursor_overlaps_output(output_id))
             && let Some(output_idx) = headless
                 .outputs
@@ -1832,6 +1850,16 @@ impl State {
         effects_suspended: bool,
         physical: Size<i32, Physical>,
     ) -> Result<(Vec<SceneElement>, Vec<SurfaceBuffer>, Color32F)> {
+        if self.is_locked() {
+            // Neither the desktop nor the lock screen leaves a locked session. Captures go on
+            // with a blank picture and show real frames again once the session is unlocked.
+            let blank = match target {
+                CaptureTarget::Cursor(_) => TRANSPARENT_CLEAR,
+                CaptureTarget::Output(_) | CaptureTarget::Toplevel(_) => LOCKED_CLEAR,
+                CaptureTarget::Dead => anyhow::bail!("capture source is no longer available"),
+            };
+            return Ok((Vec::new(), Vec::new(), blank));
+        }
         match target {
             CaptureTarget::Output(output_id) => self.output_capture_elements(
                 renderer,
@@ -1918,6 +1946,7 @@ impl State {
             pointer_location: self.pointer_location,
             stylus: &mut self.stylus,
             overlay: None,
+            lock: None,
             secure: None,
             screenshot: None,
         };
@@ -2020,8 +2049,7 @@ impl State {
     }
 }
 
-fn complete_frame(session: &mut CaptureSession, now: Duration, size: (u32, u32)) {
-    session.lifecycle.mark_captured();
+fn complete_frame(session: &CaptureSession, now: Duration, size: (u32, u32)) {
     let Some(frame) = &session.frame else {
         return;
     };
@@ -2792,6 +2820,7 @@ mod tests {
         assert!(lifecycle.is_ready(), "first frame captures even when clean");
         lifecycle.mark_captured();
         assert!(!lifecycle.is_ready(), "subsequent frame waits for damage");
+        // Also while the started capture is still in flight.
         lifecycle.mark_dirty();
         assert!(lifecycle.is_ready(), "damage wakes the next capture");
         lifecycle = SessionLifecycle::Stopped;

@@ -51,6 +51,7 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/display-settings-smoke.py` | `floaters-display-settings` UI staging, layout drag, and apply flow | Vulkan render node, Pillow |
 | `scripts/screenshot-smoke.py` | Region/output capture, PNG and clipboard equality, popup preservation, open-file limit warning | Pillow, `wl-clipboard` |
 | `scripts/secure-prompt-smoke.py` | `floaters-warden` secure mode, input isolation, and test prompt flow | Vulkan render node, Pillow |
+| `scripts/session-lock-smoke.py` | `Super+L`, logind lock and unlock on a fake logind, killed, missing, failing and refused lock screens, forged signals, output changes, and captures that go blank while locked; `--hyprlock` adds the real hyprlock | Vulkan render node, `dbus-broker-launch`, GTK 3, GI, Pillow |
 | `scripts/screencast-smoke.py` | `ext-image-copy-capture-v1` and ScreenCast portal streaming | Vulkan render node, PipeWire |
 | `scripts/tray-smoke.py` | `StatusNotifierItem` drawer, pinning, unpinning, drag-to-pin, and check-row menus | `dbus-broker-launch`, `cage`, `grim`, Pillow, GI |
 | `scripts/keyboard-layout-smoke.py` | `Super+Space` cycling, layout popup pixels, cancellation, and live `[keyboard]` reload | `cage`, `grim`, Pillow, GTK 3 |

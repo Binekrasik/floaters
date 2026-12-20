@@ -604,6 +604,9 @@ impl State {
     /// retarget a preview. Elsewhere every popup starts closing, and the caller consumes the press
     /// so the click does not reach what lies beneath the popup.
     pub(crate) fn dismiss_popups_outside_at(&mut self, position: Point<f64, Logical>) -> bool {
+        if self.is_locked() {
+            return false;
+        }
         let over_shell_surface = self.layers.iter().any(|entry| {
             entry.is_interactive()
                 && (entry.is_popup() || entry.surface.namespace() == TASKBAR_NAMESPACE)
@@ -649,6 +652,7 @@ impl State {
                 entry.surface.layer_surface().send_close();
             }
         }
+        self.sync_lock_outputs();
         self.arrange_layers()
     }
 }
@@ -709,7 +713,8 @@ fn fullscreen_covers_output(policy: &floaters_core::WindowManager, output: Outpu
         .is_some_and(|window| window.placement() == Placement::Fullscreen)
 }
 
-fn has_buffer(surface: &WlSurface) -> bool {
+/// Whether `surface` has a committed buffer.
+pub(crate) fn has_buffer(surface: &WlSurface) -> bool {
     with_states(surface, |states| {
         states
             .data_map

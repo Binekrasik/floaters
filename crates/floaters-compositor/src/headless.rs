@@ -165,6 +165,10 @@ struct HeadlessQueued {
     pixel_rgb: Option<u32>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Simulated output settings and frame facts are independent"
+)]
 pub(crate) struct HeadlessOutput {
     pub(crate) id: OutputId,
     pub(crate) output: Output,
@@ -191,6 +195,8 @@ pub(crate) struct HeadlessOutput {
     pixel_probe: Option<(u32, u32)>,
     /// Presented frames that showed the display confirmation card.
     pub(crate) card_frames: u64,
+    /// Whether the presented frame shows the locked session.
+    pub(crate) shows_lock: bool,
     /// Modes and simulated EDID from `--headless-output`.
     spec: HeadlessOutputSpec,
     /// Whether the output shows part of the desktop; a disabled output has no `wl_output`.
@@ -399,6 +405,7 @@ impl HeadlessOutput {
                     "headless_pixel"
                 );
             }
+            self.shows_lock = queued.timing.locked;
             if queued.timing.trial_card {
                 self.card_frames = self.card_frames.saturating_add(1);
             }
@@ -486,7 +493,7 @@ impl HeadlessOutput {
         self.schedule.flip_started(now);
     }
 
-    fn cancel_prepared(&mut self) {
+    pub(crate) fn cancel_prepared(&mut self) {
         if let Some(mut frame) = self.prepared.take() {
             frame.feedback.discarded();
             self.swapchain.discard_prepared();
@@ -516,11 +523,13 @@ impl HeadlessOutput {
             return Ok(false);
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
-        let trial_card = scene.confirm.is_some();
+        let locked = scene.lock.is_some();
+        let trial_card = scene.confirm.is_some() && !locked;
         let capture_eligible = self.transform == crate::config::schema::Transform::Normal
             && self.overscan == 0
             && scene.overlay.is_none()
-            && scene.secure.is_none();
+            && scene.secure.is_none()
+            && !locked;
         self.backdrops
             .begin(self.effects.suspended(), Instant::now());
         let (elements, surfaces, guards) =
@@ -631,6 +640,7 @@ impl HeadlessOutput {
             timing.cursor = shown_cursor;
             timing.overlap = overlap;
             timing.trial_card = trial_card;
+            timing.locked = locked;
             timing.watched_sync = watched_sync;
             self.last_submission_id = timing.submission_id;
             self.prepared = Some(HeadlessPrepared {
@@ -784,6 +794,7 @@ impl HeadlessBackend {
                 last_capture_eligible: false,
                 pixel_probe: None,
                 card_frames: 0,
+                shows_lock: false,
                 spec: spec.clone(),
                 enabled: true,
                 global: Some(global),
@@ -1366,6 +1377,13 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         x11_display.as_deref(),
         &state.cursor_theme.settings,
     )?);
+    state.locker = Some(crate::locker::Locker::new(
+        listener.socket_name(),
+        &state.cursor_theme.settings,
+    ));
+    if options.logind {
+        state.logind = Some(crate::logind::start(&handle)?);
+    }
     if options.warden {
         state.start_warden(crate::warden::Warden::new(
             "access,screencast,askpass",
@@ -1463,6 +1481,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 .context("flush client events before headless rendering")?;
         }
         let rendered = state.render_headless()?;
+        state.confirm_lock();
         if state.capture.has_sessions() {
             state.service_captures();
         }
@@ -1652,6 +1671,7 @@ impl State {
                     drag_icon: self.drag_icon.as_ref(),
                     pointer_location: self.pointer_location,
                     stylus: &mut self.stylus,
+                    lock: self.session_lock.scene(),
                     secure: self.secure.scene(),
                     screenshot: self.screenshot.as_mut(),
                     overlay,
@@ -1945,6 +1965,8 @@ impl crate::outputs::OutputBackend for HeadlessBackend {
             if output.enabled != planned.enabled {
                 output.enabled = planned.enabled;
                 if planned.enabled {
+                    // What it showed before it was turned off says nothing about this session.
+                    output.shows_lock = false;
                     output.global = Some(output.output.create_global::<State>(&self.display));
                     output.schedule.request();
                 } else {

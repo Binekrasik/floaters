@@ -141,6 +141,8 @@ pub(crate) struct NativeOutput {
     pub(crate) perf: crate::overlay::History,
     /// Presented frames that showed the display confirmation card.
     pub(crate) card_frames: u64,
+    /// Whether the presented desktop frame shows the locked session.
+    pub(crate) shows_lock: bool,
     /// The next commit performs a modeset; its duration is logged.
     pub(crate) modeset_pending: bool,
     /// Content rotation.
@@ -573,6 +575,7 @@ impl NativeBackend {
                 perf: crate::overlay::History::default(),
                 rendering_buffers: Vec::new(),
                 card_frames: 0,
+                shows_lock: false,
                 modeset_pending: false,
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,

@@ -26,6 +26,7 @@ pub(crate) struct Document {
     pub(crate) decorations: Decorations,
     pub(crate) animations: Animations,
     pub(crate) layer_blur: LayerBlur,
+    pub(crate) lock: Lock,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) outputs: Outputs,
 }
@@ -40,6 +41,7 @@ impl Default for Document {
             decorations: Decorations::default(),
             animations: Animations::default(),
             layer_blur: LayerBlur::default(),
+            lock: Lock::default(),
             bindings: Vec::new(),
             outputs: Outputs::default(),
         }
@@ -95,6 +97,35 @@ pub(crate) struct Cursor {
     pub(crate) theme: Option<String>,
     pub(crate) size: Option<u32>,
 }
+/// Runs hyprlock on the user's own configuration, or a plain one without it. hyprlock crashes at
+/// startup on a compositor without wlr-screencopy unless `disable_screencopy` is set, so a small
+/// configuration that sources the user's adds it. `exec` keeps hyprlock the process that inherits
+/// the compositor's connection.
+const HYPRLOCK: &str = r#"user=${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf
+config=$XDG_RUNTIME_DIR/floaters-hyprlock-$WAYLAND_DISPLAY.conf
+{
+  if [ -f "$user" ] && [ -r "$user" ]; then printf 'source = %s\n' "$user"; else printf '%s\n' 'background {' '}' 'input-field {' '}'; fi
+  printf '%s\n' 'general {' 'disable_screencopy = true' '}'
+} >"$config"
+exec hyprlock --config "$config""#;
+/// The lock screen started for Super+L and logind's `Lock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Lock {
+    /// The program and its arguments. It must be the `ext-session-lock-v1` client itself or
+    /// `exec` it.
+    pub(crate) command: Vec<String>,
+}
+impl Default for Lock {
+    fn default() -> Self {
+        Self {
+            command: ["sh", "-c", HYPRLOCK].map(Into::into).into(),
+        }
+    }
+}
+/// Most entries in `lock.command`, and the longest of them in bytes.
+const MAX_LOCK_COMMAND: usize = 32;
+const MAX_LOCK_ARGUMENT: usize = 1024;
 /// XKB keymap names. Unset fields come from the system's layout configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -434,6 +465,7 @@ pub(super) fn parse(text: &str) -> Result<Document, Diagnostic> {
         ("keyboard.layouts", MAX_KEYBOARD_LAYOUTS),
         ("outputs.rules", 32),
         ("layer_blur.namespaces", 64),
+        ("lock.command", MAX_LOCK_COMMAND),
     ] {
         if let Some(item) = path
             .split('.')
@@ -562,6 +594,7 @@ pub(super) fn validate(document: &Document) -> Result<(), Diagnostic> {
     validate_stylus_acceleration(&document.stylus.acceleration)?;
     validate_visuals(document)?;
     validate_layer_blur(&document.layer_blur)?;
+    validate_lock(&document.lock)?;
     validate_bindings(document)?;
     if document.outputs.rules.len() > 32 {
         return Err(error(
@@ -872,6 +905,31 @@ fn validate_bindings(document: &Document) -> Result<(), Diagnostic> {
     }
     Ok(())
 }
+fn validate_lock(lock: &Lock) -> Result<(), Diagnostic> {
+    if lock.command.is_empty() || lock.command.len() > MAX_LOCK_COMMAND {
+        return Err(error(
+            "invalid_value",
+            "lock.command",
+            format!(
+                "Name a program and at most {} arguments",
+                MAX_LOCK_COMMAND - 1
+            ),
+        ));
+    }
+    for (index, argument) in lock.command.iter().enumerate() {
+        if (index == 0 && argument.is_empty())
+            || argument.len() > MAX_LOCK_ARGUMENT
+            || argument.contains('\0')
+        {
+            return Err(error(
+                "invalid_value",
+                "lock.command",
+                format!("Entries hold at most {MAX_LOCK_ARGUMENT} bytes without NUL"),
+            ));
+        }
+    }
+    Ok(())
+}
 fn bounded_name(name: &str, field: &str, max: usize) -> Result<(), Diagnostic> {
     if name.is_empty() || name.len() > max || name.chars().any(char::is_control) {
         return Err(error(
@@ -968,6 +1026,7 @@ pub(super) const FIELDS: &[&str] = &[
     "animations.enabled",
     "animations.duration_scale",
     "animations.curve",
+    "lock.command",
     "bindings",
     "outputs.policy",
     "outputs.primary",
