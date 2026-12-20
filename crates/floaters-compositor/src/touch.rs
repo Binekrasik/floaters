@@ -64,6 +64,53 @@ impl TouchState {
             .values()
             .any(|active| matches!(active.target, TouchSlotTarget::Drag { .. }))
     }
+
+    /// Whether any finger is currently resizing `id`.
+    pub(crate) fn is_resizing(&self, id: WindowId) -> bool {
+        self.slots.values().any(|active| {
+            matches!(
+                active.target,
+                TouchSlotTarget::Drag {
+                    id: drag_id,
+                    edge: Some(_),
+                    ..
+                } if drag_id == id
+            )
+        })
+    }
+
+    /// Position of a finger currently move-dragging `id`, if any.
+    pub(crate) fn move_position(&self, id: WindowId) -> Option<Point<f64, Logical>> {
+        self.slots.values().find_map(|active| {
+            matches!(
+                active.target,
+                TouchSlotTarget::Drag {
+                    id: drag_id,
+                    edge: None,
+                    ..
+                } if drag_id == id
+            )
+            .then_some(active.position)
+        })
+    }
+
+    /// Re-anchors any active move drag on `id` after the client changes its floating size.
+    pub(crate) fn update_move_geometry(&mut self, id: WindowId, applied: Rect) {
+        for active in self.slots.values_mut() {
+            if let TouchSlotTarget::Drag {
+                id: drag_id,
+                geometry,
+                start,
+                edge: None,
+                ..
+            } = &mut active.target
+                && *drag_id == id
+            {
+                *geometry = applied;
+                *start = active.position;
+            }
+        }
+    }
 }
 
 impl State {

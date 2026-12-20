@@ -36,20 +36,10 @@ pub(crate) struct InitialState {
 #[derive(Default)]
 struct Requested(Cell<InitialState>);
 
-/// The floating geometry the policy made up for a window that opened maximized or fullscreen.
-#[derive(Default)]
-struct UnsizedRestore(Cell<Option<Rect>>);
-
-/// Whether `window` is back at the floating geometry the policy made up for it, so that the
-/// client should choose its size.
-pub(crate) fn client_sizes_window(surface: &WlSurface, window: &floaters_core::Window) -> bool {
-    window.placement() == Placement::Floating
-        && compositor::with_states(surface, |states| {
-            states
-                .data_map
-                .get::<UnsizedRestore>()
-                .is_some_and(|restore| restore.0.get() == Some(window.geometry()))
-        })
+/// Whether `window` is floating without a client- or user-chosen floating size yet, so that
+/// its configure should leave the size open.
+pub(crate) fn client_sizes_window(window: &floaters_core::Window) -> bool {
+    window.placement() == Placement::Floating && window.unsized_restore()
 }
 
 impl State {
@@ -141,17 +131,11 @@ impl State {
         if requested.fullscreen {
             self.fullscreen_window(id, requested.output);
         }
-        let restore = (requested != InitialState::default())
-            .then(|| self.policy.window(id))
-            .flatten()
-            .map(floaters_core::Window::restore_geometry);
-        compositor::with_states(surface, |states| {
-            states
-                .data_map
-                .get_or_insert(UnsizedRestore::default)
-                .0
-                .set(restore);
-        });
+        if requested != InitialState::default()
+            && let Err(error) = self.policy.mark_restore_unsized(id)
+        {
+            tracing::debug!(?error, "mark initial restore geometry unsized");
+        }
     }
 
     /// Makes a window fullscreen on `output`, or on its own output without one.

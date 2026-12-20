@@ -1,6 +1,10 @@
 //! Fullscreen and maximized requests before and after a toplevel maps, and the outputs a window
 //! is told it is on.
-use super::{resizing::window_client, *};
+use super::{
+    resizing::{commit_geometry, hover, pending_serial, request_client_move, window_client},
+    *,
+};
+use smithay::backend::input::ButtonState;
 
 /// A toplevel that has had its initial configure and no buffer yet.
 fn unmapped_toplevel(
@@ -133,5 +137,190 @@ fn a_window_enters_only_the_outputs_its_content_overlaps() -> anyhow::Result<()>
     assert_eq!(entered(&state), [own, side]);
     state.fullscreen_window(id, Some(side));
     assert_eq!(entered(&state), [side]);
+    Ok(())
+}
+
+#[test]
+fn dragging_an_initially_maximized_window_lets_the_client_size_and_reanchors() -> anyhow::Result<()>
+{
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, surface, id) = window_client(&mut display, &mut state, false)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+        unreachable!("xdg toplevel");
+    };
+    let toplevel = toplevel.clone();
+    state.request_initial_state(&toplevel, |requested| requested.maximized = true);
+    state.apply_initial_state(id, &surface);
+    state.configure_windows();
+    state.animations.finish();
+    let max_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        max_serial,
+        [0, 0, 1280, 800],
+    )?;
+
+    // Drag the maximized window horizontally past the restore threshold while holding the button.
+    hover(&mut state, 100.0, 20.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    request_client_move(&mut display, &mut state, &mut wire)?;
+    assert!(state.interaction.is_some());
+    state.motion((220.0, 20.0).into(), 3);
+    assert_eq!(
+        pending(&toplevel),
+        (None, false, false),
+        "dragging an initially maximized window still leaves its floating size to the client"
+    );
+
+    // Client picks its floating size mid-drag; policy adopts it and anchors under the pointer.
+    let restore_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        restore_serial,
+        [26, 23, 500, 400],
+    )?;
+    let anchored = state.policy.window(id).expect("test window").geometry();
+    assert_eq!((anchored.width(), anchored.height()), (500, 400));
+    assert!(
+        anchored.x() <= 220 && 220 <= anchored.x() + i32::try_from(anchored.width())?,
+        "restored window stays anchored under the pointer"
+    );
+    assert_eq!(pending(&toplevel), (Some((500, 400)), false, false));
+
+    // Continuing the drag moves the adopted 500x400 window rather than snapping back to 1280x800.
+    state.motion((260.0, 50.0).into(), 4);
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(anchored.x() + 40, anchored.y() + 30, 500, 400)?
+    );
+    state.button(0x110, ButtonState::Released, 5);
+    assert!(state.interaction.is_none());
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(anchored.x() + 40, anchored.y() + 30, 500, 400)?
+    );
+    Ok(())
+}
+
+#[test]
+fn work_area_change_before_restore_still_lets_initially_maximized_window_choose_size()
+-> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, surface, id) = window_client(&mut display, &mut state, false)?;
+    let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+        unreachable!("xdg toplevel");
+    };
+    let toplevel = toplevel.clone();
+    state.request_initial_state(&toplevel, |requested| requested.maximized = true);
+    state.apply_initial_state(id, &surface);
+    state.configure_windows();
+    let max_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        max_serial,
+        [0, 0, 1280, 800],
+    )?;
+
+    // Taskbar reserves space while the browser is still maximized.
+    state.policy.add_output_with_work_area(
+        floaters_core::OutputId(1),
+        Rect::new(0, 0, 1280, 800)?,
+        Rect::new(0, 0, 1280, 756)?,
+    )?;
+    state.configure_windows();
+    let resized_max = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        resized_max,
+        [0, 0, 1280, 756],
+    )?;
+
+    state.unmaximize_request(toplevel.clone());
+    assert_eq!(pending(&toplevel), (None, false, false));
+    let restore_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        restore_serial,
+        [20, 20, 500, 400],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(390, 178, 500, 400)?
+    );
+    Ok(())
+}
+
+#[test]
+fn touch_dragging_an_initially_maximized_window_adopts_the_client_size() -> anyhow::Result<()> {
+    use smithay::backend::input::TouchSlot;
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, surface, id) = window_client(&mut display, &mut state, true)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+        unreachable!("xdg toplevel");
+    };
+    let toplevel = toplevel.clone();
+    state.request_initial_state(&toplevel, |requested| requested.maximized = true);
+    state.apply_initial_state(id, &surface);
+    state.configure_windows();
+    state.animations.finish();
+    let title = crate::scene::title_height(
+        &state.windows[&id].surface,
+        floaters_core::Placement::Maximized,
+    );
+    let max_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        max_serial,
+        [0, 0, 1280, u32::try_from(800 - title)?],
+    )?;
+
+    let slot = TouchSlot::from(Some(1));
+    state.touch_down(slot, (640.0, 16.0).into(), 1);
+    state.touch_motion(slot, (760.0, 16.0).into(), 2);
+    assert_eq!(pending(&toplevel), (None, false, false));
+    let restore_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        restore_serial,
+        [0, 0, 500, 400],
+    )?;
+    let expected_height = u32::try_from(400 + title)?;
+    let anchored = state.policy.window(id).expect("test window").geometry();
+    assert_eq!(
+        (anchored.width(), anchored.height()),
+        (500, expected_height)
+    );
+    state.touch_motion(slot, (800.0, 46.0).into(), 3);
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(anchored.x() + 40, anchored.y() + 30, 500, expected_height)?
+    );
+    state.touch_up(slot, 4);
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(anchored.x() + 40, anchored.y() + 30, 500, expected_height)?
+    );
     Ok(())
 }

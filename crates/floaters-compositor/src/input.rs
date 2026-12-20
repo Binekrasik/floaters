@@ -69,6 +69,23 @@ pub(crate) struct Interaction {
     moved: bool,
 }
 
+impl Interaction {
+    pub(crate) fn is_resizing(&self, id: WindowId) -> bool {
+        self.id == id && self.edge.is_some()
+    }
+
+    pub(crate) fn is_moving(&self, id: WindowId) -> bool {
+        self.id == id && self.edge.is_none()
+    }
+
+    pub(crate) fn reanchor(&mut self, id: WindowId, geometry: Rect, pointer: Point<f64, Logical>) {
+        if self.is_moving(id) {
+            self.geometry = geometry;
+            self.pointer = pointer;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum InteractionSource {
     Client,

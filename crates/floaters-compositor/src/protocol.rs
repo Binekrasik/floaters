@@ -1157,7 +1157,7 @@ impl State {
             self.configure_x11_window(id);
             return;
         };
-        let client_sized = crate::initial_state::client_sizes_window(surface.wl_surface(), window);
+        let client_sized = crate::initial_state::client_sizes_window(window);
         surface.with_pending_state(|pending| {
             if matches!(window.placement(), floaters_core::Placement::Fullscreen) {
                 pending.states.set(xdg_toplevel::State::Fullscreen);
@@ -1528,13 +1528,13 @@ impl State {
         if stale {
             return;
         }
-        // An acknowledgement can precede the rendering thread's commit with the configured size.
-        if managed.last_frame_size.replace(frame) == Some(frame) {
-            return;
-        }
-        if window.placement() != floaters_core::Placement::Floating
-            || self.interaction.as_ref().is_some_and(|grab| grab.id == id)
-        {
+        let resizing = self
+            .interaction
+            .as_ref()
+            .is_some_and(|grab| grab.is_resizing(id))
+            || self.touch.is_resizing(id);
+        if window.placement() != floaters_core::Placement::Floating || resizing {
+            managed.last_frame_size = Some(frame);
             return;
         }
         // An old buffer must not undo geometry requested by an outstanding compositor configure,
@@ -1558,27 +1558,77 @@ impl State {
         if !settled {
             return;
         }
+        // An acknowledgement can precede the rendering thread's commit with the configured size.
+        if managed.last_frame_size.replace(frame) == Some(frame) {
+            return;
+        }
         let (Ok(width), Ok(height)) = (u32::try_from(frame.w), u32::try_from(frame.h)) else {
             return;
         };
         let geometry = window.geometry();
-        let committed = if crate::initial_state::client_sizes_window(surface.wl_surface(), window) {
-            self.policy
-                .work_area(window.output())
-                .and_then(|area| crate::initial_state::centred(area, (width, height)))
-        } else {
-            Rect::new(geometry.x(), geometry.y(), width, height).ok()
-        };
-        let Some(committed) = committed else {
+        let output = window.output();
+        let client_sized = crate::initial_state::client_sizes_window(window);
+        let Some(committed) =
+            self.committed_floating_rect(id, output, geometry, (width, height), client_sized)
+        else {
             return;
         };
+        if client_sized && let Err(error) = self.policy.confirm_floating_size(id) {
+            tracing::debug!(?error, "confirm floating size");
+        }
         if committed == geometry {
+            if client_sized {
+                self.configure_window(id);
+            }
             return;
         }
-        match self.policy.move_resize(id, window.output(), committed) {
-            Ok(()) => self.configure_windows(),
+        match self.policy.move_resize(id, output, committed) {
+            Ok(()) => {
+                if let Some(applied) = self.policy.window(id).map(floaters_core::Window::geometry) {
+                    if let Some(grab) = &mut self.interaction {
+                        grab.reanchor(id, applied, self.pointer_location);
+                    }
+                    self.touch.update_move_geometry(id, applied);
+                }
+                self.configure_windows();
+            }
             Err(error) => tracing::debug!(?error, "client geometry rejected"),
         }
+    }
+    fn committed_floating_rect(
+        &self,
+        id: WindowId,
+        output: floaters_core::OutputId,
+        geometry: Rect,
+        (width, height): (u32, u32),
+        client_sized: bool,
+    ) -> Option<Rect> {
+        let drag_anchor = if self
+            .interaction
+            .as_ref()
+            .is_some_and(|grab| grab.is_moving(id))
+        {
+            Some(self.pointer_location)
+        } else {
+            self.touch.move_position(id)
+        };
+        if let Some(pointer) = drag_anchor {
+            if client_sized
+                && let Ok(restored) = Rect::new(0, 0, width, height)
+                && let Some(anchored) =
+                    crate::input::restored_drag_geometry(geometry, restored, pointer)
+            {
+                return Some(anchored);
+            }
+            return Rect::new(geometry.x(), geometry.y(), width, height).ok();
+        }
+        if client_sized && self.dragged_toplevel() != Some(id) {
+            return self
+                .policy
+                .work_area(output)
+                .and_then(|area| crate::initial_state::centred(area, (width, height)));
+        }
+        Rect::new(geometry.x(), geometry.y(), width, height).ok()
     }
     pub(crate) fn record_input_serial(&mut self, serial: Serial, surface: Option<WlSurface>) {
         let Some(client) = surface.and_then(|surface| surface.client()) else {

@@ -59,6 +59,7 @@ pub struct Window {
     fullscreen_restore: Placement,
     minimized: bool,
     always_on_top: bool,
+    unsized_restore: bool,
     parent: Option<WindowId>,
     size_constraints: SizeConstraints,
 }
@@ -102,6 +103,11 @@ impl Window {
     /// The window this one is a dialog or tool window of.
     pub fn parent(&self) -> Option<WindowId> {
         self.parent
+    }
+    /// Whether `restore_geometry` is a placeholder made up because the window opened maximized
+    /// or fullscreen, so the client should pick its own floating size on restore.
+    pub fn unsized_restore(&self) -> bool {
+        self.unsized_restore
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -364,6 +370,7 @@ impl WindowManager {
             fullscreen_restore: Placement::Floating,
             minimized: false,
             always_on_top: false,
+            unsized_restore: false,
             parent: None,
             size_constraints: SizeConstraints::default(),
         });
@@ -614,6 +621,8 @@ impl WindowManager {
     }
     /// Applies interactive geometry immediately and changes placement to floating.
     /// Client size limits apply; position and size are independent of output bounds.
+    /// Pure moves (unchanged dimensions) keep [`Window::unsized_restore`] intact; a size change
+    /// establishes a concrete floating size.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
@@ -625,12 +634,35 @@ impl WindowManager {
     ) -> Result<(), PolicyError> {
         self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
         let window = self.window_mut(id)?;
-        window.output = output;
-        window.geometry = window
+        let constrained = window
             .size_constraints
             .constrain(geometry, ResizeEdge::BottomRight);
+        if constrained.width() != window.geometry.width()
+            || constrained.height() != window.geometry.height()
+        {
+            window.unsized_restore = false;
+        }
+        window.output = output;
+        window.geometry = constrained;
         window.restore_geometry = window.geometry;
         window.placement = Placement::Floating;
+        Ok(())
+    }
+    /// Marks `id`'s saved floating geometry as a placeholder, for windows that opened maximized
+    /// or fullscreen and have never chosen a floating size yet.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`].
+    pub fn mark_restore_unsized(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        self.window_mut(id)?.unsized_restore = true;
+        Ok(())
+    }
+    /// Records that `id` now has a concrete floating size, clearing [`Window::unsized_restore`].
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`].
+    pub fn confirm_floating_size(&mut self, id: WindowId) -> Result<(), PolicyError> {
+        self.window_mut(id)?.unsized_restore = false;
         Ok(())
     }
     /// Applies client size limits to floating and saved restore geometry without fitting to an output.
@@ -668,6 +700,7 @@ impl WindowManager {
         window.geometry = window.size_constraints.constrain(geometry, edge);
         window.restore_geometry = window.geometry;
         window.placement = Placement::Floating;
+        window.unsized_restore = false;
         Ok(())
     }
     /// Switches workspace and selects its topmost visible window.
@@ -1591,5 +1624,56 @@ mod tests {
             })
             .collect();
         assert_eq!(spots, [200, 232, 264, 296, 328, 360, 392, 200, 232, 264]);
+    }
+    #[test]
+    fn unsized_restore_survives_moves_and_work_area_changes_until_resized_or_confirmed() {
+        let mut m = WindowManager::new(8);
+        let output = OutputId(1);
+        m.add_output(output, Rect::new(0, 0, 1920, 1080).unwrap())
+            .unwrap();
+        let id = m
+            .create_window(output, WorkspaceId(0), Rect::new(0, 0, 1920, 1080).unwrap())
+            .unwrap();
+        m.maximize(id).unwrap();
+        m.mark_restore_unsized(id).unwrap();
+        assert!(m.window(id).unwrap().unsized_restore());
+
+        // Taskbar reservation and output movement keep the placeholder unsized.
+        m.add_output_with_work_area(
+            output,
+            Rect::new(0, 0, 1920, 1080).unwrap(),
+            Rect::new(0, 0, 1920, 1036).unwrap(),
+        )
+        .unwrap();
+        assert!(m.window(id).unwrap().unsized_restore());
+        m.move_output(
+            output,
+            Rect::new(100, 0, 1920, 1080).unwrap(),
+            Rect::new(100, 0, 1920, 1036).unwrap(),
+        )
+        .unwrap();
+        assert!(m.window(id).unwrap().unsized_restore());
+
+        // Restoring and pure-moving keeps it unsized; changing size or confirming clears it.
+        m.restore(id).unwrap();
+        m.move_resize(id, output, Rect::new(220, 0, 1920, 1036).unwrap())
+            .unwrap();
+        assert!(m.window(id).unwrap().unsized_restore());
+        m.move_resize(id, output, Rect::new(220, 0, 800, 600).unwrap())
+            .unwrap();
+        assert!(!m.window(id).unwrap().unsized_restore());
+
+        m.mark_restore_unsized(id).unwrap();
+        m.resize(
+            id,
+            Rect::new(220, 0, 700, 500).unwrap(),
+            ResizeEdge::BottomRight,
+        )
+        .unwrap();
+        assert!(!m.window(id).unwrap().unsized_restore());
+
+        m.mark_restore_unsized(id).unwrap();
+        m.confirm_floating_size(id).unwrap();
+        assert!(!m.window(id).unwrap().unsized_restore());
     }
 }

@@ -112,7 +112,7 @@ pub(super) fn hover(state: &mut State, x: f64, y: f64) -> Serial {
     serial
 }
 
-fn pending_serial(state: &State, id: WindowId) -> Option<Serial> {
+pub(super) fn pending_serial(state: &State, id: WindowId) -> Option<Serial> {
     let surface = state
         .windows
         .get(&id)
@@ -132,7 +132,7 @@ fn pending_serial(state: &State, id: WindowId) -> Option<Serial> {
     })
 }
 
-fn commit_geometry(
+pub(super) fn commit_geometry(
     display: &mut Display<State>,
     state: &mut State,
     wire: &mut UnixStream,
@@ -832,7 +832,7 @@ fn maximizing_during_a_resize_stops_the_drag() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn request_client_move(
+pub(super) fn request_client_move(
     display: &mut Display<State>,
     state: &mut State,
     wire: &mut UnixStream,
@@ -1273,6 +1273,129 @@ fn frames_for_a_superseded_configure_keep_the_newest_floating_size() -> anyhow::
     assert_eq!(
         state.policy.window(id).expect("test window").geometry(),
         Rect::new(100, 100, 220, 200)?
+    );
+    Ok(())
+}
+
+#[test]
+fn unsettled_floating_commit_does_not_suppress_sync_once_configure_settles() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, id) = window_client(&mut display, &mut state, false)?;
+    state.policy.maximize(id)?;
+    state.configure_windows();
+    let max_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        max_serial,
+        [0, 0, 1280, 800],
+    )?;
+
+    // Restore sends configure S1; an activation change before the client responds queues S2.
+    state.policy.restore(id)?;
+    state.configure_windows();
+    let restore_serial = pending_serial(&state, id);
+    let WindowSurface::Wayland(toplevel) = &state.windows[&id].surface else {
+        unreachable!("xdg toplevel");
+    };
+    toplevel.with_pending_state(|pending| pending.states.unset(xdg_toplevel::State::Activated));
+    let second_serial = toplevel.send_pending_configure();
+    assert!(second_serial.is_some());
+
+    // Client commits a new floating size against S1 while S2 is still pending.
+    let before = state.policy.window(id).expect("test window").geometry();
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        restore_serial,
+        [20, 20, 420, 310],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        before,
+        "unsettled commits wait for all pending configures"
+    );
+
+    // Once the client acknowledges S2 (even without changing geometry again), policy catches up.
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        second_serial,
+        [20, 20, 420, 310],
+    )?;
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(before.x(), before.y(), 420, 310)?
+    );
+    Ok(())
+}
+
+#[test]
+fn client_self_resize_during_move_drag_updates_window_and_drag_geometry() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _, id) = window_client(&mut display, &mut state, false)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let initial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        initial,
+        [0, 0, 200, 200],
+    )?;
+    state.policy.maximize(id)?;
+    state.configure_windows();
+    state.animations.finish();
+    let max_serial = pending_serial(&state, id);
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        max_serial,
+        [0, 0, 1280, 800],
+    )?;
+
+    // Start a client move drag and drag past the restore threshold while keeping the button held.
+    hover(&mut state, 100.0, 20.0);
+    state.button(0x110, ButtonState::Pressed, 2);
+    request_client_move(&mut display, &mut state, &mut wire)?;
+    assert!(state.interaction.is_some());
+    state.motion((120.0, 20.0).into(), 3);
+    assert_eq!(
+        state.policy.window(id).expect("test window").placement(),
+        floaters_core::Placement::Floating
+    );
+    let restore_serial = pending_serial(&state, id);
+
+    // Mid-drag, client commits a slightly different floating size than configured (e.g. CSD delta).
+    commit_geometry(
+        &mut display,
+        &mut state,
+        &mut wire,
+        restore_serial,
+        [20, 20, 252, 240],
+    )?;
+    let mid_drag = state.policy.window(id).expect("test window").geometry();
+    assert_eq!((mid_drag.width(), mid_drag.height()), (252, 240));
+
+    // Further motion during the same drag keeps the client-committed size instead of reverting.
+    state.motion((160.0, 40.0).into(), 4);
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(mid_drag.x() + 40, mid_drag.y() + 20, 252, 240)?
+    );
+    state.button(0x110, ButtonState::Released, 5);
+    assert!(state.interaction.is_none());
+    assert_eq!(
+        state.policy.window(id).expect("test window").geometry(),
+        Rect::new(mid_drag.x() + 40, mid_drag.y() + 20, 252, 240)?
     );
     Ok(())
 }
