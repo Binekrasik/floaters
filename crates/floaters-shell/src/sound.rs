@@ -46,7 +46,7 @@ const VOLUME_SHOWN: Duration = Duration::from_millis(1500);
 /// Width of both popups at the default text size.
 const WIDTH: u32 = 220;
 /// Space between a popup's edge and its rows.
-const PADDING: u32 = 6;
+const PADDING: u32 = 8;
 /// Space between rows.
 const ROW_GAP: u32 = 2;
 /// Space between the controls in a row.
@@ -54,9 +54,9 @@ const GAP: u32 = 4;
 /// Side of the volume slider's icon, as large as the icon in a compact button.
 const ICON: f32 = 16.0;
 /// Width of the percentage at the default text size; fits "100 %".
-const PERCENT_WIDTH: u32 = 36;
+const PERCENT_WIDTH: u32 = 40;
 /// How far assistive technology moves a slider at a time, in percent.
-const A11Y_STEP: u8 = 5;
+const A11Y_STEP: u8 = 2;
 
 /// What the widgets send.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -43,7 +43,7 @@ const RETRY: Duration = Duration::from_secs(2);
 /// Requests queued before new ones are dropped.
 const REQUEST_CAPACITY: usize = 64;
 /// How far one press of a volume key moves the volume, in percent.
-const STEP: u8 = 5;
+const STEP: u8 = 2;
 /// How long a new default device may still settle on its stored volume before a change counts as
 /// an adjustment.
 const SETTLE: Duration = Duration::from_secs(1);
