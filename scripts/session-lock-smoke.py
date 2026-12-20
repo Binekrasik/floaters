@@ -271,6 +271,11 @@ class Test:
         return subprocess.Popen([str(self.binaries / "screencopy-client"), *arguments], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
+    def wlr_screencopy(self, *arguments):
+        env = dict(self.compositor.env, WAYLAND_DISPLAY="wl-smoke")
+        return subprocess.Popen([str(self.binaries / "wlr-screencopy-client"), *arguments], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
     def blank_captures(self):
         """New captures of outputs and windows succeed while locked and are black."""
         for mode in ("output-shm", "output-dmabuf", "window-shm"):
@@ -280,6 +285,13 @@ class Test:
             assert process.returncode == 0, f"{mode} while locked: {errors}"
             colours = Image.open(path).convert("RGB").getextrema()
             assert colours == ((0, 0),) * 3, f"{mode} while locked isn't blank: {colours}"
+        for output, size in OUTPUTS.items():
+            path = self.artifacts / f"locked-wlr-{output}.ppm"
+            process = self.wlr_screencopy("--output", output, "--cursor", "--save", str(path))
+            _, errors = process.communicate(timeout=15)
+            assert process.returncode == 0, f"wlr-screencopy of {output} while locked: {errors}"
+            image = Image.open(path).convert("RGB")
+            assert image.size == size and image.getextrema() == ((0, 0),) * 3, f"{output} isn't blank"
 
     def foreign_client(self):
         """An ordinary lock client: its process and what it printed."""
@@ -301,6 +313,7 @@ class Test:
 
         # Super+L, with captures running across the lock.
         streams = [self.screencopy("--mode", mode, "--duration", "9") for mode in ("output-shm", "window-shm")]
+        wlr_stream = self.wlr_screencopy("--output", "Headless-1", "--damage", "--frames", "100000", "--duration", "9")
         started = time.monotonic()
         time.sleep(1)
         self.lock("super-l")
@@ -316,6 +329,11 @@ class Test:
             shown = [frame[0] > 0 for frame in json.loads(output)["frame_magenta"]]
             runs = [value for index, value in enumerate(shown) if index == 0 or shown[index - 1] != value]
             assert runs == [True, False, True], f"stream across the lock: {runs}"
+        output, errors = wlr_stream.communicate(timeout=30)
+        assert wlr_stream.returncode == 0, errors
+        shown = [json.loads(line)["magenta"] > 0 for line in output.splitlines()]
+        runs = [value for index, value in enumerate(shown) if index == 0 or shown[index - 1] != value]
+        assert runs == [True, False, True], f"wlr stream across the lock: {runs}"
         print("Super+L, unlock and captures across the lock: ok")
 
         # Locking again at once: no desktop frame may follow `locked`, whatever an output showed
@@ -465,6 +483,25 @@ class Test:
         self.tell_logind("Unlock")
         self.wait_for_desktop("hyprlock-unlocked")
         self.wait(lambda: not Path(f"/proc/{pid}").exists(), "hyprlock to exit", 15)
+
+        # Started by itself, hyprlock captures the desktop before it locks. Both of its capture
+        # modes show that picture behind the lock screen.
+        for mode, name in ((0, "dmabuf"), (1, "shm")):
+            config.write_text(f"general {{\n  screencopy_mode = {mode}\n}}\n"
+                              "background {\n  path = screenshot\n}\n")
+            env = dict(self.compositor.env, WAYLAND_DISPLAY="wl-smoke")
+            with (self.artifacts / f"hyprlock-{name}.log").open("w") as log:
+                process = subprocess.Popen(["hyprlock"], env=env, stdout=log, stderr=log)
+            self.wait(lambda: self.hint() == ["hint True"], f"hyprlock ({name}) to lock", 20)
+            # hyprlock fades from the picture to the same picture, so it shows all along.
+            self.wait(lambda: magenta(self.compositor.capture("Headless-1", f"hyprlock-{name}.png")) > 0.1,
+                      f"hyprlock's screenshot background ({name})")
+            time.sleep(1)
+            assert magenta(self.compositor.capture("Headless-1", f"hyprlock-{name}.png")) > 0.1, name
+            assert process.poll() is None, f"hyprlock ({name}) exited with {process.returncode}"
+            self.tell_logind("Unlock")
+            self.wait_for_desktop(f"hyprlock-{name}-unlocked")
+            process.wait(timeout=15)
         print("hyprlock: ok")
 
     def close(self):
@@ -483,7 +520,7 @@ def main():
     parser.add_argument("--hyprlock", action="store_true", help="also run the installed hyprlock")
     args = parser.parse_args()
     profile = "release" if args.release else "debug"
-    for name in ("session-lock-client", "screencopy-client"):
+    for name in ("session-lock-client", "screencopy-client", "wlr-screencopy-client"):
         if not (REPOSITORY / "target" / profile / "examples" / name).exists():
             parser.error(f"missing {name}; build with cargo build --workspace --bins --examples")
     artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-lock-"))

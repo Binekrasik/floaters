@@ -28,7 +28,7 @@ const KEY_L: u32 = 38;
 const KEY_LEFTMETA: u32 = 125;
 
 /// A wire event as (object, opcode, arguments).
-type Event = (u32, u32, Vec<u32>);
+pub(super) type Event = (u32, u32, Vec<u32>);
 
 /// The events in `bytes`.
 fn events(bytes: &[u8]) -> anyhow::Result<Vec<Event>> {
@@ -52,7 +52,7 @@ fn events(bytes: &[u8]) -> anyhow::Result<Vec<Event>> {
     Ok(events)
 }
 
-fn count(events: &[Event], (object, opcode): (u32, u32)) -> usize {
+pub(super) fn count(events: &[Event], (object, opcode): (u32, u32)) -> usize {
     events
         .iter()
         .filter(|event| (event.0, event.1) == (object, opcode))
@@ -60,14 +60,14 @@ fn count(events: &[Event], (object, opcode): (u32, u32)) -> usize {
 }
 
 /// A compositor with one 1280x720 output and no backend, so locked frames count as shown.
-struct Fixture {
-    state: State,
-    display: Display<State>,
+pub(super) struct Fixture {
+    pub(super) state: State,
+    pub(super) display: Display<State>,
     _event_loop: EventLoop<'static, State>,
 }
 
 impl Fixture {
-    fn new() -> anyhow::Result<Self> {
+    pub(super) fn new() -> anyhow::Result<Self> {
         let event_loop = EventLoop::<State>::try_new()?;
         let display = Display::<State>::new()?;
         let mut state = State::new(display.handle(), "test", event_loop.handle())?;
@@ -138,12 +138,12 @@ impl Fixture {
     }
 
     /// Handles everything the clients sent and returns the events `client` got.
-    fn pump(&mut self, client: &mut Client) -> anyhow::Result<Vec<Event>> {
+    pub(super) fn pump(&mut self, client: &mut Client) -> anyhow::Result<Vec<Event>> {
         self.settle()?;
         events(&drain(&mut client.wire)?)
     }
 
-    fn settle(&mut self) -> anyhow::Result<()> {
+    pub(super) fn settle(&mut self) -> anyhow::Result<()> {
         // The second round runs the destructors of clients the first one disconnected.
         for _ in 0..2 {
             self.display.dispatch_clients(&mut self.state)?;
@@ -153,7 +153,7 @@ impl Fixture {
     }
 
     /// The protocol error `client` gets for what it just sent, as (object, code).
-    fn error(&mut self, client: &mut Client) -> anyhow::Result<(u32, u32)> {
+    pub(super) fn error(&mut self, client: &mut Client) -> anyhow::Result<(u32, u32)> {
         let events = self.pump(client)?;
         events
             .iter()
@@ -183,13 +183,18 @@ impl Fixture {
     }
 }
 
-struct Client {
-    wire: UnixStream,
-    surface: WlSurface,
+pub(super) struct Client {
+    pub(super) wire: UnixStream,
+    pub(super) surface: WlSurface,
 }
 
 impl Client {
-    fn request(&mut self, object: u32, opcode: u32, arguments: &[u32]) -> anyhow::Result<()> {
+    pub(super) fn request(
+        &mut self,
+        object: u32,
+        opcode: u32,
+        arguments: &[u32],
+    ) -> anyhow::Result<()> {
         let size = 8 + 4 * u32::try_from(arguments.len())?;
         let mut request = vec![object, (size << 16) | opcode];
         request.extend_from_slice(arguments);
@@ -203,6 +208,18 @@ impl Client {
 
     /// Attaches a buffer of the given size, using the IDs `pool` and `pool + 1`.
     fn attach(&mut self, pool: u32, width: u32, height: u32) -> anyhow::Result<()> {
+        self.create_buffer(SHM, pool, (width, height), 0)?;
+        self.request(SURFACE, 1, &[pool + 1, 0, 0])
+    }
+
+    /// Creates the buffer `pool + 1` of the given size and `wl_shm` format in a new `pool`.
+    pub(super) fn create_buffer(
+        &mut self,
+        shm: u32,
+        pool: u32,
+        (width, height): (u32, u32),
+        format: u32,
+    ) -> anyhow::Result<()> {
         let size = width * height * 4;
         let fd = fs::memfd_create(c"lock-test", fs::MemfdFlags::CLOEXEC)?;
         fs::ftruncate(&fd, u64::from(size))?;
@@ -212,12 +229,11 @@ impl Client {
         assert!(ancillary.push(net::SendAncillaryMessage::ScmRights(&fds)));
         net::sendmsg(
             &self.wire,
-            &[IoSlice::new(&words(&[SHM, 16 << 16, pool, size]))],
+            &[IoSlice::new(&words(&[shm, 16 << 16, pool, size]))],
             &mut ancillary,
             net::SendFlags::empty(),
         )?;
-        self.request(pool, 0, &[pool + 1, 0, width, height, width * 4, 0])?;
-        self.request(SURFACE, 1, &[pool + 1, 0, 0])
+        self.request(pool, 0, &[pool + 1, 0, width, height, width * 4, format])
     }
 
     fn commit(&mut self) -> anyhow::Result<()> {

@@ -526,7 +526,7 @@ fn the_lock_command_names_a_program_with_bounded_arguments() {
             .map(|document| document.lock.command)
     };
     let default = schema::parse("schema_version=1").unwrap().lock.command;
-    assert_eq!(default[..2], ["sh", "-c"]);
+    assert_eq!(default, ["hyprlock"]);
     assert_eq!(lock(&json!(default).to_string()).unwrap(), default);
     assert_eq!(
         lock("['swaylock','-c','']").unwrap(),

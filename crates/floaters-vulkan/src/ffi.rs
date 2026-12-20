@@ -31,6 +31,7 @@ use smithay::{
 use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
+    io::{Seek as _, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         unix::fs::MetadataExt,
@@ -978,6 +979,8 @@ pub(super) struct Engine {
 }
 struct DmaFormat {
     format: Format,
+    /// Memory planes of the modifier. Beyond the first they hold compression metadata.
+    planes: u32,
     sampled: bool,
     renderable: bool,
     /// Render targets with this modifier can be read in place by the backdrop blur.
@@ -1337,12 +1340,20 @@ impl Engine {
             ))?);
         Ok(())
     }
+    /// The formats to advertise. Modifiers with compression metadata planes import as well, for
+    /// clients that pick a modifier from their own driver, but clients aren't steered to them.
     pub(super) fn dmabuf_formats(&self, target: bool) -> FormatSet {
         self.formats
             .iter()
-            .filter(|format| format.supports(target))
+            .filter(|format| format.planes == 1 && format.supports(target))
             .map(|format| format.format)
             .collect()
+    }
+    /// Whether DMA-BUFs of `format` import as render targets.
+    pub(super) fn renders_to(&self, format: Format) -> bool {
+        self.formats
+            .iter()
+            .any(|known| known.format == format && known.supports(true))
     }
     pub(super) fn create_image(
         &self,
@@ -1375,10 +1386,8 @@ impl Engine {
         } else {
             (Role::UnreadableTarget, Some(format.target_flags))
         };
-        if dma.num_planes() != 1 {
-            return Err(Error::Unsupported(
-                "only single-plane RGB DMA-BUF imports are supported",
-            ));
+        if u32::try_from(dma.num_planes()) != Ok(format.planes) {
+            return Err(Error::Invalid("DMA-BUF plane count for its modifier"));
         }
         if !target {
             let key = dma.weak();
@@ -4002,19 +4011,16 @@ fn create_image(
     let mut external = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut layouts = Vec::new();
+    let mut planes_size = None;
     let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
     if let Some(dma) = dma {
-        if dma.num_planes() != 1 {
-            return Err(Error::Unsupported("multiple DMA-BUF planes"));
+        if dma.num_planes() > 1 {
+            planes_size = Some(shared_planes_size(dma)?);
         }
         let stride = dma
             .strides()
             .next()
             .ok_or(Error::Invalid("missing DMA-BUF stride"))?;
-        let offset = dma
-            .offsets()
-            .next()
-            .ok_or(Error::Invalid("missing DMA-BUF offset"))?;
         if stride
             < width
                 .checked_mul(4)
@@ -4022,13 +4028,15 @@ fn create_image(
         {
             return Err(Error::Invalid("DMA-BUF stride is too short"));
         }
-        layouts.push(vk::SubresourceLayout {
-            offset: u64::from(offset),
-            size: 0,
-            row_pitch: u64::from(stride),
-            array_pitch: 0,
-            depth_pitch: 0,
-        });
+        layouts.extend(dma.offsets().zip(dma.strides()).map(|(offset, stride)| {
+            vk::SubresourceLayout {
+                offset: u64::from(offset),
+                size: 0,
+                row_pitch: u64::from(stride),
+                array_pitch: 0,
+                depth_pitch: 0,
+            }
+        }));
         modifier = modifier
             .drm_format_modifier(dma.format().modifier.into())
             .plane_layouts(&layouts);
@@ -4038,6 +4046,9 @@ fn create_image(
     image.raw = unsafe { device.raw.create_image(&info, None) }?;
     // SAFETY: Image is live and unbound; memory requirements are immutable.
     let requirements = unsafe { device.raw.get_image_memory_requirements(image.raw) };
+    if planes_size.is_some_and(|size| size < requirements.size) {
+        return Err(Error::Invalid("DMA-BUF planes reach past their allocation"));
+    }
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.raw);
     let mut import = vk::ImportMemoryFdInfoKHR::default();
     let mut owned = None;
@@ -4113,6 +4124,26 @@ fn create_image(
         }?;
     }
     Ok(Rc::new(image))
+}
+/// The size of the one allocation that holds all planes of `dma`, as a non-disjoint image needs.
+fn shared_planes_size(dma: &Dmabuf) -> Result<u64, Error> {
+    let mut allocation = None;
+    let mut size = 0;
+    for (handle, offset) in dma.handles().zip(dma.offsets()) {
+        // Every descriptor of a DMA-BUF shares its inode, whose size is that of the allocation.
+        let file = std::fs::File::from(handle.try_clone_to_owned()?);
+        let metadata = file.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        if *allocation.get_or_insert(identity) != identity {
+            return Err(Error::Unsupported("DMA-BUF planes in separate allocations"));
+        }
+        size = (&file).seek(SeekFrom::End(0))?;
+        (&file).rewind()?;
+        if u64::from(offset) >= size {
+            return Err(Error::Invalid("DMA-BUF plane offset past its allocation"));
+        }
+    }
+    Ok(size)
 }
 /// How composition uses an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4368,9 +4399,6 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
             );
         };
         for modifier in list {
-            if modifier.drm_format_modifier_plane_count != 1 {
-                continue;
-            }
             let sampled = modifier.drm_format_modifier_tiling_features.contains(
                 vk::FormatFeatureFlags::SAMPLED_IMAGE
                     | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
@@ -4472,6 +4500,7 @@ fn query_formats(device: &Device) -> Result<Vec<DmaFormat>, Error> {
                         code,
                         modifier: Modifier::from(modifier.drm_format_modifier),
                     },
+                    planes: modifier.drm_format_modifier_plane_count,
                     sampled,
                     renderable: render,
                     readable,

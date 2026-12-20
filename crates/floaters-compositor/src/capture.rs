@@ -1,5 +1,6 @@
 //! `ext-image-capture-source-v1` and `ext-image-copy-capture-v1`: display, toplevel and cursor
-//! capture into client-submitted `wl_shm` or `zwp_linux_dmabuf_v1` buffers.
+//! capture into client-submitted `wl_shm` or `zwp_linux_dmabuf_v1` buffers. [`wlr`] offers display
+//! capture through `wlr-screencopy-unstable-v1` as well, on the same sessions and render path.
 //!
 //! Ownership and threading: owned by [`State`] on the single calloop thread. Sessions and cursor
 //! sessions are stored in maps keyed by monotonic IDs and capped at [`MAX_SESSIONS`].
@@ -77,6 +78,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod wlr;
+
 const VERSION: u32 = 1;
 /// Upper bound on concurrent capture sessions to keep untrusted clients bounded.
 const MAX_SESSIONS: usize = 64;
@@ -104,6 +107,7 @@ pub(crate) fn init(display: &DisplayHandle) {
         ManagerData,
     );
     display.create_global::<State, ExtImageCopyCaptureManagerV1, _>(VERSION, ManagerData);
+    wlr::init(display);
 }
 
 /// Global and manager user data.
@@ -145,13 +149,113 @@ pub(crate) struct FrameData {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CursorSessionData(CursorSessionId);
 
+/// The protocol object a [`CaptureSession`] answers through.
+enum SessionHandle {
+    Ext(ExtImageCopyCaptureSessionV1),
+    /// wlr-screencopy has no session object; each of its copies is a session with one frame.
+    Wlr(wlr::StreamKey),
+}
+
+impl SessionHandle {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ext(session) => session.is_alive(),
+            Self::Wlr(_) => true,
+        }
+    }
+
+    fn stopped(&self) {
+        match self {
+            Self::Ext(session) => session.stopped(),
+            Self::Wlr(_) => {}
+        }
+    }
+}
+
+/// The protocol object a [`PendingFrame`] answers through.
+enum FrameHandle {
+    Ext(ExtImageCopyCaptureFrameV1),
+    Wlr(wlr::Frame),
+}
+
+impl FrameHandle {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ext(frame) => frame.is_alive(),
+            Self::Wlr(frame) => frame.is_alive(),
+        }
+    }
+
+    fn failed(&self, reason: FailureReason) {
+        match self {
+            Self::Ext(frame) => frame.failed(reason),
+            Self::Wlr(frame) => frame.failed(),
+        }
+    }
+
+    /// Reports a finished copy of `size` pixels, all of them damaged.
+    fn ready(&self, now: Duration, size: (u32, u32)) {
+        let secs = now.as_secs();
+        let sec_hi = u32::try_from(secs >> 32).unwrap_or(0);
+        let sec_lo = u32::try_from(secs & 0xffff_ffff).unwrap_or(0);
+        let nsec = now.subsec_nanos();
+        match self {
+            Self::Ext(frame) => {
+                frame.transform(wl_output::Transform::Normal);
+                frame.damage(
+                    0,
+                    0,
+                    i32::try_from(size.0).unwrap_or(i32::MAX),
+                    i32::try_from(size.1).unwrap_or(i32::MAX),
+                );
+                frame.presentation_time(sec_hi, sec_lo, nsec);
+                frame.ready();
+            }
+            Self::Wlr(frame) => frame.ready((sec_hi, sec_lo, nsec), size),
+        }
+    }
+}
+
+/// What became of a frame a client asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Pending,
+    Delivered,
+    Failed,
+}
+
 struct PendingFrame {
     id: u64,
-    resource: ExtImageCopyCaptureFrameV1,
+    resource: FrameHandle,
     buffer: Option<WlBuffer>,
     damage: Vec<Rectangle<i32, BufferCoord>>,
     captured: bool,
-    done: bool,
+    outcome: Outcome,
+    /// Whether a capture was submitted for it.
+    submitted: bool,
+}
+
+impl PendingFrame {
+    fn is_done(&self) -> bool {
+        self.outcome != Outcome::Pending
+    }
+
+    /// Ends a frame that isn't done yet.
+    fn fail(&mut self, reason: FailureReason) {
+        self.outcome = Outcome::Failed;
+        self.resource.failed(reason);
+    }
+}
+
+/// The part of an output a session captures and the orientation of its buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Crop {
+    /// In the output's upright physical pixels.
+    region: Rectangle<i32, Physical>,
+    /// The output's scale, which `region` follows from.
+    scale: crate::config::schema::Scale,
+    /// The output's transform, which the buffer contents have applied as on the display.
+    transform: Transform,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,9 +445,32 @@ enum InFlightCapture {
     },
 }
 
+/// Allocations a session reuses from one frame to the next.
+#[derive(Default)]
+struct CaptureCache {
+    offscreen: Option<((u32, u32), OffscreenBuffer)>,
+    readback: Option<ReadbackBuffer>,
+    /// Retained Vulkan DMA-BUF imports for client-owned capture buffers so repeated frames do not
+    /// call `vkAllocateMemory`/`vkFreeMemory`.
+    dmabufs: Vec<(WlBuffer, DmabufImage)>,
+    /// Persistent backdrop blur cache for fallback output renders (e.g. overlay active).
+    backdrops: blur::Backdrops,
+}
+
+impl CaptureCache {
+    /// Whether it holds no buffers.
+    fn is_empty(&self) -> bool {
+        self.offscreen.is_none() && self.readback.is_none() && self.dmabufs.is_empty()
+    }
+}
+
 struct CaptureSession {
-    resource: ExtImageCopyCaptureSessionV1,
+    resource: SessionHandle,
     target: CaptureTarget,
+    /// The target's [`State::capture_target_size`] that `buffer_size` follows from.
+    target_size: (u32, u32),
+    /// `None` captures the whole target upright.
+    crop: Option<Crop>,
     paint_cursors: bool,
     lifecycle: SessionLifecycle,
     buffer_size: (u32, u32),
@@ -351,24 +478,44 @@ struct CaptureSession {
     last_submitted: Option<Duration>,
     frame: Option<PendingFrame>,
     in_flight: Option<InFlightCapture>,
-    cached_offscreen: Option<((u32, u32), OffscreenBuffer)>,
-    cached_readback: Option<ReadbackBuffer>,
-    /// Retained Vulkan DMA-BUF imports for client-owned capture buffers so repeated frames do not
-    /// call `vkAllocateMemory`/`vkFreeMemory`.
-    cached_dmabufs: Vec<(WlBuffer, DmabufImage)>,
-    /// Persistent backdrop blur cache for fallback output renders (e.g. overlay active).
-    backdrops: blur::Backdrops,
+    cache: CaptureCache,
 }
 
 impl CaptureSession {
+    /// A session for the whole `target`, whose first frame is due at once.
+    fn new(
+        resource: SessionHandle,
+        target: CaptureTarget,
+        paint_cursors: bool,
+        size: (u32, u32),
+        min_interval: Duration,
+    ) -> Self {
+        Self {
+            resource,
+            target,
+            target_size: size,
+            crop: None,
+            paint_cursors,
+            lifecycle: SessionLifecycle::Active {
+                first_frame_sent: false,
+                dirty: true,
+            },
+            buffer_size: size,
+            min_interval,
+            last_submitted: None,
+            frame: None,
+            in_flight: None,
+            cache: CaptureCache::default(),
+        }
+    }
+
     fn next_due_at(&self) -> Option<Duration> {
         if self.in_flight.is_some()
             || !self.lifecycle.is_ready()
             || !self.resource.is_alive()
-            || !self
-                .frame
-                .as_ref()
-                .is_some_and(|frame| frame.captured && !frame.done && frame.resource.is_alive())
+            || !self.frame.as_ref().is_some_and(|frame| {
+                frame.captured && !frame.is_done() && frame.resource.is_alive()
+            })
         {
             return None;
         }
@@ -393,6 +540,7 @@ struct ReadyCapture {
     session_id: SessionId,
     frame_id: u64,
     target: CaptureTarget,
+    crop: Option<Crop>,
     paint_cursors: bool,
     size: (u32, u32),
     buffer: WlBuffer,
@@ -421,6 +569,8 @@ pub(crate) struct CaptureState {
     next_id: u64,
     sessions: HashMap<SessionId, CaptureSession>,
     cursor_sessions: HashMap<CursorSessionId, CursorSession>,
+    /// What successive wlr-screencopy copies share, for at most [`MAX_SESSIONS`] streams.
+    wlr_streams: HashMap<wlr::StreamKey, wlr::Stream>,
     /// Client surface guards retained from stopped/destroyed in-flight captures until their GPU
     /// sync-file signals, so buffers are never released while Vulkan still reads them.
     retired_guards: Vec<(SyncPoint, Vec<SurfaceBuffer>)>,
@@ -517,8 +667,25 @@ impl CaptureState {
         }
     }
 
+    /// Notes that the capture of a session's pending frame was submitted at `now`.
+    fn started(&mut self, session_id: SessionId, now: Duration, in_flight: InFlightCapture) {
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        session.lifecycle.mark_captured();
+        session.last_submitted = Some(now);
+        session.in_flight = Some(in_flight);
+        if let Some(frame) = &mut session.frame {
+            frame.submitted = true;
+        }
+        if let SessionHandle::Wlr(key) = session.resource {
+            self.wlr_copied(session_id, key, now);
+        }
+    }
+
     /// Marks every active capture session targeting `output` dirty.
     pub(crate) fn mark_output_dirty(&mut self, output: OutputId) {
+        self.damage_wlr_streams(|key| key.output == output);
         for session in self.sessions.values_mut() {
             if session.target == CaptureTarget::Output(output) {
                 session.lifecycle.mark_dirty();
@@ -537,6 +704,7 @@ impl CaptureState {
 
     /// Marks every active non-cursor capture session dirty.
     pub(crate) fn mark_all_dirty(&mut self) {
+        self.damage_wlr_streams(|_| true);
         for session in self.sessions.values_mut() {
             if !matches!(session.target, CaptureTarget::Cursor(_)) {
                 session.lifecycle.mark_dirty();
@@ -546,6 +714,7 @@ impl CaptureState {
 
     /// Marks every capture session that includes cursors dirty (after pointer motion or cursor change).
     pub(crate) fn mark_cursor_dirty(&mut self, image_changed: bool) {
+        self.damage_wlr_streams(|key| key.paint_cursors);
         for session in self.sessions.values_mut() {
             if session.paint_cursors
                 || (image_changed && matches!(session.target, CaptureTarget::Cursor(_)))
@@ -558,6 +727,7 @@ impl CaptureState {
     /// Stops every session targeting `output`.
     pub(crate) fn output_removed(&mut self, output: OutputId) {
         self.stop_target(CaptureTarget::Output(output));
+        self.wlr_streams.retain(|key, _| key.output != output);
     }
 
     /// Stops every session targeting `window`.
@@ -602,10 +772,9 @@ fn stop_session(
     }
     if let Some(frame) = &mut session.frame
         && frame.captured
-        && !frame.done
+        && !frame.is_done()
     {
-        frame.done = true;
-        frame.resource.failed(FailureReason::Stopped);
+        frame.fail(FailureReason::Stopped);
     }
     session.resource.stopped();
 }
@@ -980,8 +1149,9 @@ impl State {
                 continue;
             }
             let min_interval = self.capture_min_interval(session.target);
-            if self.capture_target_size(session.target) != Some(session.buffer_size)
+            if self.capture_target_size(session.target) != Some(session.target_size)
                 || min_interval != session.min_interval
+                || !self.crop_is_current(session)
             {
                 needs_update = true;
                 break;
@@ -993,20 +1163,27 @@ impl State {
         self.ensure_dmabuf_constraints();
         let ids: Vec<SessionId> = self.capture.sessions.keys().copied().collect();
         for id in ids {
-            let Some((target, old_size, stopped)) = self.capture.sessions.get(&id).map(|session| {
-                (
-                    session.target,
-                    session.buffer_size,
-                    session.lifecycle.is_stopped(),
-                )
-            }) else {
+            let Some((target, old_size, renegotiates, current, stopped)) =
+                self.capture.sessions.get(&id).map(|session| {
+                    (
+                        session.target,
+                        session.target_size,
+                        matches!(session.resource, SessionHandle::Ext(_)),
+                        self.crop_is_current(session),
+                        session.lifecycle.is_stopped(),
+                    )
+                })
+            else {
                 continue;
             };
             if stopped {
                 continue;
             }
             let min_interval = self.capture_min_interval(target);
-            match self.capture_target_size(target) {
+            let new_size = self
+                .capture_target_size(target)
+                .filter(|size| current && (renegotiates || *size == old_size));
+            match new_size {
                 None => {
                     if let Some(session) = self.capture.sessions.get_mut(&id) {
                         stop_session(session, &mut self.capture.retired_guards);
@@ -1015,11 +1192,14 @@ impl State {
                 Some(new_size) if new_size != old_size => {
                     let constraints = self.capture.cached_constraints.as_ref();
                     if let Some(session) = self.capture.sessions.get_mut(&id) {
+                        session.target_size = new_size;
                         session.buffer_size = new_size;
                         session.min_interval = min_interval;
-                        session.cached_dmabufs.clear();
+                        session.cache.dmabufs.clear();
                         session.lifecycle.mark_dirty();
-                        send_constraints(&session.resource, new_size, constraints);
+                        if let SessionHandle::Ext(resource) = &session.resource {
+                            send_constraints(resource, new_size, constraints);
+                        }
                     }
                 }
                 Some(_) => {
@@ -1039,7 +1219,8 @@ impl State {
     ) -> Result<CaptureBufferKind, ()> {
         if let Some(session) = self.capture.sessions.get(&session_id)
             && let Some((_, cached)) = session
-                .cached_dmabufs
+                .cache
+                .dmabufs
                 .iter()
                 .find(|(buf, img)| buf == buffer && img.size() == expected)
         {
@@ -1052,15 +1233,9 @@ impl State {
             if !matches_size {
                 return Err(());
             }
-            self.ensure_dmabuf_constraints();
-            let fmt = dmabuf.format();
-            let code = fmt.code as u32;
-            let modifier = u64::from(fmt.modifier);
-            let supported = self.capture.cached_constraints.as_ref().is_some_and(|c| {
-                c.formats
-                    .iter()
-                    .any(|(f, mods)| *f == code && mods.contains(&modifier))
-            });
+            let supported = self
+                .active_renderer()
+                .is_some_and(|renderer| renderer.supports_dmabuf_target(dmabuf.format()));
             if !supported {
                 return Err(());
             }
@@ -1088,9 +1263,9 @@ impl State {
                 continue;
             };
             let size = if let Some(pinned) = pinned {
-                session.cached_readback = Some(pinned.readback);
+                session.cache.readback = Some(pinned.readback);
                 if let Some(offscreen) = pinned.offscreen {
-                    session.cached_offscreen = Some((pinned.size, offscreen));
+                    session.cache.offscreen = Some((pinned.size, offscreen));
                 }
                 pinned.size
             } else {
@@ -1105,9 +1280,9 @@ impl State {
             let mut delivered = false;
             if let Some(frame) = &mut session.frame
                 && frame.id == done.frame_id
-                && !frame.done
+                && !frame.is_done()
             {
-                frame.done = true;
+                frame.outcome = Outcome::Delivered;
                 match done.result {
                     Ok(()) => {
                         delivered = true;
@@ -1117,9 +1292,9 @@ impl State {
                         tracing::warn!(
                             error,
                             target = ?session.target,
-                            "ext-image-copy-capture SHM worker completion failed"
+                            "screen capture SHM worker completion failed"
                         );
-                        frame.resource.failed(FailureReason::Unknown);
+                        frame.fail(FailureReason::Unknown);
                     }
                 }
             }
@@ -1168,9 +1343,9 @@ impl State {
             drop(guards);
             if let Some(frame) = &mut session.frame
                 && frame.id == frame_id
-                && !frame.done
+                && !frame.is_done()
             {
-                frame.done = true;
+                frame.outcome = Outcome::Delivered;
                 complete_frame(session, now, size);
             } else {
                 session.lifecycle.mark_dirty();
@@ -1185,25 +1360,28 @@ impl State {
         clippy::too_many_lines,
         reason = "Coordinates capture readiness, slot budgeting, DMA-BUF/SHM submission and latency recording"
     )]
-    pub(crate) fn service_captures(&mut self) {
+    ///
+    /// Returns whether clients may have been sent events, which the caller has to flush.
+    pub(crate) fn service_captures(&mut self) -> bool {
         if self.capture.sessions.is_empty()
             && self.capture.completed_shm.is_empty()
             && self.capture.retired_guards.is_empty()
             && !self.capture.cursor_meta_dirty
         {
-            return;
+            return false;
         }
         let started = Instant::now();
         let now = Duration::from_micros(self.clock.now().as_micros());
         let mut did_work = self.flush_capture_cursor_meta(now, false);
         did_work |= self.finish_ready_captures();
+        self.capture.end_wlr_copies();
         self.capture.waiting_for_capacity = false;
         if !self.capture.has_ready_work(now) {
             if did_work {
                 self.latency
                     .record(crate::latency::Metric::CaptureCpu, started.elapsed());
             }
-            return;
+            return did_work;
         }
         self.reap_active_renderer();
         self.refresh_capture_constraints();
@@ -1221,6 +1399,7 @@ impl State {
                     session_id,
                     frame_id: frame.id,
                     target: session.target,
+                    crop: session.crop,
                     paint_cursors: session.paint_cursors,
                     size: session.buffer_size,
                     buffer,
@@ -1229,16 +1408,25 @@ impl State {
             .collect();
         let mut any_immediate_sync = false;
         for item in ready {
+            // An earlier copy of the same wlr stream takes the damage and the refresh interval.
+            if self
+                .capture
+                .sessions
+                .get(&item.session_id)
+                .and_then(CaptureSession::next_due_at)
+                .is_none_or(|due| due > now)
+            {
+                continue;
+            }
             let Ok(kind) =
                 self.buffer_matches_constraints(item.session_id, &item.buffer, item.size)
             else {
                 if let Some(session) = self.capture.sessions.get_mut(&item.session_id)
                     && let Some(frame) = &mut session.frame
                     && frame.id == item.frame_id
-                    && !frame.done
+                    && !frame.is_done()
                 {
-                    frame.done = true;
-                    frame.resource.failed(FailureReason::BufferConstraints);
+                    frame.fail(FailureReason::BufferConstraints);
                 }
                 continue;
             };
@@ -1251,6 +1439,7 @@ impl State {
             let direct_output = matches!(item.target, CaptureTarget::Output(_))
                 && !self.secure.is_active()
                 && !self.is_locked()
+                && item.crop.is_none()
                 && (self.backend.is_some() || self.headless.is_some());
             if !self.capture_slot_headroom(!direct_output, needs_capture_copy) {
                 self.capture.waiting_for_capacity = true;
@@ -1262,7 +1451,8 @@ impl State {
                     .get_mut(&item.session_id)
                     .and_then(|session| {
                         session
-                            .cached_offscreen
+                            .cache
+                            .offscreen
                             .take()
                             .filter(|(size, _)| *size == item.size)
                             .map(|(_, buf)| buf)
@@ -1271,7 +1461,7 @@ impl State {
                 .capture
                 .sessions
                 .get_mut(&item.session_id)
-                .and_then(|session| session.cached_readback.take());
+                .and_then(|session| session.cache.readback.take());
             match self.start_capture(
                 item.session_id,
                 item.frame_id,
@@ -1295,11 +1485,7 @@ impl State {
                                 tracing::debug!(?error, "watch capture sync");
                             }
                         }
-                        if let Some(session) = self.capture.sessions.get_mut(&item.session_id) {
-                            session.lifecycle.mark_captured();
-                            session.last_submitted = Some(now);
-                            session.in_flight = Some(in_flight);
-                        }
+                        self.capture.started(item.session_id, now, in_flight);
                     }
                     StartedCapture::Shm {
                         in_flight,
@@ -1316,19 +1502,15 @@ impl State {
                                 && let Some(session) =
                                     self.capture.sessions.get_mut(&item.session_id)
                             {
-                                session.cached_readback = Some(pinned.readback);
+                                session.cache.readback = Some(pinned.readback);
                                 if let Some(offscreen) = pinned.offscreen {
-                                    session.cached_offscreen = Some((pinned.size, offscreen));
+                                    session.cache.offscreen = Some((pinned.size, offscreen));
                                 }
                             }
                             self.capture.waiting_for_capacity = true;
                             continue;
                         }
-                        if let Some(session) = self.capture.sessions.get_mut(&item.session_id) {
-                            session.lifecycle.mark_captured();
-                            session.last_submitted = Some(now);
-                            session.in_flight = Some(in_flight);
-                        }
+                        self.capture.started(item.session_id, now, in_flight);
                     }
                     StartedCapture::Deferred {
                         offscreen,
@@ -1336,10 +1518,10 @@ impl State {
                     } => {
                         if let Some(session) = self.capture.sessions.get_mut(&item.session_id) {
                             if let Some(offscreen) = offscreen {
-                                session.cached_offscreen = Some((item.size, offscreen));
+                                session.cache.offscreen = Some((item.size, offscreen));
                             }
                             if let Some(readback) = readback {
-                                session.cached_readback = Some(readback);
+                                session.cache.readback = Some(readback);
                             }
                         }
                         self.capture.waiting_for_capacity = true;
@@ -1349,15 +1531,14 @@ impl State {
                     tracing::warn!(
                         ?error,
                         target = ?item.target,
-                        "ext-image-copy-capture submission failed"
+                        "screen capture submission failed"
                     );
                     if let Some(session) = self.capture.sessions.get_mut(&item.session_id)
                         && let Some(frame) = &mut session.frame
                         && frame.id == item.frame_id
-                        && !frame.done
+                        && !frame.is_done()
                     {
-                        frame.done = true;
-                        frame.resource.failed(FailureReason::Unknown);
+                        frame.fail(FailureReason::Unknown);
                     }
                 }
             }
@@ -1365,27 +1546,30 @@ impl State {
         if any_immediate_sync {
             self.finish_ready_captures();
         }
+        self.capture.end_wlr_copies();
         self.latency
             .record(crate::latency::Metric::CaptureCpu, started.elapsed());
+        true
     }
 
     fn cache_dmabuf_image(&mut self, session_id: SessionId, buffer: &WlBuffer, image: DmabufImage) {
         let Some(session) = self.capture.sessions.get_mut(&session_id) else {
             return;
         };
-        session.cached_dmabufs.retain(|(buf, _)| buf.is_alive());
+        session.cache.dmabufs.retain(|(buf, _)| buf.is_alive());
         if let Some(entry) = session
-            .cached_dmabufs
+            .cache
+            .dmabufs
             .iter_mut()
             .find(|(buf, _)| buf == buffer)
         {
             entry.1 = image;
             return;
         }
-        if session.cached_dmabufs.len() >= MAX_CACHED_DMABUFS {
-            session.cached_dmabufs.remove(0);
+        if session.cache.dmabufs.len() >= MAX_CACHED_DMABUFS {
+            session.cache.dmabufs.remove(0);
         }
-        session.cached_dmabufs.push((buffer.clone(), image));
+        session.cache.dmabufs.push((buffer.clone(), image));
     }
 
     #[expect(
@@ -1508,6 +1692,10 @@ impl State {
         )
     }
 
+    fn session_crop(&self, session_id: SessionId) -> Option<Crop> {
+        self.capture.sessions.get(&session_id)?.crop
+    }
+
     /// How a capture of the output `id` maps the scene: at the output's scale, with the
     /// desktop area's corner at the frame's corner.
     fn output_capture_placement(&self, id: OutputId) -> Option<ScenePlacement> {
@@ -1542,6 +1730,7 @@ impl State {
         if let CaptureTarget::Output(output_id) = target
             && !self.secure.is_active()
             && !self.is_locked()
+            && self.session_crop(session_id).is_none()
             && (paint_cursors || !self.cursor_overlaps_output(output_id))
             && let Some(output_idx) = headless
                 .outputs
@@ -1704,13 +1893,16 @@ impl State {
             i32::try_from(size.0).context("capture width overflow")?,
             i32::try_from(size.1).context("capture height overflow")?,
         ));
+        let transform = self
+            .session_crop(session_id)
+            .map_or(Transform::Normal, |crop| crop.transform);
         let (elements, guards, clear) = self.capture_elements(
             renderer,
             session_id,
             target,
             paint_cursors,
             effects_suspended,
-            physical,
+            transform.transform_size(physical),
         )?;
         match kind {
             CaptureBufferKind::Dmabuf(dmabuf) => {
@@ -1721,6 +1913,7 @@ impl State {
                     renderer,
                     &mut target_image,
                     physical,
+                    transform,
                     &elements,
                     clear,
                 )?;
@@ -1737,6 +1930,7 @@ impl State {
                     renderer,
                     &mut target_image,
                     physical,
+                    transform,
                     &elements,
                     clear,
                 )?;
@@ -1758,7 +1952,7 @@ impl State {
                 let render_sync = {
                     let mut framebuffer = renderer.bind(&mut offscreen)?;
                     let mut tracker =
-                        OutputDamageTracker::new((physical.w, physical.h), 1.0, Transform::Normal);
+                        OutputDamageTracker::new((physical.w, physical.h), 1.0, transform);
                     tracker
                         .render_output(renderer, &mut framebuffer, 0, &elements, clear)
                         .map_err(|error| anyhow::anyhow!("render offscreen capture: {error:?}"))?
@@ -1890,9 +2084,12 @@ impl State {
             .policy
             .output_bounds(output_id)
             .context("capture output has no bounds")?;
-        let placement = self
+        let mut placement = self
             .output_capture_placement(output_id)
             .context("capture output has no bounds")?;
+        if let Some(crop) = self.session_crop(session_id) {
+            placement.offset = (-crop.region.loc.x, -crop.region.loc.y);
+        }
         if self.secure.is_active() {
             // Never expose the security prompt in a screencast; show the blurred desktop
             // backdrop alone without the prompt surface.
@@ -1923,7 +2120,7 @@ impl State {
             .capture
             .sessions
             .get_mut(&session_id)
-            .map(|session| std::mem::take(&mut session.backdrops))
+            .map(|session| std::mem::take(&mut session.cache.backdrops))
             .unwrap_or_default();
         let mut scene = Scene {
             policy: &self.policy,
@@ -1968,7 +2165,7 @@ impl State {
             (elements, guards, DESKTOP_CLEAR)
         });
         if let Some(session) = self.capture.sessions.get_mut(&session_id) {
-            session.backdrops = backdrops;
+            session.cache.backdrops = backdrops;
         }
         elements_result
     }
@@ -2053,19 +2250,7 @@ fn complete_frame(session: &CaptureSession, now: Duration, size: (u32, u32)) {
     let Some(frame) = &session.frame else {
         return;
     };
-    let secs = now.as_secs();
-    let sec_hi = u32::try_from(secs >> 32).unwrap_or(0);
-    let sec_lo = u32::try_from(secs & 0xffff_ffff).unwrap_or(0);
-    let nsec = now.subsec_nanos();
-    frame.resource.transform(wl_output::Transform::Normal);
-    frame.resource.damage(
-        0,
-        0,
-        i32::try_from(size.0).unwrap_or(i32::MAX),
-        i32::try_from(size.1).unwrap_or(i32::MAX),
-    );
-    frame.resource.presentation_time(sec_hi, sec_lo, nsec);
-    frame.resource.ready();
+    frame.resource.ready(now, size);
 }
 
 enum CaptureBufferKind {
@@ -2093,18 +2278,27 @@ fn render_into_dmabuf_image(
     size: Size<i32, Physical>,
     elements: &[SceneElement],
 ) -> Result<SyncPoint> {
-    render_into_dmabuf_image_with_clear(renderer, dmabuf, size, elements, DESKTOP_CLEAR)
+    render_into_dmabuf_image_with_clear(
+        renderer,
+        dmabuf,
+        size,
+        Transform::Normal,
+        elements,
+        DESKTOP_CLEAR,
+    )
 }
 
+/// Draws `elements`, laid out upright, into `dmabuf` of `size` pixels with `transform` applied.
 fn render_into_dmabuf_image_with_clear(
     renderer: &mut VulkanRenderer,
     dmabuf: &mut DmabufImage,
     size: Size<i32, Physical>,
+    transform: Transform,
     elements: &[SceneElement],
     clear: Color32F,
 ) -> Result<SyncPoint> {
     let mut framebuffer = renderer.bind_dmabuf_image(dmabuf)?;
-    let mut tracker = OutputDamageTracker::new((size.w, size.h), 1.0, Transform::Normal);
+    let mut tracker = OutputDamageTracker::new((size.w, size.h), 1.0, transform);
     Ok(tracker
         .render_output(renderer, &mut framebuffer, 0, elements, clear)
         .map_err(|error| anyhow::anyhow!("render capture into cached DMA-BUF: {error:?}"))?
@@ -2416,24 +2610,13 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ManagerData> for State {
                 let min_interval = state.capture_min_interval(target);
                 state.capture.sessions.insert(
                     id,
-                    CaptureSession {
-                        resource,
+                    CaptureSession::new(
+                        SessionHandle::Ext(resource),
                         target,
                         paint_cursors,
-                        lifecycle: SessionLifecycle::Active {
-                            first_frame_sent: false,
-                            dirty: true,
-                        },
-                        buffer_size: size,
+                        size,
                         min_interval,
-                        last_submitted: None,
-                        frame: None,
-                        in_flight: None,
-                        cached_offscreen: None,
-                        cached_readback: None,
-                        cached_dmabufs: Vec::new(),
-                        backdrops: blur::Backdrops::default(),
-                    },
+                    ),
                 );
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession {
@@ -2512,24 +2695,13 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, CursorSessionData> for State {
             }
             state.capture.sessions.insert(
                 session_id,
-                CaptureSession {
-                    resource,
-                    target: CaptureTarget::Cursor(data.0),
-                    paint_cursors: false,
-                    lifecycle: SessionLifecycle::Active {
-                        first_frame_sent: false,
-                        dirty: true,
-                    },
-                    buffer_size: size,
-                    min_interval: Duration::ZERO,
-                    last_submitted: None,
-                    frame: None,
-                    in_flight: None,
-                    cached_offscreen: None,
-                    cached_readback: None,
-                    cached_dmabufs: Vec::new(),
-                    backdrops: blur::Backdrops::default(),
-                },
+                CaptureSession::new(
+                    SessionHandle::Ext(resource),
+                    CaptureTarget::Cursor(data.0),
+                    false,
+                    size,
+                    Duration::ZERO,
+                ),
             );
         }
     }
@@ -2596,11 +2768,12 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionData> for State {
             if let Some(session) = state.capture.sessions.get_mut(&data.0) {
                 session.frame = Some(PendingFrame {
                     id: frame_id,
-                    resource,
+                    resource: FrameHandle::Ext(resource),
                     buffer: None,
                     damage: Vec::new(),
                     captured: false,
-                    done: false,
+                    outcome: Outcome::Pending,
+                    submitted: false,
                 });
             }
         }
@@ -2618,10 +2791,9 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionData> for State {
             }
             if let Some(frame) = &mut session.frame
                 && frame.captured
-                && !frame.done
+                && !frame.is_done()
             {
-                frame.done = true;
-                frame.resource.failed(FailureReason::Stopped);
+                frame.fail(FailureReason::Stopped);
             }
         }
     }
@@ -2707,8 +2879,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for State {
                 }
                 frame.captured = true;
                 if session.lifecycle.is_stopped() {
-                    frame.done = true;
-                    frame_resource.failed(FailureReason::Stopped);
+                    frame.fail(FailureReason::Stopped);
                     return;
                 }
                 let buffer = frame.buffer.clone().expect("checked Some");
@@ -2722,8 +2893,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for State {
                         && let Some(frame) = &mut session.frame
                         && frame.id == data.frame_id
                     {
-                        frame.done = true;
-                        frame.resource.failed(FailureReason::BufferConstraints);
+                        frame.fail(FailureReason::BufferConstraints);
                     }
                     return;
                 }

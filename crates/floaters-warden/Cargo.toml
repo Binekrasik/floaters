@@ -50,6 +50,9 @@ xkbcommon = { version = "0.8", default-features = false }
 zbus = "5"
 zeroize = "1"
 
+[dev-dependencies]
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+
 [build-dependencies]
 cc = "1"
 

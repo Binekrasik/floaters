@@ -36,6 +36,7 @@ mod toplevel_drag;
 mod toplevel_icon;
 mod viewporter;
 mod window_actions;
+mod wlr_screencopy;
 mod xdg_output;
 
 fn words(words: &[u32]) -> Vec<u8> {

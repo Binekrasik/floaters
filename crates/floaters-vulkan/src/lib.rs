@@ -430,6 +430,11 @@ impl VulkanRenderer {
         self.engine
             .start_copy_image(&source.image, &target.image, wait)
     }
+    /// Whether [`Self::import_dmabuf_target`] accepts DMA-BUFs of `format`, which includes
+    /// modifiers that [`Bind::supported_formats`] leaves out.
+    pub fn supports_dmabuf_target(&self, format: smithay::backend::allocator::Format) -> bool {
+        self.engine.renders_to(format)
+    }
     /// Imports and retains a renderable DMA-BUF target so repeated captures reuse the Vulkan image
     /// and memory allocation instead of calling `vkAllocateMemory` on every frame.
     ///

@@ -265,13 +265,12 @@ fn run_native_loop(
                 .context("flush client events before rendering")?;
         }
         let rendered = state.render()?;
-        if state.capture.has_sessions() {
-            state.service_captures();
-        }
+        // Also without sessions: a copy whose client is gone still has to be reaped.
+        let captured = state.service_captures();
         if state.switcher.is_open() {
             state.follow_switcher_chrome();
         }
-        if rendered || !dispatched_clients {
+        if rendered || captured || !dispatched_clients {
             display.flush_clients().context("flush frame events")?;
         }
         let now = std::time::Duration::from_micros(state.clock.now().as_micros());

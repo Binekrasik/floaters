@@ -142,7 +142,7 @@ Only two things unlock it:
 
 While locked, every output shows its lock surface over an opaque background. Windows, layers, notifications and secure prompts are not drawn and get no input. The compositor keeps two kinds of shortcut for itself, switching the virtual terminal and the keyboard layout. `Ctrl+Alt+Delete` doesn't exit, and IPC refuses `exit`, window actions and workspace changes; it still answers snapshots and takes configuration changes.
 
-Screen captures and casts keep running with a black picture and without the pointer position. They show real frames again after the unlock.
+Screen captures and casts keep running with a black picture and without the pointer position. They show real frames again after the unlock. That includes the captures of the lock screen Floaters starts, because the session is locked before it runs: a hyprlock background with `path = screenshot` is black, and fades start from black. A hyprlock started by anything else, such as an idle daemon, captures the desktop before it locks.
 
 ### When the lock screen fails
 
@@ -182,6 +182,10 @@ sudo ./scripts/install-portal.sh
 This installs `data/floaters.portal` and `data/floaters-portals.conf` under `/usr/share/xdg-desktop-portal/` (honoring `PREFIX` and `DESTDIR`) and restarts `xdg-desktop-portal.service`. Remove them with `sudo ./scripts/uninstall-portal.sh`.
 
 ScreenCast opens its monitor/window picker as an ordinary window that draws its own popup-card decorations and stays on top of other windows, on the normal desktop (without entering secure mode) and streams to PipeWire via `ext-image-copy-capture-v1`, `ext-image-capture-source-v1`, `ext-foreign-toplevel-list-v1`, `wl_output` v4, and DMA-BUF or SHM buffers.
+
+### Screen capture protocols
+
+Clients capture displays, windows and the cursor through `ext-image-copy-capture-v1`. Displays are also available through `zwlr_screencopy_manager_v1` version 3, for clients that know only that one. Both accept SHM and DMA-BUF buffers and show the same picture in secure mode and while the session is locked.
 
 ## Display settings (`floaters-display-settings`)
 

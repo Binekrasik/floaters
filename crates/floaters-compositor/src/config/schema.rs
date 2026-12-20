@@ -97,17 +97,6 @@ pub(crate) struct Cursor {
     pub(crate) theme: Option<String>,
     pub(crate) size: Option<u32>,
 }
-/// Runs hyprlock on the user's own configuration, or a plain one without it. hyprlock crashes at
-/// startup on a compositor without wlr-screencopy unless `disable_screencopy` is set, so a small
-/// configuration that sources the user's adds it. `exec` keeps hyprlock the process that inherits
-/// the compositor's connection.
-const HYPRLOCK: &str = r#"user=${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf
-config=$XDG_RUNTIME_DIR/floaters-hyprlock-$WAYLAND_DISPLAY.conf
-{
-  if [ -f "$user" ] && [ -r "$user" ]; then printf 'source = %s\n' "$user"; else printf '%s\n' 'background {' '}' 'input-field {' '}'; fi
-  printf '%s\n' 'general {' 'disable_screencopy = true' '}'
-} >"$config"
-exec hyprlock --config "$config""#;
 /// The lock screen started for Super+L and logind's `Lock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -119,7 +108,7 @@ pub(crate) struct Lock {
 impl Default for Lock {
     fn default() -> Self {
         Self {
-            command: ["sh", "-c", HYPRLOCK].map(Into::into).into(),
+            command: vec!["hyprlock".into()],
         }
     }
 }

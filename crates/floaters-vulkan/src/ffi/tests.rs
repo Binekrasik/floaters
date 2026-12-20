@@ -511,6 +511,7 @@ fn texture_and_target_capabilities_are_independent() {
     for sampled in [false, true] {
         for renderable in [false, true] {
             let format = DmaFormat {
+                planes: 1,
                 format: Format {
                     code: Fourcc::Argb8888,
                     modifier: Modifier::Linear,
