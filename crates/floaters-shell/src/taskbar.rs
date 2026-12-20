@@ -900,21 +900,18 @@ pub(crate) fn paint(
         let visual = panel.ui.anim.chevron_visual(now);
         paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
         let size = coordinate(layout::TRAY_ICON) * visual.mark_scale;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the mark is small and scale factors positive"
-        )]
-        let physical = (size * scene.scale()).ceil() as u32;
+        let scale = scene.scale();
+        let physical = crate::stroke::physical_side(size, scale);
+        let stroke = crate::status::stroke_width(&theme, density, scale);
         let slot = mark_slot(rect, visual);
-        let bounds = Bounds::new(
-            slot.x + (slot.width - size) / 2.0,
-            slot.y + (slot.height - size) / 2.0,
-            size,
-            size,
+        let mask = crate::tray::view::chevron_mask(physical, stroke, visual.selected);
+        crate::stroke::draw(
+            scene,
+            &mask,
+            slot.x + slot.width / 2.0,
+            slot.y + slot.height / 2.0,
+            theme.text_primary,
         );
-        let mask = crate::tray::view::chevron_mask(physical, visual.selected);
-        scene.mask(bounds, &mask, theme.text_primary);
         let id = tree.alloc();
         let mut node = a11y::node(
             Role::Button,
@@ -980,7 +977,6 @@ pub(crate) fn paint(
         crate::status::paint(
             scene,
             text,
-            glyphs,
             &theme,
             shell.strings(),
             &shell.status,

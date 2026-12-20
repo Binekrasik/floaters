@@ -129,13 +129,13 @@ impl TrayState {
 }
 
 thread_local! {
-    /// Chevron masks by physical size and shape step.
-    static CHEVRONS: RefCell<HashMap<(u32, u32), Arc<Image>>> = RefCell::new(HashMap::new());
+    /// Chevron masks by physical size, stroke width and shape step.
+    static CHEVRONS: RefCell<HashMap<(u32, u32, u32), Arc<Image>>> = RefCell::new(HashMap::new());
 }
 
-/// The chevron's mask, `physical` pixels square: pointing up at `turn` 0, flat halfway and
-/// pointing down at 1, drawn in the one-unit stroke of the shell's 16-unit icons.
-pub(crate) fn chevron_mask(physical: u32, turn: f32) -> Arc<Image> {
+/// The chevron's mask, `physical` pixels square with a stroke `stroke` pixels wide: pointing up at
+/// `turn` 0, flat halfway and pointing down at 1.
+pub(crate) fn chevron_mask(physical: u32, stroke: u32, turn: f32) -> Arc<Image> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -145,58 +145,35 @@ pub(crate) fn chevron_mask(physical: u32, turn: f32) -> Arc<Image> {
     let physical = physical.clamp(1, 256);
     CHEVRONS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(mask) = cache.get(&(physical, step)) {
+        if let Some(mask) = cache.get(&(physical, stroke, step)) {
             return Arc::clone(mask);
         }
-        let mask = Arc::new(draw_chevron(physical, coordinate(step) / CHEVRON_STEPS));
+        let mask = Arc::new(draw_chevron(
+            physical,
+            stroke,
+            coordinate(step) / CHEVRON_STEPS,
+        ));
         if cache.len() > 256 {
             cache.clear();
         }
-        cache.insert((physical, step), Arc::clone(&mask));
+        cache.insert((physical, stroke, step), Arc::clone(&mask));
         mask
     })
 }
 
-fn draw_chevron(physical: u32, turn: f32) -> Image {
-    let unit = coordinate(physical) / 16.0;
+fn draw_chevron(physical: u32, stroke: u32, turn: f32) -> Image {
+    use crate::stroke::Point;
     // Arms 3.5 units wide and 2 units tall about the centre, their tips swinging through flat.
-    // The centre sits on a half unit, so the flat stroke covers one whole row of pixels.
     let rise = 2.0 * (1.0 - 2.0 * turn);
-    let points = [
-        (4.5 * unit, (8.5 + rise) * unit),
-        (8.0 * unit, (8.5 - rise) * unit),
-        (11.5 * unit, (8.5 + rise) * unit),
-    ];
-    let half_stroke = 0.5 * unit;
-    let mut pixels = Vec::with_capacity(usize::try_from(physical * physical * 4).unwrap_or(0));
-    for y in 0..physical {
-        for x in 0..physical {
-            let point = (coordinate(x) + 0.5, coordinate(y) + 0.5);
-            let distance = segment_distance(point, points[0], points[1])
-                .min(segment_distance(point, points[1], points[2]));
-            let coverage = (half_stroke - distance + 0.5).clamp(0.0, 1.0);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "coverage is between 0 and 1"
-            )]
-            let alpha = (coverage * 255.0).round() as u8;
-            pixels.extend_from_slice(&[255, 255, 255, alpha]);
-        }
-    }
-    Image::from_rgba(physical, physical, pixels).expect("pixels match the size")
-}
-
-fn segment_distance(point: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let length = dx * dx + dy * dy;
-    let t = if length <= f32::EPSILON {
-        0.0
-    } else {
-        (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / length).clamp(0.0, 1.0)
-    };
-    let (nearest_x, nearest_y) = (a.0 + t * dx, a.1 + t * dy);
-    ((point.0 - nearest_x).powi(2) + (point.1 - nearest_y).powi(2)).sqrt()
+    let arms = vec![crate::stroke::Outline {
+        points: vec![
+            Point::end(4.5, 8.0 + rise),
+            Point::end(8.0, 8.0 - rise),
+            Point::end(11.5, 8.0 + rise),
+        ],
+        knockout: false,
+    }];
+    crate::stroke::rasterize(&arms, physical, stroke)
 }
 
 /// The drawer panel's size for `count` icons.
@@ -1211,12 +1188,12 @@ mod tests {
     #[test]
     fn the_chevron_turns_from_up_to_down() {
         let column = |mask: &Image, y: u32| mask.pixel(8, y).expect("in the mask")[3];
-        let up = draw_chevron(16, 0.0);
-        let down = draw_chevron(16, 1.0);
+        let up = draw_chevron(16, 1, 0.0);
+        let down = draw_chevron(16, 1, 1.0);
         // Pointing up, the apex is near the top; pointing down, near the bottom.
         assert!(column(&up, 6) > 128 && column(&up, 10) < 64);
         assert!(column(&down, 10) > 128 && column(&down, 6) < 64);
-        let flat = draw_chevron(16, 0.5);
+        let flat = draw_chevron(16, 1, 0.5);
         assert!(column(&flat, 8) > 128);
     }
 

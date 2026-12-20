@@ -25,6 +25,7 @@ mod shell;
 mod sound;
 mod start;
 mod status;
+mod stroke;
 mod surface_protocols;
 mod switcher;
 mod taskbar;

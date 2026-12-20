@@ -12,7 +12,7 @@ pub(crate) mod power;
 use crate::{icons, layout::BarDensity, locale::Strings};
 use audio::{AudioEvent, Device, Level};
 use thornyui::{
-    Bounds, Corners, FontWeight, Glyphs, Icon, Quad, Rgba, Scene, TextSystem, Theme,
+    Bounds, Corners, FontWeight, Icon, Quad, Rgba, Scene, TextSystem, Theme,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL},
 };
 
@@ -188,7 +188,6 @@ pub(crate) fn percent(strings: &Strings, value: u16) -> String {
 struct Metrics {
     /// The body's outer width and height.
     body: (f32, f32),
-    stroke: f32,
     radius: f32,
     /// The terminal's width and height.
     terminal: (f32, f32),
@@ -211,7 +210,6 @@ impl Metrics {
         match density {
             BarDensity::Regular => Self {
                 body: (20.0, 10.0),
-                stroke: 1.0,
                 radius: 2.5,
                 terminal: (2.0, 4.0),
                 inset: 1.0,
@@ -223,7 +221,6 @@ impl Metrics {
             },
             BarDensity::Compact => Self {
                 body: (16.0, 8.0),
-                stroke: 1.0,
                 radius: 2.0,
                 terminal: (2.0, 4.0),
                 inset: 1.0,
@@ -249,6 +246,12 @@ fn density_height(density: BarDensity) -> f32 {
     #[expect(clippy::cast_precision_loss, reason = "bar heights are at most 44 px")]
     let height = density.height() as f32;
     height
+}
+
+/// The width, in physical pixels, of the taskbar's icon strokes at `density` and `scale`: as heavy
+/// as the status area's text.
+pub(crate) fn stroke_width(theme: &Theme, density: BarDensity, scale: f32) -> u32 {
+    crate::stroke::width((Metrics::of(density).text)(theme), scale)
 }
 
 /// The width the status area needs at `density`, or zero when it shows nothing.
@@ -348,14 +351,9 @@ pub(crate) fn device_at(
 
 /// Draws the indicators centred in `bounds`: the microphone, the volume, then a white battery
 /// filled to its charge and its percentage.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the paint context, the state and where it goes"
-)]
 pub(crate) fn paint(
     scene: &mut Scene,
     text: &mut TextSystem,
-    glyphs: &mut Glyphs,
     theme: &Theme,
     strings: &Strings,
     status: &Status,
@@ -396,25 +394,15 @@ pub(crate) fn paint(
         }
     };
     let centre = bounds.y + bounds.height / 2.0;
-    // Straight edges sit on whole physical pixels, so outlines stay sharp.
+    // Strokes are as heavy as the percentage's stems and cover whole physical pixels.
     let scale = scene.scale();
-    let snap = |value: f32| (value * scale).round() / scale;
+    let stroke = crate::stroke::width(size, scale);
+    let icon_pixels = crate::stroke::physical_side(metrics.icon, scale);
     let mut before = 0.0;
     for icon in icons {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "icon sizes are small and scale factors positive"
-        )]
-        let physical = (metrics.icon * scale).ceil() as u32;
-        if let Some(mask) = glyphs.icon(icon, physical.max(1)) {
-            let at = Bounds::new(
-                snap(place(before, metrics.icon)),
-                snap(centre - metrics.icon / 2.0),
-                metrics.icon,
-                metrics.icon,
-            );
-            scene.mask(at, &mask, WHITE);
+        if let Some(mask) = crate::stroke::icon(icon, icon_pixels, stroke) {
+            let middle = place(before, metrics.icon) + metrics.icon / 2.0;
+            crate::stroke::draw(scene, &mask, middle, centre, WHITE);
         }
         before += metrics.icon + metrics.gap;
     }
@@ -426,16 +414,7 @@ pub(crate) fn paint(
         before + metrics.mark_width() + metrics.spacing,
         label.width(),
     );
-    let mark_top = snap(centre - metrics.body.1 / 2.0);
-    paint_battery(
-        scene,
-        &metrics,
-        battery,
-        snap(mark_x),
-        mark_top + metrics.body.1 / 2.0,
-        rtl,
-        WHITE,
-    );
+    paint_battery(scene, &metrics, battery, mark_x, centre, rtl, stroke, WHITE);
     scene.text(&label, label_x, centre - size * LINE_HEIGHT / 2.0, WHITE);
 }
 
@@ -446,8 +425,13 @@ const WHITE: Rgba = Rgba {
     alpha: 1.0,
 };
 
-/// The battery mark with its left edge at `x` and its middle at `centre`; right to left, the
-/// terminal points left and the level fills from the right.
+/// The battery mark with its left edge near `x` and its middle near `centre`, outlined `stroke`
+/// physical pixels wide; right to left, the terminal points left and the level fills from the
+/// right. Every edge sits on a whole physical pixel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the paint context, the state and where it goes"
+)]
 fn paint_battery(
     scene: &mut Scene,
     metrics: &Metrics,
@@ -455,19 +439,38 @@ fn paint_battery(
     x: f32,
     centre: f32,
     rtl: bool,
+    stroke: u32,
     color: Rgba,
 ) {
-    let (width, height) = metrics.body;
-    let body_x = if rtl { x + metrics.terminal.0 } else { x };
-    let top = centre - height / 2.0;
+    let scale = scene.scale();
+    // Lengths in whole physical pixels, back in logical ones.
+    let pixels = |logical: f32| (logical * scale).round().max(1.0);
+    let logical = |physical: f32| physical / scale;
+    let (width, height) = (pixels(metrics.body.0), pixels(metrics.body.1));
+    let terminal_width = pixels(metrics.terminal.0);
+    // The terminal's height shares the body's parity, so both centre on the same pixel edge.
+    let mut terminal_height = pixels(metrics.terminal.1);
+    if (height - terminal_height) % 2.0 != 0.0 {
+        terminal_height += 1.0;
+    }
+    let left = (x * scale).round();
+    let top = (centre * scale - height / 2.0).round();
+    let body_x = if rtl { left + terminal_width } else { left };
     scene.quad(
-        Quad::filled(Bounds::new(body_x, top, width, height), Rgba::TRANSPARENT)
-            .border(metrics.stroke, color)
-            .rounded(metrics.radius),
+        Quad::filled(
+            Bounds::new(
+                logical(body_x),
+                logical(top),
+                logical(width),
+                logical(height),
+            ),
+            Rgba::TRANSPARENT,
+        )
+        .border(logical(thornyui::geometry::coordinate(stroke)), color)
+        .rounded(metrics.radius),
     );
-    let (terminal_width, terminal_height) = metrics.terminal;
-    let terminal_x = if rtl { x } else { body_x + width };
-    let outer = metrics.terminal.0 / 2.0;
+    let terminal_x = if rtl { left } else { body_x + width };
+    let outer = logical(terminal_width) / 2.0;
     let corners = if rtl {
         Corners {
             top_left: outer,
@@ -486,18 +489,19 @@ fn paint_battery(
     scene.quad(
         Quad::filled(
             Bounds::new(
-                terminal_x,
-                centre - terminal_height / 2.0,
-                terminal_width,
-                terminal_height,
+                logical(terminal_x),
+                logical(top + (height - terminal_height) / 2.0),
+                logical(terminal_width),
+                logical(terminal_height),
             ),
             color,
         )
         .corners(corners),
     );
-    let inner = metrics.stroke + metrics.inset;
-    let level_width = (width - inner * 2.0) * f32::from(battery.percent.min(100)) / 100.0;
-    if level_width > 0.0 {
+    let inner = thornyui::geometry::coordinate(stroke) + pixels(metrics.inset);
+    let full = width - inner * 2.0;
+    let level_width = (full * f32::from(battery.percent.min(100)) / 100.0).round();
+    if level_width > 0.0 && height > inner * 2.0 {
         let level_x = if rtl {
             body_x + width - inner - level_width
         } else {
@@ -505,10 +509,15 @@ fn paint_battery(
         };
         scene.quad(
             Quad::filled(
-                Bounds::new(level_x, top + inner, level_width, height - inner * 2.0),
+                Bounds::new(
+                    logical(level_x),
+                    logical(top + inner),
+                    logical(level_width),
+                    logical(height - inner * 2.0),
+                ),
                 color,
             )
-            .rounded((metrics.radius - inner).max(0.5)),
+            .rounded((metrics.radius - logical(inner)).max(0.5)),
         );
     }
 }
