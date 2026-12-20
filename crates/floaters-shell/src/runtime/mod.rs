@@ -545,7 +545,9 @@ impl ShellContext<'_> {
                 0,
                 i32::try_from(rect.x).unwrap_or(0),
             );
-            if rect.width > 0 && rect.height > 0 {
+            // Without a size nothing is drawn, as a buffer before the first configure is a
+            // protocol error.
+            if surface.size.is_some() && rect.width > 0 && rect.height > 0 {
                 surface.size = Some((rect.width, rect.height));
             }
             surface.dirty = true;

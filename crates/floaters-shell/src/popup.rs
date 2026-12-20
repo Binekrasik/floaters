@@ -542,25 +542,34 @@ impl Shell {
         }
     }
 
-    /// Shows `text` above the taskbar control at `anchor`, unless another popup is active.
+    /// Shows `text` above the taskbar control at `anchor`, unless another popup is active. An open
+    /// tooltip changes in place.
     pub(crate) fn show_bar_tooltip(
         &mut self,
         display: DisplayId,
         text: String,
         anchor: Rect,
-        text_width: u32,
         cx: &mut ShellContext<'_>,
     ) {
-        self.hide_bar_tooltip(cx);
         if self.picker.is_some() || !self.menus.is_empty() || self.sound.is_open() {
+            self.hide_bar_tooltip(cx);
             return;
         }
         let Some(work_area) = self.work_area(display, cx) else {
             return;
         };
-        let width = text_width.saturating_add(TOOLTIP_PADDING * 2);
+        let size = self.theme.text(thornyui::theme::TEXT_CAPTION);
+        let text_width = cx
+            .text_mut()
+            .measure(&text, size, thornyui::FontWeight::NORMAL);
+        let width = layout::whole_pixels(text_width).saturating_add(1 + TOOLTIP_PADDING * 2);
         let centered = (anchor.x + anchor.width / 2).saturating_sub(width / 2);
         let rect = layout::menu_above(work_area, centered, width, self.theme.tooltip_height());
+        if let Some(tooltip) = &mut self.bar_tooltip {
+            tooltip.text = text;
+            cx.place_layer(tooltip.surface, rect);
+            return;
+        }
         self.next_tooltip = self.next_tooltip.saturating_add(1);
         let generation = self.next_tooltip;
         let surface = cx.open_layer(popup_layer_spec(

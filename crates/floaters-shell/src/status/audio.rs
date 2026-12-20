@@ -42,7 +42,7 @@ const STOP_POLL: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_secs(2);
 /// Requests queued before new ones are dropped.
 const REQUEST_CAPACITY: usize = 64;
-/// How far one press of a volume key moves the volume, in percent.
+/// How far one press of a volume key or one wheel notch moves a volume, in percent.
 const STEP: u8 = 2;
 /// How long a new default device may still settle on its stored volume before a change counts as
 /// an adjustment.
@@ -80,8 +80,9 @@ pub(crate) struct AudioEvent {
 /// What the shell asks of the audio server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AudioRequest {
-    /// Moves the output's volume one [`STEP`], up to 100 %. Turning it up also unmutes it.
-    Step { up: bool },
+    /// Moves `device` one [`STEP`], up to 100 %. Turning the output up also unmutes it; the
+    /// microphone stays muted until it is asked to record.
+    Step { device: Device, up: bool },
     /// Sets `device` to `percent`, from 0 to 100. Any volume but 0 unmutes the output; the
     /// microphone stays muted until it is asked to record.
     SetVolume { device: Device, percent: u8 },
@@ -313,7 +314,7 @@ struct Tracked {
     endpoint: Option<Endpoint>,
     /// When `endpoint` became another device than before.
     since: Option<Instant>,
-    /// A key asked for a step, so the next reading is an adjustment even if nothing moved.
+    /// A key or the wheel asked for a step, so the next reading is an adjustment even if nothing moved.
     stepped: bool,
     /// The last reading sent to the shell, or `None` before the first.
     reported: Option<AudioEvent>,
@@ -506,18 +507,19 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
 
     fn handle(&mut self, request: AudioRequest, context: &Context, answers: &SharedAnswers) {
         match request {
-            AudioRequest::Step { up } => {
-                let Some(level) = self.sink.endpoint.as_ref().map(Endpoint::level) else {
+            AudioRequest::Step { device, up } => {
+                let tracked = self.tracked(device);
+                let Some(level) = tracked.endpoint.as_ref().map(Endpoint::level) else {
                     return;
                 };
-                self.sink.stepped = true;
+                tracked.stepped = true;
                 // Even a step that moves nothing is worth showing.
-                answers.borrow_mut().sink.stale = true;
-                if up && level.muted {
-                    self.set_muted(Device::Sink, false, context, answers);
+                answers.borrow_mut().device(device).stale = true;
+                if up && level.muted && device == Device::Sink {
+                    self.set_muted(device, false, context, answers);
                 }
                 if let Some(percent) = stepped(level.percent, up) {
-                    self.set_volume(Device::Sink, percent, context, answers);
+                    self.set_volume(device, percent, context, answers);
                 }
             }
             AudioRequest::SetVolume { device, percent } => {

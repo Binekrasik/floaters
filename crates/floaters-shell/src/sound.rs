@@ -15,7 +15,7 @@ use crate::{
     runtime::{
         DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
         TimerAction, TimerId,
-        input::{KeyEvent, PointerEvent},
+        input::{KeyEvent, PointerEvent, Scroll},
     },
     shell::{Shell, SurfaceRole},
     status::{
@@ -33,7 +33,7 @@ use thornyui::{
     theme::{PANEL_RADIUS, Transparency},
 };
 use thornyui_widgets::{
-    Element, WidgetExt,
+    Element, ScrollUnit, WidgetExt,
     widgets::{Align, Insets, container, hstack, icon, icon_button, slider, text, vstack},
 };
 
@@ -57,6 +57,10 @@ const ICON: f32 = 16.0;
 const PERCENT_WIDTH: u32 = 40;
 /// How far assistive technology moves a slider at a time, in percent.
 const A11Y_STEP: u8 = 2;
+/// How far a touchpad scrolls per volume step, in logical pixels: what one wheel notch sends.
+const STEP_PIXELS: f32 = 15.0;
+/// The most steps one scroll event takes, enough to cross the whole range.
+const MAX_STEPS: u8 = 50;
 
 /// What the widgets send.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,8 +109,41 @@ pub(crate) struct SoundState {
     popup: Option<SoundPopup>,
     next_id: u64,
     hide_timer: Option<TimerId>,
-    /// The display a volume key was pressed on, for the change it causes.
-    key_display: Option<DisplayId>,
+    /// The display a volume key was pressed or the wheel turned on, for the change it causes.
+    step_display: Option<DisplayId>,
+    scrolled: Scrolled,
+}
+
+/// Scrolling over a sound icon that hasn't added up to a whole step yet.
+#[derive(Default)]
+struct Scrolled {
+    device: Option<Device>,
+    /// The part of a step left over, from -1 to 1; positive scrolls down.
+    rest: f32,
+}
+
+impl Scrolled {
+    /// Adds `scroll` over `device` and returns the whole steps it completes and whether they go
+    /// up. Another device, the other direction or the end of a gesture starts over.
+    fn steps(&mut self, device: Device, scroll: &Scroll) -> (u8, bool) {
+        let delta = match scroll.unit {
+            ScrollUnit::Lines => scroll.delta_y,
+            ScrollUnit::Pixels => scroll.delta_y / STEP_PIXELS,
+        };
+        if self.device != Some(device) || self.rest * delta < 0.0 {
+            self.rest = 0.0;
+        }
+        self.device = Some(device);
+        let total = self.rest + delta;
+        self.rest = if scroll.stop_y { 0.0 } else { total.fract() };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=MAX_STEPS first"
+        )]
+        let steps = total.abs().clamp(0.0, f32::from(MAX_STEPS)) as u8;
+        (steps, total < 0.0)
+    }
 }
 
 impl SoundState {
@@ -262,11 +299,11 @@ impl Shell {
         if event.device != Device::Sink || !event.adjusted || event.level.is_none() {
             return;
         }
-        let pressed_on = self.sound.key_display.take();
+        let stepped_on = self.sound.step_display.take();
         if self.sound.panel_display().is_some() {
             return;
         }
-        let Some(display) = pressed_on.or_else(|| self.sound_display(cx)) else {
+        let Some(display) = stepped_on.or_else(|| self.sound_display(cx)) else {
             return;
         };
         let shown_there = self
@@ -280,14 +317,59 @@ impl Shell {
         self.schedule_volume_hide(cx);
     }
 
-    /// Asks for one volume step because of a key pressed on `display`.
-    pub(crate) fn volume_key(&mut self, up: bool, display: Option<DisplayId>) {
-        if self.requests.audio(AudioRequest::Step { up }).is_some() {
-            self.sound.key_display = display.filter(|display| self.panels.contains_key(display));
+    /// Asks for one step of the output's volume because of a key or the wheel on `display`.
+    pub(crate) fn step_volume(&mut self, up: bool, display: Option<DisplayId>) {
+        let device = Device::Sink;
+        if self
+            .requests
+            .audio(AudioRequest::Step { device, up })
+            .is_some()
+        {
+            self.sound.step_display = display.filter(|display| self.panels.contains_key(display));
         }
     }
 
-    /// Where a change no key caused shows: with the focused window, or on the first output.
+    /// Turns the device whose icon is under the pointer in `display`'s status area, at `slot`.
+    ///
+    /// The output's changes bring up the volume slider. The microphone has none, so the tooltip
+    /// shows at once and follows its volume.
+    pub(crate) fn status_scrolled(
+        &mut self,
+        display: DisplayId,
+        slot: Rect,
+        scroll: &Scroll,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(density) = self
+            .panels
+            .get(&display)
+            .map(|panel| panel.density(self.bar_density()))
+        else {
+            return;
+        };
+        let rtl = self.theme.is_rtl();
+        let Some(device) = status::device_at(&self.status, density, slot, rtl, scroll.x) else {
+            return;
+        };
+        let (steps, up) = self.sound.scrolled.steps(device, scroll);
+        if steps == 0 {
+            return;
+        }
+        for _ in 0..steps {
+            match device {
+                Device::Sink => self.step_volume(up, Some(display)),
+                Device::Source => {
+                    self.requests.audio(AudioRequest::Step { device, up });
+                }
+            }
+        }
+        if device == Device::Source && self.sound.panel_display().is_none() {
+            self.close_sound_popup(cx);
+            self.show_status_tooltip(display, cx);
+        }
+    }
+
+    /// Where a change made without a key or the wheel shows: with the focused window, or on the first output.
     fn sound_display(&self, cx: &ShellContext<'_>) -> Option<DisplayId> {
         let focused = self.snapshot.focused;
         self.snapshot
@@ -720,6 +802,50 @@ mod tests {
         status.volume = Some(level(40));
         status.microphone = Some(level(70));
         status
+    }
+
+    fn scroll(unit: ScrollUnit, delta_y: f32, stop_y: bool) -> Scroll {
+        Scroll {
+            x: 0.0,
+            y: 0.0,
+            delta_x: 0.0,
+            delta_y,
+            unit,
+            source: thornyui_widgets::ScrollSource::Wheel,
+            stop_x: false,
+            stop_y,
+            time_ms: 0,
+        }
+    }
+
+    #[test]
+    fn scrolling_adds_up_to_whole_steps() {
+        let mut scrolled = Scrolled::default();
+        let mut lines =
+            |device, delta| scrolled.steps(device, &scroll(ScrollUnit::Lines, delta, false));
+        assert_eq!(lines(Device::Sink, -1.0), (1, true));
+        assert_eq!(lines(Device::Sink, 2.0), (2, false));
+        assert_eq!(lines(Device::Sink, 0.75).0, 0);
+        assert_eq!(lines(Device::Sink, 0.5), (1, false));
+        assert_eq!(lines(Device::Sink, -0.75).0, 0, "turning back starts over");
+        assert_eq!(lines(Device::Source, -0.5).0, 0, "so does another device");
+        assert_eq!(lines(Device::Source, -0.5), (1, true));
+        assert_eq!(lines(Device::Sink, f32::MAX), (MAX_STEPS, false));
+    }
+
+    #[test]
+    fn a_touchpad_steps_by_distance_until_the_fingers_lift() {
+        let mut scrolled = Scrolled::default();
+        let mut pixels = |delta, stop| {
+            scrolled
+                .steps(Device::Sink, &scroll(ScrollUnit::Pixels, delta, stop))
+                .0
+        };
+        assert_eq!(pixels(-10.0, false), 0);
+        assert_eq!(pixels(-10.0, false), 1);
+        assert_eq!(pixels(-9.0, false), 0);
+        assert_eq!(pixels(0.0, true), 0);
+        assert_eq!(pixels(-10.0, false), 0);
     }
 
     #[test]

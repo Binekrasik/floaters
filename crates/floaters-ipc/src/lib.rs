@@ -163,6 +163,11 @@ pub enum TestInput {
         /// True for press, false for release.
         pressed: bool,
     },
+    /// Vertical wheel movement at the pointer.
+    Wheel {
+        /// Movement in 120ths of a notch; positive scrolls down.
+        v120: i32,
+    },
     /// Linux evdev keyboard code and state.
     Key {
         /// Linux KEY_* code, before the XKB offset.

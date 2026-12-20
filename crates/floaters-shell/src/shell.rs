@@ -381,12 +381,7 @@ impl Shell {
                 rect,
             } => {
                 self.tooltip_timer = None;
-                let size = self.theme.text(thornyui::theme::TEXT_CAPTION);
-                let width = cx
-                    .text_mut()
-                    .measure(&text, size, thornyui::FontWeight::NORMAL);
-                let width = layout::whole_pixels(width).saturating_add(1);
-                self.show_bar_tooltip(display, text, rect, width, cx);
+                self.show_bar_tooltip(display, text, rect, cx);
             }
             TimerAction::PickerSettle(session) => self.settle_picker(session, cx),
             TimerAction::PickerHide => {
@@ -748,6 +743,7 @@ impl Shell {
             Event::Status(event) => {
                 if self.status.apply(event) {
                     self.refresh_panels(cx);
+                    self.refresh_status_tooltip(cx);
                 }
                 if let crate::status::StatusEvent::Audio(event) = event {
                     self.sound_changed(event, cx);

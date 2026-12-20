@@ -5,7 +5,7 @@ Starts PipeWire and its PulseAudio server in the isolated headless compositor's 
 directory, with a null output and a null microphone. Its WirePlumber has every hardware monitor
 turned off, so nothing opens a real sound device, and the running desktop's server is never
 reached. It checks that the status area shows the devices, that the icons follow changes other
-programs make, that the volume keys turn the output up and down, that the volume slider comes and
+programs make, that the volume keys and scrolling over the icons turn the devices up and down, that the volume slider comes and
 goes with changes, and that the sound panel's sliders and mute buttons work. Captures land in the
 artifacts directory.
 """
@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 import time
 
+from PIL import ImageChops
+
 REPOSITORY = Path(__file__).resolve().parent.parent
 KEY_ESCAPE = 1
 KEY_T = 20
@@ -32,9 +34,11 @@ KEY_VOLUMEUP = 115
 KEY_LEFTMETA = 125
 # The panel's measures in the shell's sound.rs, at the default text size.
 MARGIN = 24
-PADDING = 6
+PADDING = 8
 ROW_GAP = 2
 ROW = 28
+# From the screen's right edge to the status area, past the clock and the show-desktop button.
+STATUS_END = 96
 NO_HARDWARE = """
 wireplumber.profiles = {
   main = {
@@ -105,7 +109,8 @@ class Sound:
 
 
 def differs(a, b):
-    return a.size != b.size or a.tobytes() != b.tobytes()
+    """Whether two captures differ by more than the one step the compositor's dithering may add."""
+    return a.size != b.size or any(high > 1 for _, high in ImageChops.difference(a, b).getextrema())
 
 
 def popup(compositor, namespace):
@@ -152,6 +157,60 @@ def check_slider(compositor, sound):
     compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
     compositor.wait_for(gone, "the slider leaves after the pointer")
     print("volume slider: ok")
+
+
+def check_scrolling(compositor, sound):
+    """Scrolling over an icon turns its device, one step per whole notch."""
+    screen_width, screen_height = compositor.capture("Headless-1", "before-scroll.png").size
+    # The speaker's middle is 16 px from the area's end, and the microphone's 24 px before it.
+    speaker = screen_width - STATUS_END - 16
+    sound.pactl("set-sink-volume", "out", "50%")
+    sound.pactl("set-source-volume", "mic", "50%")
+    sound.pactl("set-source-mute", "mic", "0")
+
+    def wheel(x, *notches):
+        compositor.test_input({"type": "motion", "x": x, "y": screen_height - 22})
+        for notch in notches:
+            compositor.test_input({"type": "wheel", "v120": notch})
+
+    def volumes():
+        return sound.volume("sink", "out"), sound.volume("source", "mic")
+
+    compositor.wait_for(lambda: volumes() == (50, 50), "both at 50 %")
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "no slider before scrolling")
+    wheel(speaker - 24, -120, -120, -120)
+    compositor.wait_for(lambda: volumes() == (50, 56), "microphone up")
+    compositor.wait_for(lambda: popup(compositor, "floaters-tooltip"), "the tooltip shows the microphone")
+    time.sleep(0.4)
+    compositor.capture("Headless-1", "scroll-microphone.png")
+    assert popup(compositor, "floaters-volume") is None, "the microphone doesn't show the slider"
+    wheel(speaker - 24, 240)
+    compositor.wait_for(lambda: volumes() == (50, 52), "microphone down")
+
+    wheel(speaker, -120, -120)
+    compositor.wait_for(lambda: volumes() == (54, 52), "output up")
+    compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "the slider shows the output")
+    time.sleep(0.4)
+    compositor.capture("Headless-1", "scroll-output.png")
+    wheel(speaker, 30, 30, 30)
+    time.sleep(0.5)
+    assert volumes() == (54, 52), "part of a notch moves nothing"
+    wheel(speaker, 30)
+    compositor.wait_for(lambda: volumes() == (52, 52), "four quarters make a step")
+
+    # Turning up unmutes the output and leaves the microphone muted.
+    for kind, name in (("sink", "out"), ("source", "mic")):
+        sound.pactl(f"set-{kind}-mute", name, "1")
+    time.sleep(0.3)
+    wheel(speaker, -120)
+    wheel(speaker - 24, -120)
+    compositor.wait_for(lambda: volumes() == (54, 54), "both up while muted")
+    compositor.wait_for(lambda: not sound.muted("sink", "out"), "scrolling up unmutes the output")
+    assert sound.muted("source", "mic")
+    sound.pactl("set-source-mute", "mic", "0")
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    compositor.wait_for(lambda: popup(compositor, "floaters-tooltip") is None, "the tooltip leaves")
+    print("scrolling: ok")
 
 
 def check_panel(compositor, sound):
@@ -320,6 +379,7 @@ def run(profile, artifacts):
 
         check_fullscreen(compositor, profile)
         check_slider(compositor, sound)
+        check_scrolling(compositor, sound)
         check_panel(compositor, sound)
         check_keyboard(compositor, sound)
 

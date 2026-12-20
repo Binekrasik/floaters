@@ -247,17 +247,18 @@ impl Shell {
             PointerEvent::Release { button, x, y } => {
                 self.taskbar_pointer_release(display, button, x, y, cx);
             }
-            PointerEvent::Scroll(scroll) => {
-                if let Some((BarHit::Tray(address), _)) =
-                    self.taskbar_hit(display, scroll.x, scroll.y)
-                    && let Some(down) = scroll.down()
-                {
-                    self.requests.tray(crate::tray::TrayRequest::Scroll {
-                        address,
-                        delta: if down { -120 } else { 120 },
-                    });
+            PointerEvent::Scroll(scroll) => match self.taskbar_hit(display, scroll.x, scroll.y) {
+                Some((BarHit::Tray(address), _)) => {
+                    if let Some(down) = scroll.down() {
+                        self.requests.tray(crate::tray::TrayRequest::Scroll {
+                            address,
+                            delta: if down { -120 } else { 120 },
+                        });
+                    }
                 }
-            }
+                Some((BarHit::Status, slot)) => self.status_scrolled(display, slot, &scroll, cx),
+                _ => {}
+            },
         }
     }
 
@@ -604,6 +605,32 @@ impl Shell {
         }
         let bar = Rect::new(0, 0, panel.width, panel.height);
         contains(bar).then_some((BarHit::Background, bar))
+    }
+
+    /// Shows the status area's tooltip on `display` without the usual delay, or brings the open
+    /// one up to date.
+    pub(crate) fn show_status_tooltip(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
+        self.cancel_tooltip_timer(cx);
+        if let Some(slot) = self.panels.get(&display).and_then(|panel| panel.bar.status)
+            && let Some(text) = self.taskbar_tooltip_text(display, &BarHit::Status)
+        {
+            self.show_bar_tooltip(display, text, slot, cx);
+        }
+    }
+
+    /// Keeps the status area's tooltip, open or about to open, in step with the indicators.
+    pub(crate) fn refresh_status_tooltip(&mut self, cx: &mut ShellContext<'_>) {
+        if self.bar_tooltip.is_none() && self.tooltip_timer.is_none() {
+            return;
+        }
+        let hovered = self
+            .panels
+            .iter()
+            .find(|(_, panel)| panel.ui.hovered == Some(BarHit::Status))
+            .map(|(display, _)| *display);
+        if let Some(display) = hovered {
+            self.show_status_tooltip(display, cx);
+        }
     }
 
     fn taskbar_tooltip_text(&self, display: DisplayId, hit: &BarHit) -> Option<String> {

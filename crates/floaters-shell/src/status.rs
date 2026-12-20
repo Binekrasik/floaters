@@ -306,6 +306,39 @@ pub(crate) fn volume_centre(
     }
 }
 
+/// The device whose icon is at `x` in the status area at `slot`. Each icon's area reaches half way
+/// to its neighbours and to the slot's edges, and the battery belongs to neither.
+pub(crate) fn device_at(
+    status: &Status,
+    density: BarDensity,
+    slot: thornyui::Rect,
+    rtl: bool,
+    x: f32,
+) -> Option<Device> {
+    use thornyui::geometry::coordinate;
+    let metrics = Metrics::of(density);
+    let from_start = if rtl {
+        coordinate(slot.right()) - x
+    } else {
+        x - coordinate(slot.x)
+    };
+    let devices: Vec<Device> = [
+        status.microphone.map(|_| Device::Source),
+        status.volume.map(|_| Device::Sink),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut end = metrics.padding - metrics.gap / 2.0;
+    for &device in &devices {
+        end += metrics.icon + metrics.gap;
+        if from_start < end {
+            return Some(device);
+        }
+    }
+    devices.last().copied().filter(|_| status.battery.is_none())
+}
+
 /// Draws the indicators centred in `bounds`: the microphone, the volume, then a white battery
 /// filled to its charge and its percentage.
 #[expect(
@@ -593,6 +626,33 @@ mod tests {
         assert_eq!(centre(&status, true), 1120 - 8 - 8);
         status.microphone = Some(level(70));
         assert_eq!(centre(&status, false), 1000 + 8 + 16 + 8 + 8);
+    }
+
+    #[test]
+    fn each_sound_icon_owns_the_space_around_it() {
+        let slot = thornyui::Rect::new(1000, 0, 120, 44);
+        let mut status = Status {
+            volume: Some(level(40)),
+            microphone: Some(level(70)),
+            ..Status::default()
+        };
+        let at = |status: &Status, rtl, x| device_at(status, BarDensity::Regular, slot, rtl, x);
+        assert_eq!(at(&status, false, 1000.0), Some(Device::Source));
+        assert_eq!(at(&status, false, 1027.0), Some(Device::Source));
+        assert_eq!(at(&status, false, 1029.0), Some(Device::Sink));
+        assert_eq!(at(&status, false, 1119.0), Some(Device::Sink));
+        assert_eq!(at(&status, true, 1119.0), Some(Device::Source));
+        assert_eq!(at(&status, true, 1080.0), Some(Device::Sink));
+        status.battery = Some(Battery {
+            percent: 85,
+            charge: Charge::Charging,
+        });
+        assert_eq!(at(&status, false, 1051.0), Some(Device::Sink));
+        assert_eq!(at(&status, false, 1053.0), None);
+        status.microphone = None;
+        assert_eq!(at(&status, false, 1001.0), Some(Device::Sink));
+        status.volume = None;
+        assert_eq!(at(&status, false, 1001.0), None);
     }
 
     #[test]

@@ -634,7 +634,10 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
     let time = state.clock.now().as_millis();
     if matches!(
         event,
-        TestInput::Motion { .. } | TestInput::RelativeMotion { .. } | TestInput::Button { .. }
+        TestInput::Motion { .. }
+            | TestInput::RelativeMotion { .. }
+            | TestInput::Button { .. }
+            | TestInput::Wheel { .. }
     ) {
         state.reveal_pointer();
     }
@@ -666,6 +669,17 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
             },
             time,
         ),
+        TestInput::Wheel { v120 } => {
+            use smithay::backend::input::{Axis, AxisSource};
+            let pointer = state.seat.get_pointer().ok_or("no pointer")?;
+            // A notch is 15 logical pixels, as libinput reports it.
+            let frame = smithay::input::pointer::AxisFrame::new(time)
+                .source(AxisSource::Wheel)
+                .value(Axis::Vertical, f64::from(v120) / 8.0)
+                .v120(Axis::Vertical, v120);
+            pointer.axis(state, frame);
+            pointer.frame(state);
+        }
         TestInput::Key { code, pressed } if code <= 767 => state.keyboard_input(
             (code + 8).into(),
             if pressed {
