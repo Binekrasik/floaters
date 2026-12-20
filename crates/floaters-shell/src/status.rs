@@ -210,7 +210,7 @@ impl Metrics {
         match density {
             BarDensity::Regular => Self {
                 body: (20.0, 10.0),
-                radius: 2.5,
+                radius: 4.0,
                 terminal: (2.0, 4.0),
                 inset: 1.0,
                 spacing: 6.0,
@@ -221,7 +221,7 @@ impl Metrics {
             },
             BarDensity::Compact => Self {
                 body: (16.0, 8.0),
-                radius: 2.0,
+                radius: 3.5,
                 terminal: (2.0, 4.0),
                 inset: 1.0,
                 spacing: 4.0,
@@ -447,12 +447,13 @@ fn paint_battery(
     let pixels = |logical: f32| (logical * scale).round().max(1.0);
     let logical = |physical: f32| physical / scale;
     let (width, height) = (pixels(metrics.body.0), pixels(metrics.body.1));
-    let terminal_width = pixels(metrics.terminal.0);
     // The terminal's height shares the body's parity, so both centre on the same pixel edge.
     let mut terminal_height = pixels(metrics.terminal.1);
     if (height - terminal_height) % 2.0 != 0.0 {
         terminal_height += 1.0;
     }
+    // A half disc: half as wide as it is tall.
+    let terminal_width = (terminal_height / 2.0).round().max(1.0);
     let left = (x * scale).round();
     let top = (centre * scale - height / 2.0).round();
     let body_x = if rtl { left + terminal_width } else { left };
@@ -470,7 +471,7 @@ fn paint_battery(
         .rounded(metrics.radius),
     );
     let terminal_x = if rtl { left } else { body_x + width };
-    let outer = logical(terminal_width) / 2.0;
+    let outer = logical(terminal_width);
     let corners = if rtl {
         Corners {
             top_left: outer,

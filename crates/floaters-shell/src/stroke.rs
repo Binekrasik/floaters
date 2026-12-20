@@ -316,19 +316,16 @@ mod tests {
 
     #[test]
     fn straight_strokes_cover_whole_pixels_at_fractional_scales() {
-        // The microphone's base, a 5-unit line at y 14.5, on the 19-pixel grid of scale 1.2.
+        // The microphone on the 19-pixel grid of scale 1.2: down its middle, the pill's lower end,
+        // a two-pixel gap, then the cradle, the stand and the base without a seam.
         let mask = icon(crate::icons::MICROPHONE, 19, 2).expect("a bundled icon");
-        let rows: Vec<u8> = (0..19).map(|y| alpha(&mask, 9, y)).collect();
-        let covered: Vec<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|&(_, &a)| a == 255)
-            .map(|(y, _)| y)
-            .collect();
-        assert!(covered.ends_with(&[16, 17]), "{rows:?}");
-        assert_eq!(rows[18], 0, "{rows:?}");
+        let column: Vec<u8> = (0..19).map(|y| alpha(&mask, 9, y)).collect();
+        assert!(column[10] > 240 && column[11] > 240, "{column:?}");
+        assert!(column[12] < 8 && column[13] < 8, "{column:?}");
+        assert!(column[14..].iter().all(|&a| a == 255), "{column:?}");
+        // The base is a horizontal line two whole rows tall.
         for x in 7..=11 {
-            assert_eq!((alpha(&mask, x, 16), alpha(&mask, x, 17)), (255, 255));
+            assert_eq!((alpha(&mask, x, 17), alpha(&mask, x, 18)), (255, 255));
         }
     }
 
