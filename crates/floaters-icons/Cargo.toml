@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 freedesktop-icons = "0.4"
-thornyui = { git = "https://github.com/Binekrasik/thornyui.git", rev = "e04aea9", default-features = false }
+thornyui = { git = "https://github.com/Binekrasik/thornyui.git", rev = "50a3067", default-features = false }
 
 [lints]
 workspace = true

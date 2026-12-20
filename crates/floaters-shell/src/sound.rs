@@ -44,15 +44,17 @@ const PANEL_NAMESPACE: &str = "floaters-sound";
 /// How long the volume slider stays after the last change.
 const VOLUME_SHOWN: Duration = Duration::from_millis(1500);
 /// Width of both popups at the default text size.
-const WIDTH: u32 = 300;
+const WIDTH: u32 = 220;
 /// Space between a popup's edge and its rows.
-const PADDING: u32 = 8;
-/// Space between rows, and between the controls in one.
-const GAP: u32 = 8;
-/// Side of the volume slider's icon, as large as the icon in a button.
-const ICON: f32 = 20.0;
+const PADDING: u32 = 6;
+/// Space between rows.
+const ROW_GAP: u32 = 2;
+/// Space between the controls in a row.
+const GAP: u32 = 4;
+/// Side of the volume slider's icon, as large as the icon in a compact button.
+const ICON: f32 = 16.0;
 /// Width of the percentage at the default text size; fits "100 %".
-const PERCENT_WIDTH: u32 = 40;
+const PERCENT_WIDTH: u32 = 36;
 /// How far assistive technology moves a slider at a time, in percent.
 const A11Y_STEP: u8 = 5;
 
@@ -155,7 +157,7 @@ fn panel_size(theme: &Theme, rows: usize) -> (u32, u32) {
     let rows = u32::try_from(rows).unwrap_or(1).max(1);
     (
         theme.scaled_width(WIDTH),
-        rows * theme.control_height() + (rows - 1) * GAP + 2 * PADDING,
+        rows * theme.compact_control_height() + (rows - 1) * ROW_GAP + 2 * PADDING,
     )
 }
 
@@ -204,7 +206,7 @@ fn view(
     size: (u32, u32),
     panel: Rect,
 ) -> Element<SoundMessage> {
-    let button = coordinate(theme.control_height());
+    let button = coordinate(theme.compact_control_height());
     let lines = rows.iter().map(|&(device, level)| {
         let mark = match device {
             Device::Sink => status::volume_icon(level),
@@ -218,11 +220,14 @@ fn view(
                 .align_y(Align::Center)
                 .key("icon"),
             Kind::Panel => icon_button(mark)
+                .plain()
+                .compact()
                 .on_press(SoundMessage::ToggleMute(device))
                 .name(button_name(device)),
         };
         let level_slider = slider(0.0..=100.0, f32::from(level.percent))
             .step(1.0)
+            .compact()
             .on_change(move |value| SoundMessage::Volume(device, value))
             .name(slider_name(device));
         let percent =
@@ -235,14 +240,18 @@ fn view(
             .key(slider_name(device))
     });
     let inset = |edge: u32| coordinate(edge + PADDING);
-    container(vstack(lines).spacing(coordinate(GAP)).align(Align::Stretch))
-        .padding(Insets {
-            top: inset(panel.y),
-            right: inset(size.0.saturating_sub(panel.right())),
-            bottom: inset(size.1.saturating_sub(panel.bottom())),
-            left: inset(panel.x),
-        })
-        .into()
+    container(
+        vstack(lines)
+            .spacing(coordinate(ROW_GAP))
+            .align(Align::Stretch),
+    )
+    .padding(Insets {
+        top: inset(panel.y),
+        right: inset(size.0.saturating_sub(panel.right())),
+        bottom: inset(size.1.saturating_sub(panel.bottom())),
+        left: inset(panel.x),
+    })
+    .into()
 }
 
 impl Shell {

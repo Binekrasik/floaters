@@ -32,9 +32,9 @@ KEY_VOLUMEUP = 115
 KEY_LEFTMETA = 125
 # The panel's measures in the shell's sound.rs, at the default text size.
 MARGIN = 24
-PADDING = 8
-GAP = 8
-ROW = 36
+PADDING = 6
+ROW_GAP = 2
+ROW = 28
 NO_HARDWARE = """
 wireplumber.profiles = {
   main = {
@@ -171,7 +171,7 @@ def check_panel(compositor, sound):
     compositor.capture("Headless-1", "panel.png")
     # The shadow margin is the same on the left, right and top.
     left, top = x + MARGIN, y + MARGIN
-    rows = [("sink", "out", top + PADDING + ROW / 2), ("source", "mic", top + PADDING + ROW * 1.5 + GAP)]
+    rows = [("sink", "out", top + PADDING + ROW / 2), ("source", "mic", top + PADDING + ROW * 1.5 + ROW_GAP)]
     for kind, name, row in rows:
         before = sound.muted(kind, name)
         for expected in (not before, before):
@@ -183,10 +183,10 @@ def check_panel(compositor, sound):
         # A drag with many steps ends where the pointer does, with no reading pulling it back.
         sound.pactl(f"set-{kind}-mute", name, "1")
         time.sleep(0.3)
-        start = left + PADDING + ROW + GAP + 40
+        start = left + PADDING + ROW + 24
         compositor.test_input({"type": "motion", "x": start, "y": row})
         compositor.test_input({"type": "button", "code": 0x110, "pressed": True})
-        for step in range(60):
+        for step in range(40):
             compositor.test_input({"type": "motion", "x": start + step * 2, "y": row})
         time.sleep(0.5)
         held = sound.volume(kind, name)
