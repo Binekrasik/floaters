@@ -307,11 +307,11 @@ def run(profile, artifacts):
 
         # Turning down keeps the output muted; turning up unmutes it.
         compositor.key(KEY_VOLUMEDOWN)
-        compositor.wait_for(lambda: sound.volume("sink", "out") == 55, "volume down")
+        compositor.wait_for(lambda: sound.volume("sink", "out") == 58, "volume down")
         assert sound.muted("sink", "out")
         for _ in range(3):
             compositor.key(KEY_VOLUMEUP)
-        compositor.wait_for(lambda: sound.volume("sink", "out") == 70, "three steps up")
+        compositor.wait_for(lambda: sound.volume("sink", "out") == 64, "three steps up")
         compositor.wait_for(lambda: not sound.muted("sink", "out"), "unmute")
         compositor.test_input({"type": "key", "code": KEY_VOLUMEUP, "pressed": True})
         compositor.wait_for(lambda: sound.volume("sink", "out") == 100, "a held key repeats")

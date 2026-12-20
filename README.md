@@ -77,7 +77,7 @@ sudo ./scripts/install-portal.sh
 | `Ctrl+Alt+Shift+Backspace` | Revert display trial or reset to safe defaults |
 | `Super` (tap) | Open or close Start (`--shell`) |
 | `Alt+Tab` / `Alt+Shift+Tab` | Open window switcher |
-| Volume up / down keys, headphone buttons or wheel | Change the output volume by 5% (`--shell`) |
+| Volume up / down keys, headphone buttons or wheel | Change the output volume by 2% (`--shell`) |
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |
 | `Super+Left` / `Right` / `Up` / `Down` | Snap, maximize, restore, or minimize |
 | `Ctrl+Super+Left` / `Right` | Switch workspace |

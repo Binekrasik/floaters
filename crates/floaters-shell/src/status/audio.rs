@@ -654,12 +654,12 @@ mod tests {
 
     #[test]
     fn steps_stop_at_the_ends_and_keep_an_amplified_volume() {
-        assert_eq!(stepped(40, true), Some(45));
-        assert_eq!(stepped(98, true), Some(100));
+        assert_eq!(stepped(40, true), Some(42));
+        assert_eq!(stepped(99, true), Some(100));
         assert_eq!(stepped(100, true), None);
         assert_eq!(stepped(130, true), None);
-        assert_eq!(stepped(40, false), Some(35));
-        assert_eq!(stepped(3, false), Some(0));
+        assert_eq!(stepped(40, false), Some(38));
+        assert_eq!(stepped(1, false), Some(0));
         assert_eq!(stepped(0, false), None);
         assert_eq!(stepped(130, false), Some(100));
     }

@@ -104,7 +104,7 @@ Between the notification area and the clock, the status area shows the microphon
 - **Volume slider.** Whenever something adjusts the default output, whether a key or another program, a slider slides up from the volume icon, as window previews do. It leaves 1.5 seconds after the last change and stays while the pointer is over it. Keys show it on the output with the pointer, other changes on the focused window's output. Switching to another output device doesn't show it, nor do changes in that device's first second, when the server restores its volume.
 - **Sound panel.** A slider for the output and one for the microphone, each with its icon as a button that mutes or unmutes it. Dragging the output's slider unmutes it; the microphone stays muted until its button is pressed. `Escape`, a click elsewhere or another click on the status area closes the panel. `Super+T` reaches the status area from the keyboard.
 
-The volume keys (XKB keycodes 123 and 122), which headphone buttons and wheels send too, turn the default output up and down in steps of 5%, up to 100%, and repeat while held. Turning up also unmutes. They work with any modifier held, over fullscreen windows and Alt+Tab, but not over a secure prompt. The compositor only takes them while a taskbar is on screen; otherwise applications get them.
+The volume keys (XKB keycodes 123 and 122), which headphone buttons and wheels send too, turn the default output up and down in steps of 2%, up to 100%, and repeat while held. Turning up also unmutes. They work with any modifier held, over fullscreen windows and Alt+Tab, but not over a secure prompt. The compositor only takes them while a taskbar is on screen; otherwise applications get them.
 
 ### System tray
 
