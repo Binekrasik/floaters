@@ -1829,10 +1829,10 @@ impl NativeOutput {
                     }
                     self.send_cursor_frames(cursor, now, fifo_signaled);
                 } else {
-                    // A cursor that hid, left this output or now travels with a drag icon is
-                    // removed. One the plane cannot show stays as prepared until the next
-                    // frame renders it: an outdated image beats a refresh without a cursor.
-                    if drag_icon || elements.is_empty() {
+                    // A cursor that hid is removed from the prepared plane. One that the plane
+                    // cannot show, or that now travels with a drag icon, stays as prepared
+                    // until the next frame composites it: an outdated cursor beats a blank frame.
+                    if elements.is_empty() {
                         self.scanout.clear_prepared_cursor();
                         if let Some(frame) = &mut self.prepared {
                             frame.hardware_cursor = false;
@@ -2048,6 +2048,7 @@ impl NativeOutput {
     ) -> Result<bool> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let trial_card = scene.confirm.is_some();
+        let has_drag_icon = scene.drag_icon.is_some();
         self.backdrops
             .begin(self.effects.suspended(), std::time::Instant::now());
         let (elements, surfaces, guards) =
@@ -2074,22 +2075,7 @@ impl NativeOutput {
                 }
             }
         }
-        let flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
-        let flags = if self.cursor_plane_disabled {
-            flags.difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
-        } else {
-            flags
-        };
-        // Rotated outputs composite everything; plane rotation support varies by driver.
-        let flags = if self.transform == crate::config::schema::Transform::Normal {
-            flags
-        } else {
-            flags.difference(
-                FrameFlags::ALLOW_SCANOUT
-                    | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
-                    | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
-            )
-        };
+        let flags = output_frame_flags(self.cursor_plane_disabled, has_drag_icon, self.transform);
         let overlap = self.schedule.pending();
         let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
         let mut retried = false;
@@ -2267,4 +2253,27 @@ impl NativeOutput {
             .schedule(handle, || schedule.request_damage());
         Ok(!empty)
     }
+}
+
+/// Plane scanout flags for a native DRM desktop frame.
+fn output_frame_flags(
+    cursor_plane_disabled: bool,
+    has_drag_icon: bool,
+    transform: crate::config::schema::Transform,
+) -> FrameFlags {
+    let mut flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
+    // Composite the cursor with a drag icon so both move in one primary-plane frame instead of
+    // putting the cursor on the cursor plane and dropping it in `advance_prepared`.
+    if cursor_plane_disabled || has_drag_icon {
+        flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+    }
+    // Rotated outputs composite everything; plane rotation support varies by driver.
+    if transform != crate::config::schema::Transform::Normal {
+        flags.remove(
+            FrameFlags::ALLOW_SCANOUT
+                | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+                | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+        );
+    }
+    flags
 }

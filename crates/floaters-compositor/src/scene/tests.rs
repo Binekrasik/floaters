@@ -1926,3 +1926,26 @@ fn previews_fill_their_slot_on_scaled_outputs() {
         }
     }
 }
+
+#[test]
+fn drag_icon_disables_cursor_plane_scanout_while_normal_frames_keep_it() {
+    use crate::config::schema::Transform as OutputTransform;
+
+    let normal = output_frame_flags(false, false, OutputTransform::Normal);
+    assert!(normal.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+    assert!(normal.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
+
+    let with_drag_icon = output_frame_flags(false, true, OutputTransform::Normal);
+    assert!(!with_drag_icon.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+    assert!(with_drag_icon.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
+
+    let plane_disabled = output_frame_flags(true, false, OutputTransform::Normal);
+    assert!(!plane_disabled.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+
+    let rotated = output_frame_flags(false, false, OutputTransform::Rotate90);
+    assert!(!rotated.intersects(
+        FrameFlags::ALLOW_SCANOUT
+            | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+            | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+    ));
+}

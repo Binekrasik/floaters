@@ -1344,6 +1344,21 @@ impl State {
         }
     }
 
+    /// Compositor-owned cursor overrides that outrank drag-and-drop and need no pointer lock.
+    pub(crate) fn high_priority_cursor_override(&self) -> Option<CursorIcon> {
+        if self.screenshot.is_some() {
+            return Some(CursorIcon::Crosshair);
+        }
+        if self.secure.is_moving() {
+            return Some(CursorIcon::Grabbing);
+        }
+        self.interaction.as_ref().map(|interaction| {
+            interaction
+                .edge
+                .map_or(CursorIcon::Grabbing, crate::decorations::resize_cursor)
+        })
+    }
+
     #[expect(
         clippy::option_option,
         reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
@@ -1352,21 +1367,13 @@ impl State {
         &self,
         known_target: Option<Option<&SurfaceTarget>>,
     ) -> Option<CursorIcon> {
-        if self.screenshot.is_some() {
-            return Some(CursorIcon::Crosshair);
+        if let Some(icon) = self.high_priority_cursor_override() {
+            return Some(icon);
         }
-        if self.secure.is_moving() {
-            return Some(CursorIcon::Grabbing);
-        }
-        if let Some(interaction) = &self.interaction {
-            return Some(
-                interaction
-                    .edge
-                    .map_or(CursorIcon::Grabbing, crate::decorations::resize_cursor),
-            );
-        }
-        if self.dnd_active {
-            return Some(CursorIcon::Grabbing);
+        match self.dnd_cursor {
+            crate::protocol::DndCursor::Grabbing => return Some(CursorIcon::Grabbing),
+            crate::protocol::DndCursor::Hidden => return None,
+            crate::protocol::DndCursor::Inactive => {}
         }
         if self.caption_grab.is_some() {
             return Some(CursorIcon::Default);
