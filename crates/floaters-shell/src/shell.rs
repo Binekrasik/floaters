@@ -384,6 +384,7 @@ impl Shell {
                 self.show_bar_tooltip(display, text, rect, cx);
             }
             TimerAction::PickerSettle(session) => self.settle_picker(session, cx),
+            TimerAction::SoundSettle(id) => self.settle_sound_popup(id, cx),
             TimerAction::PickerHide => {
                 self.picker_hide_timer = None;
                 if self

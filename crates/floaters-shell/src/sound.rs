@@ -11,6 +11,7 @@ use crate::{
     glass,
     layout::{self, PopupSurface, SHADOW_MARGIN},
     locale::Strings,
+    panel_motion::{self, PanelMotion},
     popup::{popup_layer_spec, rounded_rect_region},
     runtime::{
         DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
@@ -26,7 +27,7 @@ use crate::{
     widget_host::WidgetHost,
 };
 use accesskit::{Action, Role};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thornyui::{
     Bounds, Rect, Scene, TextAlign, TextSystem, Theme,
     geometry::coordinate,
@@ -93,6 +94,9 @@ struct SoundPopup {
     display: DisplayId,
     surface: SurfaceId,
     placement: PopupSurface,
+    /// The volume slider's running glide to another device's icon. Meanwhile `placement` covers
+    /// its old and new places.
+    motion: Option<PanelMotion>,
     shaped: bool,
     host: WidgetHost<SoundMessage>,
     /// The surface's size and scale in the last frame.
@@ -101,6 +105,15 @@ struct SoundPopup {
     pointer_inside: bool,
     /// The element the next frame gives the keyboard to.
     focus: Option<&'static str>,
+}
+
+impl SoundPopup {
+    /// The panel as drawn at `now`, surface-local.
+    fn panel_at(&self, now: Instant) -> Rect {
+        let target = self.placement.panel;
+        self.motion
+            .map_or(target, |motion| motion.panel_at(target, now))
+    }
 }
 
 /// The shell's sound popup state.
@@ -314,15 +327,14 @@ impl Shell {
             return;
         };
         let kind = Kind::Volume(device);
-        match &mut self.sound.popup {
+        match &self.sound.popup {
             Some(popup) if popup.display == display => {
                 if popup.kind != kind {
                     // The slider under the pointer stays the one it is.
                     if popup.pointer_inside {
                         return;
                     }
-                    popup.kind = kind;
-                    self.refresh_sound_popup(cx);
+                    self.glide_volume(kind, display, cx);
                 }
             }
             _ => self.open_sound_popup(kind, display, cx),
@@ -430,6 +442,7 @@ impl Shell {
             display,
             surface,
             placement,
+            motion: None,
             shaped,
             host: WidgetHost::new(
                 self.surface_theme(display, kind.namespace(), cx),
@@ -496,8 +509,45 @@ impl Shell {
         self.sound.hide_timer = Some(cx.schedule_after(VOLUME_SHOWN, TimerAction::VolumeHide));
     }
 
-    /// Where a popup goes: centred above its device's icon, or the speaker for the panel, inside the work area. `None` when it
-    /// would have nothing to show.
+    /// Turns the open volume slider into `kind`'s, which glides over to its own icon as window
+    /// previews do between applications. Reduced motion moves it at once.
+    fn glide_volume(&mut self, kind: Kind, display: DisplayId, cx: &mut ShellContext<'_>) {
+        let Some(settled) = self.sound_placement(kind, display, cx) else {
+            return;
+        };
+        let animate = !self.preferences.reduced_motion;
+        let Some(popup) = &mut self.sound.popup else {
+            return;
+        };
+        popup.kind = kind;
+        if animate {
+            let now = Instant::now();
+            let drawn = popup.panel_at(now);
+            let (motion, covering) = PanelMotion::start(popup.placement, drawn, settled, now);
+            popup.motion = Some(motion);
+            popup.placement = covering;
+            cx.schedule_after(panel_motion::DURATION, TimerAction::SoundSettle(popup.id));
+        } else {
+            popup.motion = None;
+            popup.placement = settled;
+        }
+        cx.place_layer(popup.surface, popup.placement.surface);
+    }
+
+    /// Fits the popup's surface to its panel once its glide has ended.
+    pub(crate) fn settle_sound_popup(&mut self, id: u64, cx: &mut ShellContext<'_>) {
+        if let Some(popup) = self.sound.with_id(id)
+            && let Some(motion) = popup
+                .motion
+                .take_if(|motion| !motion.is_moving(Instant::now()))
+        {
+            popup.placement = motion.settled;
+            cx.place_layer(popup.surface, popup.placement.surface);
+        }
+    }
+
+    /// Where a popup goes: centred above its device's icon, or the speaker for the panel, inside
+    /// the work area. `None` when it would have nothing to show.
     fn sound_placement(
         &self,
         kind: Kind,
@@ -549,7 +599,11 @@ impl Shell {
             return;
         };
         if let Some(popup) = &mut self.sound.popup {
-            if popup.placement != placement {
+            let settled = popup
+                .motion
+                .map_or(popup.placement, |motion| motion.settled);
+            if settled != placement {
+                popup.motion = None;
                 popup.placement = placement;
                 cx.place_layer(popup.surface, placement.surface);
             }
@@ -613,7 +667,7 @@ impl Shell {
                 }
             }
         }
-        self.sound_rebuild(id);
+        self.sound_rebuild(id, Instant::now());
     }
 
     /// Sets `device` to `percent`, showing it before the server answers.
@@ -655,8 +709,9 @@ impl Shell {
         self.requests.audio(AudioRequest::ToggleMute(device));
     }
 
-    /// Rebuilds the popup's widgets from the levels, so input before the next frame meets them.
-    fn sound_rebuild(&mut self, id: u64) {
+    /// Rebuilds the popup's widgets from the levels, so input before the next frame meets them,
+    /// with the panel as drawn at `now`.
+    fn sound_rebuild(&mut self, id: u64, now: Instant) {
         let Some(popup) = self.sound.popup.as_ref().filter(|popup| popup.id == id) else {
             return;
         };
@@ -667,7 +722,7 @@ impl Shell {
             &theme,
             self.strings(),
             popup.size,
-            popup.placement.panel,
+            popup.panel_at(now),
         );
         let reduced_motion = self.preferences.reduced_motion;
         if let Some(popup) = self.sound.with_id(id) {
@@ -691,12 +746,10 @@ impl Shell {
         };
         popup.size = logical_size;
         popup.scale = scale;
-        let (display, kind, panel, shaped) = (
-            popup.display,
-            popup.kind,
-            popup.placement.panel,
-            popup.shaped,
-        );
+        let now = Instant::now();
+        let gliding = popup.motion.is_some_and(|motion| motion.is_moving(now));
+        let (display, kind, panel, shaped) =
+            (popup.display, popup.kind, popup.panel_at(now), popup.shaped);
         let theme = self.surface_theme_for_display(display, kind.namespace());
         let radius = if shaped { PANEL_RADIUS } else { 0 };
         if shaped {
@@ -708,7 +761,7 @@ impl Shell {
         } else {
             self.popup_blur(panel, radius, shaped)
         };
-        self.sound_rebuild(id);
+        self.sound_rebuild(id, now);
         let Some(popup) = self.sound.with_id(id) else {
             return PaintOutput::default();
         };
@@ -720,7 +773,7 @@ impl Shell {
         PaintOutput {
             blur: Some(blur),
             reduced_motion: self.preferences.reduced_motion,
-            animating: frame.animating,
+            animating: frame.animating || gliding,
             repaint_at: frame.repaint_at,
             input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
             a11y: tree,

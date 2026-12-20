@@ -148,6 +148,8 @@ pub(crate) enum TimerAction {
     PickerHide,
     /// Ends the panel move or resize of the picker with this session.
     PickerSettle(u64),
+    /// Ends the glide of the sound popup with this id.
+    SoundSettle(u64),
     DismissFallback(SurfaceId),
     /// Hides the volume slider after the last change.
     VolumeHide,

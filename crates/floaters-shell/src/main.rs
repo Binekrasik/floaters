@@ -16,6 +16,7 @@ mod ipc;
 mod layout;
 mod layouts;
 mod locale;
+mod panel_motion;
 mod popup;
 mod preferences;
 mod runtime;

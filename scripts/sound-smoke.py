@@ -191,7 +191,11 @@ def check_scrolling(compositor, sound):
     compositor.wait_for(
         lambda: popup(compositor, "floaters-volume") not in (None, over_microphone), "the slider moves to the output"
     )
-    time.sleep(0.4)
+    compositor.capture("Headless-1", "scroll-glide.png")
+    # While the slider glides its surface covers both places, so its left edge moves at the end.
+    compositor.wait_for(
+        lambda: (popup(compositor, "floaters-volume") or [0])[0] > over_microphone[0], "the slider settles"
+    )
     compositor.capture("Headless-1", "scroll-output.png")
     wheel(speaker, 30, 30, 30)
     time.sleep(0.5)
