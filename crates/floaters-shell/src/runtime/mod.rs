@@ -19,7 +19,7 @@ use crate::{
     groups::GroupKey,
     service::ServiceChannels,
     shell::Shell,
-    surface_protocols::{BlurRequest, PreviewRequest, ProtocolManagers},
+    surface_protocols::{BlurRequest, NamedSession, PreviewRequest, ProtocolManagers},
     wallpaper::WallpaperImage,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -189,7 +189,7 @@ pub(crate) struct LayerSpec {
 pub(crate) enum SessionNameUpdate {
     #[default]
     Keep,
-    Set(u64, u64),
+    Set(NamedSession),
     Clear,
 }
 
@@ -957,8 +957,8 @@ impl RuntimeState {
         };
         let session_name_changed = match output.session_name {
             SessionNameUpdate::Keep => false,
-            SessionNameUpdate::Set(chrome, selected) => {
-                surface.last_session_name != surface::LastSessionName::Set(chrome, selected)
+            SessionNameUpdate::Set(name) => {
+                surface.last_session_name != surface::LastSessionName::Set(name)
             }
             SessionNameUpdate::Clear => {
                 surface.last_session_name != surface::LastSessionName::Cleared
@@ -1123,9 +1123,9 @@ fn apply_paint_metadata(
     if session_name_changed && let Some(session_name) = &surface.session_name {
         match output.session_name {
             SessionNameUpdate::Keep => {}
-            SessionNameUpdate::Set(chrome, selected) => {
-                session_name.set(chrome, selected);
-                surface.last_session_name = surface::LastSessionName::Set(chrome, selected);
+            SessionNameUpdate::Set(name) => {
+                session_name.set(name);
+                surface.last_session_name = surface::LastSessionName::Set(name);
             }
             SessionNameUpdate::Clear => {
                 session_name.clear();

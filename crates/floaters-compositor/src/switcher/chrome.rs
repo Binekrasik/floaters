@@ -21,8 +21,19 @@ pub(crate) struct CommittedContent {
     pub(crate) chrome: Option<u64>,
     /// [`floaters_ipc::Switcher::selected`] of the buffer's session.
     pub(crate) selected: Option<u64>,
+    /// The card the buffer draws shrunken under a press.
+    pub(crate) shrunk: Option<ShrunkCard>,
     /// When the buffer's commit was applied.
     pub(crate) at: Instant,
+}
+
+/// A card drawn smaller than its layout, around its centre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShrunkCard {
+    /// [`floaters_ipc::SwitcherCard::window`] of the card.
+    pub(crate) window: u64,
+    /// Size relative to the layout, in 65536ths.
+    pub(crate) scale: u32,
 }
 
 /// How to draw the session on this frame.
@@ -88,6 +99,7 @@ mod tests {
         CommittedContent {
             chrome: Some(chrome),
             selected: Some(selected),
+            shrunk: None,
             at,
         }
     }

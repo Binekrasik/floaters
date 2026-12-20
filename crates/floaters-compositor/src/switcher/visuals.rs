@@ -7,7 +7,9 @@
 use super::{
     Hit, Session, WindowSwitcher,
     chrome::{ChromeSync, CommittedContent, Decision},
+    content::SHRUNK_ONE,
     layout::{self, Layout},
+    thumbnail::Shrink,
 };
 use crate::{
     animations::VisualRect,
@@ -33,8 +35,9 @@ use std::{
 
 /// Selection tint shown behind the selected card while no shell overlay is usable.
 const FALLBACK_SELECTION: [f32; 4] = [0.149, 0.149, 0.149, 0.149];
-/// Layouts remembered per session. Enough for the shell to catch up across several page turns.
-const MAX_KNOWN_LAYOUTS: usize = 16;
+/// Layouts remembered per session. Each hovered card and page counts as one, so this covers a
+/// pointer crossing the whole grid before the shell catches up.
+const MAX_KNOWN_LAYOUTS: usize = 64;
 
 pub(super) struct Visuals {
     preview_ids: HashMap<(WindowId, Id), Id>,
@@ -256,15 +259,33 @@ impl WindowSwitcher {
             return (elements, surfaces, buffers);
         };
         let overlay = plan.drawn_overlay().map(|index| overlays[index]);
+        // The preview shrinks with the card the drawn buffer shows, so both move on the same frame.
+        let smaller_card = plan
+            .drawn_overlay()
+            .and_then(|index| contents[index].as_ref()?.shrunk);
         let layout = plan.layout;
         let mut previous_ids = std::mem::take(&mut self.visuals.preview_ids);
         for card in &layout.cards {
+            let shrink = smaller_card
+                .filter(|smaller| {
+                    windows
+                        .get(&card.id)
+                        .is_some_and(|window| window.external_id == smaller.window)
+                })
+                .map(|smaller| Shrink {
+                    centre: (
+                        f64::from(card.rect.x()) + f64::from(card.rect.width()) / 2.0,
+                        f64::from(card.rect.y()) + f64::from(card.rect.height()) / 2.0,
+                    ),
+                    scale: f64::from(smaller.scale) / f64::from(SHRUNK_ONE),
+                });
             super::thumbnail::push_live_thumbnail(
                 renderer,
                 policy,
                 windows,
                 card.id,
                 card.preview,
+                shrink,
                 origin,
                 1.0,
                 &mut previous_ids,
@@ -357,6 +378,9 @@ impl FramePlan {
 /// the shell never moves the highlight elsewhere, such as to the last card of the frozen reverse
 /// forecast, whose layout fits again whenever the pointer leaves a close button. This layout and
 /// then the newest commit break what remains.
+///
+/// A buffer still moving a pressed card wins over all of these: the reverse forecast shows the same
+/// session at rest, and drawing it would cut the motion short.
 fn best_overlay(
     visuals: &Visuals,
     overlays: &[Option<CommittedContent>],
@@ -366,9 +390,11 @@ fn best_overlay(
     let rank = |content: &CommittedContent| {
         let chrome_current = content.chrome == Some(chrome);
         let selection_current = content.selected == Some(selected);
+        let layout_known = visuals.layout_for(content.chrome).is_some();
         (
+            content.shrunk.is_some() && layout_known,
             chrome_current && selection_current,
-            visuals.layout_for(content.chrome).is_some(),
+            layout_known,
             selection_current,
             content.selected.is_some() && content.selected == visuals.drawn_selection,
             chrome_current,
@@ -491,7 +517,20 @@ fn describe(
         _ => None,
     };
     let mut chrome = DefaultHasher::new();
-    (session.output.0, panel, &layout.page, close_hover).hash(&mut chrome);
+    let hover = session.hover.and_then(Hit::window).and_then(external);
+    let pressed = match session.pressed {
+        Some(Hit::Window(id)) if session.pressed == session.hover => external(id),
+        _ => None,
+    };
+    (
+        session.output.0,
+        panel,
+        &layout.page,
+        hover,
+        close_hover,
+        pressed,
+    )
+        .hash(&mut chrome);
     let cards = layout
         .cards
         .iter()
@@ -522,7 +561,9 @@ fn describe(
         output: session.output.0,
         chrome: chrome.finish(),
         selected: external(session.selected)?,
+        hover,
         close_hover,
+        pressed,
         panel,
         page: layout.page,
         cards,

@@ -11,7 +11,7 @@
     buffer.
   </description>
 
-  <interface name="floaters_switcher_content_manager_v1" version="1">
+  <interface name="floaters_switcher_content_manager_v1" version="2">
     <description summary="creates per-surface Alt+Tab session objects"/>
 
     <request name="destroy" type="destructor">
@@ -25,7 +25,7 @@
     </request>
   </interface>
 
-  <interface name="floaters_switcher_surface_content_v1" version="1">
+  <interface name="floaters_switcher_surface_content_v1" version="2">
     <description summary="names the Alt+Tab session shown by a surface">
       Names apply when a wl_surface.commit carries a new buffer. A commit that attaches no new
       buffer does not apply the name and leaves it waiting for the next buffer, so a failed
@@ -49,6 +49,18 @@
 
     <request name="clear_session">
       <description summary="the next buffer shows no session"/>
+    </request>
+
+    <request name="set_shrunk_card" since="2">
+      <description summary="the next buffer draws a card smaller">
+        Says that the buffer draws one card smaller than the session's layout, around the card's
+        centre, as while it is pressed. The compositor shrinks that card's live preview the same
+        way. Amends the latest set_session since the last commit and has no effect without one;
+        every set_session starts with no shrunken card.
+      </description>
+      <arg name="window_hi" type="uint" summary="upper 32 bits of the card's window ID"/>
+      <arg name="window_lo" type="uint" summary="lower 32 bits of the card's window ID"/>
+      <arg name="scale" type="uint" summary="size in 65536ths, clamped to 1 to 65536"/>
     </request>
   </interface>
 </protocol>

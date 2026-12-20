@@ -3,7 +3,7 @@
 use super::gpu::{SoftwareBuffers, Target};
 use crate::{
     a11y::SurfaceA11y,
-    surface_protocols::{SessionName, SurfaceEffects},
+    surface_protocols::{NamedSession, SessionName, SurfaceEffects},
 };
 use smithay_client_toolkit::shell::{WaylandSurface, wlr_layer::LayerSurface};
 use std::time::Instant;
@@ -71,7 +71,7 @@ pub(super) enum LastSessionName {
     #[default]
     Unset,
     Cleared,
-    Set(u64, u64),
+    Set(NamedSession),
 }
 
 #[expect(

@@ -1,7 +1,7 @@
 //! Raw Wayland transactions for buffer-bound Alt+Tab metadata and the frames built from it.
 use super::{resizing::window_client, *};
 use crate::switcher::{
-    chrome::{CommittedContent, Decision},
+    chrome::{CommittedContent, Decision, ShrunkCard},
     content::committed,
 };
 use rustix::{fs, net};
@@ -32,7 +32,7 @@ fn named_client(
         &mut wire,
         &globals,
         "floaters_switcher_content_manager_v1",
-        1,
+        2,
         MANAGER,
     )?;
     wire.write_all(&words(&[MANAGER, (16 << 16) | 1, CONTENT, SURFACE]))?;
@@ -220,6 +220,85 @@ fn detaching_the_buffer_forgets_what_the_surface_showed() -> anyhow::Result<()> 
 }
 
 #[test]
+fn a_shrunken_card_belongs_to_the_name_it_amends() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, surface) = named_client(&mut display, &mut state)?;
+    let shrunk = |surface: &WlSurface| committed(surface).and_then(|content| content.shrunk);
+    let amend = |window: u64, scale: u32| {
+        let [hi, lo] = halves(window);
+        words(&[CONTENT, (20 << 16) | 3, hi, lo, scale])
+    };
+
+    name(&mut wire, 1, 7)?;
+    wire.write_all(&amend(9, 63_000))?;
+    commit_buffer(&mut wire, BUFFER)?;
+    display.dispatch_clients(&mut state)?;
+    assert_eq!(
+        shrunk(&surface),
+        Some(ShrunkCard {
+            window: 9,
+            scale: 63_000
+        })
+    );
+
+    name(&mut wire, 1, 7)?;
+    wire.write_all(&amend(9, 0))?;
+    commit_buffer(&mut wire, SECOND_BUFFER)?;
+    display.dispatch_clients(&mut state)?;
+    assert_eq!(shrunk(&surface).map(|card| card.scale), Some(1));
+
+    name(&mut wire, 1, 7)?;
+    commit_buffer(&mut wire, BUFFER)?;
+    display.dispatch_clients(&mut state)?;
+    assert_eq!(shrunk(&surface), None, "a new name starts at full size");
+
+    wire.write_all(&amend(9, 63_000))?;
+    commit_buffer(&mut wire, SECOND_BUFFER)?;
+    display.dispatch_clients(&mut state)?;
+    assert_eq!(shrunk(&surface), None, "there is no new name to amend");
+    Ok(())
+}
+
+#[test]
+fn a_card_springing_back_is_not_cut_short_by_a_forecast_at_rest() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let _wires = windows(&mut display, &mut state, 2)?;
+    key(&mut state, 56, true);
+    tab(&mut state);
+    let idle = session(&state);
+    let forecast = buffer_of(&idle, Instant::now());
+    let card = idle.cards[0].clone();
+    state.pointer_location = point_in(card.geometry);
+    state.switcher_button(0x110, ButtonState::Pressed);
+    let pressed = session(&state);
+    assert_ne!(pressed.chrome, idle.chrome);
+    let springing = CommittedContent {
+        shrunk: Some(ShrunkCard {
+            window: card.window,
+            scale: 64_000,
+        }),
+        ..buffer_of(&pressed, Instant::now())
+    };
+    let overlays = [Some(springing), Some(forecast)];
+    assert_eq!(
+        plan_overlays(&mut state, &overlays),
+        Some((Decision::Shown, Some(0)))
+    );
+    state.pointer_location = (1.0, 1.0).into();
+    state.switcher_motion();
+    assert_eq!(session(&state).chrome, idle.chrome);
+    assert_eq!(
+        plan_overlays(&mut state, &overlays),
+        Some((Decision::Held, Some(0)))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_cleared_name_describes_an_empty_overlay() -> anyhow::Result<()> {
     let event_loop = EventLoop::<State>::try_new()?;
     let mut display = Display::<State>::new()?;
@@ -282,6 +361,7 @@ fn buffer_of(session: &floaters_ipc::Switcher, at: Instant) -> CommittedContent 
     CommittedContent {
         chrome: Some(session.chrome),
         selected: Some(session.selected),
+        shrunk: None,
         at,
     }
 }
@@ -387,12 +467,14 @@ fn a_buffer_naming_an_unknown_layout_is_not_drawn_with_previews() -> anyhow::Res
     let unknown = CommittedContent {
         chrome: Some(session.chrome.wrapping_add(1)),
         selected: Some(session.selected),
+        shrunk: None,
         at: Instant::now(),
     };
     assert_eq!(plan(&mut state, Some(&unknown)), Some(Decision::Bare));
     let unnamed = CommittedContent {
         chrome: None,
         selected: None,
+        shrunk: None,
         at: Instant::now(),
     };
     assert_eq!(plan(&mut state, Some(&unnamed)), Some(Decision::Bare));
@@ -891,7 +973,7 @@ fn leaving_a_close_button_keeps_the_highlight_while_the_shell_catches_up() -> an
         Some((Decision::Shown, Some(0)))
     );
 
-    state.pointer_location = point_in(idle.cards[0].geometry);
+    state.pointer_location = (1.0, 1.0).into();
     state.switcher_motion();
     assert_eq!(session(&state).chrome, idle.chrome);
     assert_eq!(
@@ -900,7 +982,7 @@ fn leaving_a_close_button_keeps_the_highlight_while_the_shell_catches_up() -> an
         "the reverse forecast has this layout but highlights another card"
     );
 
-    // Tab clears the hover and moves the selection at once.
+    // Tab moves the selection at once and leaves the hover under the pointer.
     state.pointer_location = point_in(idle.cards[0].close);
     state.switcher_motion();
     plan_overlays(&mut state, &[hovered_buffer, reverse]);
@@ -909,7 +991,7 @@ fn leaving_a_close_button_keeps_the_highlight_while_the_shell_catches_up() -> an
     assert_ne!(Some(moved), reverse.and_then(|buffer| buffer.selected));
     assert_eq!(
         plan_overlays(&mut state, &[hovered_buffer, reverse]),
-        Some((Decision::Held, Some(0)))
+        Some((Decision::Shown, Some(0)))
     );
     key(&mut state, 1, true);
     key(&mut state, 1, false);

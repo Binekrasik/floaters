@@ -35,7 +35,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use thornyui::{Glyphs, Image, Rect, Scene, TextSystem, Theme, Transparency};
+use thornyui::{Glyphs, Image, Rect, Rgba, Scene, TextSystem, Theme, Transparency};
 
 const MAX_PANELS: usize = 16;
 /// Application icons kept in memory before the oldest are forgotten.
@@ -120,6 +120,8 @@ impl Panel {
 pub(crate) struct SwitcherSurface {
     pub(crate) surface: SurfaceId,
     pub(crate) model: Option<switcher::Model>,
+    /// The press shrinking a card, while one does.
+    pub(crate) press: Option<switcher::CardPress>,
 }
 
 /// A launch still waiting for a window.
@@ -642,6 +644,10 @@ impl Shell {
                 && overlay.model != next
             {
                 overlay.model = next;
+                if !open {
+                    // Clicking a card closes the session mid-press; the next one starts at rest.
+                    overlay.press = None;
+                }
                 cx.mark_dirty(overlay.surface);
             }
         }
@@ -650,6 +656,10 @@ impl Shell {
     /// The switcher card icon for `app_id`, or the fallback until it has loaded.
     pub(crate) fn switcher_icon(&self, app_id: &str) -> Arc<Image> {
         self.app_icon(app_id, switcher::ICON_SIZE, 1.0)
+    }
+
+    pub(crate) fn accent(&self) -> Rgba {
+        self.theme.accent
     }
 
     pub(crate) fn switcher_close_button(&self, hovered: bool) -> Arc<Image> {
@@ -1035,8 +1045,14 @@ impl Shell {
         let model = self.switcher_model(display, slot, cx);
         self.surface_roles
             .insert(surface, SurfaceRole::Switcher(display, slot));
-        self.switcher_overlays
-            .insert((display, slot), SwitcherSurface { surface, model });
+        self.switcher_overlays.insert(
+            (display, slot),
+            SwitcherSurface {
+                surface,
+                model,
+                press: None,
+            },
+        );
     }
 
     /// Records a surface's configured size and scale, updating panels when relevant.
@@ -1479,11 +1495,16 @@ impl Shell {
                 }
             }
             SurfaceRole::Switcher(display, slot) => {
-                let model = self
-                    .switcher_overlays
-                    .get(&(display, slot))
-                    .and_then(|overlay| overlay.model.as_ref());
-                switcher::paint(self, model, scene, text)
+                let now = Instant::now();
+                let reduced_motion = self.preferences.reduced_motion;
+                if let Some(overlay) = self.switcher_overlays.get_mut(&(display, slot)) {
+                    let pressed = overlay.model.as_ref().and_then(|model| model.pressed);
+                    switcher::CardPress::track(&mut overlay.press, pressed, reduced_motion, now);
+                }
+                let overlay = self.switcher_overlays.get(&(display, slot));
+                let model = overlay.and_then(|overlay| overlay.model.as_ref());
+                let press = overlay.and_then(|overlay| overlay.press.as_ref());
+                switcher::paint(self, model, press, now, scene, text)
             }
             SurfaceRole::Start(session) => {
                 self.paint_start(session, logical_size, scale, scene, text, glyphs)

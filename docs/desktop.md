@@ -116,9 +116,13 @@ Click **Start** or tap `Super` to open Start. Over a fullscreen window, the task
 
 ### Alt+Tab switcher
 
-`Alt+Tab` and `Alt+Shift+Tab` open a centered live-preview grid on the output under the pointer, covering all windows on the current workspace (including minimized windows and other outputs). Per-window icons resolve from `xdg_toplevel_icon_v1`, desktop entries, and icon themes. Keys move the selection; hovering a card doesn't, and clicking one switches to its window.
+`Alt+Tab` and `Alt+Shift+Tab` open a centered live-preview grid on the output under the pointer, covering all windows on the current workspace (including minimized windows and other outputs). Per-window icons resolve from `xdg_toplevel_icon_v1`, desktop entries, and icon themes.
 
-Selection and input handling stay inside the compositor so switching never waits on the shell. The shell paints the rounded acrylic panel, titles, icons, and close buttons on hidden pre-warmed `floaters-switcher` layer surfaces; if the shell exits or stalls for 150 ms, the compositor falls back to live previews with a plain selection tint.
+Keys move the selection, which a 2 px accent outline marks. Releasing `Alt` switches to the selected window, and `Enter` does so as soon as it goes down; `Escape` cancels.
+
+The mouse, stylus and fingers only highlight the card under them, without moving the selection. A card switches when a primary click, stylus tap or touch tap ends on it. It shrinks slightly while held down, and sliding off it before letting go switches nothing.
+
+Selection and input handling stay inside the compositor so switching never waits on the shell. The shell paints the rounded acrylic panel, titles, icons, and close buttons on hidden pre-warmed `floaters-switcher` layer surfaces. It also animates a pressed card and tells the compositor the size each buffer draws it at, so the live preview shrinks on the same frame; if the shell exits or stalls for 150 ms, the compositor falls back to live previews with a plain tint on the selected card.
 
 ### Styling, blur, and accessibility
 

@@ -1,6 +1,9 @@
 //! Immediate, compositor-owned Alt+Tab selection. The event loop owns the session and its render cache.
 //! Selection never changes desktop focus until acceptance; the order stays fixed while Alt is held.
 //!
+//! Keys move the selection, which releasing Alt activates. The mouse, the stylus and fingers only
+//! hover and press cards, and activate one by completing a click or tap on it.
+//!
 //! The session, input and live previews live here so switching never waits on the shell. The shell
 //! draws the panel chrome on an overlay layer surface from the state published in [`Snapshot`], and
 //! that surface sits between the blurred backdrop and the previews. While no session is open the
@@ -18,7 +21,7 @@ mod visuals;
 use crate::protocol::State;
 use floaters_core::{OutputId, WindowId, WindowManager, WorkspaceId};
 use smithay::{
-    backend::input::ButtonState,
+    backend::input::{ButtonState, TouchSlot},
     input::keyboard::keysyms,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point},
@@ -34,6 +37,16 @@ enum Hit {
     Outside,
 }
 
+impl Hit {
+    /// The window whose card was hit, on its close button or elsewhere.
+    fn window(self) -> Option<WindowId> {
+        match self {
+            Self::Window(id) | Self::Close(id) => Some(id),
+            Self::Outside => None,
+        }
+    }
+}
+
 struct Session {
     order: Vec<WindowId>,
     selected: WindowId,
@@ -41,6 +54,8 @@ struct Session {
     output: OutputId,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    /// The finger aiming at the panel and where it is. The pointer aims while this is `None`.
+    touch: Option<(TouchSlot, Point<f64, Logical>)>,
     opened_at: Instant,
     selected_at: Instant,
 }
@@ -82,6 +97,7 @@ impl Session {
             output,
             hover: None,
             pressed: None,
+            touch: None,
             opened_at: now,
             selected_at: now,
         })
@@ -101,7 +117,6 @@ impl Session {
             (current + steps) % count
         };
         self.select(self.order[next]);
-        self.hover = None;
         self.pressed = None;
     }
 
@@ -182,7 +197,10 @@ impl WindowSwitcher {
             session.select(session.order[old_index.min(session.order.len() - 1)]);
         }
         if changed {
-            session.hover = None;
+            let order = &session.order;
+            session.hover = session
+                .hover
+                .filter(|hit| hit.window().is_none_or(|id| order.contains(&id)));
             session.pressed = None;
         }
         changed
@@ -202,11 +220,9 @@ impl WindowSwitcher {
             Some(layout) => layout.hit(point),
             None => session.layout(policy)?.hit(point),
         }?;
-        let target_live = |id| session.order.contains(&id);
-        match hit {
-            Hit::Window(id) | Hit::Close(id) if !target_live(id) => None,
-            hit => Some(hit),
-        }
+        hit.window()
+            .is_none_or(|id| session.order.contains(&id))
+            .then_some(hit)
     }
 
     /// Whether a frame must follow to catch the shell committing or stalling.
@@ -321,14 +337,25 @@ impl State {
         }
     }
 
-    /// Aims the hover at what is under the pointer.
+    /// What the finger on the panel, or else the pointer, targets.
+    ///
+    /// A stylus out of range leaves the pointer where it last was without showing a cursor, so it
+    /// targets nothing.
+    fn switcher_target(&self) -> Option<Hit> {
+        let point = match self.switcher.session.as_ref()?.touch {
+            Some((_, point)) => point,
+            None if self.stylus.is_away() => return None,
+            None => self.pointer_location,
+        };
+        self.switcher.visible_hit(&self.policy, point)
+    }
+
+    /// Aims the hover at what is under the pointer or finger.
     ///
     /// The selection stays put: only keys and clicks move it, so a pointer resting on the grid
     /// never changes which window releasing Alt activates.
     pub(crate) fn switcher_motion(&mut self) {
-        let hit = self
-            .switcher
-            .visible_hit(&self.policy, self.pointer_location);
+        let hit = self.switcher_target();
         if let Some(session) = &mut self.switcher.session
             && session.hover != hit
         {
@@ -338,31 +365,100 @@ impl State {
         }
     }
 
+    /// Handles a pointer button, including a stylus tip that acts as one. Returns whether the open
+    /// session took it.
     pub(crate) fn switcher_button(&mut self, button: u32, state: ButtonState) -> bool {
-        let hit = self
-            .switcher
-            .visible_hit(&self.policy, self.pointer_location);
-        let Some(session) = &mut self.switcher.session else {
+        let Some(session) = &self.switcher.session else {
             return false;
         };
-        if button == 0x110 {
-            if state == ButtonState::Pressed {
-                session.pressed = hit;
-            } else if session.pressed.take() == hit {
-                match hit {
-                    Some(Hit::Window(id)) => {
-                        session.select(id);
-                        self.finish_switcher(true);
-                    }
-                    Some(Hit::Close(id)) => {
-                        self.apply_action(crate::actions::Action::Close, Some(id));
-                    }
-                    Some(Hit::Outside) => self.finish_switcher(false),
-                    None => {}
-                }
+        if button == 0x110 && session.touch.is_none() {
+            match state {
+                ButtonState::Pressed => self.switcher_press(),
+                ButtonState::Released => self.switcher_release(),
             }
         }
         true
+    }
+
+    /// Starts a tap. The first finger down holds the panel until it lifts; further ones are ignored.
+    pub(crate) fn switcher_touch_down(&mut self, slot: TouchSlot, point: Point<f64, Logical>) {
+        if let Some(session) = &mut self.switcher.session
+            && session.touch.is_none()
+            && session.pressed.is_none()
+        {
+            session.touch = Some((slot, point));
+            self.switcher_press();
+        }
+    }
+
+    pub(crate) fn switcher_touch_motion(&mut self, slot: TouchSlot, point: Point<f64, Logical>) {
+        if let Some(session) = &mut self.switcher.session
+            && let Some((active, position)) = &mut session.touch
+            && *active == slot
+        {
+            *position = point;
+            self.switcher_motion();
+        }
+    }
+
+    /// Completes the tap of the finger that started it, and gives the hover back to the pointer.
+    pub(crate) fn switcher_touch_up(&mut self, slot: TouchSlot) {
+        let holds_panel = |session: &Session| session.touch.is_some_and(|(held, _)| held == slot);
+        if !self.switcher.session.as_ref().is_some_and(holds_panel) {
+            return;
+        }
+        self.switcher_release();
+        if let Some(session) = &mut self.switcher.session {
+            session.touch = None;
+            self.switcher_motion();
+        }
+    }
+
+    /// Forgets a press that ended without a release, such as a cancelled touch or a stylus that
+    /// left the tablet.
+    pub(crate) fn cancel_switcher_press(&mut self) {
+        if let Some(session) = &mut self.switcher.session {
+            session.touch = None;
+            session.pressed = None;
+            self.request_redraw();
+            self.mark_ipc_dirty();
+            self.switcher_motion();
+        }
+    }
+
+    fn switcher_press(&mut self) {
+        let hit = self.switcher_target();
+        if let Some(session) = &mut self.switcher.session {
+            session.hover = hit;
+            session.pressed = hit;
+            self.request_redraw();
+            self.mark_ipc_dirty();
+        }
+    }
+
+    /// Acts on the press when it ends on the target it started on.
+    fn switcher_release(&mut self) {
+        let hit = self.switcher_target();
+        let Some(session) = &mut self.switcher.session else {
+            return;
+        };
+        let pressed = session.pressed.take();
+        if pressed == hit
+            && let Some(Hit::Window(id)) = hit
+        {
+            session.select(id);
+        }
+        self.request_redraw();
+        self.mark_ipc_dirty();
+        if pressed != hit {
+            return;
+        }
+        match hit {
+            Some(Hit::Window(_)) => self.finish_switcher(true),
+            Some(Hit::Close(id)) => self.apply_action(crate::actions::Action::Close, Some(id)),
+            Some(Hit::Outside) => self.finish_switcher(false),
+            None => {}
+        }
     }
 }
 
@@ -470,6 +566,7 @@ mod tests {
                 output: OutputId(1),
                 hover: None,
                 pressed: None,
+                touch: None,
                 opened_at: Instant::now(),
                 selected_at: Instant::now(),
             }),

@@ -103,10 +103,19 @@ def matches(actual, expected, tolerance=1):
 GRAIN = 5
 
 
-def chrome_surface(selected):
+# Default accent of the shell, which outlines the selected card.
+ACCENT = (0xe1, 0xa0, 0x42)
+
+
+def outlined(image, x, y):
+    """Whether the 2 px accent outline surrounds the card at `x`, `y`, sampled above its top edge."""
+    return all(matches(image.getpixel((x + 60, y - offset)), ACCENT, 2) for offset in (1, 2))
+
+
+def chrome_surface(hovered):
     """Premultiplied (rgb, alpha) of the shell's 8-bit card surface, each blend rounded to a whole value."""
     rgb, alpha = round(32 * 64 / 255), 64
-    if selected:
+    if hovered:
         rgb, alpha = round(38 + rgb * (255 - 38) / 255), round(38 + alpha * (255 - 38) / 255)
     return rgb, alpha
 
@@ -282,8 +291,8 @@ color_bias = {bias!r}
         # Later phases compare chrome against their own desktop capture.
         backdrop = [background]
 
-        def card_pixel(point, selected):
-            rgb, alpha = chrome_surface(selected)
+        def card_pixel(point, hovered=False):
+            rgb, alpha = chrome_surface(hovered)
             return tuple(round(rgb + back * (255 - alpha) / 255) for back in backdrop[0].getpixel(point))
 
         key(session, 56, True)
@@ -296,15 +305,17 @@ color_bias = {bias!r}
         # Sample over the desktop so GTK focus styling cannot change the corner comparison.
         panel_corner = (positions[-1][0] + 284 + 5 - 1, panel_y)
 
-        def selected_card(index, name, close_hover=False):
+        def selected_card(index, name, close_hover=False, hover=None):
+            """The capture, once only card `index` is outlined and only card `hover` is filled."""
             image = capture(session, name)
             if not all(
-                matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), candidate == index), GRAIN)
+                matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), candidate == hover), GRAIN)
+                and outlined(image, x, y) == (candidate == index)
                 for candidate, (x, y) in enumerate(positions)
             ):
                 return None
             if close_hover:
-                x, y = positions[index]
+                x, y = positions[hover]
                 if image.getpixel((x + 253, y + 11)) != (255, 0, 0):
                     return None
             return image
@@ -316,17 +327,17 @@ color_bias = {bias!r}
         assert all(back * 0.75 - 1 <= actual <= back + 1 for actual, back in zip(*corner_pixels)), \
             f"panel corner is not rounded: {corner_pixels} at {panel_corner}"
         border_point = (panel_x + 100, panel_y)
-        assert matches(image.getpixel(border_point), composite(card_pixel(border_point, False), (96,) * 3, 128), GRAIN), "missing translucent panel border"
+        assert matches(image.getpixel(border_point), composite(card_pixel(border_point), (96,) * 3, 128), GRAIN), "missing translucent panel border"
         shadow_point = (panel_x + 100, panel_y - 8)
         assert image.getpixel(shadow_point)[0] < background.getpixel(shadow_point)[0] - 5, "missing panel shadow"
         for index, (x, y) in enumerate(positions):
-            assert matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5), index == 1), GRAIN)
+            assert matches(image.getpixel((x + 5, y + 5)), card_pixel((x + 5, y + 5)), GRAIN)
             assert image.getpixel((x + 21, y + 21)) == [(30, 220, 100), (240, 80, 30), (230, 230, 230)][index]
             title = image.crop((x + 44, y + 5, x + 239, y + 37))
             assert any(min(title.getpixel((px, py))) > 150 for py in range(title.height)
                        for px in range(title.width)), "missing title text"
             if index == 1:
-                assert ellipsis_gap(title, lambda column, row: card_pixel((x + 44 + column, y + 5 + row), True)) >= 3, \
+                assert ellipsis_gap(title, lambda column, row: card_pixel((x + 44 + column, y + 5 + row))) >= 3, \
                     "the space before the ellipsis must stay"
             preview = image.crop((x + 5, y + 42, x + 279, y + 42 + container_height))
             assert len(preview.getcolors(100_000)) > 3, "missing live preview"
@@ -335,12 +346,12 @@ color_bias = {bias!r}
             preview_x = int(x + 5 + (274 - source_width * scale) / 2 + 0.5)
             preview_y = int(y + 42 + (container_height - source_height * scale) / 2 + 0.5)
             corner = (preview_x, preview_y)
-            base = card_pixel(corner, index == 1)
+            base = card_pixel(corner)
             assert all(expected * 0.75 - GRAIN <= actual <= expected + GRAIN for actual, expected in
                        zip(image.getpixel(corner), base)), "preview corner is not rounded"
             if preview_x > x + 15:
                 gutter = [(x + 7, y + offset) for offset in range(55, 79)]
-                assert all(matches(image.getpixel(point), card_pixel(point, index == 1), GRAIN)
+                assert all(matches(image.getpixel(point), card_pixel(point), GRAIN)
                            for point in gutter), "preview gutter should have no pattern"
                 if index < 2:
                     # Grain hides the faint shadow in single pixels, so compare column means beside
@@ -378,12 +389,39 @@ color_bias = {bias!r}
 
         x, y = positions[0]
         session.motion(x + 60, y + 60)
-        session.wait_for(lambda: selected_card(1, "hover-selection"), "hovering keeps the keyboard selection")
+        session.wait_for(lambda: selected_card(1, "hover-selection", hover=0), "hovering keeps the keyboard selection")
         tab(session)
-        session.wait_for(lambda: selected_card(2, "tab-after-hover"), "single keyboard selection after hover")
+        session.wait_for(lambda: selected_card(2, "tab-after-hover", hover=0), "single keyboard selection after hover")
+
+        # A held card shrinks by 4% with its preview, and comes back when the pointer leaves it.
+        def pressed_card():
+            image = capture(session, "pressed-card")
+            edge = (x + 2, y + 60)
+            inside = (x + 8, y + 60)
+            return image if matches(image.getpixel(edge), card_pixel(edge), GRAIN) \
+                and matches(image.getpixel(inside), card_pixel(inside, True), GRAIN) else None
+
+        session.button(True)
+        session.wait_for(pressed_card, "pressed card shrinks")
+        _, _, source_width, source_height = x11["geometry"]
+        scale = min(274 / source_width, container_height / source_height)
+        # The X11 icon marks the header: at rest its outermost row is 8 px below the card's top.
+        pressed = capture(session, "pressed-card")
+        assert pressed.getpixel((x + 21, y + 9)) != (30, 220, 100), "the icon moved in with its card"
+        preview_left = x + 5 + (274 - source_width * scale) / 2
+        centre = x + 142
+        shrunk_left = round(centre + (preview_left - centre) * 0.96)
+        row = y + 42 + container_height // 2
+        assert pressed.getpixel((shrunk_left + 1, row)) == image.getpixel((round(preview_left) + 1, row)), \
+            "the preview shrinks with its card"
+        assert session.snapshot()["switcher"]["pressed"] == x11["id"]
+        session.motion(5, 5)
+        session.wait_for(lambda: selected_card(2, "press-left"), "card back at rest after the pointer left")
+        session.button(False)
+        assert session.snapshot()["switcher"], "a release off the card switches nothing"
         x, y = positions[2]
         session.motion(x + 263, y + 21)
-        image = session.wait_for(lambda: selected_card(2, "close-selection", close_hover=True),
+        image = session.wait_for(lambda: selected_card(2, "close-selection", close_hover=True, hover=2),
                                  "single close-button selection and hover")
         for point in [(246, 11), (279, 11), (263, 4), (253, 37)]:
             position = (x + point[0], y + point[1])
@@ -391,7 +429,7 @@ color_bias = {bias!r}
         for point in [(247, 11), (278, 11), (263, 5), (253, 36)]:
             assert image.getpixel((x + point[0], y + point[1])) == (255, 0, 0), "missing 32 px close button"
         tab(session, backwards=True)
-        session.wait_for(lambda: selected_card(1, "shift-tab-after-hover"), "single reverse keyboard selection")
+        session.wait_for(lambda: selected_card(1, "shift-tab-after-hover", hover=2), "single reverse keyboard selection")
         session.motion(5, 5)
         session.wait_for(lambda: selected_card(1, "pointer-outside"), "selection retained outside switcher")
         tab(session)
@@ -568,9 +606,7 @@ color_bias = {bias!r}
             """The capture, once every card's highlight matches the session's selection."""
             image = capture(session, name)
             return image if all(
-                matches(image.getpixel((card["geometry"][0] + 5, card["geometry"][1] + 5)),
-                        card_pixel((card["geometry"][0] + 5, card["geometry"][1] + 5),
-                                   card["window"] == switcher["selected"]), GRAIN)
+                outlined(image, *card["geometry"][:2]) == (card["window"] == switcher["selected"])
                 for card in switcher["cards"]
             ) else None
 

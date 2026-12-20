@@ -306,3 +306,201 @@ fn hovering_a_card_keeps_the_selection_and_clicking_it_switches() -> anyhow::Res
     }
     Ok(())
 }
+
+/// An open session over three windows. Returns the published session and a point on the card of the
+/// window neither focused nor selected, with that window.
+fn open_over(state: &mut State, target: WindowId) -> (floaters_ipc::Switcher, Point<f64, Logical>) {
+    for (external_id, window) in (100..).zip(state.windows.values_mut()) {
+        window.external_id = external_id;
+    }
+    key(state, 56, true);
+    tab(state);
+    let model = published(state);
+    let external = state.windows[&target].external_id;
+    assert_ne!(model.selected, external);
+    let card = model
+        .cards
+        .iter()
+        .find(|card| card.window == external)
+        .expect("the window has a card");
+    let area = state
+        .policy
+        .output_bounds(state.switcher.output().expect("open session"))
+        .expect("session output exists");
+    let point = (
+        f64::from(area.x()) + f64::from(card.geometry[0]) + 4.0,
+        f64::from(area.y()) + f64::from(card.geometry[1]) + 4.0,
+    )
+        .into();
+    (model, point)
+}
+
+fn published(state: &State) -> floaters_ipc::Switcher {
+    state
+        .switcher
+        .snapshot(&state.policy, &state.windows)
+        .expect("session is open")
+}
+
+#[test]
+fn enter_switches_when_pressed_while_alt_stays_down() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, second) = window_client(&mut display, &mut state, true)?;
+    key(&mut state, 56, true);
+    tab(&mut state);
+    assert_eq!(state.policy.focused(), Some(second));
+    key(&mut state, 28, true);
+    assert!(!state.switcher.is_open());
+    assert_eq!(state.policy.focused(), Some(first));
+    key(&mut state, 28, false);
+    key(&mut state, 56, false);
+    assert_eq!(state.policy.focused(), Some(first));
+    Ok(())
+}
+
+#[test]
+fn a_press_shows_while_it_can_still_switch_and_only_its_release_does() -> anyhow::Result<()> {
+    use smithay::backend::input::ButtonState;
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, _) = window_client(&mut display, &mut state, true)?;
+    let (_c, _, third) = window_client(&mut display, &mut state, true)?;
+    let (_, point) = open_over(&mut state, first);
+    let external = Some(state.windows[&first].external_id);
+
+    state.pointer_location = point;
+    state.switcher_motion();
+    let hovered = published(&state);
+    assert_eq!((hovered.hover, hovered.pressed), (external, None));
+    tab(&mut state);
+    assert_eq!(published(&state).hover, external, "keys leave the hover");
+
+    state.switcher_button(0x111, ButtonState::Pressed);
+    state.switcher_button(0x111, ButtonState::Released);
+    assert!(state.switcher.is_open(), "only the primary button switches");
+
+    state.switcher_button(0x110, ButtonState::Pressed);
+    assert_eq!(published(&state).pressed, external);
+    assert_eq!(state.policy.focused(), Some(third));
+    state.pointer_location = (1.0, 1.0).into();
+    state.switcher_motion();
+    let left = published(&state);
+    assert_eq!((left.hover, left.pressed), (None, None));
+    state.switcher_button(0x110, ButtonState::Released);
+    assert!(state.switcher.is_open(), "the release missed the card");
+
+    state.pointer_location = point;
+    state.switcher_button(0x110, ButtonState::Pressed);
+    state.switcher_button(0x110, ButtonState::Released);
+    assert!(!state.switcher.is_open());
+    assert_eq!(state.policy.focused(), Some(first));
+    Ok(())
+}
+
+#[test]
+fn a_tap_switches_and_a_finger_that_slides_off_or_is_cancelled_does_not() -> anyhow::Result<()> {
+    use smithay::backend::input::TouchSlot;
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, second) = window_client(&mut display, &mut state, true)?;
+    let (_c, _, third) = window_client(&mut display, &mut state, true)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    state.pointer_location = (1.0, 1.0).into();
+    let (model, point) = open_over(&mut state, first);
+    let external = Some(state.windows[&first].external_id);
+    let finger = TouchSlot::from(Some(0));
+    let other = TouchSlot::from(Some(1));
+
+    state.touch_down(finger, point, 1);
+    let held = published(&state);
+    assert_eq!((held.hover, held.pressed), (external, external));
+    assert_eq!(held.selected, model.selected);
+    state.touch_down(other, point, 2);
+    state.touch_up(other, 3);
+    assert!(state.switcher.is_open(), "a second finger does nothing");
+    state.touch_motion(finger, (1.0, 1.0).into(), 4);
+    assert_eq!(published(&state).pressed, None);
+    state.touch_up(finger, 5);
+    let lifted = published(&state);
+    assert_eq!((lifted.hover, lifted.pressed), (None, None));
+
+    state.touch_down(finger, point, 6);
+    state.touch_cancel();
+    let cancelled = published(&state);
+    assert_eq!((cancelled.hover, cancelled.pressed), (None, None));
+    assert_eq!(state.policy.focused(), Some(third));
+
+    state.touch_down(finger, point, 7);
+    assert_eq!(state.policy.focused(), Some(third));
+    state.touch_up(finger, 8);
+    assert!(!state.switcher.is_open());
+    assert_eq!(state.policy.focused(), Some(first));
+
+    // A finger from a closed session does not act on the next one.
+    key(&mut state, 56, false);
+    state.focus(second);
+    state.focus(third);
+    let (_, point) = open_over(&mut state, first);
+    state.touch_down(finger, point, 9);
+    key(&mut state, 1, true);
+    key(&mut state, 1, false);
+    key(&mut state, 56, false);
+    let (_, point) = open_over(&mut state, first);
+    state.touch_motion(finger, point, 10);
+    state.touch_up(finger, 11);
+    assert!(state.switcher.is_open());
+    Ok(())
+}
+
+#[test]
+fn a_stylus_tap_switches_and_a_stylus_out_of_range_neither_hovers_nor_clicks() -> anyhow::Result<()>
+{
+    use crate::stylus::{StylusAxes, synthetic_tablet, synthetic_tool};
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_a, _, first) = window_client(&mut display, &mut state, true)?;
+    let (_b, _, _) = window_client(&mut display, &mut state, true)?;
+    let (_c, _, third) = window_client(&mut display, &mut state, true)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let (_, point) = open_over(&mut state, first);
+    let external = Some(state.windows[&first].external_id);
+    let tip = |state: &mut State, down| {
+        state.stylus_tip(
+            synthetic_tablet(),
+            synthetic_tool(),
+            point,
+            down,
+            StylusAxes::default(),
+            1,
+        );
+    };
+
+    tip(&mut state, true);
+    let held = published(&state);
+    assert_eq!((held.hover, held.pressed), (external, external));
+    state.stylus_proximity(
+        synthetic_tablet(),
+        synthetic_tool(),
+        point,
+        false,
+        StylusAxes::default(),
+        2,
+    );
+    let away = published(&state);
+    assert_eq!((away.hover, away.pressed), (None, None));
+    assert_eq!(state.policy.focused(), Some(third));
+
+    tip(&mut state, true);
+    tip(&mut state, false);
+    assert!(!state.switcher.is_open());
+    assert_eq!(state.policy.focused(), Some(first));
+    Ok(())
+}

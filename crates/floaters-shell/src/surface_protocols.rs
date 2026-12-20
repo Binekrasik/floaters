@@ -14,7 +14,7 @@ use floaters_protocols::client::{
 };
 use thornyui::Rect;
 use wayland_client::{
-    Dispatch, QueueHandle,
+    Dispatch, Proxy, QueueHandle,
     globals::{BindError, GlobalList},
     protocol::wl_surface::WlSurface,
 };
@@ -35,7 +35,7 @@ impl ProtocolManagers {
             + 'static,
     {
         let switcher_content =
-            match globals.bind::<FloatersSwitcherContentManagerV1, _, _>(qh, 1..=1, ()) {
+            match globals.bind::<FloatersSwitcherContentManagerV1, _, _>(qh, 1..=2, ()) {
                 Ok(manager) => Some(manager),
                 Err(BindError::NotPresent) => None,
                 Err(error) => {
@@ -191,6 +191,17 @@ impl SurfaceEffects {
     }
 }
 
+/// The Alt+Tab session an overlay buffer shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NamedSession {
+    /// [`floaters_ipc::Switcher::chrome`] of the session.
+    pub(crate) chrome: u64,
+    /// [`floaters_ipc::Switcher::selected`] of the session.
+    pub(crate) selected: u64,
+    /// A card drawn smaller around its centre: its window and its size in 65536ths.
+    pub(crate) shrunk: Option<(u64, u32)>,
+}
+
 /// Names the session one overlay surface shows.
 pub(crate) struct SessionName {
     content: FloatersSwitcherSurfaceContentV1,
@@ -203,12 +214,18 @@ impl Drop for SessionName {
 }
 
 impl SessionName {
-    /// Declares that the surface's next committed buffer shows the session with these IDs.
-    pub(crate) fn set(&self, chrome: u64, selected: u64) {
-        let (chrome_hi, chrome_lo) = split(chrome);
-        let (selected_hi, selected_lo) = split(selected);
+    /// Declares that the surface's next committed buffer shows `session`.
+    pub(crate) fn set(&self, session: NamedSession) {
+        let (chrome_hi, chrome_lo) = split(session.chrome);
+        let (selected_hi, selected_lo) = split(session.selected);
         self.content
             .set_session(chrome_hi, chrome_lo, selected_hi, selected_lo);
+        if let Some((window, scale)) = session.shrunk
+            && self.content.version() >= 2
+        {
+            let (window_hi, window_lo) = split(window);
+            self.content.set_shrunk_card(window_hi, window_lo, scale);
+        }
     }
 
     /// Declares that the surface's next committed buffer shows no session.
@@ -226,7 +243,7 @@ fn split(value: u64) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlurRequest, ProtocolManagers, split};
+    use super::{BlurRequest, NamedSession, ProtocolManagers, split};
     use floaters_protocols::client::{
         floaters_shell_surface_effects_v1::FloatersShellSurfaceEffectsV1,
         floaters_shell_surface_manager_v1::FloatersShellSurfaceManagerV1,
@@ -246,6 +263,14 @@ mod tests {
     }
 
     struct Probe;
+
+    fn named(chrome: u64, selected: u64) -> NamedSession {
+        NamedSession {
+            chrome,
+            selected,
+            shrunk: None,
+        }
+    }
 
     delegate_noop!(Probe: ignore WlCompositor);
     delegate_noop!(Probe: ignore WlSurface);
@@ -290,9 +315,9 @@ mod tests {
             .expect("second session name");
 
         first_effects.apply(BlurRequest::Surface, false);
-        first_name.set(1, 1);
+        first_name.set(named(1, 1));
         first.commit();
-        second_name.set(3, 1);
+        second_name.set(named(3, 1));
         second.commit();
         queue.roundtrip(&mut Probe).expect("first roundtrip");
 
@@ -304,7 +329,7 @@ mod tests {
         let replacement_name = managers
             .session_name(&replacement, &qh)
             .expect("replacement session name");
-        replacement_name.set(2, 1);
+        replacement_name.set(named(2, 1));
         replacement.commit();
         queue.roundtrip(&mut Probe).expect("replacement roundtrip");
 

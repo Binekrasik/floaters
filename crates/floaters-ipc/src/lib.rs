@@ -427,11 +427,18 @@ pub struct Output {
 pub struct Switcher {
     /// Output the switcher appears on, by identity from [`Snapshot::outputs`].
     pub output: u32,
-    /// Opaque identity of everything on the panel except the selection. Two
+    /// Opaque identity of everything on the panel except the selection, hover and press
+    /// included. Two
     /// states with the same value draw the same panel, cards, titles and controls.
     pub chrome: u64,
-    /// Selected opaque window ID.
+    /// Opaque ID of the window the keyboard selected.
     pub selected: u64,
+    /// Window whose card the pointer, stylus or finger is over, close button included.
+    #[serde(default)]
+    pub hover: Option<u64>,
+    /// Window whose card is held down, while the press would still activate it.
+    #[serde(default)]
+    pub pressed: Option<u64>,
     /// Window whose close button the pointer is over.
     pub close_hover: Option<u64>,
     /// Panel rectangle; the compositor blurs behind it with a 10 px corner radius.
@@ -492,6 +499,8 @@ mod tests {
             output: u32::MAX,
             chrome: u64::MAX,
             selected: u64::MAX,
+            hover: Some(u64::MAX),
+            pressed: None,
             close_hover: Some(u64::MAX),
             panel: [16_000, 16_000, 16_000, 16_000],
             page: Some("1024 / 1024".to_owned()),

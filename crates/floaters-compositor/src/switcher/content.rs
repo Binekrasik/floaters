@@ -7,7 +7,7 @@
 //! commit that fails to present or only requests a frame callback leaves the name waiting for
 //! the next buffer. Reading [`committed`] and the surface's current buffer in the same frame
 //! therefore always describes the same pixels.
-use super::chrome::CommittedContent;
+use super::chrome::{CommittedContent, ShrunkCard};
 use crate::protocol::State;
 use floaters_protocols::server::{
     floaters_switcher_content_manager_v1::{self, FloatersSwitcherContentManagerV1},
@@ -24,6 +24,9 @@ use smithay::{
 };
 use std::{sync::Mutex, time::Instant};
 
+/// [`ShrunkCard::scale`] of a card drawn at its full size.
+pub(super) const SHRUNK_ONE: u32 = 1 << 16;
+
 /// Joins the two halves a 64-bit value crosses the wire in.
 fn join(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
@@ -34,6 +37,7 @@ fn join(hi: u32, lo: u32) -> u64 {
 struct Named {
     chrome: Option<u64>,
     selected: Option<u64>,
+    shrunk: Option<ShrunkCard>,
 }
 
 /// The latest name in this surface's double-buffered state.
@@ -58,7 +62,7 @@ impl Cacheable for LatestName {
 type Committed = Mutex<Option<CommittedContent>>;
 
 pub(crate) fn init(display: &DisplayHandle) {
-    display.create_global::<State, FloatersSwitcherContentManagerV1, _>(1, ());
+    display.create_global::<State, FloatersSwitcherContentManagerV1, _>(2, ());
 }
 
 /// What the buffer `surface` holds shows, if the shell has named it.
@@ -92,6 +96,7 @@ fn apply_commit(states: &SurfaceData) {
     *slot.lock().expect("no panic holds this lock") = name.map(|name| CommittedContent {
         chrome: name.chrome,
         selected: name.selected,
+        shrunk: name.shrunk,
         at: Instant::now(),
     });
 }
@@ -119,7 +124,7 @@ impl Dispatch<FloatersSwitcherContentManagerV1, ()> for State {
         _display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        // Only `Destroy` remains in version 1, and it needs no work here.
+        // Only `Destroy` remains, and it needs no work here.
         if let floaters_switcher_content_manager_v1::Request::GetSurfaceContent { id, surface } =
             request
         {
@@ -152,12 +157,32 @@ impl Dispatch<FloatersSwitcherSurfaceContentV1, Weak<WlSurface>> for State {
             } => Named {
                 chrome: Some(join(chrome_hi, chrome_lo)),
                 selected: Some(join(selected_hi, selected_lo)),
+                shrunk: None,
             },
             floaters_switcher_surface_content_v1::Request::ClearSession => Named {
                 chrome: None,
                 selected: None,
+                shrunk: None,
             },
-            // Only `Destroy` remains in version 1, and the generated enum is non-exhaustive.
+            floaters_switcher_surface_content_v1::Request::SetShrunkCard {
+                window_hi,
+                window_lo,
+                scale,
+            } => {
+                if let Ok(surface) = surface.upgrade() {
+                    with_states(&surface, |states| {
+                        let mut name = states.cached_state.get::<LatestName>();
+                        if let Some(named) = &mut name.pending().0 {
+                            named.shrunk = Some(ShrunkCard {
+                                window: join(window_hi, window_lo),
+                                scale: scale.clamp(1, SHRUNK_ONE),
+                            });
+                        }
+                    });
+                }
+                return;
+            }
+            // Only `Destroy` remains, and the generated enum is non-exhaustive.
             _ => return,
         };
         // A client can destroy the wl_surface first; the name then has nowhere to go.

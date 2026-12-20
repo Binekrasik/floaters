@@ -1,6 +1,6 @@
 //! Live window thumbnails, cropped to their slot with the renderer's rounded clip.
 use crate::{
-    animations::MotionElement,
+    animations::{MotionElement, VisualRect},
     protocol::ManagedWindow,
     scene::{SceneElement, SurfaceBuffer},
 };
@@ -19,7 +19,29 @@ use std::collections::HashMap;
 /// Element IDs of a live thumbnail set, kept across frames so damage tracking follows them.
 pub(crate) type ThumbnailIds = HashMap<(WindowId, Id), Id>;
 
-/// Draws `id`'s live image, aspect-preserved inside `slot`, in output-global coordinates.
+/// Shrinks everything around a fixed point, for a thumbnail on a pressed card.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shrink {
+    /// The point that stays put, in output-global coordinates.
+    pub(crate) centre: (f64, f64),
+    /// Resulting size relative to the original, in 0 to 1.
+    pub(crate) scale: f64,
+}
+
+impl Shrink {
+    fn apply(self, rect: VisualRect) -> VisualRect {
+        VisualRect {
+            x: self.centre.0 + (rect.x - self.centre.0) * self.scale,
+            y: self.centre.1 + (rect.y - self.centre.1) * self.scale,
+            w: rect.w * self.scale,
+            h: rect.h * self.scale,
+            opacity: rect.opacity,
+        }
+    }
+}
+
+/// Draws `id`'s live image, aspect-preserved inside `slot`, in output-global coordinates, then
+/// shrunk by `shrink`.
 ///
 /// Moves the element IDs it reuses from `previous` to `next`, and does nothing for an unknown
 /// window. Elements append in front-to-back order with `surfaces` and `buffers` kept in step.
@@ -33,6 +55,7 @@ pub(crate) fn push_live_thumbnail(
     windows: &mut HashMap<WindowId, ManagedWindow>,
     id: WindowId,
     slot: Rect,
+    shrink: Option<Shrink>,
     origin: (i32, i32),
     opacity: f32,
     previous: &mut ThumbnailIds,
@@ -56,7 +79,9 @@ pub(crate) fn push_live_thumbnail(
         &generated
     };
     let source = snapshot.rect.expect("live snapshot bounds");
-    let target = super::visuals::fit(source, slot)
+    let fitted = super::visuals::fit(source, slot);
+    let target = shrink
+        .map_or(fitted, |shrink| shrink.apply(fitted))
         .rounded_rect()
         .expect("preview fits inside the panel");
     let crop = Rectangle::new(

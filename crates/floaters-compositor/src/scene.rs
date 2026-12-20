@@ -1226,6 +1226,7 @@ impl Scene<'_> {
                             self.windows,
                             id,
                             slot,
+                            None,
                             origin,
                             visual.alpha * opacity,
                             &mut previous_preview_ids,

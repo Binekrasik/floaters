@@ -340,6 +340,11 @@ impl Default for StylusState {
 }
 
 impl StylusState {
+    /// Whether the stylus last moved the pointer but has left the tablet, so no cursor shows.
+    pub(crate) fn is_away(&self) -> bool {
+        self.drives_pointer && self.active.is_none()
+    }
+
     pub(crate) fn is_animating(&self) -> bool {
         self.active
             .as_ref()
@@ -1205,6 +1210,10 @@ impl State {
     fn end_stylus(&mut self, time: u32) {
         let old_bounds = self.stylus.bounds();
         if let Some(active) = self.stylus.active.take() {
+            // A contact that ends by leaving the tablet is not a click on an Alt+Tab card.
+            if !active.pointer_buttons.is_empty() {
+                self.cancel_switcher_press();
+            }
             for button in active.pointer_buttons {
                 self.button(button, ButtonState::Released, time);
             }
@@ -1224,6 +1233,7 @@ impl State {
                 }
                 tool_handle.proximity_out(time);
             }
+            self.switcher_motion();
         }
         self.request_stylus_damage(old_bounds, None);
     }

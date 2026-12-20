@@ -40,6 +40,8 @@ enum TouchSlotTarget {
     },
     /// The finger moves the secure prompt.
     Prompt,
+    /// The finger went down while the Alt+Tab switcher was open.
+    Switcher,
     Consumed,
     None,
 }
@@ -73,12 +75,22 @@ impl State {
             return;
         }
         self.super_tap = None;
-        if self.recovery_prompt.is_some()
-            || self.switcher.is_open()
+        let covered = self.recovery_prompt.is_some()
             || self.screenshot.is_some()
             || self.confirm.is_some()
-            || self.is_window_operation_active()
-        {
+            || self.is_window_operation_active();
+        if !covered && self.switcher.is_open() {
+            self.touch.slots.insert(
+                slot,
+                ActiveTouch {
+                    position,
+                    target: TouchSlotTarget::Switcher,
+                },
+            );
+            self.switcher_touch_down(slot, position);
+            return;
+        }
+        if covered {
             self.touch.slots.insert(
                 slot,
                 ActiveTouch {
@@ -192,6 +204,7 @@ impl State {
                 self.update_touch_drag(slot, position);
             }
             Some(TouchSlotTarget::Prompt) => self.update_prompt_touch_move(slot, position),
+            Some(TouchSlotTarget::Switcher) => self.switcher_touch_motion(slot, position),
             Some(
                 TouchSlotTarget::Caption { .. } | TouchSlotTarget::Consumed | TouchSlotTarget::None,
             )
@@ -240,6 +253,7 @@ impl State {
                 }
             }
             TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot), time),
+            TouchSlotTarget::Switcher => self.switcher_touch_up(slot),
             TouchSlotTarget::Consumed => {}
         }
     }
@@ -251,6 +265,11 @@ impl State {
     }
 
     pub(crate) fn touch_cancel(&mut self) {
+        let held_switcher = self
+            .touch
+            .slots
+            .values()
+            .any(|active| matches!(active.target, TouchSlotTarget::Switcher));
         let drag_ids: Vec<WindowId> = self
             .touch
             .slots
@@ -261,6 +280,9 @@ impl State {
             })
             .collect();
         self.touch.slots.clear();
+        if held_switcher {
+            self.cancel_switcher_press();
+        }
         for id in drag_ids {
             self.set_resizing(id, false);
         }
@@ -287,7 +309,10 @@ impl State {
             TouchSlotTarget::Surface { window, .. } => window == Some(id),
             TouchSlotTarget::Caption { id: target, .. }
             | TouchSlotTarget::Drag { id: target, .. } => target == id,
-            TouchSlotTarget::Prompt | TouchSlotTarget::Consumed | TouchSlotTarget::None => false,
+            TouchSlotTarget::Prompt
+            | TouchSlotTarget::Switcher
+            | TouchSlotTarget::Consumed
+            | TouchSlotTarget::None => false,
         });
         if affected {
             self.touch_cancel();
