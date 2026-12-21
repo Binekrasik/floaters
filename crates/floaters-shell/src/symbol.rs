@@ -1,20 +1,27 @@
 //! Material Symbols rasterized onto the physical pixel grid, for the taskbar's status area.
 //!
 //! The symbols are filled SVGs whose units are logical pixels. Drawn as they are at a fractional
-//! scale such as 1.2, their strokes are 1.8 pixels wide and every edge falls between pixels, so
-//! they look blurred next to text. [`Fit`] moves the straight edges and round extremes of a symbol
-//! to whole pixels instead, as a font's hinting does, and the mask is drawn one mask pixel per
-//! screen pixel.
+//! scale such as 1.2, every edge falls between pixels, so they look blurred next to text. [`Fit`]
+//! moves the straight edges and round extremes of a symbol to whole pixels instead, as a font's
+//! hinting does, and the mask is drawn one mask pixel per screen pixel. Strokes are the exception:
+//! they are about 1.5 pixels wide at that scale, where one pixel is too thin and two too heavy, so
+//! only the edge facing outwards is on a whole pixel and the inner one shades part of the next.
 use crate::icons;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use thornyui::{Icon, Image, geometry::coordinate};
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, PathSegment, Point, Transform};
 
 /// The battery symbols' natural size in logical pixels.
-pub(crate) const BATTERY: (f32, f32) = (17.8, 9.0);
+pub(crate) const BATTERY: (f32, f32) = (17.6, 9.0);
 
 /// The shortest straight run, in logical pixels, that counts as an edge to put on the grid.
 const SHORTEST_EDGE: f32 = 0.35;
+
+/// The widest ink, in logical pixels, that counts as a stroke and keeps its exact width.
+const WIDEST_STROKE: f32 = 1.6;
+
+/// How much of a pixel a stroke may shade when no clear pixel is left beside it.
+const CROWDED_SPILL: f32 = 0.25;
 
 /// The corner radius of a partly filled battery's level, in logical pixels.
 const LEVEL_RADIUS: f32 = 0.75;
@@ -28,8 +35,16 @@ type BatteryKey = (&'static str, u8, u32, u32, bool);
 /// Masks by what they show; `None` for symbols that can't be drawn.
 type Cache<K> = RefCell<HashMap<K, Option<Arc<Image>>>>;
 
-/// Edge positions along one axis, each with the edge's length.
-type Edges = Vec<(f32, f32)>;
+/// A straight edge of a symbol across one axis, in logical pixels.
+#[derive(Clone, Copy)]
+struct Edge {
+    position: f32,
+    length: f32,
+    /// Whether the ink is on the side of higher coordinates.
+    opens: bool,
+}
+
+type Edges = Vec<Edge>;
 
 thread_local! {
     /// Masks by icon and side.
@@ -313,8 +328,7 @@ impl Fit {
     }
 }
 
-/// One axis of a [`Fit`]: edges in logical pixels with the whole pixel each goes to, both
-/// ascending. Coordinates between two edges keep their relative place, and those outside move
+/// One axis of a [`Fit`]: edges in logical pixels with the pixel each goes to, both ascending. Coordinates between two edges keep their relative place, and those outside move
 /// with the outermost edge.
 struct Axis {
     scale: f32,
@@ -322,34 +336,63 @@ struct Axis {
 }
 
 impl Axis {
-    /// Fits `found` edges, given as positions and lengths. Distances between neighbours round to
-    /// whole pixels one by one, so equal strokes and gaps stay equal.
+    /// Fits `found` edges. Distances between neighbours round to whole pixels one by one, so equal
+    /// strokes and gaps stay equal. Strokes then get their exact width at the cost of the gap on
+    /// their inner side, which is sized with that in mind.
     fn new(mut found: Edges, scale: f32) -> Self {
-        found.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut kept: Vec<f32> = Vec::new();
-        for (position, _) in found {
+        found.sort_by(|a, b| b.length.total_cmp(&a.length));
+        let mut kept: Edges = Vec::new();
+        for edge in found {
             // Edges closer than this belong to one line of pixels; the longest stands for them.
             if kept
                 .iter()
-                .all(|other| (other - position).abs() * scale >= 0.75)
+                .all(|other| (other.position - edge.position).abs() * scale >= 0.75)
             {
-                kept.push(position);
+                kept.push(edge);
             }
         }
-        kept.sort_by(f32::total_cmp);
-        let mut edges: Vec<(f32, f32)> = Vec::with_capacity(kept.len());
-        for position in kept {
-            let pixel = edges.last().map_or(0.0, |&(before, pixel)| {
-                // The bias rounds halves up although the coordinates are inexact.
-                pixel + ((position - before) * scale + 0.01).round().max(1.0)
-            });
-            edges.push((position, pixel));
+        kept.sort_by(|a, b| a.position.total_cmp(&b.position));
+        let (Some(first), Some(last)) = (kept.first(), kept.last()) else {
+            return Self {
+                scale,
+                edges: Vec::new(),
+            };
+        };
+        let middle = f32::midpoint(first.position, last.position);
+        // The bias rounds halves up although the coordinates are inexact.
+        let whole = |length: f32| (length + 0.01).round().max(1.0);
+        // How far each stroke spills over its whole pixels into the gaps before and after it.
+        let spills: Vec<(f32, f32)> = kept
+            .windows(2)
+            .map(|pair| stroke_spill(pair[0], pair[1], middle, scale, whole))
+            .collect();
+        let spill = |index: Option<usize>| index.and_then(|index| spills.get(index));
+        // Each distance with the spills into it.
+        let mut spans: Vec<(f32, f32, f32)> = kept
+            .windows(2)
+            .enumerate()
+            .map(|(index, pair)| {
+                let before = spill(index.checked_sub(1)).map_or(0.0, |&(_, after)| after);
+                let after = spill(index.checked_add(1)).map_or(0.0, |&(before, _)| before);
+                let length = (pair[1].position - pair[0].position) * scale;
+                (whole(length + before + after), before, after)
+            })
+            .collect();
+        absorb_rounding(&mut spans, whole((last.position - first.position) * scale));
+        let mut edges = vec![(first.position, 0.0)];
+        let mut pixel = 0.0;
+        for (&(length, before, after), edge) in spans.iter().zip(kept.iter().skip(1)) {
+            // Without a clear pixel in between, two strokes would run together.
+            let crowded = length < 1.0 + before.max(0.0).ceil() + after.max(0.0).ceil();
+            let most = if crowded { CROWDED_SPILL } else { 1.0 };
+            if let Some((_, start)) = edges.last_mut() {
+                *start += before.min(most);
+            }
+            pixel += length;
+            edges.push((edge.position, pixel - after.min(most)));
         }
         let mut axis = Self { scale, edges };
-        if let (Some(&(first, _)), Some(&(last, length))) = (axis.edges.first(), axis.edges.last())
-        {
-            axis.shift(((first + last) * scale / 2.0 - length / 2.0).round());
-        }
+        axis.shift((middle * scale - pixel / 2.0).round());
         axis
     }
 
@@ -379,20 +422,87 @@ impl Axis {
     }
 }
 
-/// The vertical and horizontal edges of `paths` as (x, length) and (y, length): straight lines
-/// along an axis, and the ends of curves that run along one there, as round strokes do at their
-/// extremes.
+/// How many pixels the ink between two neighbouring edges is wider than its whole pixels, before
+/// and after it. Zero for anything but strokes. A stroke spills away from the symbol's outside;
+/// one on the `middle` spills evenly, and only when it is too wide.
+fn stroke_spill(
+    low: Edge,
+    high: Edge,
+    middle: f32,
+    scale: f32,
+    whole: impl Fn(f32) -> f32,
+) -> (f32, f32) {
+    let width = high.position - low.position;
+    if !low.opens || high.opens || width > WIDEST_STROKE {
+        return (0.0, 0.0);
+    }
+    let spill = (width * scale).max(1.0) - whole(width * scale);
+    let offset = (f32::midpoint(low.position, high.position) - middle) * scale;
+    if offset < -0.5 {
+        (0.0, spill)
+    } else if offset > 0.5 {
+        (spill, 0.0)
+    } else {
+        (spill.max(0.0) / 2.0, spill.max(0.0) / 2.0)
+    }
+}
+
+/// Makes the lengths of `spans` add up to `total` by changing the longest one, unless another is
+/// about as long: changing one of two equal halves would make a symbol lopsided.
+fn absorb_rounding(spans: &mut [(f32, f32, f32)], total: f32) {
+    let sum: f32 = spans.iter().map(|span| span.0).sum();
+    let longest = spans.iter().map(|span| span.0).fold(0.0, f32::max);
+    let mut long = spans.iter_mut().filter(|span| span.0 > longest - 1.5);
+    if let (Some(span), None) = (long.next(), long.next()) {
+        span.0 = (span.0 + total - sum).max(1.0);
+    }
+}
+
+/// Twice the area `path` encloses, positive when its outlines run clockwise on screen. Holes run
+/// the other way and are smaller, so the sign is the outer outlines' direction.
+fn area(path: &Path) -> f32 {
+    let (mut start, mut last, mut area) = (Point::zero(), Point::zero(), 0.0);
+    for segment in path.segments() {
+        let to = match segment {
+            PathSegment::MoveTo(to) => {
+                start = to;
+                last = to;
+                continue;
+            }
+            PathSegment::LineTo(to)
+            | PathSegment::QuadTo(_, to)
+            | PathSegment::CubicTo(_, _, to) => to,
+            PathSegment::Close => start,
+        };
+        area += last.x * to.y - to.x * last.y;
+        last = to;
+    }
+    area
+}
+
+/// The vertical and horizontal edges of `paths`: straight lines along an axis, and the ends of
+/// curves that run along one there, as round strokes do at their extremes.
 fn edges<'a>(paths: impl Iterator<Item = &'a Path>) -> (Edges, Edges) {
     let (mut vertical, mut horizontal) = (Vec::new(), Vec::new());
-    let mut run = |from: Point, to: Point, at: Point| {
-        let (dx, dy) = ((to.x - from.x).abs(), (to.y - from.y).abs());
-        if dy >= SHORTEST_EDGE && dx <= dy * 0.02 {
-            vertical.push((at.x, dy));
-        } else if dx >= SHORTEST_EDGE && dy <= dx * 0.02 {
-            horizontal.push((at.y, dx));
-        }
-    };
     for path in paths {
+        // Along a clockwise outline the ink is on the right hand side.
+        let clockwise = area(path) > 0.0;
+        let mut run = |from: Point, to: Point, at: Point| {
+            let (dx, dy) = ((to.x - from.x).abs(), (to.y - from.y).abs());
+            if dy >= SHORTEST_EDGE && dx <= dy * 0.02 {
+                vertical.push(Edge {
+                    position: at.x,
+                    length: dy,
+                    opens: (to.y < from.y) == clockwise,
+                });
+            } else if dx >= SHORTEST_EDGE && dy <= dx * 0.02 {
+                horizontal.push(Edge {
+                    position: at.y,
+                    length: dx,
+                    opens: (to.x > from.x) == clockwise,
+                });
+            }
+        };
         let (mut start, mut last) = (Point::zero(), Point::zero());
         for segment in path.segments() {
             match segment {
@@ -450,20 +560,47 @@ mod tests {
                 battery(icons::BATTERY, 0, BATTERY.1, scale, false).expect("a bundled symbol");
             // Down an empty battery: the outline's top, nothing, and its bottom.
             let drawn = column(&mask, mask.width() / 2);
+            assert_eq!((drawn[0], drawn.last().copied()), (255, Some(255)));
+            // Either stroke shades at most the pixel inside it, and as much at both ends.
+            let shaded = drawn.iter().filter(|&&a| a != 0 && a != 255).count();
+            assert!(shaded == 0 || shaded == 2, "{scale}: {drawn:?}");
             assert!(
-                drawn.iter().all(|&a| a == 0 || a == 255),
+                drawn
+                    .iter()
+                    .zip(drawn.iter().rev())
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
                 "{scale}: {drawn:?}"
             );
-            assert_eq!((drawn[0], drawn.last().copied()), (255, Some(255)));
         }
-        // Across the microphone's capsule on the 18-pixel grid of scale 1.2: two equal strokes.
+        // Across the microphone's capsule on the 18-pixel grid of scale 1.2: two mirrored
+        // strokes, heavier than one pixel and lighter than two, around a clear pixel.
         let microphone = icon(icons::MICROPHONE, 18).expect("a bundled symbol");
         let row: Vec<u8> = (0..18).map(|x| alpha(&microphone, x, 6)).collect();
         let strokes: Vec<&[u8]> = row
             .split(|&alpha| alpha == 0)
             .filter(|run| !run.is_empty())
             .collect();
-        assert_eq!(strokes, [[255], [255]], "{row:?}");
+        let [[255, left], [right, 255]] = strokes[..] else {
+            panic!("{row:?}");
+        };
+        assert!(
+            left.abs_diff(*right) <= 2 && (50..=200).contains(left),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn strokes_grow_with_the_scale_and_never_jump_from_one_pixel_to_two() {
+        let weight = |scale: f32| {
+            let mask =
+                battery(icons::BATTERY, 0, BATTERY.1, scale, false).expect("a bundled symbol");
+            let drawn = column(&mask, mask.width() / 2);
+            let ink: u32 = drawn.iter().map(|&alpha| u32::from(alpha)).sum();
+            f64::from(ink) / 255.0 / 2.0
+        };
+        assert!((1.1..1.4).contains(&weight(1.0)), "{}", weight(1.0));
+        assert!((1.4..1.7).contains(&weight(1.2)), "{}", weight(1.2));
+        assert!((2.4..2.8).contains(&weight(2.0)), "{}", weight(2.0));
     }
 
     #[test]

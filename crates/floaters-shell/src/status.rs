@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(centre(&status, false), 1000 + 8 + 8);
         assert_eq!(centre(&status, true), 1120 - 8 - 8);
         status.microphone = Some(level(70));
-        assert_eq!(centre(&status, false), 1000 + 8 + 15 + 8 + 8);
+        assert_eq!(centre(&status, false), 1000 + 8 + 16 + 8 + 8);
         assert_eq!(centre_of(&status, Device::Source, false), 1000 + 8 + 8);
         assert_eq!(centre_of(&status, Device::Source, true), 1120 - 8 - 8);
     }
@@ -688,8 +688,8 @@ mod tests {
         };
         let at = |status: &Status, rtl, x| device_at(status, BarDensity::Regular, slot, rtl, x);
         assert_eq!(at(&status, false, 1000.0), Some(Device::Source));
-        assert_eq!(at(&status, false, 1026.0), Some(Device::Source));
-        assert_eq!(at(&status, false, 1028.0), Some(Device::Sink));
+        assert_eq!(at(&status, false, 1027.0), Some(Device::Source));
+        assert_eq!(at(&status, false, 1029.0), Some(Device::Sink));
         assert_eq!(at(&status, false, 1119.0), Some(Device::Sink));
         assert_eq!(at(&status, true, 1119.0), Some(Device::Source));
         assert_eq!(at(&status, true, 1080.0), Some(Device::Sink));
@@ -698,8 +698,8 @@ mod tests {
             charge: Charge::Charging,
             profile: Profile::Balanced,
         });
-        assert_eq!(at(&status, false, 1049.0), Some(Device::Sink));
-        assert_eq!(at(&status, false, 1051.0), None);
+        assert_eq!(at(&status, false, 1051.0), Some(Device::Sink));
+        assert_eq!(at(&status, false, 1053.0), None);
         status.microphone = None;
         assert_eq!(at(&status, false, 1001.0), Some(Device::Sink));
         status.volume = None;
@@ -717,18 +717,18 @@ mod tests {
         let mut status = Status::default();
         assert_eq!(width(&status), 0);
         status.volume = Some(level(40));
-        assert_eq!(width(&status), 16 + 15);
+        assert_eq!(width(&status), 16 + 16);
         status.microphone = Some(Level {
             percent: 70,
             muted: true,
         });
-        assert_eq!(width(&status), 16 + 15 + 8 + 15);
+        assert_eq!(width(&status), 16 + 16 + 8 + 16);
         status.battery = Some(Battery {
             percent: 85,
             charge: Charge::Charging,
             profile: Profile::Balanced,
         });
-        assert!(width(&status) > 16 + 15 + 8 + 15 + 8 + 18);
+        assert!(width(&status) > 16 + 16 + 8 + 16 + 8 + 18);
         assert_eq!(
             status.describe(&strings).as_deref(),
             Some("Microphone muted · Volume 40% · Charging, 85%")

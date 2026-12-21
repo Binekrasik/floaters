@@ -4,13 +4,15 @@
 //! caps and joins. Axis-aligned strokes sit on half units, so they cover whole pixels at 16
 //! logical pixels and scale 1 or 2.
 //!
-//! The speaker, microphone and battery are Material Symbols Rounded at weight 300 and optical size
-//! 20 (Apache License 2.0, `assets/icons/LICENSE-material-symbols.txt`): the speaker keeps its
-//! cone in the same place at every volume, the microphone uses a wider view box so its height
-//! matches the speaker and text, and a battery is 17.8 by 9 units with its paths split into the
-//! body, `level` and `badge`. The performance badge is `keyboard_double_arrow_up` at weight 500,
-//! reduced to fit the end of a shortened battery. Both the taskbar and the sound popups draw them
-//! through [`crate::symbol`], which keeps them sharp at any scale.
+//! The speaker, microphone and battery are Material Symbols Rounded (Apache License 2.0,
+//! `assets/icons/LICENSE-material-symbols.txt`), instances of the variable font at optical size 20.
+//! Each has the weight that makes its strokes about 1.3 units wide at the size it is drawn: 350
+//! for the speaker, 400 for the microphone and 325 for the battery. The speaker keeps its cone in
+//! the same place at every volume, the microphone uses a wider view box so its height matches the
+//! speaker and text, and a battery is 17.6 by 9 units with its paths split into the body, `level`
+//! and `badge`. The performance badge is `keyboard_double_arrow_up` at weight 700, reduced to fit
+//! the end of a shortened battery. Both the taskbar and the sound popups draw them through
+//! [`crate::symbol`], which keeps them sharp at any scale.
 use thornyui::Icon;
 
 macro_rules! icons {
