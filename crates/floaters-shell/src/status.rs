@@ -217,8 +217,8 @@ pub(crate) fn percent(strings: &Strings, value: u16) -> String {
 
 /// Sizes of the indicators at one taskbar density, in logical pixels.
 struct Metrics {
-    /// The battery's width.
-    mark: f32,
+    /// The battery's width and height.
+    mark: (f32, f32),
     /// Space between the mark and the percentage.
     spacing: f32,
     /// Side of the microphone and volume icons.
@@ -233,19 +233,23 @@ struct Metrics {
 
 impl Metrics {
     fn of(density: BarDensity) -> Self {
+        let battery = |height: f32| {
+            let (natural_w, natural_h) = crate::symbol::BATTERY;
+            ((natural_w * height / natural_h).round(), height)
+        };
         match density {
             BarDensity::Regular => Self {
-                mark: crate::symbol::BATTERY.0,
+                mark: battery(9.0),
                 spacing: 6.0,
-                icon: 16.0,
+                icon: 15.0,
                 gap: 8.0,
                 padding: 8.0,
                 text: |theme| theme.text(TEXT_CONTROL),
             },
             BarDensity::Compact => Self {
-                mark: crate::symbol::BATTERY.0,
+                mark: battery(8.0),
                 spacing: 5.0,
-                icon: 16.0,
+                icon: 13.0,
                 gap: 6.0,
                 padding: 6.0,
                 text: |theme| {
@@ -284,7 +288,7 @@ pub(crate) fn measure_width(
             (metrics.text)(theme),
             FontWeight::MEDIUM,
         );
-        metrics.mark + metrics.spacing + label
+        metrics.mark.0 + metrics.spacing + label
     });
     let widths = status.icons().map(|_| metrics.icon).chain(battery);
     // Every indicator but the first has a gap before it.
@@ -388,7 +392,7 @@ pub(crate) fn paint(
     let icons: Vec<Icon> = status.icons().collect();
     let battery_width = battery
         .as_ref()
-        .map(|(_, label)| metrics.mark + metrics.spacing + label.width());
+        .map(|(_, label)| metrics.mark.0 + metrics.spacing + label.width());
     let Some(content) = icons
         .iter()
         .map(|_| metrics.icon)
@@ -409,38 +413,38 @@ pub(crate) fn paint(
     };
     let centre = bounds.y + bounds.height / 2.0;
     let scale = scene.scale();
+    let label_y = centre - size * LINE_HEIGHT / 2.0;
+    let (digit_top, digit_bottom) = digit_bounds(text, size, scale);
+    // All indicators share the digits' visual vertical centre.
+    let visual_centre_px = (label_y * scale).round() + f32::midpoint(digit_top, digit_bottom);
+    let visual_centre = visual_centre_px / scale;
     let icon_pixels = crate::stroke::physical_side(metrics.icon, scale);
     let mut before = 0.0;
     for icon in icons {
         if let Some(mask) = crate::symbol::icon(icon, icon_pixels) {
             let middle = place(before, metrics.icon) + metrics.icon / 2.0;
-            crate::stroke::draw(scene, &mask, middle, centre, WHITE);
+            crate::stroke::draw(scene, &mask, middle, visual_centre, WHITE);
         }
         before += metrics.icon + metrics.gap;
     }
     let Some((battery, label)) = battery else {
         return;
     };
-    let mark_x = place(before, metrics.mark);
-    let label_x = place(before + metrics.mark + metrics.spacing, label.width());
-    let label_y = centre - size * LINE_HEIGHT / 2.0;
-    // The mark ends where the digits' ink does, in physical pixels.
-    let bottom = (label_y * scale).round() + digit_bottom(text, size, scale);
-    if let Some(mask) = crate::symbol::battery(battery.icon(), battery.percent, scale, rtl) {
+    let mark_x = place(before, metrics.mark.0);
+    let label_x = place(before + metrics.mark.0 + metrics.spacing, label.width());
+    if let Some(mask) =
+        crate::symbol::battery(battery.icon(), battery.percent, metrics.mark.1, scale, rtl)
+    {
         let (width, height) = (coordinate(mask.width()), coordinate(mask.height()));
         // The body starts at the mask's outer edge.
         let left = if rtl {
-            ((mark_x + metrics.mark) * scale).round() - width
+            ((mark_x + metrics.mark.0) * scale).round() - width
         } else {
             (mark_x * scale).round()
         };
+        let top = (visual_centre_px - height / 2.0).round();
         scene.mask(
-            Bounds::new(
-                left / scale,
-                (bottom - height) / scale,
-                width / scale,
-                height / scale,
-            ),
+            Bounds::new(left / scale, top / scale, width / scale, height / scale),
             &mask,
             WHITE,
         );
@@ -455,13 +459,14 @@ const WHITE: Rgba = Rgba {
     alpha: 1.0,
 };
 
-/// How far below the origin of `size` text at `scale` its digits' ink ends, in physical pixels:
-/// below the last row a digit mostly covers. Rendered once per size and scale, because glyphs
-/// sit on the baseline to a fraction of a pixel and the font metrics alone miss that by a row.
-fn digit_bottom(text: &mut TextSystem, size: f32, scale: f32) -> f32 {
+/// Where the digits' ink begins and ends below the origin of `size` text at `scale`, in physical
+/// pixels: the first row and just past the last row a digit mostly covers. Rendered once per size
+/// and scale, because glyphs sit on the baseline to a fraction of a pixel and the font metrics
+/// alone miss that by a row.
+fn digit_bounds(text: &mut TextSystem, size: f32, scale: f32) -> (f32, f32) {
     let key = (size.to_bits(), scale.to_bits());
-    if let Some(bottom) = DIGIT_BOTTOMS.with(|cache| cache.borrow().get(&key).copied()) {
-        return bottom;
+    if let Some(bounds) = DIGIT_BOUNDS.with(|cache| cache.borrow().get(&key).copied()) {
+        return bounds;
     }
     let line = text.shape("0", size, FontWeight::MEDIUM, scale);
     let mut scene = Scene::new(scale);
@@ -475,20 +480,22 @@ fn digit_bottom(text: &mut TextSystem, size: f32, scale: f32) -> f32 {
         (line.width() * scale).ceil() as u32 + 2,
         (line.height() * scale).ceil() as u32 + 2,
     );
-    let bottom = thornyui::software::render(&scene, width, height, Rgba::TRANSPARENT)
+    let bounds = thornyui::software::render(&scene, width, height, Rgba::TRANSPARENT)
         .and_then(|image| {
-            (0..height).rev().find(|&y| {
-                (0..width).any(|x| image.pixel(x, y).is_some_and(|pixel| pixel[3] >= 128))
-            })
+            let covered =
+                |y| (0..width).any(|x| image.pixel(x, y).is_some_and(|pixel| pixel[3] >= 128));
+            let top = (0..height).find(|&y| covered(y))?;
+            let bottom = (0..height).rev().find(|&y| covered(y))?;
+            Some((coordinate(top), coordinate(bottom) + 1.0))
         })
-        .map_or((size * scale).round(), |row| coordinate(row) + 1.0);
-    DIGIT_BOTTOMS.with(|cache| cache.borrow_mut().insert(key, bottom));
-    bottom
+        .unwrap_or((0.0, (size * scale).round()));
+    DIGIT_BOUNDS.with(|cache| cache.borrow_mut().insert(key, bounds));
+    bounds
 }
 
 thread_local! {
-    /// [`digit_bottom`] by text size and scale.
-    static DIGIT_BOTTOMS: RefCell<HashMap<(u32, u32), f32>> = RefCell::new(HashMap::new());
+    /// [`digit_bounds`] by text size and scale.
+    static DIGIT_BOUNDS: RefCell<HashMap<(u32, u32), (f32, f32)>> = RefCell::new(HashMap::new());
 }
 
 #[cfg(test)]
@@ -666,7 +673,7 @@ mod tests {
         assert_eq!(centre(&status, false), 1000 + 8 + 8);
         assert_eq!(centre(&status, true), 1120 - 8 - 8);
         status.microphone = Some(level(70));
-        assert_eq!(centre(&status, false), 1000 + 8 + 16 + 8 + 8);
+        assert_eq!(centre(&status, false), 1000 + 8 + 15 + 8 + 8);
         assert_eq!(centre_of(&status, Device::Source, false), 1000 + 8 + 8);
         assert_eq!(centre_of(&status, Device::Source, true), 1120 - 8 - 8);
     }
@@ -681,8 +688,8 @@ mod tests {
         };
         let at = |status: &Status, rtl, x| device_at(status, BarDensity::Regular, slot, rtl, x);
         assert_eq!(at(&status, false, 1000.0), Some(Device::Source));
-        assert_eq!(at(&status, false, 1027.0), Some(Device::Source));
-        assert_eq!(at(&status, false, 1029.0), Some(Device::Sink));
+        assert_eq!(at(&status, false, 1026.0), Some(Device::Source));
+        assert_eq!(at(&status, false, 1028.0), Some(Device::Sink));
         assert_eq!(at(&status, false, 1119.0), Some(Device::Sink));
         assert_eq!(at(&status, true, 1119.0), Some(Device::Source));
         assert_eq!(at(&status, true, 1080.0), Some(Device::Sink));
@@ -691,8 +698,8 @@ mod tests {
             charge: Charge::Charging,
             profile: Profile::Balanced,
         });
-        assert_eq!(at(&status, false, 1051.0), Some(Device::Sink));
-        assert_eq!(at(&status, false, 1053.0), None);
+        assert_eq!(at(&status, false, 1049.0), Some(Device::Sink));
+        assert_eq!(at(&status, false, 1051.0), None);
         status.microphone = None;
         assert_eq!(at(&status, false, 1001.0), Some(Device::Sink));
         status.volume = None;
@@ -710,18 +717,18 @@ mod tests {
         let mut status = Status::default();
         assert_eq!(width(&status), 0);
         status.volume = Some(level(40));
-        assert_eq!(width(&status), 16 + 16);
+        assert_eq!(width(&status), 16 + 15);
         status.microphone = Some(Level {
             percent: 70,
             muted: true,
         });
-        assert_eq!(width(&status), 16 + 16 + 8 + 16);
+        assert_eq!(width(&status), 16 + 15 + 8 + 15);
         status.battery = Some(Battery {
             percent: 85,
             charge: Charge::Charging,
             profile: Profile::Balanced,
         });
-        assert!(width(&status) > 16 + 16 + 8 + 16 + 8 + 17);
+        assert!(width(&status) > 16 + 15 + 8 + 15 + 8 + 18);
         assert_eq!(
             status.describe(&strings).as_deref(),
             Some("Microphone muted · Volume 40% · Charging, 85%")

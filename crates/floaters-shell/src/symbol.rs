@@ -10,8 +10,8 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use thornyui::{Icon, Image, geometry::coordinate};
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, PathSegment, Point, Transform};
 
-/// The battery symbols' size in logical pixels.
-pub(crate) const BATTERY: (f32, f32) = (17.0, 9.0);
+/// The battery symbols' natural size in logical pixels.
+pub(crate) const BATTERY: (f32, f32) = (17.8, 9.0);
 
 /// The shortest straight run, in logical pixels, that counts as an edge to put on the grid.
 const SHORTEST_EDGE: f32 = 0.35;
@@ -22,8 +22,8 @@ const LEVEL_RADIUS: f32 = 0.75;
 /// Masks each cache holds before it starts over.
 const CACHED: usize = 256;
 
-/// A battery symbol's name, percentage, scale and direction.
-type BatteryKey = (&'static str, u8, u32, bool);
+/// A battery symbol's name, percentage, logical height, scale and direction.
+type BatteryKey = (&'static str, u8, u32, u32, bool);
 
 /// Masks by what they show; `None` for symbols that can't be drawn.
 type Cache<K> = RefCell<HashMap<K, Option<Arc<Image>>>>;
@@ -57,16 +57,22 @@ pub(crate) fn icon(icon: Icon, side: u32) -> Option<Arc<Image>> {
     })
 }
 
-/// The battery symbol `icon` filled to `percent`, at `scale`. The body's outline starts at the
-/// mask's top left corner and reaches its last row; right to left it is the mirror image, so the
-/// body starts at the right edge.
-pub(crate) fn battery(icon: Icon, percent: u8, scale: f32, rtl: bool) -> Option<Arc<Image>> {
+/// The battery symbol `icon` filled to `percent`, `height` logical pixels tall at `scale`. The
+/// body's outline starts at the mask's top left corner and reaches its last row; right to left it
+/// is the mirror image, so the body starts at the right edge.
+pub(crate) fn battery(
+    icon: Icon,
+    percent: u8,
+    height: f32,
+    scale: f32,
+    rtl: bool,
+) -> Option<Arc<Image>> {
     let percent = percent.min(100);
     cached(
         &BATTERIES,
-        (icon.name(), percent, scale.to_bits(), rtl),
+        (icon.name(), percent, height.to_bits(), scale.to_bits(), rtl),
         || {
-            let mask = battery_mask(&shapes(icons::svg(icon)?)?, percent, scale)?;
+            let mask = battery_mask(&shapes(icons::svg(icon)?)?, percent, height, scale)?;
             white(&mask, rtl)
         },
     )
@@ -88,21 +94,22 @@ fn cached<K: std::hash::Hash + Eq>(
     })
 }
 
-fn battery_mask(shapes: &[Shape], percent: u8, scale: f32) -> Option<Mask> {
+fn battery_mask(shapes: &[Shape], percent: u8, target_height: f32, scale: f32) -> Option<Mask> {
+    let unit_scale = scale * (target_height / BATTERY.1);
     // The badge has its own fit, so the body has the same size with and without one.
     let body = shapes.iter().filter(|shape| shape.part != Part::Badge);
-    let fit = Fit::from_corner(body.map(|shape| &shape.path), scale);
+    let fit = Fit::from_corner(body.map(|shape| &shape.path), unit_scale);
     let height = fit.y.at(BATTERY.1);
     let badge = Fit::centred(
         shapes
             .iter()
             .filter(|shape| shape.part == Part::Badge)
             .map(|shape| &shape.path),
-        scale,
+        unit_scale,
     )
     .shifted(
-        fit.x.at(BATTERY.0) - BATTERY.0 * scale,
-        (height - BATTERY.1 * scale) / 2.0,
+        fit.x.at(BATTERY.0) - BATTERY.0 * unit_scale,
+        (height - BATTERY.1 * unit_scale) / 2.0,
     );
     let paths = shapes
         .iter()
@@ -118,7 +125,7 @@ fn battery_mask(shapes: &[Shape], percent: u8, scale: f32) -> Option<Mask> {
     let mut mask = Mask::new(whole(width.ceil()), whole(height))?;
     for (shape, path) in shapes.iter().zip(&paths) {
         if shape.part == Part::Level {
-            fill_level(&mut mask, path, shape.rule, percent, scale)?;
+            fill_level(&mut mask, path, shape.rule, percent, unit_scale)?;
         } else {
             mask.fill_path(path, shape.rule, true, Transform::identity());
         }
@@ -439,7 +446,8 @@ mod tests {
     #[test]
     fn straight_edges_cover_whole_pixels_at_fractional_scales() {
         for scale in [1.0, 1.2, 1.25, 1.5, 1.75, 2.0] {
-            let mask = battery(icons::BATTERY, 0, scale, false).expect("a bundled symbol");
+            let mask =
+                battery(icons::BATTERY, 0, BATTERY.1, scale, false).expect("a bundled symbol");
             // Down an empty battery: the outline's top, nothing, and its bottom.
             let drawn = column(&mask, mask.width() / 2);
             assert!(
@@ -448,21 +456,21 @@ mod tests {
             );
             assert_eq!((drawn[0], drawn.last().copied()), (255, Some(255)));
         }
-        // Across the microphone's capsule on the 19-pixel grid of scale 1.2: two equal strokes.
-        let microphone = icon(icons::MICROPHONE, 19).expect("a bundled symbol");
-        let row: Vec<u8> = (0..19).map(|x| alpha(&microphone, x, 5)).collect();
+        // Across the microphone's capsule on the 18-pixel grid of scale 1.2: two equal strokes.
+        let microphone = icon(icons::MICROPHONE, 18).expect("a bundled symbol");
+        let row: Vec<u8> = (0..18).map(|x| alpha(&microphone, x, 6)).collect();
         let strokes: Vec<&[u8]> = row
             .split(|&alpha| alpha == 0)
             .filter(|run| !run.is_empty())
             .collect();
-        assert_eq!(strokes, [[255, 255], [255, 255]], "{row:?}");
+        assert_eq!(strokes, [[255], [255]], "{row:?}");
     }
 
     #[test]
     fn the_body_keeps_its_height_with_every_badge() {
         for scale in [1.0, 1.2, 1.25, 1.5, 1.75, 2.0] {
-            let heights =
-                BATTERIES.map(|icon| battery(icon, 50, scale, false).map(|mask| mask.height()));
+            let heights = BATTERIES
+                .map(|icon| battery(icon, 50, BATTERY.1, scale, false).map(|mask| mask.height()));
             assert!(heights[0].is_some());
             assert!(heights.iter().all(|&height| height == heights[0]));
         }
@@ -477,7 +485,8 @@ mod tests {
                 .sum()
         };
         for icon in BATTERIES {
-            let level = |percent| battery(icon, percent, 1.2, false).expect("a bundled symbol");
+            let level =
+                |percent| battery(icon, percent, BATTERY.1, 1.2, false).expect("a bundled symbol");
             let steps = [0, 25, 50, 75, 100].map(|percent| ink(&level(percent)));
             assert!(
                 steps.is_sorted_by(|a, b| a < b),
@@ -485,7 +494,7 @@ mod tests {
                 icon.name()
             );
             assert_eq!(ink(&level(100)), ink(&level(200)));
-            let mirrored = battery(icon, 50, 1.2, true).expect("a bundled symbol");
+            let mirrored = battery(icon, 50, BATTERY.1, 1.2, true).expect("a bundled symbol");
             let mask = level(50);
             for x in 0..mask.width() {
                 assert_eq!(

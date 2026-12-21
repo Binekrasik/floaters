@@ -29,13 +29,16 @@ use crate::{
 use accesskit::{Action, Role};
 use std::time::{Duration, Instant};
 use thornyui::{
-    Bounds, Rect, Scene, TextAlign, TextSystem, Theme,
+    Bounds, Icon, Rect, Scene, TextAlign, TextSystem, Theme,
+    anim::{Curve, Easing, Transition},
+    controls::{Levels, Tone, button_surface},
     geometry::coordinate,
-    theme::{PANEL_RADIUS, Transparency},
+    theme::{CONTROL_RADIUS, PANEL_RADIUS, Transparency},
 };
 use thornyui_widgets::{
-    Element, ScrollUnit, WidgetExt,
-    widgets::{Align, Insets, container, hstack, icon, icon_button, slider, text, vstack},
+    Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollUnit, Size, Status,
+    Widget, WidgetExt,
+    widgets::{Align, Insets, container, hstack, slider, text, vstack},
 };
 
 /// Namespace of the volume slider. The compositor slides it in as it does window previews.
@@ -52,8 +55,8 @@ const PADDING: u32 = 8;
 const ROW_GAP: u32 = 2;
 /// Space between the controls in a row.
 const GAP: u32 = 4;
-/// Side of the volume slider's icon, as large as the icon in a compact button.
-const ICON: f32 = 16.0;
+/// Side of the sound popup's icon, matching the regular taskbar's status icons.
+const ICON: f32 = 15.0;
 /// Width of the percentage at the default text size; fits "100 %".
 const PERCENT_WIDTH: u32 = 40;
 /// How far assistive technology moves a slider at a time, in percent.
@@ -245,6 +248,121 @@ fn whole_percent(value: f32) -> u8 {
     percent
 }
 
+/// A grid-fitted symbol in a compact control square, optionally acting as a plain mute button.
+struct SymbolControl {
+    icon: Icon,
+    on_press: Option<SoundMessage>,
+}
+
+impl SymbolControl {
+    const fn new(icon: Icon) -> Self {
+        Self {
+            icon,
+            on_press: None,
+        }
+    }
+
+    const fn on_press(mut self, message: SoundMessage) -> Self {
+        self.on_press = Some(message);
+        self
+    }
+}
+
+impl Widget<SoundMessage> for SymbolControl {
+    fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
+        let height = coordinate(cx.theme().compact_control_height());
+        Size::new(height.min(available.width), height)
+    }
+
+    fn paint(&self, cx: &mut PaintCx<'_>) {
+        let bounds = cx.bounds();
+        if self.on_press.is_some() {
+            const FADE: Transition =
+                Transition::timed(Duration::from_millis(150), Easing::Out(Curve::Expo));
+            let state = cx.control_state();
+            let lit = state.hovered || state.focused;
+            let levels = Levels {
+                hover: cx.animate("hover", f32::from(u8::from(lit)), &FADE),
+                press: cx.animate("press", f32::from(u8::from(state.selected)), &FADE),
+            };
+            let theme = cx.theme();
+            button_surface(
+                cx.scene(),
+                bounds,
+                theme,
+                Tone::Plain,
+                coordinate(CONTROL_RADIUS),
+                levels,
+                true,
+            );
+        }
+        let color = cx.theme().text_primary;
+        let scene = cx.scene();
+        let physical = crate::stroke::physical_side(ICON, scene.scale());
+        if let Some(mask) = crate::symbol::icon(self.icon, physical) {
+            crate::stroke::draw(
+                scene,
+                &mask,
+                bounds.x + bounds.width / 2.0,
+                bounds.y + bounds.height / 2.0,
+                color,
+            );
+        }
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_, SoundMessage>, event: &Event) -> Status {
+        let Some(message) = self.on_press else {
+            return Status::Ignored;
+        };
+        match event {
+            Event::PointerPressed {
+                button: PointerButton::Left,
+                ..
+            } => {
+                cx.request_paint();
+                Status::Handled
+            }
+            Event::PointerReleased {
+                x,
+                y,
+                button: PointerButton::Left,
+            } => {
+                if cx.bounds().contains(*x, *y) {
+                    cx.emit(message);
+                }
+                cx.request_paint();
+                Status::Handled
+            }
+            Event::Key(key)
+                if key.pressed
+                    && !key.repeat
+                    && !key.modifiers.command()
+                    && matches!(key.key, Key::Enter | Key::Space) =>
+            {
+                cx.emit(message);
+                Status::Handled
+            }
+            _ => Status::Ignored,
+        }
+    }
+
+    fn interactive(&self) -> bool {
+        self.on_press.is_some()
+    }
+
+    fn focusable(&self) -> bool {
+        self.on_press.is_some()
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.on_press.is_some() {
+            "button"
+        } else {
+            "icon"
+        }
+    }
+}
+
 /// The popup's widgets on a `size` surface: per row an icon, a slider and the percentage. The
 /// panel's icons are buttons.
 fn view(
@@ -255,22 +373,14 @@ fn view(
     size: (u32, u32),
     panel: Rect,
 ) -> Element<SoundMessage> {
-    let button = coordinate(theme.compact_control_height());
     let lines = rows.iter().map(|&(device, level)| {
         let mark = match device {
             Device::Sink => status::volume_icon(level),
             Device::Source => status::microphone_icon(level),
         };
         let mark = match kind {
-            Kind::Volume(_) => container(icon(mark, ICON))
-                .width(button)
-                .height(button)
-                .align_x(Align::Center)
-                .align_y(Align::Center)
-                .key("icon"),
-            Kind::Panel => icon_button(mark)
-                .plain()
-                .compact()
+            Kind::Volume(_) => SymbolControl::new(mark).key("icon"),
+            Kind::Panel => SymbolControl::new(mark)
                 .on_press(SoundMessage::ToggleMute(device))
                 .name(button_name(device)),
         };
