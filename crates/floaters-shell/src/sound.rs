@@ -56,7 +56,7 @@ const ROW_GAP: u32 = 2;
 /// Space between the controls in a row.
 const GAP: u32 = 4;
 /// Side of the sound popup's icon, matching the regular taskbar's status icons.
-const ICON: f32 = 15.0;
+const ICON: f32 = 16.0;
 /// Width of the percentage at the default text size; fits "100 %".
 const PERCENT_WIDTH: u32 = 40;
 /// How far assistive technology moves a slider at a time, in percent.

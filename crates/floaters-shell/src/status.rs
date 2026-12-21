@@ -241,7 +241,7 @@ impl Metrics {
             BarDensity::Regular => Self {
                 mark: battery(9.0),
                 spacing: 6.0,
-                icon: 15.0,
+                icon: 16.0,
                 gap: 8.0,
                 padding: 8.0,
                 text: |theme| theme.text(TEXT_CONTROL),
@@ -249,7 +249,7 @@ impl Metrics {
             BarDensity::Compact => Self {
                 mark: battery(8.0),
                 spacing: 5.0,
-                icon: 13.0,
+                icon: 15.0,
                 gap: 6.0,
                 padding: 6.0,
                 text: |theme| {
