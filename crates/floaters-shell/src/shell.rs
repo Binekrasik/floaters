@@ -10,6 +10,7 @@ use crate::{
     catalog::{self, Catalog, DirectoryStamp},
     clock,
     groups::{self, GroupKey, TaskGroup},
+    icon_cache::{IconCache, IconKey},
     layout::{self, BarLayout, BarOptions},
     layouts::{self, LayoutPopup},
     locale::{Locale, Strings},
@@ -38,7 +39,7 @@ use std::{
 use thornyui::{Glyphs, Image, Rect, Rgba, Scene, TextSystem, Theme, Transparency};
 
 const MAX_PANELS: usize = 16;
-/// Application icons kept in memory before the oldest are forgotten.
+/// Application icons kept in memory before the least recently used are forgotten.
 const MAX_ICONS: usize = 512;
 /// Retry cadence for taskbar layouts the compositor has not applied.
 const PUBLISH_RETRY: Duration = Duration::from_millis(250);
@@ -163,12 +164,12 @@ pub(crate) struct Shell {
     next_launcher_id: u64,
     pub(crate) next_preview_id: u64,
     pub(crate) next_menu_id: u64,
-    switcher_icons: HashMap<(String, u32), Arc<Image>>,
+    icon_cache: IconCache,
     fallback_icon: Arc<Image>,
     close_buttons: switcher::CloseButtons,
     pub(crate) start_mark: crate::taskbar::StartMark,
     /// Icons waiting for the running loader, or the next one.
-    icons_to_load: HashMap<(String, u32), String>,
+    icons_to_load: HashMap<IconKey, String>,
     icon_loading: bool,
     icon_generation: u64,
     /// The drawn contents for the sessions the next Alt+Tab and Alt+Shift+Tab would open.
@@ -232,7 +233,7 @@ impl Shell {
             next_launcher_id: 0,
             next_preview_id: 1,
             next_menu_id: 1,
-            switcher_icons: HashMap::new(),
+            icon_cache: IconCache::new(MAX_ICONS),
             fallback_icon: thornyui::images::fallback_icon(),
             close_buttons: switcher::CloseButtons::load(),
             start_mark: crate::taskbar::StartMark::load(),
@@ -261,7 +262,7 @@ impl Shell {
 
     /// Starts periodic timers, catalog discovery and clock updates once outputs are known.
     pub(crate) fn start(&mut self, cx: &mut ShellContext<'_>) {
-        self.queue_switcher_icons(cx);
+        self.queue_icons_in_use(cx);
         self.refresh_clock(cx);
         if self.mode == Mode::Full {
             self.poll_catalog(cx);
@@ -436,7 +437,7 @@ impl Shell {
             self.refresh_switcher_overlays(cx);
         }
         if windows_changed {
-            self.queue_switcher_icons(cx);
+            self.queue_icons_in_use(cx);
             self.expire_pending_launches();
         }
         if panels_changed {
@@ -506,7 +507,7 @@ impl Shell {
     /// The icon named `name`, `logical` pixels wide at `scale`.
     pub(crate) fn app_icon(&self, name: &str, logical: u32, scale: f32) -> Arc<Image> {
         Arc::clone(
-            self.switcher_icons
+            self.icon_cache
                 .get(&(icons::key(name), physical_icon_size(logical, scale)))
                 .unwrap_or(&self.fallback_icon),
         )
@@ -521,9 +522,18 @@ impl Shell {
         cx: &mut ShellContext<'_>,
     ) {
         let size = physical_icon_size(logical, scale);
-        for name in names {
+        self.queue_sized_icons(names.into_iter().map(|name| (name, size)), cx);
+    }
+
+    /// Queues icons given with their physical sizes.
+    fn queue_sized_icons(
+        &mut self,
+        wanted: impl IntoIterator<Item = (String, u32)>,
+        cx: &mut ShellContext<'_>,
+    ) {
+        for (name, size) in wanted {
             let key = (icons::key(&name), size);
-            if !self.switcher_icons.contains_key(&key) {
+            if self.icon_cache.get(&key).is_none() {
                 self.icons_to_load.entry(key).or_insert(name);
             }
         }
@@ -560,15 +570,40 @@ impl Shell {
         }
     }
 
-    /// Queues the current windows' icons, so Alt+Tab finds them already loaded.
-    fn queue_switcher_icons(&mut self, cx: &mut ShellContext<'_>) {
-        let names: Vec<String> = self
+    /// Names and physical sizes of the icons that stay in use while nothing changes: the
+    /// windows' for Alt+Tab, and every taskbar's groups and tray items.
+    fn icons_in_use(&self) -> Vec<(String, u32)> {
+        let window_size = physical_icon_size(switcher::ICON_SIZE, 1.0);
+        let mut icons: Vec<_> = self
             .snapshot
             .windows
             .iter()
-            .map(|window| icons::window_icon(window, None))
+            .map(|window| (icons::window_icon(window, None), window_size))
             .collect();
-        self.queue_icons(names, switcher::ICON_SIZE, 1.0, cx);
+        let preferred_density = self.bar_density();
+        for panel in self.panels.values() {
+            let group_size =
+                physical_icon_size(panel.density(preferred_density).app_icon(), panel.scale);
+            icons.extend(
+                panel
+                    .groups
+                    .iter()
+                    .map(|group| (group.icon.clone(), group_size)),
+            );
+            let tray_size = physical_icon_size(layout::TRAY_ICON, panel.scale);
+            icons.extend(
+                self.tray
+                    .icon_names()
+                    .map(|name| (name.to_owned(), tray_size)),
+            );
+        }
+        icons
+    }
+
+    /// Queues the icons in use that are not loaded yet.
+    fn queue_icons_in_use(&mut self, cx: &mut ShellContext<'_>) {
+        let icons = self.icons_in_use();
+        self.queue_sized_icons(icons, cx);
     }
 
     /// Runs one loader at a time; a completion starts the next batch.
@@ -592,15 +627,20 @@ impl Shell {
         });
     }
 
-    fn store_icons(&mut self, loaded: Vec<((String, u32), Arc<Image>)>, cx: &mut ShellContext<'_>) {
+    fn store_icons(&mut self, loaded: Vec<(IconKey, Arc<Image>)>, cx: &mut ShellContext<'_>) {
         if loaded.is_empty() {
             return;
         }
+        let in_use: HashSet<IconKey> = if self.icon_cache.overflows(loaded.len()) {
+            self.icons_in_use()
+                .into_iter()
+                .map(|(name, size)| (icons::key(&name), size))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for (key, icon) in loaded {
-            if self.switcher_icons.len() >= MAX_ICONS {
-                self.switcher_icons.clear();
-            }
-            self.switcher_icons.insert(key, icon);
+            self.icon_cache.insert(key, icon, &in_use);
         }
         self.icon_generation = self.icon_generation.saturating_add(1);
         self.refresh_switcher_overlays(cx);
@@ -1095,7 +1135,6 @@ impl Shell {
         let reduced_motion = self.preferences.reduced_motion;
         let start_open = self.start.is_some();
         let now = Instant::now();
-        let mut icons: Vec<(String, f32, u32)> = Vec::new();
         let (tray_icons, tray_drawer) = self.tray_counts();
         let displays: Vec<DisplayId> = self.panels.keys().copied().collect();
         for display in displays {
@@ -1136,13 +1175,6 @@ impl Shell {
             let Some(panel) = self.panels.get_mut(&display) else {
                 continue;
             };
-            let scale = panel.scale;
-            let icon_size = density.app_icon();
-            icons.extend(
-                groups
-                    .iter()
-                    .map(|group| (group.icon.clone(), scale, icon_size)),
-            );
             let bar = layout::bar_layout(panel.width, groups.len(), options);
             panel.output = output_id;
             panel.clock_width = clock_width;
@@ -1161,9 +1193,7 @@ impl Shell {
             });
             cx.mark_dirty(panel.surface);
         }
-        for (name, scale, icon_size) in icons {
-            self.queue_icons([name], icon_size, scale, cx);
-        }
+        self.queue_icons_in_use(cx);
         self.publish_taskbars(cx);
     }
 

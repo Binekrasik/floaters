@@ -161,7 +161,7 @@ pub(crate) enum BackgroundResult {
         stamp: DirectoryStamp,
         catalog: Option<Catalog>,
     },
-    Icons(Vec<((String, u32), Arc<Image>)>),
+    Icons(Vec<(crate::icon_cache::IconKey, Arc<Image>)>),
     Wallpaper {
         display: DisplayId,
         generation: u64,

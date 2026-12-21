@@ -112,6 +112,14 @@ impl TrayState {
         self.items.iter().find(|item| item.address == address)
     }
 
+    /// The theme names and file paths of the items' icons.
+    pub(crate) fn icon_names(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().filter_map(|item| match &item.icon {
+            TrayIcon::Named(name) => Some(name.as_str()),
+            TrayIcon::Pixmap(_) | TrayIcon::None => None,
+        })
+    }
+
     /// The address of the tray item currently being dragged across surfaces, if any.
     pub(crate) fn active_drag_address(&self) -> Option<&str> {
         self.drag
@@ -194,12 +202,6 @@ impl Shell {
     pub(crate) fn handle_tray_event(&mut self, event: TrayEvent, cx: &mut ShellContext<'_>) {
         match event {
             TrayEvent::Item(item) => {
-                if let TrayIcon::Named(name) = &item.icon {
-                    let scales: Vec<f32> = self.panels.values().map(|panel| panel.scale).collect();
-                    for scale in scales {
-                        self.queue_icons([name.clone()], TRAY_ICON, scale, cx);
-                    }
-                }
                 match self
                     .tray
                     .items

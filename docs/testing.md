@@ -54,7 +54,7 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/session-lock-smoke.py` | `Super+L`, logind lock and unlock on a fake logind, killed, missing, failing and refused lock screens, forged signals, output changes, and captures that go blank while locked; `--hyprlock` adds the real hyprlock, also with a screenshot of the desktop as its background | Vulkan render node, `dbus-broker-launch`, GTK 3, GI, Pillow |
 | `scripts/wlr-screencopy-smoke.py` | `zwlr_screencopy_manager_v1` compared with `ext-image-copy-capture-v1`: whole outputs, regions, `copy_with_damage`, pacing, the cursor, rotated and scaled outputs | Vulkan render node, GTK 3, GI, Pillow |
 | `scripts/screencast-smoke.py` | `ext-image-copy-capture-v1` and ScreenCast portal streaming | Vulkan render node, PipeWire |
-| `scripts/tray-smoke.py` | `StatusNotifierItem` drawer, pinning, unpinning, drag-to-pin, and check-row menus | `dbus-broker-launch`, `cage`, `grim`, Pillow, GI |
+| `scripts/tray-smoke.py` | `StatusNotifierItem` drawer, pinning, unpinning, drag-to-pin, check-row menus, and icons surviving another item's updates | `dbus-broker-launch`, `cage`, `grim`, Pillow, GI |
 | `scripts/keyboard-layout-smoke.py` | `Super+Space` cycling, layout popup pixels, cancellation, and live `[keyboard]` reload | `cage`, `grim`, Pillow, GTK 3 |
 | `scripts/accessibility-smoke.py` | AT-SPI tree inspection and shell actions on a private accessibility bus | `dbus-broker-launch`, `libatspi`, GI |
 | `scripts/shell-locale-smoke.py` | Arabic RTL shell layout at 200% text scaling | `cage`, `grim`, Pillow |

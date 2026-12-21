@@ -3,8 +3,8 @@
 
 Three StatusNotifierItems in solid colours register with the shell's watcher. The test finds
 them by colour in screenshots and checks pinning from settings, the chevron's drawer, clicks,
-the items' own menus, a check row that leaves its menu open, unpinning from a menu and dragging an icon from the drawer onto the
-taskbar.
+the items' own menus, a check row that leaves its menu open, unpinning from a menu, dragging an icon from the drawer onto the
+taskbar and that one item's many icon updates leave the other icons alone.
 """
 import argparse
 import importlib.util
@@ -99,6 +99,64 @@ GLib.timeout_add(200, register)
 GLib.MainLoop().run()
 """
 
+# Two items with named icons: "still" never signals, "churn" changes its icon name 600 times, more
+# than the shell caches, and deletes older files as it goes.
+CHURN = r"""
+import struct, sys, zlib
+from pathlib import Path
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+root = Path(sys.argv[1])
+root.mkdir()
+ITEM_XML = '''<node><interface name="org.kde.StatusNotifierItem">
+<property name="Id" type="s" access="read"/><property name="Title" type="s" access="read"/>
+<property name="Status" type="s" access="read"/><property name="IconName" type="s" access="read"/>
+<property name="IconThemePath" type="s" access="read"/><signal name="NewIcon"/>
+</interface></node>'''
+def png(name, rgb):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = (b"\0" + bytes(rgb) * 32) * 32
+    (root / f"{name}.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+class Item:
+    def __init__(self, key, icon):
+        self.key, self.icon = key, icon
+        self.bus = Gio.DBusConnection.new_for_address_sync(
+            Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION),
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        self.bus.register_object("/StatusNotifierItem", Gio.DBusNodeInfo.new_for_xml(ITEM_XML).interfaces[0],
+                                 None, self.get, None)
+        self.bus.call_sync("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                           "RegisterStatusNotifierItem", GLib.Variant("(s)", (self.bus.get_unique_name(),)), None,
+                           Gio.DBusCallFlags.NONE, 1000, None)
+    def get(self, connection, sender, path, interface, name):
+        return GLib.Variant("s", {"Id": self.key, "Title": self.key, "Status": "Active", "IconName": self.icon,
+                                  "IconThemePath": str(root)}[name])
+png("still", (255, 128, 0))
+png("status_0", (0, 0, 255))
+still, churn = Item("still", "still"), Item("churn", "status_0")
+count = 0
+def update():
+    global count
+    count += 1
+    png(f"status_{count}", (0, 255, 0) if count == 600 else (0, 0, 255))
+    churn.icon = f"status_{count}"
+    churn.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewIcon", None)
+    (root / f"status_{count - 20}.png").unlink(missing_ok=True)
+    if count == 600:
+        print("churn done", flush=True)
+    return count < 600
+def start():
+    GLib.timeout_add(25, update)
+    return False
+GLib.timeout_add(1000, start)
+GLib.MainLoop().run()
+"""
+
+CHURN_COLORS = {"still": (255, 128, 0), "last": (0, 255, 0)}
 COLORS = {"alpha": (255, 0, 255), "beta": (0, 255, 255), "gamma": (255, 255, 0)}
 
 
@@ -118,6 +176,7 @@ def main():
     artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-tray-"))
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "item.py").write_text(ITEM)
+    (artifacts / "churn.py").write_text(CHURN)
     config = artifacts / "config" / "floaters"
     config.mkdir(parents=True)
     (config / "shell.toml").write_text('schema_version = 1\n\n[tray]\npins = ["alpha"]\n')
@@ -277,10 +336,21 @@ def main():
         session.motion(width // 2, top // 2)
         session.wait_for(lambda: find("tray-re-unpinned", COLORS["gamma"], taskbar) is None,
                          "gamma leaving taskbar after drop in drawer")
+
+        # An application that names every icon update differently, as Chromium's do, overflows the
+        # shell's icon cache. The icons of items that never signal must survive that.
+        session.launch("item-churn", ["/usr/bin/python3", str(artifacts / "churn.py"), str(artifacts / "churn")])
+        session.wait_for(lambda: "churn done" in (artifacts / "item-churn.log").read_text(), "the icon updates", timeout=60)
+        # The drop above left the drawer open.
+        drawer = session.wait_for(lambda: session.layers_named("floaters-menu"), "the drawer after the updates")[0]["geometry"]
+        region = (drawer[0], drawer[1], drawer[0] + drawer[2], drawer[1] + drawer[3])
+        session.wait_for(lambda: find("tray-churned", CHURN_COLORS["last"], region), "the last update's icon")
+        assert find("tray-churned", CHURN_COLORS["still"], region), "a quiet item lost its icon to another item's updates"
+
         for path in artifacts.glob("*.log"):
             log = path.read_text(errors="replace")
             assert "panicked at" not in log and "Validation Error" not in log, path
-        print(f"PASS tray pins, drawer, activation, item menus, unpinning and dragging. Artifacts: {artifacts}")
+        print(f"PASS tray pins, drawer, activation, item menus, unpinning, dragging and icon updates. Artifacts: {artifacts}")
     finally:
         session.close()
 
