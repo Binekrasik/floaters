@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check tiled window resizing, resistance, swapping and gliding with real clients, headless."""
+"""Check tiled window resizing, resistance, swapping and untiling with real clients, headless."""
 import argparse
 import importlib.util
 from pathlib import Path
@@ -117,6 +117,7 @@ def check(desktop, title):
     x, y, width, height = desktop.work
     # Colours are sampled at `row`, away from the cursor at `hold`.
     middle, row, hold, bar = width // 2, y + height * 3 // 4, y + height // 2, y + 16
+    floating = desktop.geometry("blue")
     for name, action in (("red", "snap_left"), ("blue", "snap_right")):
         desktop.compositor.request({"type": "action", "window": desktop.ids[name], "action": action})
     desktop.settle()
@@ -143,19 +144,19 @@ def check(desktop, title):
 
     # A short drag barely moves a tile and returns it.
     grab = divider // 2
-    desktop.drag((grab, bar), (grab + 48, bar))
+    desktop.drag((grab, bar), (grab + 96, bar))
     left, _ = desktop.span(desktop.capture(f"{title}-resisting"), "red", row)
-    assert 22 <= left <= 27, ("48 px of pointer travel should show as 24", left)
+    assert 22 <= left <= 27, ("96 px of pointer travel should show as 24", left)
     desktop.release()
     desktop.settle()
     assert_tiles(desktop, divider, "red", "blue")
 
-    # A longer one comes loose, and still changes nothing until it is released.
+    # A longer one comes loose, and still changes nothing until it is released over another tile.
     desktop.drag((grab, bar), (grab + 180, bar + 200))
     left, _ = desktop.span(desktop.capture(f"{title}-loose"), "red", row)
     assert abs(left - 180) <= 2, left
     for step in range(1, 9):
-        desktop.input(type="motion", x=grab + 180 + (width * 3 // 4 - grab - 180) * step / 8, y=bar + 200)
+        desktop.input(type="motion", x=grab + 180 + (divider - 60 - 180) * step / 8, y=bar + 200 - 20 * step)
         time.sleep(0.02)
     time.sleep(0.3)
     desktop.capture(f"{title}-over-target")
@@ -165,6 +166,17 @@ def check(desktop, title):
     assert desktop.compositor.snapshot()["animating"], "the swap should glide"
     desktop.settle()
     desktop.wait_painted(f"{title}-swapped", dict(blue=(0, divider), red=(divider, width)), row)
+
+    # Released where no tile pulls on it, a window floats under the pointer in its old size.
+    desktop.drag((grab, bar), (grab + 180, bar + 200))
+    desktop.release()
+    window = desktop.window("blue")
+    assert window["placement"] == "floating" and window["geometry"][2:] == floating[2:], (floating, window)
+    left, top, w, h = window["geometry"]
+    assert left <= grab + 180 < left + w and top == y + 200, window
+    assert desktop.window("red")["placement"] == "snapped"
+    desktop.settle()
+    desktop.capture(f"{title}-untiled")
 
 
 def main():
@@ -198,7 +210,7 @@ def main():
             for window in desktop.ids.values():
                 compositor.request({"type": "action", "window": window, "action": "close"})
             compositor.wait_for(lambda: not compositor.snapshot()["windows"], "clients closing")
-            print(f"{title}: resizing, resistance and swapping passed", flush=True)
+            print(f"{title}: resizing, resistance, swapping and untiling passed", flush=True)
         assert not re.search(r"Validation Error|VUID-|panicked at", log.read_text()), "compositor error"
         print(f"PASS: {artifacts}")
     finally:

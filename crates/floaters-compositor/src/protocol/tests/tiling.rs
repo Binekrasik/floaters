@@ -1,4 +1,4 @@
-//! Tiled windows resize at shared edges and trade places when dragged, and stay tiled throughout.
+//! Tiled windows resize at shared edges, trade places when dragged, and float when dropped between.
 use super::{resizing::*, *};
 use floaters_core::{Placement, Snap};
 use smithay::{
@@ -160,19 +160,19 @@ fn a_dragged_tile_resists_follows_and_swaps_only_on_release() -> anyhow::Result<
     test.press(LEFT, 300.0, 16.0);
     test.state.motion((304.0, 16.0).into(), 3);
     assert_eq!(test.drawn_x(test.left, now), 0.0, "a click's jitter");
-    test.state.motion((348.0, 16.0).into(), 3);
+    test.state.motion((396.0, 16.0).into(), 3);
     assert_eq!(test.drawn_x(test.left, now), 24.0, "held back");
     test.state.motion((500.0, 16.0).into(), 3);
     assert_eq!(test.drawn_x(test.left, now), 200.0, "loose");
     assert!(
         test.state.animations.tiling_preview.is_none(),
-        "over its own tile"
+        "nothing holds it"
     );
     // The window keeps following the pointer while something else is configured.
     test.state.configure_windows();
     assert_eq!(test.drawn_x(test.left, now), 200.0);
     test.state.motion((892.0, 16.0).into(), 3);
-    assert_eq!(test.drawn_x(test.left, now), 616.0, "drawn in");
+    assert_eq!(test.drawn_x(test.left, now), 637.0, "drawn in");
     assert!(test.state.animations.tiling_preview.is_some());
     assert_eq!(
         test.tile(test.left),
@@ -188,7 +188,7 @@ fn a_dragged_tile_resists_follows_and_swaps_only_on_release() -> anyhow::Result<
     assert!(test.state.animations.tiling_preview.is_none());
     let now = Instant::now();
     let (dragged, displaced) = (test.drawn_x(test.left, now), test.drawn_x(test.right, now));
-    assert!((616.0..=640.0).contains(&dragged), "{dragged}");
+    assert!((636.0..=640.0).contains(&dragged), "{dragged}");
     assert!(displaced > 0.0, "the other window glides too: {displaced}");
     let settled = now + Duration::from_secs(1);
     assert_eq!(test.drawn_x(test.left, settled), 640.0);
@@ -201,7 +201,7 @@ fn tiles_dropped_at_home_or_interrupted_glide_back() -> anyhow::Result<()> {
     for ending in ["release", "cancel"] {
         let mut test = tiles(true)?;
         test.press(LEFT, 300.0, 16.0);
-        test.state.motion((500.0, 16.0).into(), 3);
+        test.state.motion((450.0, 16.0).into(), 3);
         match ending {
             "release" => test.state.button(LEFT, ButtonState::Released, 4),
             _ => test.state.cancel_pointer_input(),
@@ -219,6 +219,40 @@ fn tiles_dropped_at_home_or_interrupted_glide_back() -> anyhow::Result<()> {
             0.0,
             "{ending}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tile_released_where_nothing_holds_it_floats_under_the_pointer() -> anyhow::Result<()> {
+    let slot = TouchSlot::from(Some(0));
+    for touch in [false, true] {
+        let mut test = tiles(true)?;
+        if touch {
+            test.state.touch_down(slot, (320.0, 16.0).into(), 1);
+            test.state.touch_motion(slot, (640.0, 316.0).into(), 2);
+        } else {
+            test.press(LEFT, 320.0, 16.0);
+            test.state.motion((640.0, 316.0).into(), 3);
+        }
+        assert_eq!(test.tile(test.left).0, Placement::Snapped(Snap::Left));
+        if touch {
+            test.state.touch_up(slot, 3);
+        } else {
+            test.state.button(LEFT, ButtonState::Released, 4);
+        }
+        // The pointer keeps the middle of the 200 px wide window and its height in the title bar.
+        assert_eq!(
+            test.tile(test.left),
+            (Placement::Floating, [540, 300, 200, 200])
+        );
+        assert_eq!(
+            test.tile(test.right),
+            (Placement::Snapped(Snap::Right), [640, 0, 640, 800])
+        );
+        let now = Instant::now();
+        assert!(test.drawn_x(test.left, now) < 540.0, "it glides there");
+        assert_eq!(test.drawn_x(test.left, now + Duration::from_secs(1)), 540.0);
     }
     Ok(())
 }

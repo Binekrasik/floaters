@@ -312,27 +312,26 @@ impl WindowManager {
         }
         Ok(true)
     }
-    /// Where the tiled window `id` would go when dropped at a point on `output`: the topmost other
-    /// tile there, or else the free half or quarter there. A half takes a free quarter only when
-    /// its half isn't free. `None` over the window's own tile and outside the work area.
-    pub fn tile_drop(&self, id: WindowId, output: OutputId, x: f64, y: f64) -> Option<TileDrop> {
-        let (window, own, _) = self.snapped(id).ok()?;
-        let area = self.work_area(output)?;
-        if !area.contains(x, y) || (window.output == output && window.geometry.contains(x, y)) {
-            return None;
-        }
-        if let Some((occupant, snap)) = self
+    /// Every place on `output` that the tiled window `id` can move to, besides its own: the tiles
+    /// of other visible windows, topmost first, then the free halves and quarters. A half takes a
+    /// free quarter only when its half isn't free, and a quarter never takes a half.
+    /// Empty when `id` isn't tiled.
+    pub fn tile_drops(&self, id: WindowId, output: OutputId) -> Vec<TileDrop> {
+        let Ok((window, own, _)) = self.snapped(id) else {
+            return Vec::new();
+        };
+        let is_own = |snap| window.output == output && snap == own;
+        let mut drops: Vec<_> = self
             .visible_tiles(output)
             .rev()
-            .find(|(w, _)| w.id != id && w.geometry.contains(x, y))
-        {
-            return Some(TileDrop {
+            .filter(|(w, snap)| w.id != id && !is_own(*snap))
+            .map(|(w, snap)| TileDrop {
                 output,
                 snap,
-                geometry: occupant.geometry,
-                occupant: Some(occupant.id),
-            });
-        }
+                geometry: w.geometry,
+                occupant: Some(w.id),
+            })
+            .collect();
         let halves = [Snap::Left, Snap::Right];
         let quarters = [
             Snap::TopLeft,
@@ -340,25 +339,28 @@ impl WindowManager {
             Snap::BottomLeft,
             Snap::BottomRight,
         ];
-        let at_point = |snaps: &[Snap]| {
-            snaps.iter().find_map(|&snap| {
-                let geometry = self.tile_geometry(output, snap)?;
-                let free = !self
-                    .visible_tiles(output)
-                    .any(|(w, _)| w.id != id && w.geometry.overlaps_by(geometry, 1));
-                (geometry.contains(x, y) && free).then_some(TileDrop {
-                    output,
-                    snap,
-                    geometry,
-                    occupant: None,
-                })
-            })
-        };
-        halves
-            .contains(&own)
-            .then(|| at_point(&halves))
-            .flatten()
-            .or_else(|| at_point(&quarters))
+        let is_half = halves.contains(&own);
+        // The window's own place counts as taken, so that its quarters aren't offered.
+        let mut taken: Vec<_> = drops.iter().map(|drop| drop.geometry).collect();
+        if window.output == output {
+            taken.push(window.geometry);
+        }
+        for snap in halves.into_iter().filter(|_| is_half).chain(quarters) {
+            let Some(geometry) = self.tile_geometry(output, snap) else {
+                continue;
+            };
+            if taken.iter().any(|rect| rect.overlaps_by(geometry, 1)) {
+                continue;
+            }
+            taken.push(geometry);
+            drops.push(TileDrop {
+                output,
+                snap,
+                geometry,
+                occupant: None,
+            });
+        }
+        drops
     }
     /// Moves the tiled window `id` to `drop`, exchanging tiles with the occupant if there is one.
     /// Both stay tiled and keep their floating geometry, focus and stacking.
@@ -550,6 +552,13 @@ mod tests {
         assert_eq!(geometry(&m, id), rect(0, 0, 500, 800));
     }
 
+    fn drop_at(m: &WindowManager, id: WindowId, output: OutputId, x: f64, y: f64) -> TileDrop {
+        m.tile_drops(id, output)
+            .into_iter()
+            .find(|drop| drop.geometry.contains(x, y))
+            .unwrap()
+    }
+
     #[test]
     fn dropping_a_tile_on_another_swaps_them() {
         let mut m = desktop();
@@ -557,8 +566,7 @@ mod tests {
         let top = tiled(&mut m, Snap::TopRight);
         m.resize_tile(left, rect(0, 0, 600, 800), ResizeEdge::Right)
             .unwrap();
-        assert_eq!(m.tile_drop(left, OUTPUT, 100.0, 100.0), None);
-        let drop = m.tile_drop(left, OUTPUT, 700.0, 100.0).unwrap();
+        let drop = drop_at(&m, left, OUTPUT, 700.0, 100.0);
         assert_eq!(drop.occupant, Some(top));
         let (left_was, top_was) = (geometry(&m, left), geometry(&m, top));
         assert_eq!(drop.geometry, top_was);
@@ -586,20 +594,19 @@ mod tests {
     fn dropping_a_tile_on_free_space_moves_it() {
         let mut m = desktop();
         let id = tiled(&mut m, Snap::Left);
-        let drop = m.tile_drop(id, OUTPUT, 900.0, 700.0).unwrap();
+        let drop = drop_at(&m, id, OUTPUT, 900.0, 700.0);
         assert_eq!((drop.snap, drop.occupant), (Snap::Right, None));
         // With a quarter of that half taken, the other quarter is free.
         let other = tiled(&mut m, Snap::TopRight);
-        let drop = m.tile_drop(id, OUTPUT, 900.0, 700.0).unwrap();
+        let drop = drop_at(&m, id, OUTPUT, 900.0, 700.0);
         assert_eq!((drop.snap, drop.occupant), (Snap::BottomRight, None));
         m.drop_tile(id, drop).unwrap();
         assert_eq!(geometry(&m, id), drop.geometry);
-        let drop = m.tile_drop(other, OUTPUT, 10.0, 700.0).unwrap();
+        let drop = drop_at(&m, other, OUTPUT, 10.0, 700.0);
         assert_eq!(drop.snap, Snap::BottomLeft, "a quarter stays a quarter");
-        assert_eq!(m.tile_drop(id, OUTPUT, 900.0, 900.0), None);
         // A minimized window doesn't hold its tile.
         m.minimize(other).unwrap();
-        assert_eq!(m.tile_drop(id, OUTPUT, 900.0, 10.0).unwrap().occupant, None);
+        assert_eq!(drop_at(&m, id, OUTPUT, 900.0, 10.0).occupant, None);
     }
 
     #[test]
@@ -607,12 +614,12 @@ mod tests {
         let mut m = desktop();
         m.add_output(OTHER, rect(1001, 0, 800, 600)).unwrap();
         let left = tiled(&mut m, Snap::Left);
-        let there = m.tile_drop(left, OTHER, 1100.0, 100.0).unwrap();
+        let there = drop_at(&m, left, OTHER, 1100.0, 100.0);
         assert_eq!((there.snap, there.occupant), (Snap::Left, None));
         m.drop_tile(left, there).unwrap();
         assert_eq!(geometry(&m, left), rect(1001, 0, 400, 600));
         let right = tiled(&mut m, Snap::Right);
-        let drop = m.tile_drop(right, OTHER, 1100.0, 100.0).unwrap();
+        let drop = drop_at(&m, right, OTHER, 1100.0, 100.0);
         m.drop_tile(right, drop).unwrap();
         assert_eq!(m.window(right).unwrap().output(), OTHER);
         assert_eq!(m.window(left).unwrap().output(), OUTPUT);

@@ -64,6 +64,8 @@ pub(crate) enum MenuAction {
     Activate(u64),
     Minimize(u64),
     ToggleMaximize(u64),
+    /// Returns a tiled window to its floating size.
+    Untile(u64),
     /// Flips whether the window stays above others. The row shows a switch.
     ToggleAlwaysOnTop(u64),
     Close(u64),
@@ -846,6 +848,13 @@ impl Shell {
             icon,
             MenuAction::ToggleMaximize(window.id),
         ));
+        if window.placement == "snapped" && !window.minimized {
+            rows.push(MenuEntry::action(
+                strings.untile.clone(),
+                icons::RESTORE,
+                MenuAction::Untile(window.id),
+            ));
+        }
         let closing = vec![
             MenuEntry::action(
                 strings.close.clone(),
@@ -1130,6 +1139,15 @@ impl Shell {
             }
             MenuAction::ToggleMaximize(window) => {
                 self.window_action(WindowAction::Maximize, Some(window), cx);
+            }
+            MenuAction::Untile(window) => {
+                // Restoring a window that already floats would minimize it.
+                if self
+                    .window(window)
+                    .is_some_and(|window| window.placement == "snapped" && !window.minimized)
+                {
+                    self.window_action(WindowAction::Restore, Some(window), cx);
+                }
             }
             MenuAction::ToggleAlwaysOnTop(window) => {
                 self.window_action(WindowAction::AlwaysOnTop, Some(window), cx);

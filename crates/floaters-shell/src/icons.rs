@@ -48,7 +48,7 @@ icons! {
     MINIMIZE = "minimize";
     /// Maximizes a window.
     MAXIMIZE = "maximize";
-    /// Restores a maximized window.
+    /// Returns a maximized or tiled window to its floating size.
     RESTORE = "restore";
     /// Closes windows.
     CLOSE = "close";

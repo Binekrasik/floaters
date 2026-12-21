@@ -37,7 +37,7 @@ Useful launch options:
 - A window that its client makes a dialog of another (`xdg_toplevel.set_parent` or `WM_TRANSIENT_FOR`) always stacks above it and gives it the focus when it closes. The two minimize and come back together; a dialog minimized on its own returns when its parent is next activated, because applications ignore a window, even its close button, while its dialog is open.
 - Dragging a maximized title bar restores the window under the pointer after 8 logical pixels of travel. Clicks or shorter movements keep its placement.
 - Tiled (snapped) windows resize at the edges they share with other tiles, by dragging within 5 px of the edge on either side or with `Super` + right button anywhere in the window. Every tile along the edge resizes with it and stays tiled. Each workspace on each output has one vertical and one horizontal edge, which start in the middle, stop at the windows' minimum sizes, and return to the middle when a window is tiled onto a workspace without tiles.
-- Dragging a tiled window by its title bar, or with `Super` + left button, and releasing it over another tile swaps the two; over a free half or quarter it moves there, also on another output. A tile holds on to a dragged window for the first 96 px and draws it in when it comes that near to the place below the pointer. Released anywhere else, the window glides back. Dragging never untiles a window: use `Super+Down`, or double-click the title bar twice.
+- Dragging a tiled window by its title bar, or with `Super` + left button, and releasing it over another tile swaps the two; over a free half or quarter it moves there, also on another output. Every such place pulls on the window while it is within 192 px of lining up with it (less for small tiles), strongly when close and not at all at that distance. Released within the pull, the window glides into that place, or back into its own. Released where nothing pulls on it, it floats under the pointer in its previous floating size. `Super+Down` and **Untile** in the window menu do the same in place.
 - Dragging a window to an output edge or corner shows a frosted tiling indicator beneath the window (10 px rounded corners, 200 ms morph/retract, using `[layer_blur]` settings). Snapped windows report all four edges as tiled so CSD clients drop rounded corners.
 - Interactive move/resize cancels on session pause, nested focus loss, or window unmap, releasing buttons, popups, and drag-and-drop transfers.
 
@@ -95,7 +95,7 @@ The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact tas
 | Right-click / `Shift+F10` | Open context menu |
 | Drag pinned button (8+ px) | Reorder pins |
 
-Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_window_menu`) opens a window menu at the pointer, including an **Always on top** toggle. `Super+T` focuses the taskbar for keyboard navigation; `Super+1`..`Super+9` activate the corresponding taskbar button.
+Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_window_menu`) opens a window menu at the pointer, including an **Always on top** toggle and, for a tiled window, **Untile**. `Super+T` focuses the taskbar for keyboard navigation; `Super+1`..`Super+9` activate the corresponding taskbar button.
 
 ### Status area
 

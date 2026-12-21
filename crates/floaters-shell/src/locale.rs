@@ -29,6 +29,7 @@ pub(crate) struct Strings {
     pub(crate) minimize: String,
     pub(crate) maximize: String,
     pub(crate) restore: String,
+    pub(crate) untile: String,
     pub(crate) close: String,
     pub(crate) close_all: String,
     pub(crate) always_on_top: String,

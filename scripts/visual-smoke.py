@@ -513,6 +513,23 @@ class Session:
         self.combination(KEY_ESCAPE)
         self.wait_for(lambda: not self.layers_named("floaters-menu"), "Escape closing the window menu")
 
+        # A tiled window's menu has a row above the switch that returns it to its floating size.
+        floating = self.window()["geometry"]
+        self.action("snap_left")
+        self.wait_for_animations()
+        x, y, _, _ = self.window()["geometry"]
+        self.click(x + 80, y + 16, code=273)
+        self.wait_for(lambda: self.layers_named("floaters-menu"), "the tiled window's menu")
+        time.sleep(0.7)
+        self.capture("shell-tiled-window-menu")
+        self.combination(KEY_END)
+        self.combination(KEY_UP)
+        self.combination(KEY_UP)
+        self.combination(KEY_ENTER)
+        self.wait_for(lambda: self.window()["placement"] == "floating", "the menu untiling the window")
+        self.wait_for_animations()
+        assert self.window()["geometry"] == floating, (floating, self.window())
+
     def layers_named(self, namespace):
         return [layer for layer in self.snapshot()["layers"] if layer["namespace"] == namespace]
 
