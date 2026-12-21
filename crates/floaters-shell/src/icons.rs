@@ -7,8 +7,8 @@
 //! The speaker, microphone and battery are Material Symbols Rounded (Apache License 2.0,
 //! `assets/icons/LICENSE-material-symbols.txt`), instances of the variable font at optical size 20.
 //! Each has the weight that makes its strokes about 1.3 units wide at the size it is drawn: 350
-//! for the speaker, 400 for the microphone and 325 for the battery. The speaker keeps its cone in
-//! the same place at every volume, the microphone uses a wider view box so its height matches the
+//! for the speaker, 400 for the microphone and 325 for the battery. The speaker has the same
+//! cone at every volume, with the waves and the cross as separate badges, the microphone uses a wider view box so its height matches the
 //! speaker and text, and a battery is 17.6 by 9 units with its paths split into the body, `level`
 //! and `badge`. The performance badge is `keyboard_double_arrow_up` at weight 700, reduced to fit
 //! the end of a shortened battery. Both the taskbar and the sound popups draw them through

@@ -58,9 +58,17 @@ pub(crate) fn icon(icon: Icon, side: u32) -> Option<Arc<Image>> {
     cached(&ICONS, (icon.name(), side), || {
         let shapes = shapes(icons::svg(icon)?)?;
         let scale = coordinate(side) / 16.0;
-        let fit = Fit::centred(shapes.iter().map(|shape| &shape.path), scale);
+        let body = shapes.iter().filter(|shape| shape.part != Part::Badge);
+        let body = Fit::centred(body.map(|shape| &shape.path), scale);
         let mut mask = Mask::new(side, side)?;
         for shape in &shapes {
+            // Badges don't affect the body or each other, so what two icons share looks the same in
+            // both. They follow the body's rows to stay level with it.
+            let badge = (shape.part == Part::Badge).then(|| Fit {
+                x: Fit::centred(std::iter::once(&shape.path), scale).x,
+                y: body.y.clone(),
+            });
+            let fit = badge.as_ref().unwrap_or(&body);
             mask.fill_path(
                 &fit.apply(&shape.path)?,
                 shape.rule,
@@ -224,7 +232,8 @@ enum Part {
     Body,
     /// `level`: a battery's charge when full, drawn up to the percentage.
     Level,
-    /// `badge`: the sign beside a battery that names its state.
+    /// `badge` or `badge-outer`: a sign beside the body that names its state, such as a battery's
+    /// bolt or a speaker's waves.
     Badge,
 }
 
@@ -259,7 +268,7 @@ fn collect(group: &usvg::Group, shapes: &mut Vec<Shape>) -> Option<()> {
                     },
                     part: match path.id() {
                         "level" => Part::Level,
-                        "badge" => Part::Badge,
+                        "badge" | "badge-outer" => Part::Badge,
                         _ => Part::Body,
                     },
                 });
@@ -328,8 +337,10 @@ impl Fit {
     }
 }
 
-/// One axis of a [`Fit`]: edges in logical pixels with the pixel each goes to, both ascending. Coordinates between two edges keep their relative place, and those outside move
-/// with the outermost edge.
+/// One axis of a [`Fit`]: edges in logical pixels with the pixel each goes to, both ascending.
+/// Coordinates between two edges keep their relative place, and those outside move with the
+/// outermost edge.
+#[derive(Clone)]
 struct Axis {
     scale: f32,
     edges: Vec<(f32, f32)>,
@@ -601,6 +612,34 @@ mod tests {
         assert!((1.1..1.4).contains(&weight(1.0)), "{}", weight(1.0));
         assert!((1.4..1.7).contains(&weight(1.2)), "{}", weight(1.2));
         assert!((2.4..2.8).contains(&weight(2.0)), "{}", weight(2.0));
+    }
+
+    #[test]
+    fn every_volume_has_the_same_cone_and_inner_wave() {
+        for side in [15, 16, 18, 19, 20, 23, 24, 26, 28, 30, 32] {
+            let mask = |of| icon(of, side).expect("a bundled symbol");
+            let low = mask(icons::VOLUME_LOW);
+            let medium = mask(icons::VOLUME_MEDIUM);
+            let high = mask(icons::VOLUME_HIGH);
+            let off = mask(icons::VOLUME_OFF);
+            let inked = |mask: &Image, x| column(mask, x).iter().any(|&alpha| alpha > 0);
+            let end = (0..side).rfind(|&x| inked(&low, x)).expect("a cone");
+            for x in 0..=end {
+                for other in [&medium, &high, &off] {
+                    assert_eq!(column(&low, x), column(other, x), "{side}: {x}");
+                }
+            }
+            let end = (0..side).rfind(|&x| inked(&medium, x)).expect("a wave");
+            // The outer wave curls over the inner one, so compare the rows around the middle.
+            let rows = |mask: &Image, x| {
+                let column = column(mask, x);
+                let middle = column.len() / 2;
+                column[middle - 2..middle + 2].to_vec()
+            };
+            for x in 0..=end {
+                assert_eq!(rows(&medium, x), rows(&high, x), "{side}: {x}");
+            }
+        }
     }
 
     #[test]
