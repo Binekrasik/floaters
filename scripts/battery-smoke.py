@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the taskbar's battery indicator against a fake UPower on headless Floaters.
 
-Starts a private bus that stands in for the system bus, serves UPower's display device on it from
-a GIO helper, and runs output-config-smoke.py's isolated headless compositor with the shell. It
-checks that the indicator appears between the clock and the application buttons at the regular
-and compact taskbar heights, follows charge changes, and leaves when the device goes away, as on
-a desktop. Captures of the taskbar's end land in the artifacts directory. It never touches the
+Starts a private bus that stands in for the system bus, serves UPower's display device and the
+power profiles on it from a GIO helper, and runs output-config-smoke.py's isolated headless
+compositor with the shell. It checks that the indicator appears between the clock and the
+application buttons at the regular and compact taskbar heights, follows charge and power profile
+changes, and leaves when the device goes away, as on a desktop. Captures of the taskbar's end land
+in the artifacts directory. It never touches the
 real system or session bus or the running desktop.
 """
 import argparse
@@ -17,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from PIL import ImageChops
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 
@@ -32,6 +35,12 @@ XML = """<node><interface name="org.freedesktop.UPower.Device">
 <property name="Percentage" type="d" access="read"/>
 <property name="State" type="u" access="read"/>
 </interface></node>"""
+PROFILES = "org.freedesktop.UPower.PowerProfiles"
+PROFILES_XML = """<node><interface name="org.freedesktop.UPower.PowerProfiles">
+<property name="ActiveProfile" type="s" access="read"/>
+</interface></node>"""
+PROFILES_PATH = "/org/freedesktop/UPower/PowerProfiles"
+profiles = {"ActiveProfile": GLib.Variant("s", "balanced")}
 PATH = "/org/freedesktop/UPower/devices/DisplayDevice"
 state = {"IsPresent": GLib.Variant("b", True), "Type": GLib.Variant("u", 2),
          "Percentage": GLib.Variant("d", 85.0), "State": GLib.Variant("u", 2)}
@@ -39,12 +48,21 @@ bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
 bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], None,
                     lambda connection, sender, path, interface, name: state[name], None)
 Gio.bus_own_name_on_connection(bus, "org.freedesktop.UPower", Gio.BusNameOwnerFlags.NONE, None, None)
+bus.register_object(PROFILES_PATH, Gio.DBusNodeInfo.new_for_xml(PROFILES_XML).interfaces[0], None,
+                    lambda connection, sender, path, interface, name: profiles[name], None)
+Gio.bus_own_name_on_connection(bus, PROFILES, Gio.BusNameOwnerFlags.NONE, None, None)
 
 def command(channel, condition):
     line = sys.stdin.readline()
     if not line:
         loop.quit()
         return False
+    if line.startswith("profile "):
+        profiles["ActiveProfile"] = GLib.Variant("s", line.split()[1])
+        bus.emit_signal(None, PROFILES_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                        GLib.Variant("(sa{sv}as)", (PROFILES, profiles, [])))
+        print("ok", flush=True)
+        return True
     present, percentage, charge = line.split()
     state["IsPresent"] = GLib.Variant("b", present == "1")
     state["Percentage"] = GLib.Variant("d", float(percentage))
@@ -69,13 +87,16 @@ def load(name):
 
 
 def bar_end(image, height):
-    """The taskbar's right half, where the tray, the status area and the clock sit."""
+    """The taskbar's right half up to the clock, so the minute turning doesn't count as a change."""
     width, total = image.size
-    return image.crop((width // 2, total - height, width, total))
+    return image.crop((width // 2, total - height, width - 100, total))
 
 
 def differs(a, b):
-    return a.size != b.size or a.tobytes() != b.tobytes()
+    """Whether the images differ by more than the step the compositor's dither may add."""
+    if a.size != b.size:
+        return True
+    return any(high > 2 for _, high in ImageChops.difference(a, b).getextrema())
 
 
 def run(profile, artifacts):
@@ -95,10 +116,16 @@ def run(profile, artifacts):
     )
     assert upower.stdout.readline().strip() == "ready", "the fake UPower did not start"
 
-    def set_battery(present, percentage, charge):
-        upower.stdin.write(f"{int(present)} {percentage} {charge}\n")
+    def tell(command):
+        upower.stdin.write(f"{command}\n")
         upower.stdin.flush()
         assert upower.stdout.readline().strip() == "ok"
+
+    def set_battery(present, percentage, charge):
+        tell(f"{int(present)} {percentage} {charge}")
+
+    def set_profile(name):
+        tell(f"profile {name}")
 
     os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
     compositor = smoke.Compositor(profile, artifacts, ("--shell",))
@@ -131,6 +158,18 @@ def run(profile, artifacts):
         set_battery(True, 85, 2)
         back = settle("regular-85-again", 44, absent)
         assert not differs(back, regular), "the indicator came back different"
+        set_profile("power-saver")
+        saver = settle("regular-85-saver", 44, regular)
+        set_profile("performance")
+        performance = settle("regular-85-performance", 44, saver)
+        assert differs(performance, regular), "the performance profile looks balanced"
+        set_battery(True, 85, 1)
+        charging = settle("regular-85-charging", 44, performance)
+        set_profile("balanced")
+        time.sleep(1)
+        assert not differs(settle("regular-85-charging-balanced", 44), charging), "charging hides the profile"
+        set_battery(True, 85, 2)
+        assert not differs(settle("regular-85-balanced", 44, charging), regular), "balanced shows no badge"
         print("regular taskbar: ok")
 
         config = Path(compositor.env["XDG_CONFIG_HOME"]) / "floaters" / "shell.toml"

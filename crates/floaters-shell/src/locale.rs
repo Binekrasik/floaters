@@ -84,6 +84,9 @@ pub(crate) struct Strings {
     pub(crate) battery_discharging: String,
     pub(crate) battery_full: String,
     pub(crate) battery_plugged: String,
+    /// The power profiles the battery names after its charge.
+    pub(crate) power_saver: String,
+    pub(crate) power_performance: String,
     pub(crate) volume_level: String,
     pub(crate) volume_muted: String,
     pub(crate) microphone_level: String,

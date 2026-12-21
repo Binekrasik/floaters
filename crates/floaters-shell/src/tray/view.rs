@@ -162,17 +162,9 @@ pub(crate) fn chevron_mask(physical: u32, stroke: u32, turn: f32) -> Arc<Image> 
 }
 
 fn draw_chevron(physical: u32, stroke: u32, turn: f32) -> Image {
-    use crate::stroke::Point;
     // Arms 3.5 units wide and 2 units tall about the centre, their tips swinging through flat.
     let rise = 2.0 * (1.0 - 2.0 * turn);
-    let arms = vec![crate::stroke::Outline {
-        points: vec![
-            Point::end(4.5, 8.0 + rise),
-            Point::end(8.0, 8.0 - rise),
-            Point::end(11.5, 8.0 + rise),
-        ],
-        knockout: false,
-    }];
+    let arms = [(4.5, 8.0 + rise), (8.0, 8.0 - rise), (11.5, 8.0 + rise)];
     crate::stroke::rasterize(&arms, physical, stroke)
 }
 

@@ -1,9 +1,16 @@
 //! The shell's menu and status icons.
 //!
-//! Every icon follows [`thornyui::menu`]'s icon style: a 16-unit SVG of 1-unit outlines with round
+//! Most icons follow [`thornyui::menu`]'s icon style: a 16-unit SVG of 1-unit outlines with round
 //! caps and joins. Axis-aligned strokes sit on half units, so they cover whole pixels at 16
-//! logical pixels and scale 1 or 2. The taskbar draws its icons through [`crate::stroke`] instead,
-//! which keeps them sharp at any scale.
+//! logical pixels and scale 1 or 2.
+//!
+//! The speaker, microphone and battery are Material Symbols Rounded at weight 400 and optical size
+//! 20 (Apache License 2.0, `assets/icons/LICENSE-material-symbols.txt`), at their design size: the
+//! 20-unit artboard's margin is cropped to 16 units, and the speaker sits in the same place at every
+//! volume. A battery is 17 by 9 units, its paths split into the body, `level` and `badge`. The
+//! performance badge is `keyboard_double_arrow_up` at weight 700, reduced to fit the end of a
+//! shortened battery. The taskbar draws all of them through [`crate::symbol`], which keeps them
+//! sharp at any scale.
 use thornyui::Icon;
 
 macro_rules! icons {
@@ -71,6 +78,14 @@ icons! {
     MICROPHONE = "microphone";
     /// A microphone that is muted or at 0 %.
     MICROPHONE_MUTED = "microphone-muted";
+    /// A battery without a badge.
+    BATTERY = "battery";
+    /// A charging battery: a bolt.
+    BATTERY_CHARGING = "battery-charging";
+    /// A battery in the power saver profile: a plus.
+    BATTERY_SAVER = "battery-saver";
+    /// A battery in the performance profile: two chevrons pointing up.
+    BATTERY_PERFORMANCE = "battery-performance";
 }
 
 /// `icon`'s SVG, when it is one of the shell's icons.

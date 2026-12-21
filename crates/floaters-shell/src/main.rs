@@ -28,6 +28,7 @@ mod status;
 mod stroke;
 mod surface_protocols;
 mod switcher;
+mod symbol;
 mod taskbar;
 mod tray;
 mod wallpaper;
