@@ -1185,7 +1185,7 @@ impl Scene<'_> {
                 !self.effects_suspended,
             );
             let source = snapshot.rect.expect("live snapshot has window bounds");
-            let visual = if viewport.is_some() {
+            let visual = if viewport.is_some() && !self.animations.is_dragged(id) {
                 crate::animations::VisualRect {
                     opacity: visual.opacity,
                     ..source.into()

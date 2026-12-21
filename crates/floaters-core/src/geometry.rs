@@ -132,6 +132,10 @@ impl SizeConstraints {
         }
         Ok(constraints)
     }
+    /// Minimum width and height.
+    pub(crate) fn minimum(self) -> (u32, u32) {
+        (self.min_width, self.min_height)
+    }
     pub(crate) fn constrain(self, geometry: Rect, edge: ResizeEdge) -> Rect {
         let width = geometry.width.clamp(self.min_width, self.max_width);
         let height = geometry.height.clamp(self.min_height, self.max_height);
@@ -196,6 +200,30 @@ impl ResizeEdge {
     }
     fn moves_top(self) -> bool {
         matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+    /// Whether the edge includes the left, right, top and bottom side.
+    pub(crate) fn sides(self) -> [bool; 4] {
+        [
+            self.moves_left(),
+            matches!(self, Self::Right | Self::TopRight | Self::BottomRight),
+            self.moves_top(),
+            matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight),
+        ]
+    }
+    /// The edge made of the given left, right, top and bottom sides, or `None` without any.
+    /// Left wins over right and top over bottom.
+    pub(crate) fn from_sides(sides: [bool; 4]) -> Option<Self> {
+        match sides {
+            [true, _, true, _] => Some(Self::TopLeft),
+            [true, _, _, true] => Some(Self::BottomLeft),
+            [true, ..] => Some(Self::Left),
+            [_, true, true, _] => Some(Self::TopRight),
+            [_, true, _, true] => Some(Self::BottomRight),
+            [_, true, ..] => Some(Self::Right),
+            [_, _, true, _] => Some(Self::Top),
+            [_, _, _, true] => Some(Self::Bottom),
+            [false, false, false, false] => None,
+        }
     }
 }
 

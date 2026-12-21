@@ -6,6 +6,7 @@ use crate::{
         content_origin, content_size_matches, surface_geometry, title_height,
         window_content_viewport, window_geometry_origin,
     },
+    tiling::TileDrag,
 };
 use floaters_core::Snap;
 use floaters_core::{Placement, Rect, ResizeEdge, WindowId};
@@ -76,6 +77,18 @@ impl Interaction {
 
     pub(crate) fn is_moving(&self, id: WindowId) -> bool {
         self.id == id && self.edge.is_none()
+    }
+
+    /// The drag of a tiled window with the pointer at `position`, once it has moved further than a
+    /// click does.
+    fn tile_drag(&self, position: Point<f64, Logical>) -> Option<TileDrag> {
+        (self.moved && self.edge.is_none() && matches!(self.placement, Placement::Snapped(_)))
+            .then_some(TileDrag {
+                id: self.id,
+                grabbed: self.geometry,
+                start: self.pointer,
+                position,
+            })
     }
 
     pub(crate) fn reanchor(&mut self, id: WindowId, geometry: Rect, pointer: Point<f64, Logical>) {
@@ -904,21 +917,16 @@ impl State {
             let (rect, window_point) =
                 self.animations
                     .input_coordinates(window.id(), window.geometry(), position, now);
-            if window.placement() == floaters_core::Placement::Maximized
-                && !rect.contains(window_point.x, window_point.y)
+            // Input margins that clients keep around their geometry would cover the next tile's edge.
+            if matches!(
+                window.placement(),
+                Placement::Maximized | Placement::Snapped(_)
+            ) && !rect.contains(window_point.x, window_point.y)
             {
                 continue;
             }
             let origin = content_origin(managed, rect, window.placement());
-            if self.pointer_constraint.is_none()
-                && let Some(hit) = crate::decorations::hit(
-                    rect,
-                    window.placement(),
-                    title_height(&managed.surface, window.placement()),
-                    window_point.x,
-                    window_point.y,
-                )
-            {
+            if let Some(hit) = self.decoration_at(window, managed, rect, window_point) {
                 return Some(SurfaceTarget::Decoration(window.id(), hit));
             }
             if viewport.is_some()
@@ -955,6 +963,30 @@ impl State {
             })
     }
 
+    /// What the compositor owns at `point` of a window drawn at `rect`. Clients aren't told which
+    /// of their tiled edges can move, so the edges between tiles belong to the compositor whoever
+    /// draws the decorations.
+    fn decoration_at(
+        &self,
+        window: &floaters_core::Window,
+        managed: &crate::protocol::ManagedWindow,
+        rect: Rect,
+        point: Point<f64, Logical>,
+    ) -> Option<crate::decorations::Hit> {
+        if self.pointer_constraint.is_some() {
+            return None;
+        }
+        let placement = window.placement();
+        if matches!(placement, Placement::Snapped(_))
+            && let Some(edge) = crate::decorations::border_edge(rect, point.x, point.y)
+                .and_then(|edge| self.policy.resizable_edge(window.id(), edge))
+        {
+            return Some(crate::decorations::Hit::Resize(edge));
+        }
+        let title = title_height(&managed.surface, placement);
+        crate::decorations::hit(rect, placement, title, point.x, point.y)
+    }
+
     /// The target of a touch or stylus press at `position`.
     ///
     /// Fingers and pens are less precise than a mouse, so floating windows also resize from an
@@ -979,6 +1011,7 @@ impl State {
                             self.animations
                                 .input_coordinates(id, window.geometry(), position, now);
                         crate::decorations::coarse_edge(rect, point.x, point.y)
+                            .and_then(|edge| self.policy.resizable_edge(id, edge))
                     })
                     .unwrap_or(edge);
                 return Some(SurfaceTarget::Decoration(
@@ -1331,6 +1364,7 @@ impl State {
     pub(crate) fn cancel_pointer_input(&mut self) {
         if let Some(interaction) = self.interaction.take() {
             self.set_resizing(interaction.id, false);
+            self.return_tile(interaction.id);
             self.mark_ipc_dirty();
         }
         if self.animations.tiling_preview.take().is_some() {
@@ -1643,7 +1677,9 @@ impl State {
             && let Some(interaction) = self.interaction.take()
         {
             self.set_resizing(interaction.id, false);
-            if interaction.edge.is_none() && interaction.moved {
+            if let Some(drag) = interaction.tile_drag(self.pointer_location) {
+                self.release_tile(&drag);
+            } else if interaction.edge.is_none() && interaction.moved {
                 self.snap_at_pointer(interaction.id);
             }
             self.sync_animations();
@@ -1825,7 +1861,12 @@ impl State {
             .rect(id, window.geometry(), std::time::Instant::now())
             .rounded_rect()
             .unwrap_or(window.geometry());
-        let edge = (button == 0x111).then(|| resize_corner(geometry, self.pointer_location));
+        // A tile resizes from wherever it is grabbed, at the edges it shares with other tiles.
+        let edge = (button == 0x111).then(|| {
+            self.policy
+                .divider_edge(id)
+                .unwrap_or_else(|| resize_corner(geometry, self.pointer_location))
+        });
         self.focus(id);
         self.start_interaction(
             id,
@@ -1878,10 +1919,9 @@ impl State {
     fn tiling_zone_at(&self, position: Point<f64, Logical>) -> Option<(Action, Rect)> {
         let (output, area) = self.output_at(position)?;
         let action = tiling_action(area, position)?;
-        let work_area = self.policy.work_area(output)?;
         let target = match action {
-            Action::Snap(snap) => snap.geometry(work_area),
-            Action::Maximize => work_area,
+            Action::Snap(snap) => self.policy.tile_geometry(output, snap)?,
+            Action::Maximize => self.policy.work_area(output)?,
             _ => unreachable!("tiling actions only snap or maximize"),
         };
         Some((action, target))
@@ -1895,20 +1935,27 @@ impl State {
         let Some(window) = self.policy.window(interaction.id).filter(|window| {
             interaction.edge.is_none()
                 && interaction.moved
-                && window.placement() == Placement::Floating
+                && window.placement() == interaction.placement
                 && self.policy.is_visible(window.id())
         }) else {
             self.animations.tiling_preview = None;
             return;
         };
-        let zone = self.tiling_zone().map(|(_, rect)| rect);
+        let (output, zone) = if let Some(drag) = interaction.tile_drag(self.pointer_location) {
+            self.tile_drop(&drag)
+                .map_or((window.output(), None), |drop| {
+                    (drop.output, Some(drop.geometry))
+                })
+        } else {
+            (window.output(), self.tiling_zone().map(|(_, rect)| rect))
+        };
         let visual = self.animations.rect(window.id(), window.geometry(), now);
         if let Some(preview) = &mut self.animations.tiling_preview {
-            preview.retarget(window.output(), visual, zone, now);
+            preview.retarget(output, visual, zone, now);
         } else if let Some(zone) = zone {
             self.animations.tiling_preview = Some(crate::animations::TilingPreview::new(
                 window.id(),
-                window.output(),
+                output,
                 visual,
                 zone,
                 now,
@@ -1989,14 +2036,17 @@ impl State {
         if self.is_locked()
             || self.is_window_operation_active()
             || placement == floaters_core::Placement::Fullscreen
-            || (edge.is_some() && placement != floaters_core::Placement::Floating)
         {
             return;
         }
+        let Some(edge) = self.interaction_edge(id, edge) else {
+            return;
+        };
         let visual = self
             .animations
             .rect(id, window.geometry(), std::time::Instant::now());
-        let geometry = visual.rounded_rect().unwrap_or(window.geometry());
+        let settled = window.geometry();
+        let geometry = visual.rounded_rect().unwrap_or(settled);
         if placement == Placement::Floating
             && geometry != window.geometry()
             && let Err(error) = self.policy.move_resize(id, window.output(), geometry)
@@ -2009,6 +2059,9 @@ impl State {
                 .window(id)
                 .expect("interaction window exists")
                 .geometry()
+        } else if edge.is_some() {
+            // Dividers move from where they are, not from where an animation shows them.
+            settled
         } else {
             geometry
         };
@@ -2026,7 +2079,62 @@ impl State {
         self.motion(self.pointer_location, self.clock.now().as_millis());
     }
 
+    /// The edge an interaction started with `edge` resizes, where `Some(None)` is a move. `None`
+    /// means the window can't be resized there.
+    #[expect(
+        clippy::option_option,
+        reason = "the inner option is the move or resize of an interaction"
+    )]
+    pub(crate) fn interaction_edge(
+        &self,
+        id: WindowId,
+        edge: Option<ResizeEdge>,
+    ) -> Option<Option<ResizeEdge>> {
+        match edge {
+            Some(edge) => self.policy.resizable_edge(id, edge).map(Some),
+            None => Some(None),
+        }
+    }
+
+    /// Windows whose geometry follows the pointer: the dragged one, or every tile beside the
+    /// divider being moved.
+    pub(crate) fn interactive_windows(&self) -> Vec<WindowId> {
+        let Some(id) = self
+            .interaction
+            .as_ref()
+            .map(|interaction| interaction.id)
+            .or_else(|| self.touch.resized_tile())
+        else {
+            return Vec::new();
+        };
+        let resizing = self
+            .interaction
+            .as_ref()
+            .is_none_or(|interaction| interaction.edge.is_some());
+        let tiles = if resizing {
+            self.policy.tile_group(id)
+        } else {
+            Vec::new()
+        };
+        if tiles.is_empty() { vec![id] } else { tiles }
+    }
+
+    /// Tells `id` that an interactive resize starts, along with the tiles that resize with it, or
+    /// tells every window that it ended.
     pub(crate) fn set_resizing(&self, id: WindowId, resizing: bool) {
+        if !resizing {
+            for id in self.windows.keys() {
+                self.send_resizing(*id, false);
+            }
+            return;
+        }
+        self.send_resizing(id, true);
+        for tile in self.policy.tile_group(id) {
+            self.send_resizing(tile, true);
+        }
+    }
+
+    fn send_resizing(&self, id: WindowId, resizing: bool) {
         if let Some(window) = self.windows.get(&id)
             && let crate::window::WindowSurface::Wayland(surface) = &window.surface
         {
@@ -2054,6 +2162,18 @@ impl State {
         let Some(dy) = rounded_i32(delta.y) else {
             return;
         };
+        if let Some(edge) = interaction.edge
+            && matches!(interaction.placement, Placement::Snapped(_))
+        {
+            if let Some(rect) = interaction_geometry(interaction.geometry, dx, dy, Some(edge)) {
+                self.resize_tile(id, rect, edge);
+            }
+            return;
+        }
+        if let Some(drag) = interaction.tile_drag(self.pointer_location) {
+            self.drag_tile(&drag);
+            return;
+        }
         let mut restored = false;
         if interaction.placement != Placement::Floating {
             if delta.x.hypot(delta.y) < RESTORE_DRAG_THRESHOLD {

@@ -32,6 +32,7 @@ mod stylus;
 mod surface_scale;
 mod switcher;
 mod switcher_content;
+mod tiling;
 mod toplevel_drag;
 mod toplevel_icon;
 mod viewporter;

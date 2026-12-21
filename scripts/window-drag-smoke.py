@@ -234,6 +234,24 @@ def check_constrained_title_click(session, name, placement):
     time.sleep(0.4)
 
 
+def check_tile_drag(session, name):
+    before = session.window()["geometry"]
+    x, y = before[0] + before[2] // 2, before[1] + 20
+    session.motion(x, y)
+    session.button(True)
+    for step in range(1, 7):
+        session.motion(x + step * 10, y + step * 10)
+        time.sleep(0.03)
+    session.button(False)
+    session.wait_for_animations()
+    window = session.window()
+    assert window["geometry"] == before and window["placement"] == "snapped", (
+        name, "a tile dropped at home left its tile", window)
+    print(f"{name}: a tile dropped at home returns to it", flush=True)
+    session.action("restore")
+    session.wait_for_animations()
+
+
 def check_title_double_click(session, name):
     floating = session.window()["geometry"]
     for placement in ["maximized", "floating"]:
@@ -374,6 +392,9 @@ def main():
                     session.action(action)
                     session.wait_for_animations()
                     check_constrained_title_click(session, name, placement)
+                if placement == "snapped":
+                    check_tile_drag(session, name)
+                    continue
                 before = session.window()["geometry"]
                 x, y = before[0] + before[2] // 2, before[1] + 20
                 session.motion(x, y)

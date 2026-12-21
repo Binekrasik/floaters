@@ -31,12 +31,17 @@ pub enum PolicyError {
     /// Minimum or maximum window dimensions are inconsistent or exceed the coordinate range.
     #[error("invalid size constraints")]
     InvalidSizeConstraints,
+    /// The operation needs a snapped window.
+    #[error("window is not tiled")]
+    NotTiled,
 }
 
 mod geometry;
+mod tiles;
 mod windows;
 
 pub use geometry::{Rect, ResizeEdge, SizeConstraints};
+pub use tiles::TileDrop;
 pub use windows::{
     CASCADE_STEP, OutputId, Placement, Snap, Window, WindowId, WindowManager, WorkspaceId,
 };

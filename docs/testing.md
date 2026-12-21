@@ -64,6 +64,7 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/touch-stylus-smoke.py` | Touch and stylus input, title-bar drags, and stylus acceleration | Vulkan render node |
 | `scripts/xwayland-smoke.py` | X11 launch, keyboard, menus, bidirectional clipboard, work areas, GLX acceleration, Xwayland crash cleanup | `cage`, `grim`, Xwayland, `glxinfo`, `glxgears`, `gio`, `xprop`, Pillow, GTK 3 |
 | `scripts/window-drag-smoke.py` | Wayland/X11 title-bar drags, tiling zones, retraction, offscreen drags, and hover suppression | `cage`, `grim`, Xwayland, Pillow, GTK 3 |
+| `scripts/tiling-smoke.py` | Tiled windows: shared-edge and `Super+right-drag` resizing, drag resistance, swapping | Xwayland, Pillow, GTK 3 |
 | `scripts/window-resize-smoke.py` | All 8 resize cursors/directions on SSD, GTK 3/4, and libadwaita CSD, `Super+right-drag`, size limits | `cage`, `grim`, Xwayland, `xprop`, Pillow, GTK 3/4, libadwaita |
 | `scripts/pointer-lock-smoke.py` | Wayland and X11 SDL2 pointer lock and unaccelerated relative motion | `cage`, Xwayland, SDL2 |
 | `scripts/chromium-decoration-smoke.py` | Wayland session inheritance and CSD maximize/restore in Chromium | `cage`, `grim`, `chromium-browser`, `gio`, `gsettings` |

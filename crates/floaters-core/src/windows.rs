@@ -1,5 +1,6 @@
 //! Single-owner window placement, stacking, focus, workspaces and output migration.
 
+use crate::tiles::{Split, Splits, split_of};
 use crate::{MAX_OUTPUTS, MAX_WINDOWS, PolicyError, Rect, ResizeEdge, SizeConstraints};
 use std::collections::BTreeMap;
 
@@ -11,7 +12,7 @@ pub const CASCADE_STEP: u32 = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputId(pub u32);
 /// Workspace identity. All 256 values are valid.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(pub u8);
 /// Generational identity, opaque to protocol clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,18 +51,18 @@ pub enum Placement {
 /// Managed window policy state.
 #[derive(Debug, Clone)]
 pub struct Window {
-    id: WindowId,
-    output: OutputId,
-    workspace: WorkspaceId,
-    geometry: Rect,
+    pub(crate) id: WindowId,
+    pub(crate) output: OutputId,
+    pub(crate) workspace: WorkspaceId,
+    pub(crate) geometry: Rect,
     restore_geometry: Rect,
-    placement: Placement,
-    fullscreen_restore: Placement,
+    pub(crate) placement: Placement,
+    pub(crate) fullscreen_restore: Placement,
     minimized: bool,
     always_on_top: bool,
     unsized_restore: bool,
     parent: Option<WindowId>,
-    size_constraints: SizeConstraints,
+    pub(crate) size_constraints: SizeConstraints,
 }
 impl Window {
     /// Stable handle until removal.
@@ -111,15 +112,15 @@ impl Window {
     }
 }
 #[derive(Debug, Clone, Copy)]
-struct Output {
+pub(crate) struct Output {
     bounds: Rect,
-    work_area: Rect,
+    pub(crate) work_area: Rect,
 }
 
 #[derive(Debug)]
-struct Slot {
+pub(crate) struct Slot {
     generation: u64,
-    window: Option<Window>,
+    pub(crate) window: Option<Window>,
 }
 
 /// Owns policy state. Stacking order is bottom to top, with always-on-top windows in a band
@@ -130,9 +131,10 @@ struct Slot {
 /// the window it blocks.
 #[derive(Debug)]
 pub struct WindowManager {
-    slots: Vec<Slot>,
+    pub(crate) slots: Vec<Slot>,
     stack: Vec<WindowId>,
-    outputs: BTreeMap<OutputId, Output>,
+    pub(crate) outputs: BTreeMap<OutputId, Output>,
+    pub(crate) splits: Splits,
     workspace: WorkspaceId,
     focused: Option<WindowId>,
     limit: usize,
@@ -144,6 +146,7 @@ impl WindowManager {
             slots: Vec::new(),
             stack: Vec::new(),
             outputs: BTreeMap::new(),
+            splits: Splits::new(),
             workspace: WorkspaceId::default(),
             focused: None,
             limit: window_limit.min(MAX_WINDOWS),
@@ -182,9 +185,12 @@ impl WindowManager {
                 && (window.output == id || !self.outputs.contains_key(&window.output))
             {
                 window.output = id;
-                Self::fit(window, output);
+                let split = split_of(&self.splits, id, window.workspace);
+                Self::fit(window, output, split);
             }
         }
+        self.splits
+            .retain(|(output, _), _| self.outputs.contains_key(output));
         self.repair_focus();
         Ok(())
     }
@@ -253,7 +259,7 @@ impl WindowManager {
             .window
             .as_ref()
     }
-    fn window_mut(&mut self, id: WindowId) -> Result<&mut Window, PolicyError> {
+    pub(crate) fn window_mut(&mut self, id: WindowId) -> Result<&mut Window, PolicyError> {
         self.slots
             .get_mut(id.slot)
             .filter(|slot| slot.generation == id.generation)
@@ -559,18 +565,23 @@ impl WindowManager {
         self.place(id, Placement::Snapped(snap))
     }
     fn place(&mut self, id: WindowId, placement: Placement) -> Result<(), PolicyError> {
-        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        let window = self.window(id).ok_or(PolicyError::UnknownWindow)?;
+        let (output_id, workspace) = (window.output, window.workspace);
         let output = self
             .outputs
-            .get(&output)
+            .get(&output_id)
             .copied()
             .ok_or(PolicyError::UnknownOutput)?;
+        if matches!(placement, Placement::Snapped(_)) {
+            self.reset_unused_split(output_id, workspace);
+        }
+        let split = split_of(&self.splits, output_id, workspace);
         let window = self.window_mut(id)?;
         if window.placement == Placement::Floating {
             window.restore_geometry = window.geometry;
         }
         window.placement = placement;
-        Self::apply_placement(window, output);
+        Self::apply_placement(window, output, split);
         self.focus(id)
     }
     /// Enters fullscreen without changing focus or minimization, or restores the saved placement.
@@ -579,10 +590,11 @@ impl WindowManager {
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
     pub fn set_fullscreen(&mut self, id: WindowId, fullscreen: bool) -> Result<(), PolicyError> {
-        let output = self.window(id).ok_or(PolicyError::UnknownWindow)?.output;
+        let window = self.window(id).ok_or(PolicyError::UnknownWindow)?;
+        let split = split_of(&self.splits, window.output, window.workspace);
         let output = self
             .outputs
-            .get(&output)
+            .get(&window.output)
             .copied()
             .ok_or(PolicyError::UnknownOutput)?;
         let window = self.window_mut(id)?;
@@ -592,7 +604,7 @@ impl WindowManager {
         } else if !fullscreen && window.placement == Placement::Fullscreen {
             window.placement = window.fullscreen_restore;
         }
-        Self::apply_placement(window, output);
+        Self::apply_placement(window, output, split);
         Ok(())
     }
     /// Enters fullscreen on `output`, which becomes the window's output. The geometry it returns
@@ -601,6 +613,12 @@ impl WindowManager {
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
     pub fn fullscreen_on(&mut self, id: WindowId, output: OutputId) -> Result<(), PolicyError> {
+        self.relocate(id, output)?;
+        self.set_fullscreen(id, true)
+    }
+    /// Assigns `id` to `output` without applying its placement there. Its floating geometry keeps
+    /// its position relative to the work area and fits the new one.
+    pub(crate) fn relocate(&mut self, id: WindowId, output: OutputId) -> Result<(), PolicyError> {
         let area = self.work_area(output).ok_or(PolicyError::UnknownOutput)?;
         let window = self.window(id).ok_or(PolicyError::UnknownWindow)?;
         if window.output != output {
@@ -617,7 +635,7 @@ impl WindowManager {
                 .fit_to(window.restore_geometry, area);
             window.output = output;
         }
-        self.set_fullscreen(id, true)
+        Ok(())
     }
     /// Applies interactive geometry immediately and changes placement to floating.
     /// Client size limits apply; position and size are independent of output bounds.
@@ -744,12 +762,14 @@ impl WindowManager {
             .map(|(id, area)| (*id, *area));
         self.outputs.remove(&output);
         if let Some((id, area)) = fallback {
+            self.splits.retain(|(split, _), _| *split != output);
             for slot in &mut self.slots {
                 if let Some(window) = &mut slot.window
                     && window.output == output
                 {
                     window.output = id;
-                    Self::fit(window, area);
+                    let split = split_of(&self.splits, id, window.workspace);
+                    Self::fit(window, area, split);
                 }
             }
         }
@@ -767,18 +787,18 @@ impl WindowManager {
             .map(Window::id);
         self.focused = focused;
     }
-    fn fit(window: &mut Window, output: Output) {
+    fn fit(window: &mut Window, output: Output, split: Split) {
         window.restore_geometry = window
             .size_constraints
             .fit_to(window.restore_geometry, output.work_area);
-        Self::apply_placement(window, output);
+        Self::apply_placement(window, output, split);
     }
-    fn apply_placement(window: &mut Window, output: Output) {
+    pub(crate) fn apply_placement(window: &mut Window, output: Output, split: Split) {
         let area = output.work_area;
         window.geometry = match window.placement {
             Placement::Floating => window.restore_geometry,
             Placement::Maximized => area,
-            Placement::Snapped(snap) => snap.geometry(area),
+            Placement::Snapped(snap) => snap.divided(area, split),
             Placement::Fullscreen => output.bounds,
         };
     }
@@ -788,61 +808,6 @@ fn translated(rect: Rect, dx: i64, dy: i64) -> Option<Rect> {
     let y = i32::try_from(i64::from(rect.y()).checked_add(dy)?).ok()?;
     Rect::new(x, y, rect.width(), rect.height()).ok()
 }
-impl Snap {
-    /// Half or quarter of the supplied work area, with odd pixels assigned to the right and bottom.
-    /// Halves split a landscape area into left and right and a portrait one (taller than wide)
-    /// into top and bottom.
-    #[expect(
-        clippy::missing_panics_doc,
-        reason = "subrectangles of a validated area have positive dimensions and representable edges"
-    )]
-    pub fn geometry(self, area: Rect) -> Rect {
-        let portrait = area.height() > area.width();
-        // Which side the rectangle takes, and whether it spans the area along each axis.
-        let (right, bottom, full_width, full_height) = match self {
-            Self::Left => (false, false, portrait, !portrait),
-            Self::Right => (!portrait, portrait, portrait, !portrait),
-            Self::TopLeft => (false, false, false, false),
-            Self::TopRight => (true, false, false, false),
-            Self::BottomLeft => (false, true, false, false),
-            Self::BottomRight => (true, true, false, false),
-        };
-        let left_width = (area.width() / 2).max(1);
-        let top_height = (area.height() / 2).max(1);
-        let dx = if right {
-            left_width.min(area.width().saturating_sub(1))
-        } else {
-            0
-        };
-        let dy = if bottom {
-            top_height.min(area.height().saturating_sub(1))
-        } else {
-            0
-        };
-        let width = if full_width {
-            area.width()
-        } else if right {
-            area.width() - dx
-        } else {
-            left_width
-        };
-        let height = if full_height {
-            area.height()
-        } else if bottom {
-            area.height() - dy
-        } else {
-            top_height
-        };
-        Rect::new(
-            i32::try_from(i64::from(area.x()) + i64::from(dx)).expect("inside valid area"),
-            i32::try_from(i64::from(area.y()) + i64::from(dy)).expect("inside valid area"),
-            width,
-            height,
-        )
-        .expect("subrectangle of valid area")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

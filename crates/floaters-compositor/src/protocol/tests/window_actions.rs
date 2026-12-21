@@ -143,14 +143,14 @@ fn modifier_resize_respects_placement_and_cancels_when_hidden() -> anyhow::Resul
     logo(&mut state, 125, true);
     for placement in [
         floaters_core::Placement::Maximized,
-        floaters_core::Placement::Snapped(floaters_core::Snap::Left),
         floaters_core::Placement::Fullscreen,
     ] {
         match placement {
             floaters_core::Placement::Maximized => state.policy.maximize(id)?,
-            floaters_core::Placement::Snapped(snap) => state.policy.snap(id, snap)?,
             floaters_core::Placement::Fullscreen => state.policy.set_fullscreen(id, true)?,
-            floaters_core::Placement::Floating => unreachable!("test non-floating placement"),
+            floaters_core::Placement::Snapped(_) | floaters_core::Placement::Floating => {
+                unreachable!("test placements without resizable edges")
+            }
         }
         state.configure_windows();
         state.animations.finish();

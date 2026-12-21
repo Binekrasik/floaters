@@ -313,6 +313,8 @@ struct Tracked {
     output: OutputId,
     native_content: bool,
     transition: Option<Transition>,
+    /// Where a tile is drawn while it is dragged; outranks `transition`.
+    dragged: Option<VisualRect>,
 }
 impl Tracked {
     fn new(window: &floaters_core::Window, visible: bool) -> Self {
@@ -325,6 +327,7 @@ impl Tracked {
             output: window.output(),
             native_content: false,
             transition: None,
+            dragged: None,
         }
     }
     fn unchanged(&self, next: &Self) -> bool {
@@ -336,9 +339,12 @@ impl Tracked {
             && self.minimized == next.minimized
     }
     fn sample(&self, now: Instant) -> VisualRect {
-        self.transition
-            .as_ref()
-            .map_or_else(|| self.rect.into(), |motion| motion.sample(now))
+        self.moving(now).unwrap_or_else(|| self.rect.into())
+    }
+    /// Where the window is drawn while it is dragged as a tile or in transition.
+    fn moving(&self, now: Instant) -> Option<VisualRect> {
+        self.dragged
+            .or_else(|| Some(self.transition.as_ref()?.sample(now)))
     }
 }
 struct Departing {
@@ -377,7 +383,7 @@ impl Animations {
         policy: &WindowManager,
         windows: &mut HashMap<WindowId, crate::protocol::ManagedWindow>,
         minimize_targets: &HashMap<WindowId, Rect>,
-        interaction: Option<WindowId>,
+        interactive: &[WindowId],
         now: Instant,
     ) {
         self.tracked.retain(|id, _| windows.contains_key(id));
@@ -392,7 +398,7 @@ impl Animations {
             };
             let next = Tracked::new(window, policy.is_visible(id));
             if !managed.surface.animates() {
-                self.tracked.insert(id, next);
+                self.track_still(id, next);
                 continue;
             }
             let area = policy.output_bounds(next.output);
@@ -419,7 +425,7 @@ impl Animations {
                 &mut managed.snapshot,
                 minimized,
                 now,
-                interaction == Some(id),
+                interactive.contains(&id),
             );
         }
         self.sync_stack(policy);
@@ -446,7 +452,7 @@ impl Animations {
             edge,
         } = minimized;
         if !self.settings.enabled || self.settings.duration_scale == 0.0 {
-            self.tracked.insert(id, next);
+            self.track_still(id, next);
             return;
         }
         let rect = VisualRect::from(next.rect);
@@ -553,6 +559,47 @@ impl Animations {
         }
         self.tracked.insert(id, next);
     }
+    /// Tracks a window that moves without a transition. A tile being dragged stays in hand unless
+    /// something else moved it.
+    fn track_still(&mut self, id: WindowId, mut next: Tracked) {
+        next.dragged = self
+            .tracked
+            .get(&id)
+            .filter(|old| old.unchanged(&next))
+            .and_then(|old| old.dragged);
+        self.tracked.insert(id, next);
+    }
+    /// Draws the tiled window `id` at `visual` until [`Self::glide`] or a placement change ends it.
+    pub(crate) fn drag_tile(&mut self, id: WindowId, visual: VisualRect) {
+        if let Some(tracked) = self.tracked.get_mut(&id) {
+            tracked.transition = None;
+            tracked.dragged = Some(visual);
+        }
+    }
+    pub(crate) fn is_dragged(&self, id: WindowId) -> bool {
+        self.tracked
+            .get(&id)
+            .is_some_and(|tracked| tracked.dragged.is_some())
+    }
+    /// Starts a transition of `id` from where it is drawn to its tile. When the tile is changing
+    /// too, the next [`Self::sync`] redirects the transition; `output` is the one the tile is on
+    /// by then, so that changing outputs doesn't end it.
+    pub(crate) fn glide(&mut self, id: WindowId, output: OutputId, now: Instant) {
+        if let Some(tracked) = self.tracked.get_mut(&id) {
+            let from = tracked.sample(now);
+            tracked.dragged = None;
+            tracked.output = output;
+            tracked.native_content = false;
+            tracked.transition = (self.settings.enabled && self.settings.duration_scale > 0.0)
+                .then(|| Transition {
+                    settings: self.settings.clone(),
+                    from,
+                    to: tracked.rect.into(),
+                    started: now,
+                    kind: TransitionKind::Placement,
+                });
+        }
+    }
     fn take_departing(&mut self, id: WindowId) -> Option<Departing> {
         self.departing
             .iter()
@@ -618,11 +665,15 @@ impl Animations {
     pub(crate) fn rect(&self, id: WindowId, rect: Rect, now: Instant) -> VisualRect {
         self.tracked
             .get(&id)
-            .and_then(|old| old.transition.as_ref())
-            .map_or_else(|| rect.into(), |motion| motion.sample(now))
+            .and_then(|old| old.moving(now))
+            .unwrap_or_else(|| rect.into())
     }
     pub(crate) fn content_viewport(&self, id: WindowId, now: Instant) -> Option<Rect> {
-        let transition = self.tracked.get(&id)?.transition.as_ref()?;
+        let tracked = self.tracked.get(&id)?;
+        if tracked.dragged.is_some() {
+            return None;
+        }
+        let transition = tracked.transition.as_ref()?;
         if transition.kind.resizes_maximized() && !transition.finished(now) {
             transition.sample(now).rounded_rect()
         } else {
@@ -716,6 +767,7 @@ impl Animations {
     pub(crate) fn finish(&mut self) {
         for old in self.tracked.values_mut() {
             old.transition = None;
+            old.dragged = None;
         }
         self.tiling_preview = None;
     }
@@ -758,13 +810,9 @@ impl State {
     pub(crate) fn sync_animations(&mut self) {
         let now = Instant::now();
         let targets = self.taskbar_targets();
-        self.animations.sync(
-            &self.policy,
-            &mut self.windows,
-            &targets,
-            self.interaction.as_ref().map(|interaction| interaction.id),
-            now,
-        );
+        let interactive = self.interactive_windows();
+        self.animations
+            .sync(&self.policy, &mut self.windows, &targets, &interactive, now);
         self.sync_tiling_preview_and_timer(now);
     }
     /// Fast path for interactive moves that only changed `id`'s position on its current output.
@@ -1818,6 +1866,7 @@ mod tests {
                 workspace: WorkspaceId(0),
                 output: OutputId(1),
                 native_content: false,
+                dragged: None,
                 transition: Some(Transition {
                     settings: crate::config::schema::Animations::default(),
                     from: VisualRect::from(rect).inset(OPEN_SCALE).faded(),

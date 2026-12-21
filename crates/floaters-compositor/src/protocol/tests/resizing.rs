@@ -216,7 +216,7 @@ fn restoring_maximized_keeps_delayed_client_input_native_and_clipped() -> anyhow
             &state.policy,
             &mut state.windows,
             &HashMap::new(),
-            None,
+            &[],
             Instant::now() + std::time::Duration::from_secs(1),
         );
         state.configure_windows();

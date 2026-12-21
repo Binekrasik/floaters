@@ -3,6 +3,7 @@ use crate::{
     actions::Action,
     input::{SurfaceTarget, interaction_geometry, restored_drag_geometry, rounded_i32},
     protocol::State,
+    tiling::TileDrag,
 };
 use floaters_core::{Placement, Rect, WindowId};
 use smithay::{
@@ -15,7 +16,7 @@ use std::{collections::HashMap, time::Instant};
 
 /// Maximum simultaneous touch slots tracked to bound memory and client state.
 const MAX_TOUCH_SLOTS: usize = 32;
-/// Minimum drag distance before a maximized or snapped window restores during a touch drag.
+/// Minimum drag distance before a touch drag restores a maximized window or moves a tile.
 const TOUCH_RESTORE_THRESHOLD: f64 = 8.0;
 
 #[derive(Clone)]
@@ -76,6 +77,19 @@ impl TouchState {
                     ..
                 } if drag_id == id
             )
+        })
+    }
+
+    /// The tile a finger is resizing, if any.
+    pub(crate) fn resized_tile(&self) -> Option<WindowId> {
+        self.slots.values().find_map(|active| match active.target {
+            TouchSlotTarget::Drag {
+                id,
+                placement: Placement::Snapped(_),
+                edge: Some(_),
+                ..
+            } => Some(id),
+            _ => None,
         })
     }
 
@@ -290,10 +304,24 @@ impl State {
                 }
             }
             TouchSlotTarget::Drag {
-                id, edge, moved, ..
+                id,
+                geometry,
+                start,
+                placement,
+                edge,
+                moved,
             } => {
                 self.set_resizing(id, false);
-                if edge.is_none() && moved {
+                if matches!(placement, Placement::Snapped(_)) {
+                    if self.animations.is_dragged(id) {
+                        self.release_tile(&TileDrag {
+                            id,
+                            grabbed: geometry,
+                            start,
+                            position: active.position,
+                        });
+                    }
+                } else if edge.is_none() && moved {
                     self.snap_at_position(id, active.position);
                 }
                 self.sync_animations();
@@ -336,6 +364,7 @@ impl State {
         }
         for id in drag_ids {
             self.set_resizing(id, false);
+            self.return_tile(id);
         }
         self.end_prompt_touch_move(None, self.clock.now().as_millis());
         if !self.is_window_operation_active() {
@@ -514,15 +543,20 @@ impl State {
         if self.is_locked()
             || self.is_window_operation_active()
             || placement == Placement::Fullscreen
-            || (edge.is_some() && placement != Placement::Floating)
         {
             return TouchSlotTarget::Consumed;
         }
-        let geometry = self
-            .animations
-            .rect(id, window.geometry(), Instant::now())
-            .rounded_rect()
-            .unwrap_or(window.geometry());
+        let Some(edge) = self.interaction_edge(id, edge) else {
+            return TouchSlotTarget::Consumed;
+        };
+        let geometry = if edge.is_some() && placement != Placement::Floating {
+            window.geometry()
+        } else {
+            self.animations
+                .rect(id, window.geometry(), Instant::now())
+                .rounded_rect()
+                .unwrap_or(window.geometry())
+        };
         self.set_resizing(id, edge.is_some());
         TouchSlotTarget::Drag {
             id,
@@ -556,6 +590,23 @@ impl State {
         let (Some(dx), Some(dy)) = (rounded_i32(delta.x), rounded_i32(delta.y)) else {
             return;
         };
+        if matches!(placement, Placement::Snapped(_)) {
+            let grabbed = *geometry;
+            if let Some(edge) = edge {
+                if let Some(rect) = interaction_geometry(grabbed, dx, dy, Some(edge)) {
+                    self.resize_tile(id, rect, edge);
+                }
+            } else if *moved {
+                let start = *start;
+                self.drag_tile(&TileDrag {
+                    id,
+                    grabbed,
+                    start,
+                    position,
+                });
+            }
+            return;
+        }
         if *placement != Placement::Floating {
             if delta.x.hypot(delta.y) < TOUCH_RESTORE_THRESHOLD {
                 return;

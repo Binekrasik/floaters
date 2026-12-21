@@ -15,6 +15,7 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Maximize | 300 ms | Stay opaque; most resizing occurs early, then settles |
 | Restore from maximized | 250 ms | Stay opaque; return to floating bounds along the shared curve |
 | Snap / fullscreen | 200 ms | Shared curve for geometry, 83 ms fade if opacity changes |
+| Tile swap, or a dragged tile returning | 200 ms | Shared curve for geometry |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |
 
 Wayland popups, X11 menus, tooltips, notifications, shell layers, and recovery prompts do not use window animations. Animation timers stop when no transitions are active.
