@@ -95,7 +95,7 @@ sudo ./scripts/install-portal.sh
 | --- | --- |
 | `floaters-compositor` | `floaters` binary: event loop, backends, Wayland protocols, input, scheduling, config |
 | `floaters-core` | Window state, focus, stacking, snapping, workspaces, geometry |
-| `floaters-render` | Animation curves, shadows, render deadlines, frame admission |
+| `floaters-render` | Shadow parameters, render deadlines, frame admission |
 | `floaters-vulkan` | Vulkan renderer, adaptive compute/graphics composition, layer blur, buffer import |
 | `floaters-ipc` | `floatersctl` CLI and versioned JSON IPC protocol |
 | `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |

@@ -1,78 +1,6 @@
-//! Time-based visual policy and bounded frame admission, without GPU resources.
-//! The event-loop owner samples effects independently from input and focus dispatch.
+//! Shadow mask parameters, render deadlines and bounded frame admission, without GPU resources.
 
-use floaters_core::Rect;
 use std::time::Duration;
-
-/// Visual window rectangle in logical pixels, allowing subpixel interpolation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VisualRect {
-    /// Left edge.
-    pub x: f64,
-    /// Top edge.
-    pub y: f64,
-    /// Width.
-    pub width: f64,
-    /// Height.
-    pub height: f64,
-}
-impl From<Rect> for VisualRect {
-    fn from(rect: Rect) -> Self {
-        Self {
-            x: f64::from(rect.x()),
-            y: f64::from(rect.y()),
-            width: f64::from(rect.width()),
-            height: f64::from(rect.height()),
-        }
-    }
-}
-/// Interruptible rectangle animation. Geometry targets are validated by core policy.
-#[derive(Debug, Clone, Copy)]
-pub struct Animation {
-    from: VisualRect,
-    to: VisualRect,
-    started: Duration,
-    duration: Duration,
-}
-impl Animation {
-    /// Starts from the supplied valid rectangle. A zero duration applies immediately.
-    pub fn new(from: Rect, to: Rect, started: Duration, duration: Duration) -> Self {
-        Self {
-            from: from.into(),
-            to: to.into(),
-            started,
-            duration,
-        }
-    }
-    /// Samples smoothstep easing at a monotonic event-loop timestamp.
-    pub fn sample(self, now: Duration) -> VisualRect {
-        let elapsed = now.saturating_sub(self.started);
-        let progress = if self.duration.is_zero() {
-            1.0
-        } else {
-            (elapsed.as_secs_f64() / self.duration.as_secs_f64()).clamp(0.0, 1.0)
-        };
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        let interpolate = |a: f64, b: f64| (b - a).mul_add(eased, a);
-        VisualRect {
-            x: interpolate(self.from.x, self.to.x),
-            y: interpolate(self.from.y, self.to.y),
-            width: interpolate(self.from.width, self.to.width),
-            height: interpolate(self.from.height, self.to.height),
-        }
-    }
-    /// Retargets from the currently displayed rectangle, preserving positional continuity.
-    pub fn retarget(&mut self, target: Rect, now: Duration, duration: Duration) {
-        self.from = self.sample(now);
-        self.to = target.into();
-        self.started = now;
-        self.duration = duration;
-    }
-    /// Returns true once sampling reaches the target.
-    pub fn finished(self, now: Duration) -> bool {
-        now.saturating_sub(self.started) >= self.duration
-    }
-}
 
 /// Cache key for a reusable rounded shadow mask; independent of window position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -210,35 +138,6 @@ mod tests {
         assert!(scheduler.pending());
         assert!(scheduler.complete(latest));
         assert!(!scheduler.needs_frame());
-    }
-    #[test]
-    fn interruption_preserves_current_position() {
-        let a = Rect::new(0, 0, 100, 100).unwrap();
-        let b = Rect::new(100, 100, 200, 200).unwrap();
-        let mut animation = Animation::new(a, b, Duration::ZERO, Duration::from_millis(100));
-        let now = Duration::from_millis(40);
-        let displayed = animation.sample(now);
-        animation.retarget(a, now, Duration::from_millis(80));
-        assert_eq!(animation.sample(now), displayed);
-        assert_eq!(
-            animation.sample(Duration::from_secs(1)),
-            VisualRect::from(a)
-        );
-    }
-    #[test]
-    fn animation_handles_immediate_future_and_extreme_timestamps() {
-        let a = Rect::new(i32::MIN, i32::MIN, 1, 1).unwrap();
-        let b = Rect::new(i32::MAX - 1, i32::MAX - 1, 1, 1).unwrap();
-        let immediate = Animation::new(a, b, Duration::MAX, Duration::ZERO);
-        assert_eq!(immediate.sample(Duration::ZERO), VisualRect::from(b));
-        assert!(immediate.finished(Duration::ZERO));
-        let future = Animation::new(a, b, Duration::MAX, Duration::from_secs(1));
-        assert_eq!(future.sample(Duration::ZERO), VisualRect::from(a));
-        assert!(!future.finished(Duration::ZERO));
-        let long = Animation::new(a, b, Duration::ZERO, Duration::MAX);
-        let visual = long.sample(Duration::MAX);
-        assert_eq!(visual, VisualRect::from(b));
-        assert!(visual.x.is_finite() && visual.y.is_finite());
     }
     #[test]
     fn output_admission_and_failure_are_independent() {
