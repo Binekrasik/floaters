@@ -4,7 +4,10 @@
 //! hover fill that fades in and out where they stand, a darker fill while pressed, and the focus
 //! color around whatever the keyboard selected. Tiles also sink a little under a press, as the
 //! taskbar's buttons do, and follow the pointer while dragged.
-use super::{StartMessage, TileRef, tile_group_layouts, total_height};
+use super::{
+    StartMessage,
+    tiles::{TileRef, tile_group_layouts, total_height},
+};
 use crate::{
     model::preferences::{TileGroup, TileSize},
     ui::layout::{self, TILE_GAP, TILE_UNIT},

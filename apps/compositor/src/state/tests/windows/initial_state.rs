@@ -1,7 +1,10 @@
 //! Fullscreen and maximized requests before and after a toplevel maps, and the outputs a window
 //! is told it is on.
 use crate::state::tests::*;
-use smithay::backend::input::ButtonState;
+use smithay::{
+    backend::input::ButtonState, reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
+    wayland::shell::xdg::XdgShellHandler,
+};
 
 /// A toplevel that has had its initial configure and no buffer yet.
 fn unmapped_toplevel(

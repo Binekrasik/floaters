@@ -229,7 +229,7 @@ impl Decoration {
         if let Some(texture) = &self.title {
             let logical = (width, super::TITLE_HEIGHT.min(height).max(1));
             elements.push(
-                super::texture_in(
+                super::elements::texture_in(
                     (f64::from(x), f64::from(y)),
                     texture,
                     self.title_pixels,

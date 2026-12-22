@@ -2,7 +2,7 @@
 //!
 //! The preview is a sharp translucent gray rectangle with a soft 1 px outline, drawn as
 //! five non-overlapping solid rectangles over a rectangular backdrop blur.
-use super::{Transition, TransitionKind, VisualRect};
+use super::transition::{Transition, TransitionKind, VisualRect};
 use crate::scene::{
     SceneElement,
     blur::{BackdropKey, Backdrops},

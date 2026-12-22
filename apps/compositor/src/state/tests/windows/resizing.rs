@@ -1,6 +1,11 @@
 //! Title-bar moves, border ownership and client resize requests share the compositor's seat handlers.
 use crate::state::tests::*;
-use smithay::{backend::input::ButtonState, input::pointer::CursorIcon};
+use smithay::{
+    backend::input::ButtonState,
+    input::{SeatHandler, pointer::CursorIcon},
+    reexports::{wayland_protocols::xdg::shell::server::xdg_toplevel, wayland_server::Resource},
+    wayland::{compositor, shell::xdg::XdgToplevelSurfaceData},
+};
 
 #[test]
 fn maximizing_configures_the_final_layout_without_stretching_a_delayed_client() -> anyhow::Result<()>

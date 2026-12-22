@@ -1,4 +1,5 @@
 //! Decoration preferences negotiate on the wire and take effect with the client's commit.
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
 use crate::state::tests::*;
 
 fn decoration_configure(events: &[u8], expected: Mode) -> anyhow::Result<u32> {

@@ -10,8 +10,10 @@
 //! Buffers are in the orientation of the display's mode, and `wl_output.transform` tells clients
 //! how to turn them upright.
 use super::{
-    CaptureCache, CaptureSession, CaptureState, CaptureTarget, Crop, FrameHandle, MAX_SESSIONS,
-    Outcome, PendingFrame, SessionHandle, SessionId, SessionLifecycle, validate_shm_buffer,
+    MAX_SESSIONS,
+    handles::{CaptureTarget, FrameHandle, Outcome, SessionHandle, SessionId},
+    session::{CaptureCache, CaptureSession, CaptureState, Crop, PendingFrame, SessionLifecycle},
+    shm::validate_shm_buffer,
 };
 use crate::state::State;
 use floaters_core::OutputId;
@@ -127,13 +129,19 @@ impl CaptureState {
     /// Submits and answers the due copies without a renderer. Returns how many there were.
     #[cfg(test)]
     pub(crate) fn answer_due_copies(&mut self, now: Duration, delivered: bool) -> usize {
+        use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
+
         let mut answered = 0;
         while let Some(id) = self
             .sessions
             .iter()
             .find_map(|(id, session)| (session.next_due_at()? <= now).then_some(*id))
         {
-            self.started(id, now, super::InFlightCapture::ShmWorker { job_id: 0 });
+            self.started(
+                id,
+                now,
+                super::session::InFlightCapture::ShmWorker { job_id: 0 },
+            );
             if let Some(session) = self.sessions.get_mut(&id) {
                 session.in_flight = None;
                 let size = session.buffer_size;
@@ -142,7 +150,7 @@ impl CaptureState {
                         frame.outcome = Outcome::Delivered;
                         frame.resource.ready(now, size);
                     } else {
-                        frame.fail(super::FailureReason::Unknown);
+                        frame.fail(FailureReason::Unknown);
                     }
                 }
             }

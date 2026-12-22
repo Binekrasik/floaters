@@ -1,0 +1,616 @@
+//! Pointer motion, buttons and the cursor they show.
+use super::{
+    interaction::{InteractionSource, RESTORE_DRAG_THRESHOLD},
+    targets::{SurfaceTarget, caption_hover_from},
+};
+use crate::{input::actions::Action, state::State};
+use floaters_core::WindowId;
+use smithay::{
+    backend::input::ButtonState,
+    input::pointer::{ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Point, SERIAL_COUNTER, Serial},
+};
+
+const DOUBLE_CLICK_INTERVAL_MS: u32 = 400;
+
+pub(crate) struct TitleBarClick {
+    id: WindowId,
+    position: Point<f64, Logical>,
+    time: u32,
+}
+
+impl TitleBarClick {
+    fn is_near(&self, position: Point<f64, Logical>) -> bool {
+        let delta = position - self.position;
+        delta.x.hypot(delta.y) < RESTORE_DRAG_THRESHOLD
+    }
+}
+
+impl State {
+    pub(crate) fn update_pointer_cursor(&mut self) {
+        self.update_pointer_cursor_with(None);
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
+    )]
+    fn update_pointer_cursor_with(&mut self, known_target: Option<Option<&SurfaceTarget>>) {
+        if self
+            .popup_grab
+            .as_ref()
+            .is_some_and(smithay::desktop::PopupGrab::has_ended)
+        {
+            self.popup_grab = None;
+        }
+        let invalid_interaction = self.interaction.as_ref().is_some_and(|interaction| {
+            !self.policy.is_visible(interaction.id)
+                || self
+                    .policy
+                    .window(interaction.id)
+                    .is_none_or(|window| window.placement() != interaction.placement)
+        });
+        let hidden_grab = self
+            .pointer_grab_window()
+            .is_some_and(|id| !self.policy.is_visible(id));
+        let hidden_caption = self
+            .caption_grab
+            .is_some_and(|(id, _)| !self.policy.is_visible(id));
+        if invalid_interaction || hidden_grab || hidden_caption {
+            self.cancel_pointer_input();
+        }
+        if self
+            .title_bar_click
+            .as_ref()
+            .is_some_and(|click| !self.policy.is_visible(click.id))
+        {
+            self.title_bar_click = None;
+        }
+        self.cursor_override = self.compositor_cursor_with(known_target);
+        self.update_cursor();
+    }
+
+    /// Drops ungrabbed pointer focus when a non-pointer drag (such as touch) takes over, so
+    /// resting hover does not deliver motion while a window or prompt moves.
+    pub(crate) fn clear_pointer_focus_if_ungrabbed(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer()
+            && !pointer.is_grabbed()
+            && let Some(surface) = pointer.current_focus()
+        {
+            if self.is_x11_surface(&surface) {
+                self.grab_x11_pointer();
+            }
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: self.clock.now().as_millis(),
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    /// A button in secure mode: it reaches the prompt when the pointer is over it, and nothing
+    /// otherwise. No window, decoration or popup reacts.
+    fn secure_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if self.secure.is_moving() {
+            match state {
+                ButtonState::Pressed => {
+                    self.consumed_buttons.insert(button);
+                }
+                ButtonState::Released => {
+                    if self.pointer_buttons.remove(&button)
+                        && let Some(pointer) = self.seat.get_pointer()
+                    {
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                serial: SERIAL_COUNTER.next_serial(),
+                                time,
+                                button,
+                                state,
+                            },
+                        );
+                    }
+                    if self.pointer_buttons.is_empty() {
+                        self.end_prompt_move(time);
+                    }
+                }
+            }
+            return;
+        }
+        if self.secure.is_dragging() {
+            if state == ButtonState::Pressed {
+                self.consumed_buttons.insert(button);
+            }
+            return;
+        }
+        self.isolated_button(button, state, time);
+    }
+
+    /// A button while the session is locked: it reaches the lock surface beneath the pointer,
+    /// which also gets keyboard focus, and nothing otherwise.
+    fn lock_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if state == ButtonState::Pressed
+            && let Some((surface, _)) = self.pointer_focus()
+        {
+            self.lock_surface_pressed(&surface);
+        }
+        self.isolated_button(button, state, time);
+    }
+
+    /// Sends a button to the surface beneath the pointer alone. No window, decoration or popup
+    /// reacts.
+    fn isolated_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        self.motion(self.pointer_location, time);
+        let changed = match state {
+            ButtonState::Pressed => self.pointer_buttons.insert(button),
+            ButtonState::Released => self.pointer_buttons.remove(&button),
+        };
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if !changed {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.button(
+            self,
+            &ButtonEvent {
+                serial,
+                time,
+                button,
+                state,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    pub(crate) fn cancel_pointer_input(&mut self) {
+        if let Some(interaction) = self.interaction.take() {
+            self.set_resizing(interaction.id, false);
+            self.return_tile(interaction.id);
+            self.mark_ipc_dirty();
+        }
+        if self.animations.tiling_preview.take().is_some() {
+            self.request_redraw();
+        }
+        self.caption_grab = None;
+        self.title_bar_click = None;
+        self.release_pointer_constraint();
+        if let Some(mut grab) = self.popup_grab.take() {
+            grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = self.clock.now().as_millis();
+            // Clear drag-and-drop targets before releasing buttons so interruption cannot perform a drop.
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial,
+                    time,
+                },
+            );
+            for button in std::mem::take(&mut self.pointer_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            pointer.frame(self);
+        }
+        self.release_x11_pointer_grab(false);
+        self.cursor_override = Some(CursorIcon::Default);
+        self.update_cursor();
+    }
+
+    fn pointer_grab_window(&self) -> Option<WindowId> {
+        let pointer = self.seat.get_pointer()?;
+        let (mut surface, _) = pointer.grab_start_data()?.focus?;
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&surface) {
+            surface = parent;
+        }
+        self.window_id(&surface)
+    }
+
+    pub(crate) fn cancel_window_pointer_input(&mut self, id: WindowId) {
+        if self
+            .title_bar_click
+            .as_ref()
+            .is_some_and(|click| click.id == id)
+        {
+            self.title_bar_click = None;
+        }
+        if self.interaction.as_ref().is_some_and(|grab| grab.id == id)
+            || self.caption_grab.is_some_and(|(target, _)| target == id)
+            || self.pointer_grab_window() == Some(id)
+        {
+            self.cancel_pointer_input();
+        }
+    }
+
+    /// Compositor-owned cursor overrides that outrank drag-and-drop and need no pointer lock.
+    pub(crate) fn high_priority_cursor_override(&self) -> Option<CursorIcon> {
+        if self.screenshot.is_some() {
+            return Some(CursorIcon::Crosshair);
+        }
+        if self.secure.is_moving() {
+            return Some(CursorIcon::Grabbing);
+        }
+        self.interaction.as_ref().map(|interaction| {
+            interaction.edge.map_or(
+                CursorIcon::Grabbing,
+                crate::window::decorations::resize_cursor,
+            )
+        })
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
+    )]
+    fn compositor_cursor_with(
+        &self,
+        known_target: Option<Option<&SurfaceTarget>>,
+    ) -> Option<CursorIcon> {
+        if let Some(icon) = self.high_priority_cursor_override() {
+            return Some(icon);
+        }
+        match self.dnd_cursor {
+            crate::state::DndCursor::Grabbing => return Some(CursorIcon::Grabbing),
+            crate::state::DndCursor::Hidden => return None,
+            crate::state::DndCursor::Inactive => {}
+        }
+        if self.caption_grab.is_some() {
+            return Some(CursorIcon::Default);
+        }
+        if self
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.is_grabbed())
+        {
+            return None;
+        }
+        let computed;
+        let target = if let Some(target) = known_target {
+            target
+        } else {
+            computed = self.pointer_target();
+            computed.as_ref()
+        };
+        match target {
+            Some(SurfaceTarget::Decoration(_, hit)) => Some(hit.cursor()),
+            Some(SurfaceTarget::Surface { .. }) => None,
+            None => Some(CursorIcon::Default),
+        }
+    }
+
+    pub(crate) fn motion(&mut self, position: Point<f64, Logical>, time: u32) {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return;
+        }
+        let dragging = self.interaction.is_some() || self.secure.is_moving();
+        if !dragging || self.pointer_constraint.is_some() {
+            self.sync_pointer_constraint();
+        }
+        let Some(position) = self.constrained_pointer_position(position) else {
+            if let Some(pointer) = self.seat.get_pointer() {
+                pointer.frame(self);
+            }
+            return;
+        };
+        let Some(position) = self.clamp_pointer_position(position) else {
+            return;
+        };
+        let old_caption = self.last_caption_hover;
+        let old_cursor =
+            crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
+        self.pointer_location = position;
+        self.switcher_motion();
+        self.screenshot_motion();
+        if self
+            .title_bar_click
+            .as_ref()
+            .is_some_and(|click| !click.is_near(position))
+        {
+            self.title_bar_click = None;
+        }
+        self.update_interaction();
+        self.update_toplevel_drag();
+        self.update_prompt_move();
+        let dragging = self.interaction.is_some() || self.secure.is_moving();
+        // Resolve surface hit-testing once per motion event and share it across pointer focus,
+        // compositor cursor selection, and caption hover tracking. During an active window or
+        // prompt drag, focus is always None, cursor is fixed by the drag, and captions don't hover.
+        let target = if dragging {
+            None
+        } else {
+            self.pointer_target()
+        };
+        if let Some(pointer) = self.seat.get_pointer() {
+            let focus = if dragging || self.is_window_operation_active() {
+                None
+            } else {
+                match &target {
+                    Some(SurfaceTarget::Surface { focus, .. }) => Some(focus.clone()),
+                    Some(SurfaceTarget::Decoration(..)) | None => None,
+                }
+            };
+            pointer.motion(
+                self,
+                focus,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+        if !dragging || self.pointer_constraint.is_some() {
+            self.sync_pointer_constraint();
+        }
+        self.update_pointer_cursor_with(Some(target.as_ref()));
+        self.request_cursor_update(old_cursor);
+        let new_caption = caption_hover_from(target.as_ref());
+        self.last_caption_hover = new_caption;
+        if old_caption != new_caption {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn relative_motion(&mut self, event: &RelativeMotionEvent) {
+        if !event.delta.x.is_finite()
+            || !event.delta.y.is_finite()
+            || !event.delta_unaccel.x.is_finite()
+            || !event.delta_unaccel.y.is_finite()
+            || self.is_window_operation_active()
+        {
+            return;
+        }
+        self.sync_pointer_constraint();
+        if let Some(pointer) = self.seat.get_pointer() {
+            let focus = self.pointer_motion_focus();
+            pointer.relative_motion(self, focus, event);
+        }
+    }
+
+    pub(crate) fn pointer_motion_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.is_window_operation_active() {
+            None
+        } else {
+            self.pointer_focus()
+        }
+    }
+
+    /// Handles a button press or release while a caption hold, window drag/resize, or touch drag
+    /// owns pointer input. Returns `true` when the event was consumed.
+    fn interaction_button(
+        &mut self,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        button: u32,
+        state: ButtonState,
+        serial: Serial,
+        time: u32,
+    ) -> bool {
+        if button == 0x110
+            && state == ButtonState::Released
+            && let Some((id, action)) = self.caption_grab.take()
+        {
+            self.finish_interaction_grab(button, time);
+            if matches!(self.pointer_target(), Some(SurfaceTarget::Decoration(target, crate::window::decorations::Hit::Caption(hit))) if target == id && hit == action)
+            {
+                self.apply_action(action, Some(id));
+            }
+            self.motion(self.pointer_location, time);
+            return true;
+        }
+        if self.caption_grab.is_some() {
+            if state == ButtonState::Pressed {
+                self.consumed_buttons.insert(button);
+            }
+            return true;
+        }
+        if state == ButtonState::Released
+            && self
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| interaction.source.button() == button)
+            && let Some(interaction) = self.interaction.take()
+        {
+            self.set_resizing(interaction.id, false);
+            if let Some(drag) = interaction.tile_drag(self.pointer_location) {
+                self.release_tile(&drag);
+            } else if interaction.edge.is_none() && interaction.moved {
+                self.snap_at_pointer(interaction.id);
+            }
+            self.sync_animations();
+            self.request_redraw();
+            self.mark_ipc_dirty();
+            self.finish_interaction_grab(button, time);
+            self.motion(self.pointer_location, time);
+            return true;
+        }
+        if self.interaction.is_some() {
+            match state {
+                ButtonState::Pressed => {
+                    self.consumed_buttons.insert(button);
+                }
+                ButtonState::Released => {
+                    if self.pointer_buttons.remove(&button) {
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                serial,
+                                time,
+                                button,
+                                state,
+                            },
+                        );
+                    }
+                }
+            }
+            return true;
+        }
+        if self.touch.is_dragging() && state == ButtonState::Pressed {
+            self.consumed_buttons.insert(button);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn button(&mut self, button: u32, state: ButtonState, time: u32) {
+        self.super_tap = None;
+        if state == ButtonState::Released && self.consumed_buttons.remove(&button) {
+            return;
+        }
+        if self.is_locked() {
+            self.lock_button(button, state, time);
+            return;
+        }
+        if self.secure.is_active() {
+            self.secure_button(button, state, time);
+            return;
+        }
+        if self.screenshot_button(button, state) || self.switcher_button(button, state) {
+            return;
+        }
+        // The exit prompt shows above the display confirmation card.
+        if (self.exit_prompt_open() && self.recovery_button(button, state))
+            || self.confirm_button(button, state)
+            || self.recovery_button(button, state)
+        {
+            return;
+        }
+        if !self.is_window_operation_active() {
+            self.motion(self.pointer_location, time);
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        let previous_title_click = if state == ButtonState::Pressed {
+            self.title_bar_click.take()
+        } else {
+            None
+        };
+        if self.interaction_button(&pointer, button, state, serial, time) {
+            return;
+        }
+        if state == ButtonState::Pressed && !pointer.is_grabbed() {
+            if self.dismiss_popups_outside() {
+                self.consumed_buttons.insert(button);
+                return;
+            }
+            if self.window_button_press(button, time, previous_title_click) {
+                return;
+            }
+        }
+        let changed = match state {
+            ButtonState::Pressed => self.pointer_buttons.insert(button),
+            ButtonState::Released => self.pointer_buttons.remove(&button),
+        };
+        if !changed {
+            return;
+        }
+        self.record_input_serial(serial, pointer.current_focus());
+        pointer.button(
+            self,
+            &ButtonEvent {
+                serial,
+                time,
+                button,
+                state,
+            },
+        );
+        pointer.frame(self);
+        self.update_pointer_cursor();
+    }
+
+    fn window_button_press(
+        &mut self,
+        button: u32,
+        time: u32,
+        previous_title_click: Option<TitleBarClick>,
+    ) -> bool {
+        if self.start_modifier_interaction(button) {
+            return true;
+        }
+        match self.pointer_target() {
+            Some(SurfaceTarget::Decoration(id, hit)) => {
+                self.focus(id);
+                if button == 0x111 && hit == crate::window::decorations::Hit::TitleBar {
+                    self.publish_window_menu(id, self.pointer_location);
+                    self.consumed_buttons.insert(button);
+                    return true;
+                }
+                if button != 0x110 {
+                    return false;
+                }
+                match hit {
+                    crate::window::decorations::Hit::Caption(action) => {
+                        self.caption_grab = Some((id, action));
+                        self.install_interaction_grab(button, self.pointer_location);
+                    }
+                    crate::window::decorations::Hit::Resize(edge) => {
+                        self.start_interaction(
+                            id,
+                            Some(edge),
+                            InteractionSource::Compositor { button },
+                            self.pointer_location,
+                        );
+                    }
+                    crate::window::decorations::Hit::TitleBar => {
+                        self.title_bar_press(id, time, previous_title_click);
+                    }
+                }
+                self.update_pointer_cursor();
+                true
+            }
+            Some(SurfaceTarget::Surface {
+                window: Some(id), ..
+            }) => {
+                self.focus(id);
+                false
+            }
+            Some(SurfaceTarget::Surface { window: None, .. }) | None => false,
+        }
+    }
+
+    fn title_bar_press(&mut self, id: WindowId, time: u32, previous: Option<TitleBarClick>) {
+        if self.interaction.is_none()
+            && previous.is_some_and(|click| {
+                click.id == id
+                    && click.is_near(self.pointer_location)
+                    && time.wrapping_sub(click.time) <= DOUBLE_CLICK_INTERVAL_MS
+            })
+        {
+            self.apply_action(Action::Maximize, Some(id));
+            return;
+        }
+        self.start_interaction(
+            id,
+            None,
+            InteractionSource::Compositor { button: 0x110 },
+            self.pointer_location,
+        );
+        self.title_bar_click = Some(TitleBarClick {
+            id,
+            position: self.pointer_location,
+            time,
+        });
+    }
+}

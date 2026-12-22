@@ -1,6 +1,9 @@
 //! Clients only get events that the version they bound has; libwayland aborts them on any other.
 use crate::state::tests::*;
-use smithay::{backend::input::ButtonState, reexports::wayland_server::protocol::wl_seat::WlSeat};
+use smithay::{
+    backend::input::ButtonState,
+    reexports::wayland_server::{Resource, protocol::wl_seat::WlSeat},
+};
 
 const DATA_OFFER: u16 = 0;
 const ENTER: u16 = 1;

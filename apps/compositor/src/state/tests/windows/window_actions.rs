@@ -2,7 +2,7 @@
 use crate::state::tests::*;
 use smithay::{
     backend::input::{ButtonState, KeyState},
-    input::pointer::CursorIcon,
+    input::{SeatHandler, pointer::CursorIcon},
 };
 
 fn logo(state: &mut State, code: u32, pressed: bool) {

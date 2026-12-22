@@ -1,6 +1,9 @@
 //! Wire tests for `fifo-v1`, `commit-timing-v1`, and `wp_tearing_control_v1`.
 use crate::state::tests::*;
-use smithay::wayland::compositor::SurfaceAttributes;
+use smithay::{
+    reexports::wayland_server::Resource,
+    wayland::{compositor, compositor::SurfaceAttributes},
+};
 use std::time::Duration;
 
 fn buffer_scale(surface: &WlSurface) -> i32 {

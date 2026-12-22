@@ -8,6 +8,7 @@ use crate::state::tests::{
     *,
 };
 use smithay::backend::input::ButtonState;
+use std::sync::Arc;
 
 const CONFIGURE: (u32, u32) = (LOCK_SURFACE, 0);
 

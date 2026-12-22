@@ -3,7 +3,11 @@ use crate::state::tests::*;
 use smithay::{
     backend::input::ButtonState,
     input::pointer::{MotionEvent, RelativeMotionEvent},
-    reexports::rustix::{self, fs, net},
+    reexports::{
+        rustix::{self, fs, net},
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+    },
+    utils::SERIAL_COUNTER,
     wayland::pointer_constraints::with_pointer_constraint,
 };
 use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};

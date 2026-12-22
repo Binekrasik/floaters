@@ -9,7 +9,9 @@ use crate::{
 use rustix::{fs, net};
 use smithay::{
     backend::input::{ButtonState, KeyState},
+    reexports::wayland_server::Resource,
     utils::Logical,
+    wayland::{compositor, compositor::CompositorHandler},
 };
 use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd, time::Instant};
 

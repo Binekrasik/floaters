@@ -7,8 +7,8 @@
 //! stagger, as buttons rise onto the taskbar.
 use super::{
     APP_ICON, AppRow, RENAME_FIELD, Region, SEARCH_FIELD, Shell, StartMessage, StartState,
-    StartTab, TILE_BOARD, TILE_ICON_LARGE, TileRef, app_name, app_rows, rounded_rect_region,
-    tile_name, visible_groups,
+    StartTab, TILE_BOARD, TILE_ICON_LARGE, app_name, app_rows, rounded_rect_region,
+    tiles::{TileRef, tile_name, visible_groups},
     widgets::{AppRow as AppRowWidget, GroupTitle, LetterHeading, Slot, Tile, place, tile_board},
 };
 use crate::{

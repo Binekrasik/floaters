@@ -10,7 +10,7 @@ use smithay::{
     output::{Output, PhysicalProperties, Subpixel},
     reexports::rustix::{self, fs, net},
 };
-use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd, sync::Arc};
 
 /// Parses `(object_id, opcode)` pairs from a raw Wayland server-to-client byte buffer.
 fn event_headers(bytes: &[u8]) -> anyhow::Result<Vec<(u32, u16)>> {

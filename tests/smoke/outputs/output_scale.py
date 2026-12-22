@@ -115,7 +115,7 @@ def run(profile, artifacts, scale):
         compositor.launch([str(REPOSITORY / "target" / profile / "test-window")])
         del compositor.env["WAYLAND_DEBUG"]
         window = compositor.wait_for(lambda: compositor.snapshot()["windows"], "client window")[0]
-        log = artifacts / "window.log"
+        log = artifacts / "test-window.log"
         compositor.wait_for(lambda: "wp_viewport" in log.read_text(errors="replace") and "set_destination" in log.read_text(errors="replace"), "viewport destination")
         text = log.read_text(errors="replace")
         assert re.search(rf"wp_fractional_scale_v1#\d+\.preferred_scale\({units}\)", text), f"no preferred scale {units}"

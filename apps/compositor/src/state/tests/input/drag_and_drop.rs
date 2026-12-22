@@ -1,5 +1,9 @@
 //! Drag icons and the cursor shown during a drag.
 use crate::state::tests::*;
+use smithay::{
+    input::SeatHandler,
+    wayland::{compositor, selection::data_device::ClientDndGrabHandler},
+};
 
 #[test]
 fn drag_icon_offsets_commit_once_and_drop_or_destruction_clears_the_icon() -> anyhow::Result<()> {

@@ -17,7 +17,7 @@ use std::{
     rc::Rc,
 };
 
-/// Reusable submission scratch buffers on [`Engine`] to avoid per-frame `Vec` allocations.
+/// Reusable submission scratch buffers on [`Engine`](crate::ffi::Engine) to avoid per-frame `Vec` allocations.
 #[derive(Default)]
 pub(super) struct SubmitScratch {
     pub(crate) waits: Vec<vk::Semaphore>,

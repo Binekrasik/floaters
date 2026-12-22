@@ -77,7 +77,7 @@ pub(crate) enum SoundMessage {
 
 /// Which popup is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// One device's slider, shown because its volume changed.
     Volume(Device),
     /// Both devices with their mute buttons.

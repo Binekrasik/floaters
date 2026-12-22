@@ -1,5 +1,12 @@
 //! Blocked commits and frame callbacks.
 use crate::state::tests::*;
+use smithay::{
+    reexports::wayland_server::Resource,
+    wayland::{
+        compositor,
+        compositor::{CompositorHandler, SurfaceAttributes},
+    },
+};
 
 #[test]
 fn unfinished_client_commit_keeps_its_current_state_and_other_clients_progress()

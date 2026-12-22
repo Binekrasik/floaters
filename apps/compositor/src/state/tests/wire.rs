@@ -2,9 +2,14 @@
 use crate::state::tests::*;
 use smithay::{
     input::pointer::MotionEvent,
-    reexports::rustix::{self, fs, net},
+    reexports::{
+        rustix::{self, fs, net},
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+    },
+    utils::SERIAL_COUNTER,
+    wayland::compositor,
 };
-use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd, sync::Arc};
 
 pub(super) type Globals = HashMap<Vec<u8>, u32>;
 

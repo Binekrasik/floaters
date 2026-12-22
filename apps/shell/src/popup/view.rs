@@ -1,6 +1,8 @@
 //! Painting and accessibility trees for context menus, window pickers and taskbar tooltips.
 use super::{
-    MENU_APP_ICON, MENU_NAMESPACE, MenuEntry, PICKER_NAMESPACE, PickerHit, RowIcon, Shell, layout,
+    Shell, layout,
+    menus::{MENU_APP_ICON, MENU_NAMESPACE, MenuEntry, RowIcon},
+    picker::{PICKER_NAMESPACE, PickerHit},
 };
 use crate::{
     runtime::{InputRegionUpdate, PaintOutput, surface_protocols::BlurRequest},

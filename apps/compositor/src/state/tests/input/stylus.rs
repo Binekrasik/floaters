@@ -3,6 +3,7 @@ use crate::{
     input::stylus::{StylusAxes, synthetic_tablet, synthetic_tool},
     state::tests::*,
 };
+use smithay::input::SeatHandler;
 
 fn stylus_to(state: &mut State, x: f64, y: f64) {
     state.stylus_motion(

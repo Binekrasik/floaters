@@ -1,6 +1,8 @@
 //! Raw client probes exercise timeout, recovery, focus and key bookkeeping without a GPU.
 use crate::state::tests::*;
-use smithay::backend::input::ButtonState;
+use smithay::{
+    backend::input::ButtonState, reexports::wayland_server::Resource, utils::SERIAL_COUNTER,
+};
 
 fn ping_serial(bytes: &[u8]) -> anyhow::Result<u32> {
     let mut events = bytes;

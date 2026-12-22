@@ -4,6 +4,7 @@ use floaters_core::{Placement, Snap};
 use smithay::{
     backend::input::{ButtonState, KeyState, TouchSlot},
     input::pointer::CursorIcon,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
 };
 use std::time::{Duration, Instant};
 

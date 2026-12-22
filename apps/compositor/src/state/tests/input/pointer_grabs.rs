@@ -1,5 +1,6 @@
 //! Pointer grabs while the surface under the pointer moves.
 use crate::state::tests::*;
+use smithay::{reexports::wayland_server::Resource, utils::SERIAL_COUNTER};
 
 #[test]
 fn implicit_pointer_grab_tracks_a_moving_origin_without_changing_target() -> anyhow::Result<()> {

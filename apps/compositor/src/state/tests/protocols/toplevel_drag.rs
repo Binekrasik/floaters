@@ -1,6 +1,6 @@
 //! Window attachments preserve data-device negotiation and release without reentering the pointer lock.
 use crate::state::tests::*;
-use smithay::backend::input::ButtonState;
+use smithay::{backend::input::ButtonState, reexports::wayland_server::Resource};
 
 fn drag_client(
     display: &mut Display<State>,

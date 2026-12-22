@@ -5,7 +5,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::rustix::{self, fs, net},
 };
-use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd, sync::Arc};
 
 // Objects 1 to 5 belong to `client_surface`; Wayland needs new IDs to arrive in sequence.
 pub(super) const SURFACE: u32 = 4;

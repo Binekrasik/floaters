@@ -38,7 +38,7 @@ impl Engine {
     ) -> Result<Rc<Image>, Error> {
         create_image(&self.device, format, size, None, Role::Target, None)
     }
-    /// An image that [`Draw::Blur`] can capture a `width` by `height` region into and that
+    /// An image that [`Draw::Blur`](crate::ffi::Draw::Blur) can capture a `width` by `height` region into and that
     /// quads can sample, on every lane.
     pub(crate) fn create_backdrop_image(
         &self,
