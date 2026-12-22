@@ -446,6 +446,9 @@ struct Flight {
     acquire_pending: bool,
     query: vk::QueryPool,
     submission: Option<(u64, std::time::Instant)>,
+    /// The device clock just before a display submission of an adaptive device, absent
+    /// without calibrated timestamps.
+    reference: Option<u64>,
     descriptors: vk::DescriptorPool,
     /// Whether `descriptors` had any sets allocated since the last reset.
     descriptors_used: Cell<bool>,
@@ -479,6 +482,7 @@ impl Flight {
             acquire_pending: false,
             query: vk::QueryPool::null(),
             submission: None,
+            reference: None,
             descriptors: vk::DescriptorPool::null(),
             descriptors_used: Cell::new(false),
             semaphores: Vec::new(),
@@ -565,6 +569,7 @@ impl Flight {
             acquire_pending: false,
             query: vk::QueryPool::null(),
             submission: None,
+            reference: None,
             descriptors: vk::DescriptorPool::null(),
             descriptors_used: Cell::new(false),
             semaphores: Vec::new(),
@@ -731,14 +736,17 @@ impl Flight {
         self.semaphore_used += 1;
         Ok(semaphore)
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "GPU ticks convert to seconds at the device timestamp precision"
-    )]
-    fn timing(&self) -> Result<Option<SubmissionTiming>, Error> {
+    /// The timing of a completed submission, and how long after its submission the GPU
+    /// finished it. The latter is what the adaptive selector compares with its probes: the
+    /// GPU clock times it, because the event loop sleeps through the completion of frames
+    /// that KMS waits for by fence and often sees them only after the flip. Without
+    /// calibrated timestamps it falls back to the observed readiness.
+    fn timing(&self) -> Result<Option<(SubmissionTiming, std::time::Duration)>, Error> {
         let Some((id, submitted)) = self.submission else {
             return Ok(None);
         };
+        let readiness = submitted.elapsed();
+        let mut completion = readiness;
         let execution = if self.query == vk::QueryPool::null() {
             None
         } else {
@@ -752,23 +760,23 @@ impl Flight {
                     vk::QueryResultFlags::TYPE_64,
                 )
             }?;
-            let mask = u64::MAX
-                .checked_shr(64 - self.device.lanes[self.lane].timestamp_bits)
-                .unwrap_or(0);
-            let elapsed = ticks[1].wrapping_sub(ticks[0]) & mask;
-            Some(
-                std::time::Duration::try_from_secs_f64(
-                    elapsed as f64 * f64::from(self.device.timestamp_period) / 1_000_000_000.0,
-                )
-                .map_err(|_| Error::Invalid("GPU timestamp duration"))?,
-            )
+            if let Some(reference) = self.reference {
+                completion = adaptive::elapsed(&self.device, self.lane, reference, ticks[1]);
+            }
+            Some(adaptive::elapsed(
+                &self.device,
+                self.lane,
+                ticks[0],
+                ticks[1],
+            ))
         };
-        Ok(Some(SubmissionTiming {
+        let timing = SubmissionTiming {
             id,
             execution,
-            readiness: submitted.elapsed(),
+            readiness,
             composition: self.composition,
-        }))
+        };
+        Ok(Some((timing, completion)))
     }
     fn pixel_sample(&self) -> Result<Option<(u64, u32)>, Error> {
         let (Some((id, _)), Some((buffer, format))) = (self.submission, &self.pixel_probe) else {
@@ -1149,10 +1157,10 @@ impl Engine {
             if self.flights[i].complete()? {
                 let mut finished = self.flights.swap_remove(i);
                 if !finished.background
-                    && let Some(timing) = finished.timing()?
+                    && let Some((timing, completion)) = finished.timing()?
                 {
                     self.selector
-                        .observe_frame(finished.lane, timing.readiness, finished.work);
+                        .observe_frame(finished.lane, completion, finished.work);
                     if self.timings.len() == 64 {
                         self.timings.pop_front();
                     }
@@ -1192,11 +1200,6 @@ impl Engine {
     }
     /// Feeds completed probes to the selector and switches lanes when it decides to.
     fn adapt(&mut self) -> Result<(), Error> {
-        for probe in &mut self.probes {
-            if let Some((wait, execution)) = probe.poll()? {
-                self.selector.observe_probe(probe.lane(), wait, execution);
-            }
-        }
         let active = self.selector.active();
         let pending = self
             .flights
@@ -1204,15 +1207,28 @@ impl Engine {
             .filter(|flight| !flight.background && flight.lane == active)
             .filter_map(|flight| flight.submission.map(|(_, submitted)| submitted.elapsed()))
             .max();
-        if let Some(lane) = self.selector.update(std::time::Instant::now(), pending) {
-            let [compute, graphics] = self.selector.estimates();
-            tracing::info!(
-                composition = ?self.device.lanes[lane].composition,
-                estimate_us = ?self.selector.estimates()[lane].map(|seconds| (seconds * 1e6).round()),
-                compute_us = ?compute.map(|seconds| (seconds * 1e6).round()),
-                graphics_us = ?graphics.map(|seconds| (seconds * 1e6).round()),
-                "adaptive composition switched lanes"
-            );
+        for probe in &mut self.probes {
+            let Some((wait, execution)) = probe.poll()? else {
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if let Some(lane) =
+                self.selector
+                    .observe_probe(now, probe.lane(), wait, execution, pending)
+            {
+                let [compute, graphics] = self
+                    .selector
+                    .estimates()
+                    .map(|estimate| estimate.map(|seconds| (seconds * 1e6).round()));
+                tracing::info!(
+                    composition = ?self.device.lanes[lane].composition,
+                    compute_us = ?compute,
+                    graphics_us = ?graphics,
+                    pending_us = ?pending.map(|age| age.as_micros()),
+                    "adaptive composition switched lanes"
+                );
+                break;
+            }
         }
         Ok(())
     }
@@ -1230,7 +1246,7 @@ impl Engine {
         {
             return Ok(());
         }
-        probe.submit(self.device.calibrated.as_ref())
+        probe.submit()
     }
     pub(super) fn has_capacity(&self) -> bool {
         self.available_slots() > 0
@@ -2377,6 +2393,7 @@ impl Engine {
         if use_timeline {
             info = info.push_next(&mut values);
         }
+        flight.reference = adaptive::device_clock(&self.device);
         // SAFETY: Queue access is exclusive; all referenced resources are owned by flight.
         unsafe {
             self.device

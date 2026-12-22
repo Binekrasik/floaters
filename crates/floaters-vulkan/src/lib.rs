@@ -30,8 +30,8 @@ pub enum GpuPriority {
 /// saturate both queues, graphics composition finishes far sooner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Composition {
-    /// Both paths on one device. Each frame goes to the compute-only or the graphics queue,
-    /// whichever recent frames and periodic probes of the other queue expect to finish
+    /// Both paths on one device. Frames stay on the compute-only or the graphics queue until
+    /// periodic probes of the other one show for long enough that it would finish them much
     /// sooner; see [`VulkanRenderer::active_composition`]. A device that cannot run
     /// [`Composition::Compute`] falls back to [`Composition::Graphics`].
     #[default]

@@ -184,6 +184,7 @@ fn flight(device: &Rc<Device>) -> Flight {
         acquire_pending: false,
         query: vk::QueryPool::null(),
         submission: None,
+        reference: None,
         descriptors: vk::DescriptorPool::null(),
         descriptors_used: Cell::new(false),
         semaphores: Vec::new(),
@@ -633,4 +634,18 @@ fn render_completion_does_not_recycle_an_outstanding_acquire_fence() {
     assert!(!flight.complete().unwrap());
     ACQUIRE_READY.with(|ready| ready.set(true));
     assert!(flight.complete().unwrap());
+}
+
+#[test]
+fn device_clock_intervals_survive_wraparound_and_never_run_backwards() {
+    let mut device = device();
+    let lanes = &mut Rc::get_mut(&mut device).expect("sole owner").lanes;
+    lanes[0].timestamp_bits = 36;
+    let last = (1u64 << 36) - 1;
+    let ns = std::time::Duration::from_nanos;
+    assert_eq!(adaptive::elapsed(&device, 0, 100, 350), ns(250));
+    assert_eq!(adaptive::elapsed(&device, 0, last - 9, 40), ns(50));
+    assert_eq!(adaptive::elapsed(&device, 0, 350, 100), ns(0));
+    // The device clock has 64 bits, timestamps only those of their queue.
+    assert_eq!(adaptive::elapsed(&device, 0, (7 << 36) + 100, 350), ns(250));
 }

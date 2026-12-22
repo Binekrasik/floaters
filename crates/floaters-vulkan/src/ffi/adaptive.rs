@@ -1,16 +1,26 @@
-//! Per-frame choice between the compute and the graphics lane of an adaptive device.
+//! Choice between the compute and the graphics lane of an adaptive device.
 //!
-//! The active lane's estimate follows its frames' submission-to-completion times and the
-//! age of its oldest pending submission. While frames are drawn, the other lane is probed
-//! every [`PROBE_INTERVAL`] with a dispatch of [`PROBE_INVOCATIONS`] invocations. Its queue
-//! wait plus its execution time per invocation, scaled to the work of recent frames,
-//! predicts a frame on that lane. Execution time is what reveals compute-unit starvation:
-//! on RX 5500 XT under combined graphics and compute load from other processes, one
-//! workgroup still completes in 0.04 ms while each workgroup of a large dispatch waits
-//! about 5 µs for a wave slot, so a 1080p dispatch takes 42 ms.
+//! The active lane's estimate is how long after submission the GPU finished its frames on
+//! average since the previous probe, or the age of its oldest pending submission when that
+//! is longer. While frames are drawn, the other lane is probed every [`PROBE_INTERVAL`] with
+//! a dispatch of [`PROBE_INVOCATIONS`] invocations. Its queue wait plus its execution time
+//! per invocation, scaled to the work of recent frames, predicts a frame on that lane.
+//! Execution time is what reveals compute-unit starvation: on RX 5500 XT under combined
+//! graphics and compute load from other processes, one workgroup still completes in 0.04 ms
+//! while each workgroup of a large dispatch waits about 5 µs for a wave slot, so a 1080p
+//! dispatch takes 42 ms.
 //!
-//! A lane switch needs the other lane's estimate below half the active one and at least
-//! [`MARGIN`] lower, and at most one switch happens per [`HOLD`].
+//! Both sides are timed on the GPU clock. The event loop sees completions late, often only
+//! at the next flip, which would charge the active lane for time the loop slept.
+//!
+//! A probe favors the other lane when its estimate is below half the active one and at least
+//! [`MARGIN`] lower. One such probe proves little, because predictions are off by a factor of
+//! two to three under load. Each probe therefore adds the seconds by which it clears that
+//! bar to a balance, or takes away the seconds by which it misses, and a switch needs a
+//! balance of [`SWITCH_COST`]: two probes when the active lane is starved, a lasting
+//! advantage when little is at stake. Every switch doubles the cost of the next one, which
+//! halves again every [`COST_HALF_LIFE`], so loads that make each lane look better while the
+//! other is in use settle on one.
 use super::{Device, WAIT_NS};
 use crate::Error;
 use ash::vk;
@@ -25,19 +35,50 @@ pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const PROBE_GROUPS: u32 = 16;
 /// Invocations in one probe dispatch.
 pub(super) const PROBE_INVOCATIONS: f64 = 4096.0;
-/// Minimum time between lane switches.
-const HOLD: Duration = Duration::from_millis(250);
-/// Minimum estimate difference, in seconds, for a lane switch.
+/// Minimum estimate difference, in seconds, for a probe to favor the other lane.
 const MARGIN: f64 = 0.001;
-/// Weight of a new frame sample in a lane estimate.
-const FRAME_WEIGHT: f64 = 0.25;
-/// Weight of a new probe sample in a lane estimate.
+/// Balance, in seconds, that a switch needs when none happened lately.
+const SWITCH_COST: f64 = 0.01;
+/// Highest balance, in seconds, that repeated switches raise the cost to.
+const MAX_SWITCH_COST: f64 = 0.64;
+/// Time in which a raised switch cost halves.
+const COST_HALF_LIFE: Duration = Duration::from_secs(30);
+/// Weight of a new frame in the smoothed work per frame.
+const WORK_WEIGHT: f64 = 0.25;
+/// Weight of a new probe in the estimate of the lane it measures.
 const PROBE_WEIGHT: f64 = 0.5;
 /// Pixels assumed per frame before any frame was drawn: one 1080p output.
 const DEFAULT_WORK: f64 = 1920.0 * 1080.0;
 
 fn blend(previous: Option<f64>, sample: f64, weight: f64) -> f64 {
     previous.map_or(sample, |previous| previous + (sample - previous) * weight)
+}
+
+/// The device clock in timestamp ticks, absent without calibrated timestamps.
+pub(super) fn device_clock(device: &Device) -> Option<u64> {
+    let info = [vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE)];
+    // SAFETY: The device domain is supported; the call has no other preconditions.
+    unsafe { device.calibrated.as_ref()?.get_calibrated_timestamps(&info) }
+        .ok()
+        .and_then(|(timestamps, _)| timestamps.first().copied())
+}
+
+/// Time between two readings of the device clock or of `lane`'s timestamps, zero when `to`
+/// precedes `from`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "GPU ticks convert to seconds at the device timestamp precision"
+)]
+pub(super) fn elapsed(device: &Device, lane: usize, from: u64, to: u64) -> Duration {
+    let mask = u64::MAX
+        .checked_shr(64 - device.lanes[lane].timestamp_bits)
+        .unwrap_or(0);
+    let ticks = to.wrapping_sub(from) & mask;
+    if ticks > mask / 2 {
+        return Duration::ZERO;
+    }
+    let seconds = ticks as f64 * f64::from(device.timestamp_period) / 1_000_000_000.0;
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
 }
 
 /// Lane estimates and the switching decision; holds no Vulkan handles.
@@ -48,9 +89,16 @@ pub(super) struct Selector {
     forced: Option<usize>,
     /// Expected submission-to-completion seconds per lane.
     estimates: [Option<f64>; 2],
+    /// Submission-to-completion seconds of the active lane's frames since the latest probe,
+    /// and their count.
+    recent: (f64, u32),
     /// Pixels drawn per frame, smoothed.
     work: f64,
-    switched: Option<Instant>,
+    /// Seconds by which recent probes of the other lane cleared the bar for a switch, less
+    /// those by which they missed it; never negative.
+    balance: f64,
+    /// The latest switch and the cost it raised the next one to.
+    switched: Option<(Instant, f64)>,
 }
 
 impl Selector {
@@ -61,7 +109,9 @@ impl Selector {
             active: initial.min(lanes.saturating_sub(1)),
             forced: None,
             estimates: [None; 2],
+            recent: (0.0, 0),
             work: DEFAULT_WORK,
+            balance: 0.0,
             switched: None,
         }
     }
@@ -77,54 +127,62 @@ impl Selector {
     pub(super) fn probe_lane(&self) -> Option<usize> {
         (self.lanes == 2 && self.forced.is_none()).then_some(1 - self.active)
     }
-    /// Records a completed frame of `work` pixels on `lane`.
-    pub(super) fn observe_frame(&mut self, lane: usize, readiness: Duration, work: f64) {
-        if let Some(estimate) = self.estimates.get_mut(lane) {
-            *estimate = Some(blend(*estimate, readiness.as_secs_f64(), FRAME_WEIGHT));
+    /// Records a frame of `work` pixels that the GPU finished `completion` after its
+    /// submission to `lane`.
+    pub(super) fn observe_frame(&mut self, lane: usize, completion: Duration, work: f64) {
+        if self.probe_lane().is_some_and(|other| other != lane) {
+            self.recent.0 += completion.as_secs_f64();
+            self.recent.1 = self.recent.1.saturating_add(1);
         }
         if work > 0.0 {
-            self.work = blend(Some(self.work), work, FRAME_WEIGHT);
+            self.work = blend(Some(self.work), work, WORK_WEIGHT);
         }
     }
-    /// Records a probe of `lane` that waited `wait` before it ran for `execution`. The
+    /// Records a probe of `lane` that waited `wait` before it ran for `execution`, and
+    /// switches to that lane when recent probes justify it. `pending` is the age of the
+    /// active lane's oldest unfinished submission. Returns the new lane after a switch. The
     /// active lane's frames measure it directly, so its probes are ignored.
-    pub(super) fn observe_probe(&mut self, lane: usize, wait: Duration, execution: Duration) {
-        if lane == self.active {
-            return;
+    pub(super) fn observe_probe(
+        &mut self,
+        now: Instant,
+        lane: usize,
+        wait: Duration,
+        execution: Duration,
+        pending: Option<Duration>,
+    ) -> Option<usize> {
+        if self.probe_lane() != Some(lane) {
+            return None;
         }
         let predicted =
             wait.as_secs_f64() + execution.as_secs_f64() / PROBE_INVOCATIONS * self.work;
-        if let Some(estimate) = self.estimates.get_mut(lane) {
-            *estimate = Some(blend(*estimate, predicted, PROBE_WEIGHT));
-        }
-    }
-    /// Switches lanes when the other one is expected to finish frames much sooner.
-    /// `pending` is the age of the active lane's oldest unfinished submission. Returns the
-    /// new lane after a switch.
-    pub(super) fn update(&mut self, now: Instant, pending: Option<Duration>) -> Option<usize> {
-        if self.lanes != 2 || self.forced.is_some() {
+        let candidate = blend(self.estimates[lane], predicted, PROBE_WEIGHT);
+        self.estimates[lane] = Some(candidate);
+        let (seconds, frames) = std::mem::take(&mut self.recent);
+        let finished = (frames > 0).then(|| seconds / f64::from(frames));
+        let pending = pending.map(|age| age.as_secs_f64());
+        // Without a frame since the previous probe there is nothing new to compare.
+        let active = finished.into_iter().chain(pending).reduce(f64::max)?;
+        self.estimates[self.active] = Some(active);
+        let excess = active - (candidate * 2.0).max(candidate + MARGIN);
+        let cost = self.switch_cost(now);
+        // One probe pays at most half the cost, so a lone outlier never switches lanes.
+        self.balance = (self.balance + excess.min(cost / 2.0)).max(0.0);
+        if self.balance < cost {
             return None;
         }
-        if self
-            .switched
-            .is_some_and(|switched| now.saturating_duration_since(switched) < HOLD)
-        {
-            return None;
-        }
-        let other = 1 - self.active;
-        let active = self.estimates[self.active]
-            .unwrap_or(0.0)
-            .max(pending.map_or(0.0, |age| age.as_secs_f64()));
-        let candidate = self.estimates[other]?;
-        if candidate * 2.0 < active && active - candidate > MARGIN {
-            self.active = other;
-            self.switched = Some(now);
-            Some(other)
-        } else {
-            None
-        }
+        self.active = lane;
+        self.balance = 0.0;
+        self.switched = Some((now, (cost * 2.0).min(MAX_SWITCH_COST)));
+        Some(lane)
     }
-    /// Smoothed estimates in seconds, for diagnostics.
+    /// The balance a switch needs at `now`.
+    fn switch_cost(&self, now: Instant) -> f64 {
+        self.switched.map_or(SWITCH_COST, |(switched, raised)| {
+            let age = now.saturating_duration_since(switched).as_secs_f64();
+            (raised * (-age / COST_HALF_LIFE.as_secs_f64()).exp2()).max(SWITCH_COST)
+        })
+    }
+    /// The latest estimates in seconds, for diagnostics.
     pub(super) fn estimates(&self) -> [Option<f64>; 2] {
         self.estimates
     }
@@ -424,22 +482,11 @@ impl Probe {
         self.pending.is_some()
     }
     /// Submits the probe unless one is still pending.
-    pub(super) fn submit(
-        &mut self,
-        calibrated: Option<&ash::ext::calibrated_timestamps::Device>,
-    ) -> Result<(), Error> {
+    pub(super) fn submit(&mut self) -> Result<(), Error> {
         if self.pending.is_some() {
             return Ok(());
         }
-        let reference = calibrated.and_then(|calibrated| {
-            let info = [
-                vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE)
-            ];
-            // SAFETY: The device domain is supported; the call has no other preconditions.
-            unsafe { calibrated.get_calibrated_timestamps(&info) }
-                .ok()
-                .and_then(|(timestamps, _)| timestamps.first().copied())
-        });
+        let reference = device_clock(&self.device);
         let commands = [self.command];
         let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
         // SAFETY: The engine owns queue access; the previous probe completed and its fence was reset.
@@ -455,10 +502,6 @@ impl Probe {
     }
 
     /// Returns the queue wait and execution time of a completed probe.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "GPU ticks convert to seconds at the device timestamp precision"
-    )]
     pub(super) fn poll(&mut self) -> Result<Option<(Duration, Duration)>, Error> {
         let Some((submitted, reference)) = self.pending else {
             return Ok(None);
@@ -481,23 +524,11 @@ impl Probe {
                 vk::QueryResultFlags::TYPE_64,
             )
         }?;
-        let bits = self.device.lanes[self.lane].timestamp_bits;
-        let mask = u64::MAX.checked_shr(64 - bits).unwrap_or(0);
-        let period = f64::from(self.device.timestamp_period);
-        let seconds = |ticks: u64| ticks as f64 * period / 1_000_000_000.0;
-        let execution = Duration::from_secs_f64(seconds(ticks[1].wrapping_sub(ticks[0]) & mask));
-        let wait = match reference {
-            Some(reference) => {
-                let delay = ticks[0].wrapping_sub(reference) & mask;
-                // A reference after the start timestamp wraps to a huge delay: no wait.
-                if delay > mask / 2 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs_f64(seconds(delay))
-                }
-            }
-            None => observed.saturating_sub(execution),
-        };
+        let execution = elapsed(&self.device, self.lane, ticks[0], ticks[1]);
+        let wait = reference.map_or_else(
+            || observed.saturating_sub(execution),
+            |reference| elapsed(&self.device, self.lane, reference, ticks[0]),
+        );
         Ok(Some((wait, execution)))
     }
 }
@@ -541,46 +572,106 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
+    /// Two lanes whose frames and probes take fixed times, driven at the probe interval.
+    struct Load {
+        selector: Selector,
+        now: Instant,
+        /// Per lane, how long its frames take while it is active.
+        frames: [Duration; 2],
+        /// Per lane, the frame time its probes predict while it is inactive.
+        probes: [Duration; 2],
+    }
+
+    impl Load {
+        fn new(active: usize, frames: [Duration; 2], probes: [Duration; 2]) -> Self {
+            Self {
+                selector: Selector::new(2, active),
+                now: Instant::now(),
+                frames,
+                probes,
+            }
+        }
+        /// Finishes a few frames, then a probe.
+        fn step(&mut self) -> Option<usize> {
+            let active = self.selector.active();
+            for _ in 0..4 {
+                self.selector
+                    .observe_frame(active, self.frames[active], DEFAULT_WORK);
+            }
+            self.probe()
+        }
+        fn probe(&mut self) -> Option<usize> {
+            self.now += PROBE_INTERVAL;
+            let other = 1 - self.selector.active();
+            self.selector
+                .observe_probe(self.now, other, self.probes[other], Duration::ZERO, None)
+        }
+        /// Switches within `time`.
+        fn switches(&mut self, time: Duration) -> usize {
+            let steps = time.as_millis() / PROBE_INTERVAL.as_millis();
+            (0..steps).filter(|_| self.step().is_some()).count()
+        }
+    }
+
     #[test]
-    fn a_slow_active_lane_switches_to_a_probed_faster_lane_once_per_hold() {
-        let start = Instant::now();
-        let mut selector = Selector::new(2, 0);
-        for _ in 0..8 {
-            selector.observe_frame(0, MS * 60, DEFAULT_WORK);
+    fn a_starved_lane_is_left_after_two_probes() {
+        let mut load = Load::new(0, [MS * 60, MS * 7], [MS * 60, MS * 7]);
+        assert_eq!(load.step(), None, "one probe proves little");
+        assert_eq!(load.step(), Some(1));
+        assert_eq!(load.selector.active(), 1);
+        assert_eq!(load.switches(Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn a_lone_slow_frame_keeps_the_lane() {
+        let fast = Duration::from_micros(200);
+        let mut load = Load::new(1, [fast; 2], [fast; 2]);
+        for _ in 0..20 {
+            load.selector.observe_frame(1, MS * 50, DEFAULT_WORK);
+            assert_eq!(load.probe(), None);
+            assert_eq!(load.probe(), None, "no frame finished since the last probe");
+            assert_eq!(load.switches(MS * 1000), 0);
         }
-        assert_eq!(
-            selector.update(start, None),
-            None,
-            "the other lane is unknown"
-        );
-        selector.observe_probe(1, MS * 7, Duration::from_micros(1));
-        assert_eq!(selector.update(start, None), Some(1));
-        assert_eq!(selector.active(), 1);
-        // The old lane looks fast again at once, but the hold keeps the new lane.
-        for _ in 0..8 {
-            selector.observe_probe(0, Duration::ZERO, Duration::from_nanos(10));
-        }
-        for _ in 0..8 {
-            selector.observe_frame(1, MS * 7, DEFAULT_WORK);
-        }
-        assert_eq!(selector.update(start + MS * 100, None), None);
-        assert_eq!(selector.update(start + MS * 300, None), Some(0));
     }
 
     #[test]
     fn similar_lanes_and_small_gains_keep_the_active_lane() {
-        let start = Instant::now();
-        let mut selector = Selector::new(2, 1);
-        for _ in 0..8 {
-            selector.observe_frame(1, Duration::from_micros(800), DEFAULT_WORK);
-        }
-        selector.observe_probe(0, Duration::from_micros(50), Duration::from_nanos(1));
-        assert_eq!(selector.update(start, None), None, "gain below the margin");
-        for _ in 0..8 {
-            selector.observe_frame(1, MS * 5, DEFAULT_WORK);
-            selector.observe_probe(0, MS * 3, Duration::ZERO);
-        }
-        assert_eq!(selector.update(start, None), None, "not twice as fast");
+        let minute = Duration::from_secs(60);
+        let (slow, fast) = (Duration::from_micros(900), Duration::from_micros(50));
+        let mut load = Load::new(1, [fast, slow], [fast, slow]);
+        assert_eq!(load.switches(minute), 0, "gain below the margin");
+        let mut load = Load::new(1, [MS * 3, MS * 5], [MS * 3, MS * 5]);
+        assert_eq!(load.switches(minute), 0, "not twice as fast");
+    }
+
+    #[test]
+    fn a_small_gain_switches_once_it_lasts() {
+        let (slow, fast) = (MS * 4, MS);
+        let mut load = Load::new(1, [fast, slow], [fast, slow]);
+        assert_eq!(load.switches(MS * 400), 0);
+        assert_eq!(load.switches(MS * 200), 1);
+        assert_eq!(load.switches(Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn lanes_that_only_look_better_unused_settle() {
+        // Probes of either lane promise 1 ms, but frames on both take 6 ms.
+        let mut load = Load::new(1, [MS * 6; 2], [MS; 2]);
+        let first = load.switches(Duration::from_secs(10));
+        assert!((1..=6).contains(&first), "{first} switches in 10 s");
+        let minute = load.switches(Duration::from_secs(60));
+        assert!(minute <= 6, "{minute} switches per minute");
+        // The raised cost still lets a starved lane go within a second.
+        let active = load.selector.active();
+        load.frames[active] = MS * 120;
+        load.frames[1 - active] = MS;
+        assert_eq!(load.switches(Duration::from_secs(1)), 1);
+        // It fades, so a later load is answered as quickly as the first one.
+        load.now += COST_HALF_LIFE * 10;
+        let active = load.selector.active();
+        load.frames[active] = MS * 60;
+        assert_eq!(load.step(), None);
+        assert_eq!(load.step(), Some(1 - active));
     }
 
     #[test]
@@ -590,36 +681,40 @@ mod tests {
             selector.observe_frame(1, MS * 7, DEFAULT_WORK);
         }
         // 0.25 ms for 4096 invocations predicts over 100 ms for a 1080p frame.
-        selector.observe_probe(0, Duration::from_micros(40), Duration::from_micros(250));
+        let (wait, execution) = (Duration::from_micros(40), Duration::from_micros(250));
+        let switched = selector.observe_probe(Instant::now(), 0, wait, execution, None);
+        assert_eq!(switched, None);
         let estimate = selector.estimates()[0].expect("probed");
         assert!(estimate > 0.1, "{estimate}");
-        assert_eq!(selector.update(Instant::now(), None), None);
     }
 
     #[test]
     fn a_long_pending_submission_counts_before_it_completes() {
         let mut selector = Selector::new(2, 0);
-        for _ in 0..8 {
-            selector.observe_frame(0, Duration::from_micros(800), DEFAULT_WORK);
-        }
-        selector.observe_probe(1, MS * 7, Duration::from_micros(1));
         let now = Instant::now();
-        assert_eq!(selector.update(now, Some(MS * 2)), None);
-        assert_eq!(selector.update(now, Some(MS * 40)), Some(1));
+        let mut probe = |pending| selector.observe_probe(now, 1, MS * 7, Duration::ZERO, pending);
+        assert_eq!(probe(Some(MS * 2)), None);
+        assert_eq!(probe(Some(MS * 40)), None);
+        assert_eq!(probe(Some(MS * 140)), Some(1));
     }
 
     #[test]
     fn forced_and_single_lane_selectors_never_switch_or_probe() {
+        let now = Instant::now();
+        let slow = Some(MS * 100);
         let mut single = Selector::new(1, 0);
         single.observe_frame(0, MS * 100, DEFAULT_WORK);
         assert_eq!(single.probe_lane(), None);
-        assert_eq!(single.update(Instant::now(), Some(MS * 100)), None);
         let mut forced = Selector::new(2, 0);
         forced.force(Some(1));
         assert_eq!(forced.active(), 1);
         assert_eq!(forced.probe_lane(), None);
-        forced.observe_probe(0, Duration::ZERO, Duration::ZERO);
-        assert_eq!(forced.update(Instant::now(), Some(MS * 100)), None);
+        for _ in 0..4 {
+            for selector in [&mut single, &mut forced] {
+                let switched = selector.observe_probe(now, 0, Duration::ZERO, Duration::ZERO, slow);
+                assert_eq!(switched, None);
+            }
+        }
         forced.force(None);
         assert_eq!(forced.active(), 0);
         assert_eq!(forced.probe_lane(), Some(1));
