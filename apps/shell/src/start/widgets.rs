@@ -6,8 +6,8 @@
 //! taskbar's buttons do, and follow the pointer while dragged.
 use super::{StartMessage, TileRef, tile_group_layouts, total_height};
 use crate::{
-    layout::{self, TILE_GAP, TILE_UNIT},
-    preferences::{TileGroup, TileSize},
+    model::preferences::{TileGroup, TileSize},
+    ui::layout::{self, TILE_GAP, TILE_UNIT},
 };
 use std::{sync::Arc, time::Duration};
 use thornyui::{

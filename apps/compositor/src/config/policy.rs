@@ -17,7 +17,7 @@ impl Defaults {
         let mut result = Self {
             cursor_theme: cursor.name.clone(),
             cursor_size: cursor.size,
-            keyboard: crate::keyboard_layouts::system_keyboard(),
+            keyboard: crate::input::keyboard_layouts::system_keyboard(),
             locks: BTreeMap::new(),
         };
         if options.safe_mode {
@@ -40,7 +40,7 @@ impl Defaults {
         if let Some(speed) = options.pointer.speed {
             result.locks.insert("pointer.speed".into(), json!(speed));
         }
-        if options.mode_selection == crate::output_modes::ModeSelection::MaxRefreshRate {
+        if options.mode_selection == crate::outputs::modes::ModeSelection::MaxRefreshRate {
             result
                 .locks
                 .insert("outputs.policy".into(), json!("max_refresh_rate"));

@@ -1,7 +1,7 @@
 //! Nonblocking private IPC. Connections have bounded buffers, a two-second lifetime and one request.
 //! Configuration subscriptions and snapshot watches stay open; a watch receives a snapshot line
 //! whenever the desktop snapshot differs from the last one it was sent.
-use crate::{actions::Action, protocol::State};
+use crate::{input::actions::Action, state::State};
 use anyhow::{Context, Result};
 use floaters_core::{Placement, Snap, WorkspaceId};
 use floaters_ipc::{Command, Request, Response, Snapshot, TestInput, VERSION, WindowAction};
@@ -10,12 +10,14 @@ use smithay::reexports::calloop::{
     generic::Generic,
     timer::{TimeoutAction, Timer},
 };
-use std::collections::HashMap;
-use std::os::unix::fs::FileTypeExt;
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     io::{ErrorKind, Read, Write},
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::UnixListener,
+    },
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -734,11 +736,11 @@ fn inject_stylus_test_input(
     match *event {
         TestInput::StylusProximity { x, y, in_proximity } if x.is_finite() && y.is_finite() => {
             state.stylus_proximity(
-                crate::stylus::synthetic_tablet(),
-                crate::stylus::synthetic_tool(),
+                crate::input::stylus::synthetic_tablet(),
+                crate::input::stylus::synthetic_tool(),
                 (x, y).into(),
                 in_proximity,
-                crate::stylus::StylusAxes::default(),
+                crate::input::stylus::StylusAxes::default(),
                 time,
             );
         }
@@ -763,14 +765,14 @@ fn inject_stylus_test_input(
                 (None, None) => None,
             };
             state.stylus_motion(
-                crate::stylus::synthetic_tablet(),
-                crate::stylus::synthetic_tool(),
+                crate::input::stylus::synthetic_tablet(),
+                crate::input::stylus::synthetic_tool(),
                 (x, y).into(),
-                crate::stylus::StylusAxes {
+                crate::input::stylus::StylusAxes {
                     pressure,
                     distance,
                     tilt,
-                    ..crate::stylus::StylusAxes::default()
+                    ..crate::input::stylus::StylusAxes::default()
                 },
                 time,
             );
@@ -782,13 +784,13 @@ fn inject_stylus_test_input(
             pressure,
         } if x.is_finite() && y.is_finite() && pressure.is_none_or(f64::is_finite) => {
             state.stylus_tip(
-                crate::stylus::synthetic_tablet(),
-                crate::stylus::synthetic_tool(),
+                crate::input::stylus::synthetic_tablet(),
+                crate::input::stylus::synthetic_tool(),
                 (x, y).into(),
                 down,
-                crate::stylus::StylusAxes {
+                crate::input::stylus::StylusAxes {
                     pressure,
-                    ..crate::stylus::StylusAxes::default()
+                    ..crate::input::stylus::StylusAxes::default()
                 },
                 time,
             );
@@ -797,8 +799,8 @@ fn inject_stylus_test_input(
             if (0x140..=0x14f).contains(&code) || (0x110..=0x117).contains(&code) =>
         {
             state.stylus_button(
-                crate::stylus::synthetic_tablet(),
-                crate::stylus::synthetic_tool(),
+                crate::input::stylus::synthetic_tablet(),
+                crate::input::stylus::synthetic_tool(),
                 code,
                 if pressed {
                     smithay::backend::input::ButtonState::Pressed
@@ -825,7 +827,7 @@ pub(crate) fn snapshot(state: &State) -> Snapshot {
         .filter_map(|window| {
             let managed = state.windows.get(&window.id())?;
             let (title, app_id) = managed.surface.metadata();
-            let icon = crate::toplevel_icon::window_icon(managed.surface.wl_surface());
+            let icon = crate::protocols::toplevel_icon::window_icon(managed.surface.wl_surface());
             let rect = window.geometry();
             Some(floaters_ipc::Window {
                 id: managed.external_id,
@@ -960,13 +962,15 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
         .layers
         .iter()
         .filter(|entry| {
-            entry.mapped && crate::layers::layer_visible(entry, &state.layers, &state.policy)
+            entry.mapped
+                && crate::protocols::layers::layer_visible(entry, &state.layers, &state.policy)
         })
         .map(|entry| {
             let size = entry.surface.bbox().size;
             // A prompt shows where the user moved it.
-            let location = if crate::secure::is_prompt_surface(entry.surface.wl_surface()) {
-                crate::secure::prompt_location(entry, state.secure.offset(), &state.policy)
+            let location = if crate::session::secure::is_prompt_surface(entry.surface.wl_surface())
+            {
+                crate::session::secure::prompt_location(entry, state.secure.offset(), &state.policy)
             } else {
                 entry.location
             };
@@ -976,8 +980,8 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
                     .namespaces
                     .iter()
                     .any(|namespace| namespace == entry.surface.namespace())
-                && crate::shell_surface::effects(entry.surface.wl_surface()).blur
-                    != crate::shell_surface::Blur::Disabled;
+                && crate::protocols::shell_surface::effects(entry.surface.wl_surface()).blur
+                    != crate::protocols::shell_surface::Blur::Disabled;
             floaters_ipc::Layer {
                 namespace: entry.surface.namespace().into(),
                 output: entry.output.0,
@@ -988,7 +992,7 @@ fn layer_snapshot(state: &State) -> Vec<floaters_ipc::Layer> {
                     i64::from(size.h),
                 ],
                 blurred,
-                previews: crate::shell_surface::previews(entry.surface.wl_surface())
+                previews: crate::protocols::shell_surface::previews(entry.surface.wl_surface())
                     .iter()
                     .map(|slot| slot.window)
                     .collect(),

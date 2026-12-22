@@ -12,10 +12,11 @@ use super::{
     widgets::{AppRow as AppRowWidget, GroupTitle, LetterHeading, Slot, Tile, place, tile_board},
 };
 use crate::{
-    a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
-    glass,
-    runtime::{InputRegionUpdate, PaintOutput},
-    surface_protocols::BlurRequest,
+    runtime::{InputRegionUpdate, PaintOutput, surface_protocols::BlurRequest},
+    ui::{
+        a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
+        glass,
+    },
 };
 use accesskit::{Action, NodeId, Role};
 use std::time::Duration;
@@ -102,7 +103,7 @@ pub(super) struct Plan {
 impl Shell {
     pub(crate) fn paint_start(
         &mut self,
-        session: crate::service::LaunchId,
+        session: crate::runtime::service::LaunchId,
         logical_size: (u32, u32),
         scale: f32,
         scene: &mut Scene,
@@ -680,9 +681,9 @@ fn rect_of(bounds: Bounds) -> Rect {
     let x = bounds.x.max(0.0).floor();
     let y = bounds.y.max(0.0).floor();
     Rect::new(
-        crate::layout::whole_pixels(x),
-        crate::layout::whole_pixels(y),
-        crate::layout::whole_pixels((bounds.right() - x).max(0.0).ceil()),
-        crate::layout::whole_pixels((bounds.bottom() - y).max(0.0).ceil()),
+        crate::ui::layout::whole_pixels(x),
+        crate::ui::layout::whole_pixels(y),
+        crate::ui::layout::whole_pixels((bounds.right() - x).max(0.0).ceil()),
+        crate::ui::layout::whole_pixels((bounds.bottom() - y).max(0.0).ceil()),
     )
 }

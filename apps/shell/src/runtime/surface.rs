@@ -2,8 +2,8 @@
 //! frame deduplication and AT-SPI adapter.
 use super::gpu::{SoftwareBuffers, Target};
 use crate::{
-    a11y::SurfaceA11y,
-    surface_protocols::{NamedSession, SessionName, SurfaceEffects},
+    runtime::surface_protocols::{NamedSession, SessionName, SurfaceEffects},
+    ui::a11y::SurfaceA11y,
 };
 use smithay_client_toolkit::shell::{WaylandSurface, wlr_layer::LayerSurface};
 use std::time::Instant;

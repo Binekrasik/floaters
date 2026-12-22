@@ -23,7 +23,6 @@ signal-hook-registry = "1.4"
 notify = "8"
 rustix = { workspace = true, features = ["fs", "net", "process", "event", "rand"] }
 floaters-core.workspace = true
-floaters-render.workspace = true
 floaters-vulkan.workspace = true
 smithay = { workspace = true, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "desktop", "wayland_frontend", "xwayland"] }
 anyhow.workspace = true

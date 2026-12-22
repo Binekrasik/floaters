@@ -13,7 +13,7 @@ use super::{
     CaptureCache, CaptureSession, CaptureState, CaptureTarget, Crop, FrameHandle, MAX_SESSIONS,
     Outcome, PendingFrame, SessionHandle, SessionId, SessionLifecycle, validate_shm_buffer,
 };
-use crate::protocol::State;
+use crate::state::State;
 use floaters_core::OutputId;
 use smithay::{
     backend::allocator::{Buffer as _, Fourcc},

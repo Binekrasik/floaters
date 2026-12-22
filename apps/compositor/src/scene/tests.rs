@@ -1,5 +1,5 @@
 use super::*;
-use crate::animations::{MotionElement, VisualRect};
+use crate::animation::{MotionElement, VisualRect};
 use floaters_vulkan::OffscreenBuffer;
 use smithay::{
     backend::{
@@ -475,7 +475,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         initial,
         crate::outputs::layout::ScenePlacement::unscaled(origin),
     )?;
-    let mut schedule = crate::scheduling::Schedule::default();
+    let mut schedule = crate::frame::scheduling::Schedule::default();
     schedule.set_cursor_plane(true);
     schedule.request();
     schedule.render_started(std::time::Duration::ZERO);
@@ -1474,7 +1474,7 @@ fn scoped_backdrop_aborts_before_submission_on_partial_damage() {
 
 #[test]
 fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
-    use crate::shell_surface::Blur;
+    use crate::protocols::shell_surface::Blur;
     let location = (10, -20).into();
     let size = (300, 200).into();
     let region = |x, y, width, height, radius| Blur::Region {
@@ -1860,7 +1860,8 @@ fn previews_fill_their_slot_on_scaled_outputs() {
         let slot = Rect::new(8, 8, 24, 24).unwrap();
         let motion = MotionElement::new(window, source, slot.into(), (0, 0));
         let preview =
-            crate::switcher::thumbnail::RoundedPreview::new(motion, rect(8, 8, 24, 24)).unwrap();
+            crate::overlays::switcher::thumbnail::RoundedPreview::new(motion, rect(8, 8, 24, 24))
+                .unwrap();
         let placement = ScenePlacement {
             origin: (0, 0),
             scale: crate::config::schema::Scale::from_units(units).unwrap(),

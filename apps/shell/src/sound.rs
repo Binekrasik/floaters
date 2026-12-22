@@ -7,24 +7,26 @@
 //! elsewhere. Both show the levels in [`crate::status::Status`], which a moving slider updates
 //! at once, before the audio server answers.
 use crate::{
-    a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
-    glass,
-    layout::{self, PopupSurface, SHADOW_MARGIN},
-    locale::Strings,
-    panel_motion::{self, PanelMotion},
+    app::{Shell, SurfaceRole},
+    model::locale::Strings,
     popup::{popup_layer_spec, rounded_rect_region},
     runtime::{
         DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
         TimerAction, TimerId,
         input::{KeyEvent, PointerEvent, Scroll},
+        surface_protocols::BlurRequest,
     },
-    shell::{Shell, SurfaceRole},
     status::{
         self,
         audio::{AudioEvent, AudioRequest, Device, Level},
     },
-    surface_protocols::BlurRequest,
-    widget_host::WidgetHost,
+    ui::{
+        a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
+        glass,
+        layout::{self, PopupSurface, SHADOW_MARGIN},
+        panel_motion::{self, PanelMotion},
+        widget_host::WidgetHost,
+    },
 };
 use accesskit::{Action, Role};
 use std::time::{Duration, Instant};
@@ -298,9 +300,9 @@ impl Widget<SoundMessage> for SymbolControl {
         }
         let color = cx.theme().text_primary;
         let scene = cx.scene();
-        let physical = crate::stroke::physical_side(ICON, scene.scale());
-        if let Some(mask) = crate::symbol::icon(self.icon, physical) {
-            crate::stroke::draw(
+        let physical = crate::ui::stroke::physical_side(ICON, scene.scale());
+        if let Some(mask) = crate::ui::symbol::icon(self.icon, physical) {
+            crate::ui::stroke::draw(
                 scene,
                 &mask,
                 bounds.x + bounds.width / 2.0,
@@ -948,7 +950,7 @@ fn whole_rect(bounds: Bounds) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{locale::Locale, runtime::input::PointerButton, status::Status};
+    use crate::{model::locale::Locale, runtime::input::PointerButton, status::Status};
 
     fn level(percent: u16) -> Level {
         Level {

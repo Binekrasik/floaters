@@ -4,9 +4,11 @@
 //! its text look like a system message.
 use crate::{
     askpass::{Client, MAX_REQUEST, Request, RequestKind, VERSION, socket_path},
-    hub::{Hub, Source},
-    prompt::{Action, Kind, Outcome, Prompt, Step},
-    requester,
+    prompt::{
+        Action, Kind, Outcome, Prompt, Step,
+        hub::{Hub, Source},
+        requester,
+    },
     secret::SecretBytes,
 };
 use anyhow::{Context as _, Result, bail};

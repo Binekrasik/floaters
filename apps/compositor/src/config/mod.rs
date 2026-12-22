@@ -1354,7 +1354,7 @@ impl Coordinator {
     }
 }
 
-impl crate::protocol::State {
+impl crate::state::State {
     pub(crate) fn start_configuration(
         &mut self,
         options: &crate::cli::Options,

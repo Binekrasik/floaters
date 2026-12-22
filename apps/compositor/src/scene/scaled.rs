@@ -171,8 +171,10 @@ impl RenderElement<VulkanRenderer> for ScaledElement {
 mod tests {
     use super::*;
     use crate::config::schema::Scale as OutputScale;
-    use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
-    use smithay::utils::Transform;
+    use smithay::{
+        backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement},
+        utils::Transform,
+    };
 
     fn placement(units: u16, offset: (i32, i32)) -> ScenePlacement {
         ScenePlacement {

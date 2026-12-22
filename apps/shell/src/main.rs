@@ -1,46 +1,29 @@
 //! A layer-shell taskbar, Metro Start, window picker, wallpaper and Alt+Tab overlay on `ThornyUI`.
 //!
 //! [`runtime`] owns the `calloop` event loop, Wayland layer surfaces, input routing and wgpu/CPU
-//! presentation. Blocking work runs on owned worker threads in [`service`] and background workers
+//! presentation. Blocking work runs on owned worker threads in [`runtime::service`] and background workers
 //! in [`runtime`]: a snapshot subscription keeps the taskbar current, and against a compositor
 //! without one the shell polls snapshots every 250 ms. GIO launches apps, which outlive shell
 //! shutdown.
-mod a11y;
-mod catalog;
-mod clock;
-mod glass;
-mod groups;
-mod icon_cache;
-mod icons;
-mod identity;
-mod ipc;
-mod layout;
-mod layouts;
-mod locale;
-mod panel_motion;
+mod app;
+mod keyboard_layouts;
+mod model;
 mod popup;
-mod preferences;
 mod runtime;
-mod service;
-mod shell;
 mod sound;
-mod squish;
 mod start;
 mod status;
-mod stroke;
-mod surface_protocols;
 mod switcher;
-mod symbol;
 mod taskbar;
 mod tray;
+mod ui;
 mod wallpaper;
-mod widget_host;
 
 use anyhow::{Context as _, Result};
+use app::{Mode, Shell};
 use floaters_ipc::Snapshot;
-use preferences::Preferences;
-use service::Service;
-use shell::{Mode, Shell};
+use model::preferences::Preferences;
+use runtime::service::Service;
 use smithay_client_toolkit::reexports::calloop::ping::make_ping;
 
 fn main() -> Result<()> {
@@ -62,8 +45,8 @@ fn main() -> Result<()> {
         Mode::Full
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let socket = ipc::socket_path()?;
-    let snapshot = ipc::snapshot(&socket)
+    let socket = runtime::ipc::socket_path()?;
+    let snapshot = runtime::ipc::snapshot(&socket)
         .context("read initial shell desktop snapshot")?
         .unwrap_or(Snapshot {
             workspace: 0,
@@ -78,19 +61,22 @@ fn main() -> Result<()> {
             keyboard: floaters_ipc::KeyboardLayouts::default(),
             shell: floaters_ipc::ShellIntegration::default(),
         });
-    let settings_path = preferences::config_path()
+    let settings_path = model::preferences::config_path()
         .inspect_err(|error| eprintln!("floaters-shell: locate settings: {error:#}"))
         .ok();
     // Startup precedes the UI, so reading the file here cannot stall input handling.
     let initial_preferences = settings_path
         .as_deref()
-        .map_or_else(Preferences::default, |path| match preferences::load(path) {
-            Ok(preferences) => preferences.unwrap_or_default(),
-            Err(error) => {
-                eprintln!("floaters-shell: ignoring invalid settings: {error:#}");
-                Preferences::default()
-            }
-        });
+        .map_or_else(
+            Preferences::default,
+            |path| match model::preferences::load(path) {
+                Ok(preferences) => preferences.unwrap_or_default(),
+                Err(error) => {
+                    eprintln!("floaters-shell: ignoring invalid settings: {error:#}");
+                    Preferences::default()
+                }
+            },
+        );
     let (ping, ping_source) = make_ping().context("create event loop wakeup")?;
     let (service, requests, channels) =
         Service::start(socket, settings_path, mode == Mode::Full, &ping)?;

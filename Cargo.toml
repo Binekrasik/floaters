@@ -1,5 +1,9 @@
 [workspace]
-members = ["apps/*", "crates/*", "tools/*"]
+members = [
+    "apps/compositor", "apps/ctl", "apps/display-settings", "apps/shell", "apps/warden",
+    "crates/core", "crates/desktop", "crates/ipc", "crates/protocols", "crates/vulkan",
+    "tools/latency", "tools/test-clients",
+]
 resolver = "3"
 exclude = ["vendor/smithay-0.7.0", "vendor/wayland-backend-0.3.17", "vendor/naga-30.0.2"]
 
@@ -19,7 +23,6 @@ floaters-core = { path = "crates/core" }
 floaters-desktop = { path = "crates/desktop" }
 floaters-ipc = { path = "crates/ipc" }
 floaters-protocols = { path = "crates/protocols" }
-floaters-render = { path = "crates/render" }
 floaters-vulkan = { path = "crates/vulkan" }
 
 # One revision for every ThornyUI crate, so their types match.

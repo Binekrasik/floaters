@@ -27,8 +27,8 @@
 //! gestures' poses and never moves anything, so it combines with whichever gesture is playing.
 use super::BarHit;
 use crate::{
-    groups::{GroupKey, TaskGroup},
-    layout::{BarDensity, BarLayout},
+    model::groups::{GroupKey, TaskGroup},
+    ui::layout::{BarDensity, BarLayout},
 };
 use floaters_ipc::Snapshot;
 use std::{
@@ -1403,7 +1403,7 @@ fn group_kick(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{BarOptions, bar_layout};
+    use crate::ui::layout::{BarOptions, bar_layout};
     use floaters_ipc::{ShellIntegration, Window};
     use thornyui::theme::ThemeOptions;
 

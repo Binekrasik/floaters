@@ -1,0 +1,135 @@
+//! Formats the taskbar clock and computes its next tick.
+//!
+//! Formatting is pure over a captured local time, so callers fetch that time on a background
+//! thread (reading the system time zone can touch the disk) and format on the UI thread.
+use crate::model::preferences::HourCycle;
+use chrono::{DateTime, Local, Timelike as _};
+use std::time::Duration;
+
+/// How long until the display next changes after `now`, plus a small margin past the boundary.
+pub(crate) fn until_next_tick(now: DateTime<Local>, seconds: bool) -> Duration {
+    let nanos = u64::from(now.nanosecond());
+    let into_second = Duration::from_nanos(nanos);
+    let margin = Duration::from_millis(20);
+    let until = if seconds {
+        Duration::from_secs(1).saturating_sub(into_second)
+    } else {
+        Duration::from_secs(60 - u64::from(now.second())).saturating_sub(into_second)
+    };
+    until.max(Duration::from_millis(1)) + margin
+}
+
+/// The clock's lines: separate time and date for the regular taskbar, and a combined line for
+/// the compact bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Display {
+    pub(crate) time: String,
+    pub(crate) date: String,
+    pub(crate) inline: String,
+}
+
+/// Whether `locale`'s `LC_TIME` time format uses a 12-hour clock.
+fn uses_twelve_hour(locale: chrono::Locale) -> bool {
+    let format = pure_rust_locales::locale_match!(locale => LC_TIME::T_FMT);
+    format.contains("%I") || format.contains("%l") || format.contains("%r")
+}
+
+/// `locale` where it names AM and PM, otherwise POSIX, so a forced 12-hour clock keeps its marker.
+fn meridiem_locale(locale: chrono::Locale) -> chrono::Locale {
+    let names = pure_rust_locales::locale_match!(locale => LC_TIME::AM_PM);
+    if names.iter().all(|name| name.is_empty()) {
+        chrono::Locale::POSIX
+    } else {
+        locale
+    }
+}
+
+/// Formats `now` for `locale`. The date is that locale's own `d_fmt` representation.
+pub(crate) fn format(
+    now: DateTime<Local>,
+    cycle: HourCycle,
+    seconds: bool,
+    locale: chrono::Locale,
+) -> Display {
+    let twelve = match cycle {
+        HourCycle::Locale => uses_twelve_hour(locale),
+        HourCycle::Twelve => true,
+        HourCycle::TwentyFour => false,
+    };
+    let time = match (twelve, seconds) {
+        (false, false) => now.format("%H:%M").to_string(),
+        (false, true) => now.format("%H:%M:%S").to_string(),
+        (true, false) => now
+            .format_localized("%-I:%M %p", meridiem_locale(locale))
+            .to_string(),
+        (true, true) => now
+            .format_localized("%-I:%M:%S %p", meridiem_locale(locale))
+            .to_string(),
+    };
+    let date = now.format_localized("%x", locale).to_string();
+    let inline = format!("{date}, {time}");
+    Display { time, date, inline }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn moment() -> DateTime<Local> {
+        Local
+            .with_ymd_and_hms(2026, 3, 7, 14, 5, 9)
+            .single()
+            .expect("unambiguous local time")
+    }
+
+    #[test]
+    fn hour_cycle_and_seconds_follow_preferences_and_locale() {
+        use chrono::Locale::{POSIX, cs_CZ, de_DE, en_US};
+        let t = |cycle, seconds, locale| format(moment(), cycle, seconds, locale).time;
+        assert_eq!(t(HourCycle::TwentyFour, false, en_US), "14:05");
+        assert_eq!(t(HourCycle::Twelve, false, de_DE), "2:05 PM");
+        assert_eq!(t(HourCycle::Locale, false, en_US), "2:05 PM");
+        assert_eq!(t(HourCycle::Locale, false, de_DE), "14:05");
+        assert_eq!(t(HourCycle::Locale, false, cs_CZ), "14:05");
+        assert_eq!(t(HourCycle::TwentyFour, true, POSIX), "14:05:09");
+    }
+
+    #[test]
+    fn date_order_and_separators_come_from_locale_data() {
+        use chrono::Locale::{POSIX, de_DE, en_GB, en_US, ja_JP};
+        let date = |locale| format(moment(), HourCycle::Locale, false, locale).date;
+        assert_eq!(date(en_US), "03/07/2026");
+        assert_eq!(date(en_GB), "07/03/26");
+        assert_eq!(date(de_DE), "07.03.2026");
+        assert_eq!(date(ja_JP), "2026年03月07日");
+        assert_eq!(date(POSIX), "03/07/26");
+    }
+
+    #[test]
+    fn inline_clock_combines_locale_date_and_time() {
+        use chrono::Locale::{cs_CZ, de_DE, en_GB, en_US, fr_FR};
+        let inline = |cycle, seconds, locale| format(moment(), cycle, seconds, locale).inline;
+        assert_eq!(inline(HourCycle::Locale, false, cs_CZ), "7.3.2026, 14:05");
+        assert_eq!(
+            inline(HourCycle::Locale, false, en_US),
+            "03/07/2026, 2:05 PM"
+        );
+        assert_eq!(inline(HourCycle::Locale, false, en_GB), "07/03/26, 14:05");
+        assert_eq!(inline(HourCycle::Locale, false, de_DE), "07.03.2026, 14:05");
+        assert_eq!(inline(HourCycle::Locale, false, fr_FR), "07/03/2026, 14:05");
+        assert_eq!(
+            inline(HourCycle::TwentyFour, true, cs_CZ),
+            "7.3.2026, 14:05:09"
+        );
+    }
+
+    #[test]
+    fn the_next_tick_lands_on_the_next_boundary() {
+        let at = moment();
+        let minute = until_next_tick(at, false);
+        assert!(minute >= Duration::from_secs(50) && minute <= Duration::from_secs(52));
+        let second = until_next_tick(at, true);
+        assert!(second >= Duration::from_millis(20) && second <= Duration::from_millis(1021));
+    }
+}

@@ -5,10 +5,12 @@
 //! shows only through its `vcgt` tag, the same calibration colord loads on other desktops.
 use floaters_ipc::outputs::{ColorProfile, MAX_COLOR_PROFILES};
 use lcms2::{Profile, Tag, TagSignature, ToneCurveRef};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// Largest profile file Floaters reads.
 pub(crate) const MAX_PROFILE_BYTES: u64 = 4 * 1024 * 1024;

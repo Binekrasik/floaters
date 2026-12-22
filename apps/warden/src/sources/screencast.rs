@@ -6,7 +6,7 @@
 //! `ext-image-copy-capture-v1` -> `PipeWire` video streams for the chosen sources, and returns their
 //! `PipeWire` node IDs, serials, and geometry to `xdg-desktop-portal`.
 use crate::{
-    requester,
+    prompt::requester,
     screencast::{
         CURSOR_MODE_EMBEDDED, CURSOR_MODE_HIDDEN, CURSOR_MODE_METADATA, CursorMode, PickerAnswer,
         PickerRequest, SOURCE_TYPE_MONITOR, SOURCE_TYPE_WINDOW, ScreencastCommand, ScreencastHub,

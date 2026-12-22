@@ -15,7 +15,6 @@ For current status and usage, see [README.md](../../README.md) and [desktop.md](
 | Crate | Responsibility |
 | --- | --- |
 | `floaters-core` | Pure window policy: focus, stacking, snapping, workspaces, geometry, and action rules (no graphics, Smithay, filesystem, or socket dependencies). |
-| `floaters-render` | Frame admission policy. |
 | `floaters-vulkan` | Vulkan device and resource ownership (`ash`), Smithay renderer integration, adaptive compute/graphics composition, layer blur, DMA-BUF import, and SHM upload. |
 | `floaters-compositor` | `floaters` binary: calloop event loop, DRM/Wayland/headless backends, Wayland protocols, Xwayland, input routing, scheduling, live config, and diagnostics. |
 | `floaters-ipc` | Versioned JSON IPC protocol (v1 desktop commands, v2 live configuration). |

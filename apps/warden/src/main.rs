@@ -10,7 +10,7 @@
 //! and for visual tests.
 use anyhow::{Context as _, Result, bail};
 use async_executor::Executor;
-use floaters_warden::{hub::Hub, screencast::ScreencastHub, secret, sources};
+use floaters_warden::{prompt::hub::Hub, screencast::ScreencastHub, secret, sources};
 use std::sync::Arc;
 
 struct Options {

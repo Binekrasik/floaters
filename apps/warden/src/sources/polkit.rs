@@ -12,9 +12,11 @@
 //! which takes the password already typed. polkitd only accepts the identities it sent, so a
 //! typed name outside them is refused in the dialog without asking the helper.
 use crate::{
-    hub::{Handle, Hub, Source},
-    prompt::{Action, Identity, Kind, Outcome, Prompt, Step},
-    requester,
+    prompt::{
+        Action, Identity, Kind, Outcome, Prompt, Step,
+        hub::{Handle, Hub, Source},
+        requester,
+    },
     secret::SecretString,
 };
 use anyhow::{Context as _, Result, bail};

@@ -1172,7 +1172,6 @@ dependencies = [
  "floaters-desktop",
  "floaters-ipc",
  "floaters-protocols",
- "floaters-render",
  "floaters-vulkan",
  "futures-lite",
  "lcms2",
@@ -1259,10 +1258,6 @@ dependencies = [
  "wayland-scanner",
  "wayland-server",
 ]
-
-[[package]]
-name = "floaters-render"
-version = "0.21.5-dev"
 
 [[package]]
 name = "floaters-shell"

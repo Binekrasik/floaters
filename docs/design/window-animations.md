@@ -1,6 +1,6 @@
 # Window animation reference
 
-Desktop window transitions in [`animations.rs`](../../apps/compositor/src/animations.rs) use `cubic-bezier(0.143, 0.737, 0.397, 1)` for geometry and opacity by default, evaluated against a monotonic clock (`Instant`) independently of frame rate. Configure enablement, duration scale, and easing in [configuration.md](../guide/configuration.md#animations-and-decorations).
+Desktop window transitions in [`animation/`](../../apps/compositor/src/animation/mod.rs) use `cubic-bezier(0.143, 0.737, 0.397, 1)` for geometry and opacity by default, evaluated against a monotonic clock (`Instant`) independently of frame rate. Configure enablement, duration scale, and easing in [configuration.md](../guide/configuration.md#animations-and-decorations).
 
 ## Default durations and behavior
 

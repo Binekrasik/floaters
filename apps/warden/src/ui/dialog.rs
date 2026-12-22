@@ -15,8 +15,7 @@ use super::{
     widgets::{RowRole, account_row, frame, icons, mark},
 };
 use crate::{
-    hub::Snapshot,
-    prompt::{Action, Choice, Fields, Identity, Kind, Step},
+    prompt::{Action, Choice, Fields, Identity, Kind, Step, hub::Snapshot},
     secret::SecretString,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};

@@ -6,7 +6,10 @@
 //! owned worker threads that wake the loop through a [`Ping`] and join cleanly on shutdown.
 pub(crate) mod gpu;
 pub(crate) mod input;
+pub(crate) mod ipc;
+pub(crate) mod service;
 mod surface;
+pub(crate) mod surface_protocols;
 
 use self::{
     gpu::{Gpu, Presented, present_drag_icon, present_software},
@@ -14,12 +17,16 @@ use self::{
     surface::{AppliedScale, Frames, Scale, Surface},
 };
 use crate::{
-    a11y::{A11yInbox, BuiltTree, IncomingAction},
-    catalog::{Catalog, DirectoryStamp},
-    groups::GroupKey,
-    service::ServiceChannels,
-    shell::Shell,
-    surface_protocols::{BlurRequest, NamedSession, PreviewRequest, ProtocolManagers},
+    app::Shell,
+    model::{
+        catalog::{Catalog, DirectoryStamp},
+        groups::GroupKey,
+    },
+    runtime::{
+        service::ServiceChannels,
+        surface_protocols::{BlurRequest, NamedSession, PreviewRequest, ProtocolManagers},
+    },
+    ui::a11y::{A11yInbox, BuiltTree, IncomingAction},
     wallpaper::WallpaperImage,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -161,7 +168,7 @@ pub(crate) enum BackgroundResult {
         stamp: DirectoryStamp,
         catalog: Option<Catalog>,
     },
-    Icons(Vec<(crate::icon_cache::IconKey, Arc<Image>)>),
+    Icons(Vec<(crate::ui::icon_cache::IconKey, Arc<Image>)>),
     Wallpaper {
         display: DisplayId,
         generation: u64,

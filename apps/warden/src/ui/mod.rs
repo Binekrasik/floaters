@@ -32,8 +32,10 @@ use self::{
     },
 };
 use crate::{
-    hub::{Hub, PromptId, Snapshot},
-    prompt::Action,
+    prompt::{
+        Action,
+        hub::{Hub, PromptId, Snapshot},
+    },
     screencast::{
         PICKER_APP_ID, PickerAnswer, PickerRequest, ScreencastCommand, ScreencastHub,
         capture::{CaptureFrameTag, CaptureManager, CaptureSessionTag, ToplevelTag},

@@ -3,9 +3,9 @@
 //! xdg-desktop-portal uses `AccessDialog` for the camera, location, background, wallpaper and
 //! screenshot permissions and remembers the answers in its permission store. The frontend closes
 //! a pending dialog through the `org.freedesktop.impl.portal.Request` object at `handle`.
-use crate::{
+use crate::prompt::{
+    Action, Choice, Kind, Outcome, Prompt, Step,
     hub::{Hub, Source},
-    prompt::{Action, Choice, Kind, Outcome, Prompt, Step},
     requester,
 };
 use anyhow::{Context as _, Result};

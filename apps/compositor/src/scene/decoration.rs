@@ -14,9 +14,9 @@
 //! cut into nine patches, so they keep their shape at any size.
 use super::SceneElement;
 use crate::{
-    actions::Action,
     config::schema::{Decorations, Scale as OutputScale},
-    title_bar::{self, WINDOW_RADIUS},
+    input::actions::Action,
+    window::title_bar::{self, WINDOW_RADIUS},
 };
 use floaters_core::{Placement, Rect};
 use floaters_vulkan::{VulkanFrame, VulkanRenderer, VulkanTexture};

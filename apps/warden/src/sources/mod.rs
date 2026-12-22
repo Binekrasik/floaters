@@ -4,6 +4,7 @@
 //! or a keyring name held by another prompter leaves the rest working.
 pub mod access;
 pub mod askpass;
+
 #[cfg(feature = "passkeys")]
 pub mod credential;
 pub mod keyring;
@@ -11,8 +12,10 @@ pub mod polkit;
 pub mod screencast;
 
 use crate::{
-    hub::{Hub, Source},
-    prompt::{Action, Choice, Kind, Outcome, Prompt, Requester, Step},
+    prompt::{
+        Action, Choice, Kind, Outcome, Prompt, Requester, Step,
+        hub::{Hub, Source},
+    },
     screencast::ScreencastHub,
 };
 use async_executor::Executor;

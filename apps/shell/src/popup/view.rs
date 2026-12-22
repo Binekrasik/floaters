@@ -3,10 +3,11 @@ use super::{
     MENU_APP_ICON, MENU_NAMESPACE, MenuEntry, PICKER_NAMESPACE, PickerHit, RowIcon, Shell, layout,
 };
 use crate::{
-    a11y::{self, A11yTarget, TreeBuilder},
-    glass::{self, TOOLTIP_RADIUS},
-    runtime::{InputRegionUpdate, PaintOutput},
-    surface_protocols::BlurRequest,
+    runtime::{InputRegionUpdate, PaintOutput, surface_protocols::BlurRequest},
+    ui::{
+        a11y::{self, A11yTarget, TreeBuilder},
+        glass::{self, TOOLTIP_RADIUS},
+    },
 };
 use accesskit::{Action, Role};
 use std::time::Instant;

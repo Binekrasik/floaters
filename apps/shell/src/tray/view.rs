@@ -7,17 +7,19 @@
 //! drawer icon down onto the taskbar pins it there.
 use super::{MenuNode, TrayEvent, TrayIcon, TrayItem, TrayRequest, arrange, place};
 use crate::{
-    a11y::{self, A11yTarget, TreeBuilder},
-    glass, icons,
-    layout::{self, PopupSurface, SHADOW_MARGIN, TRAY_ICON},
+    app::{Shell, SurfaceRole},
     popup::{MenuAction, MenuAnchor, MenuEntry, RowIcon, grouped, popup_layer_spec},
     runtime::{
         DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
         input::{DragEvent, KeyEvent, PointerButton, PointerEvent},
+        surface_protocols::BlurRequest,
     },
-    shell::{Shell, SurfaceRole},
-    surface_protocols::BlurRequest,
     taskbar::BarHit,
+    ui::{
+        a11y::{self, A11yTarget, TreeBuilder},
+        glass, icons,
+        layout::{self, PopupSurface, SHADOW_MARGIN, TRAY_ICON},
+    },
 };
 use accesskit::Role;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
@@ -173,7 +175,7 @@ fn draw_chevron(physical: u32, stroke: u32, turn: f32) -> Image {
     // Arms 3.5 units wide and 2 units tall about the centre, their tips swinging through flat.
     let rise = 2.0 * (1.0 - 2.0 * turn);
     let arms = [(4.5, 8.0 + rise), (8.0, 8.0 - rise), (11.5, 8.0 + rise)];
-    crate::stroke::rasterize(&arms, physical, stroke)
+    crate::ui::stroke::rasterize(&arms, physical, stroke)
 }
 
 /// The drawer panel's size for `count` icons.
@@ -920,7 +922,7 @@ impl Shell {
                     .cloned()
                     .collect();
                 reordered.extend(absent);
-                reordered.truncate(crate::preferences::MAX_TRAY_ITEMS);
+                reordered.truncate(crate::model::preferences::MAX_TRAY_ITEMS);
                 preferences.tray_order = reordered;
             },
             cx,
@@ -939,7 +941,7 @@ impl Shell {
                     .cloned()
                     .collect();
                 reordered.extend(absent);
-                reordered.truncate(crate::preferences::MAX_TRAY_ITEMS);
+                reordered.truncate(crate::model::preferences::MAX_TRAY_ITEMS);
                 preferences.tray_order = reordered;
             },
             cx,

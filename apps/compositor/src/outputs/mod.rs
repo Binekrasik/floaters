@@ -13,6 +13,7 @@ mod apply;
 pub(crate) mod color;
 pub(crate) mod edid;
 pub(crate) mod layout;
+pub(crate) mod modes;
 #[cfg(test)]
 mod tests;
 
@@ -327,7 +328,7 @@ fn implicit_primary(outputs: &[Planned]) -> Option<String> {
 
 /// Resolves the `[outputs]` table against the connected outputs.
 ///
-/// Rules for disconnected outputs are ignored here; [`schema::validate`] already checked their
+/// Rules for disconnected outputs are ignored here; [`schema::validate`](crate::config::schema) already checked their
 /// types and bounds. Outputs without a rule are enabled with the policy's mode and placed to the
 /// right of the rightmost enabled output, top-aligned with it.
 ///

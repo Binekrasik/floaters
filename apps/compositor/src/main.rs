@@ -1,60 +1,21 @@
 //! Native Wayland compositor executable.
-mod actions;
-mod activation;
-mod animations;
+mod animation;
 mod backend;
 mod capture;
 mod cli;
-mod commit_timing;
-mod companion;
 mod config;
-mod confirm;
 mod cursor;
-mod decorations;
-mod fd_limit;
-mod fifo;
-mod headless;
-mod initial_state;
+mod frame;
 mod input;
 mod ipc;
-mod keyboard_layouts;
-mod kmscon;
-mod latency;
-mod layer_motion;
-mod layers;
-mod lifecycle;
-mod lock;
-mod locker;
-mod logind;
-mod nested;
-mod output_modes;
 mod outputs;
-mod overlay;
-mod parents;
-mod pointer_constraints;
-mod preview;
-mod protocol;
-mod responsiveness;
+mod overlays;
+mod protocols;
 mod runtime;
 mod scene;
-mod scheduling;
-mod screenshot;
-mod secure;
-mod shell_surface;
-mod show_desktop;
-mod stylus;
-mod surface_scale;
-mod switcher;
-mod tearing;
-mod text;
-mod tiling;
-mod title_bar;
-mod toplevel_drag;
-mod toplevel_icon;
-mod touch;
-mod warden;
+mod session;
+mod state;
 mod window;
-mod xdg_output;
 mod xwayland;
 
 fn main() -> anyhow::Result<()> {
@@ -71,7 +32,7 @@ fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    fd_limit::raise();
+    runtime::fd_limit::raise();
     let Some(options) = cli::Options::parse()? else {
         return Ok(());
     };

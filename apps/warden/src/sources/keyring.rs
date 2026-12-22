@@ -14,9 +14,9 @@
 //!
 //! Every callback goes out from a task of its own after the method call returns, as oo7's
 //! `mock_prompter.rs` does, because oo7 handles the callback while it waits for that reply.
-use crate::{
+use crate::prompt::{
+    Action, Choice, Kind, Outcome, Prompt, Requester, Step,
     hub::{Handle, Hub, Source},
-    prompt::{Action, Choice, Kind, Outcome, Prompt, Requester, Step},
 };
 use anyhow::{Context as _, Result};
 use async_executor::Executor;

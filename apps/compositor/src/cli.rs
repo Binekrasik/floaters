@@ -1,5 +1,5 @@
 //! Parses bounded command-line settings before opening the session or GPU.
-use crate::output_modes::ModeSelection;
+use crate::outputs::modes::ModeSelection;
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 

@@ -34,7 +34,7 @@ const TEXTURED: u32 = 2;
 const TRIANGLES: u32 = 0;
 const RECTANGLE: u32 = 1;
 
-/// One dispatch: byte ranges into [`Encoded::bytes`] and the textures its slots sample.
+/// One dispatch: byte ranges into `Encoded::bytes` and the textures its slots sample.
 ///
 /// The tile segment holds `tile_count` records of [`RECORD_WORDS`] u32 words, followed by
 /// the command lists. List entries are batch-local command indices packed two per word,

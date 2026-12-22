@@ -15,7 +15,7 @@ class Baseline165HzTests(unittest.TestCase):
     def test_parse_frame_line_strips_ansi_and_extracts_stages(self):
         line = (
             "\x1b[2m2026-12-07T13:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m "
-            "floaters::latency: frame output=\"Headless-2\" kind=desktop "
+            "floaters::frame::latency: frame output=\"Headless-2\" kind=desktop "
             "sample_at_us=1000000 render_us=420 gpu_us=180 ready_us=710 "
             "commit_us=730 commit_cpu_us=12 flip_us=4100 target_us=4000 "
             "missed=false fenced=false overlap=false cursor_moved=true cursor_interval_us=6060\n"
@@ -32,7 +32,7 @@ class Baseline165HzTests(unittest.TestCase):
 
     def test_parse_pixel_line_decodes_hex_rgb(self):
         line = (
-            "2026-12-07T13:00:00Z INFO floaters::headless: headless_pixel "
+            "2026-12-07T13:00:00Z INFO floaters::backend::headless: headless_pixel "
             "output=Headless-2 submission_id=42 pixel_rgb=28b8e8 "
             "gpu_ready_ns=2000000 presented_ns=6000000 wakeup_jitter_us=85\n"
         )

@@ -3,15 +3,15 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/pipewire_shim.c");
-    println!("cargo:rerun-if-changed=src/pipewire_shim.h");
+    println!("cargo:rerun-if-changed=src/screencast/pipewire_shim.c");
+    println!("cargo:rerun-if-changed=src/screencast/pipewire_shim.h");
 
     let cflags = pkg_config("--cflags", &["libpipewire-0.3", "gbm", "libdrm"]);
     let libs = pkg_config("--libs", &["libpipewire-0.3", "gbm", "libdrm"]);
 
     let mut build = cc::Build::new();
     build
-        .file("src/pipewire_shim.c")
+        .file("src/screencast/pipewire_shim.c")
         .warnings(true)
         .extra_warnings(true)
         .flag_if_supported("-Wno-unused-parameter");

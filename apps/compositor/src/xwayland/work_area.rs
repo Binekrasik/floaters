@@ -52,7 +52,7 @@ impl WorkAreas {
 
 /// `rect` in X11 coordinates, as the CARDINAL fields X11 encodes them in.
 fn cardinals(rect: Rect, scale: Scale, origin: Point<i32, Logical>) -> [u32; 4] {
-    let rect = crate::xdg_output::client_rect(rect, origin, scale.factor());
+    let rect = crate::protocols::xdg_output::client_rect(rect, origin, scale.factor());
     [
         rect.x().cast_unsigned(),
         rect.y().cast_unsigned(),

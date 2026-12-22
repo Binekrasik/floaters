@@ -38,20 +38,24 @@
 //! over [`FADE`]. When live blur returns, the last capture fades out over it.
 use super::SceneElement;
 use floaters_vulkan::{BackdropCache, BlurSettings, Error, VulkanFrame, VulkanRenderer};
-use smithay::reexports::calloop::{
-    LoopHandle,
-    timer::{TimeoutAction, Timer},
-};
 use smithay::{
     backend::renderer::{
         element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
-    reexports::wayland_server::backend::ObjectId,
+    reexports::{
+        calloop::{
+            LoopHandle,
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_server::backend::ObjectId,
+    },
     utils::{Buffer, Physical, Rectangle, Scale, Size, Transform},
 };
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// Scoped mode tracks at most this many backdrops per frame, one bit each in a
 /// [`ScopedElement`]'s mask; a frame with more uses full damage.
@@ -384,7 +388,7 @@ impl Backdrops {
     /// when it is due, or from a timer on `handle` that redraws every output.
     pub(crate) fn schedule(
         &mut self,
-        handle: &LoopHandle<'static, crate::protocol::State>,
+        handle: &LoopHandle<'static, crate::state::State>,
         request: impl FnOnce(),
     ) {
         let now = Instant::now();

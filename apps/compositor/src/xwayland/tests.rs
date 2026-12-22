@@ -77,7 +77,7 @@ fn x11_coordinates_start_at_the_desktop_corner() -> Result<()> {
     let origin = desktop_origin(&state.policy);
     assert_eq!(origin, Point::from((0, -509)));
     state.xwayland.origin = origin;
-    let client = |area| crate::xdg_output::client_rect(area, origin, 1.0);
+    let client = |area| crate::protocols::xdg_output::client_rect(area, origin, 1.0);
     assert_eq!(client(primary), Rect::new(0, 509, 1920, 1080)?);
     assert_eq!(client(side), Rect::new(1920, 0, 1080, 1920)?);
     let (x, y) = state.x11_point((2000.0, -500.0).into());

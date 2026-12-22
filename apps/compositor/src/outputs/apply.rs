@@ -1,7 +1,7 @@
 //! Applies output plans on the event loop and repairs everything that depends on output
 //! geometry: window placement, work areas, layer surfaces and the pointer.
 use super::{OutputBackend, Plan, Topology, classify, resolve};
-use crate::protocol::State;
+use crate::state::State;
 use floaters_ipc::config::Diagnostic;
 use std::time::Instant;
 

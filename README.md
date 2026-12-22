@@ -99,7 +99,6 @@ Programs live in `apps/`, the libraries they share in `crates/`, and developer t
 | `apps/display-settings` | `floaters-display` | `floaters-display-settings` graphical display arrangement and mode utility |
 | `apps/ctl` | `floatersctl` | `floatersctl` command-line client |
 | `crates/core` | `floaters-core` | Window state, focus, stacking, snapping, workspaces, geometry |
-| `crates/render` | `floaters-render` | Frame admission |
 | `crates/vulkan` | `floaters-vulkan` | Vulkan renderer, adaptive compute/graphics composition, layer blur, buffer import |
 | `crates/ipc` | `floaters-ipc` | Versioned JSON IPC protocol |
 | `crates/protocols` | `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |

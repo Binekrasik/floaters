@@ -1,7 +1,7 @@
 //! Native client pixels fill window bounds by extending the final row, column and corner.
 //! Elements share their source buffers and stay on the compositor event-loop thread.
 use super::{SceneElement, crop_element};
-use crate::animations::MotionElement;
+use crate::animation::MotionElement;
 use floaters_core::Rect;
 use floaters_vulkan::{Error, VulkanRenderer};
 use smithay::{

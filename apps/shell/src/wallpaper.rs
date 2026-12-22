@@ -1,5 +1,5 @@
 //! Static wallpaper: a solid color or a decoded image on a background layer surface per output.
-use crate::preferences::{self, WallpaperFit, WallpaperSpec};
+use crate::model::preferences::{self, WallpaperFit, WallpaperSpec};
 use image::imageops::FilterType;
 use std::{path::Path, sync::Arc};
 use thornyui::{Bounds, Image, Rgba, Scene, geometry::coordinate, rgba};

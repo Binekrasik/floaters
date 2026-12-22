@@ -6,14 +6,12 @@
 //! The compositor starts the warden and hands it a private Wayland connection on which the
 //! `floaters_prompt_manager_v1` global is visible. While one of the warden's prompts is active,
 //! the compositor runs in secure mode: it draws no other client and sends all input to the
-//! prompt. See `docs/security-prompter.md` for the design.
+//! prompt.
 //!
-//! Sources run on a service thread and open prompts with the [`hub::Hub`]; the dialog runs on the
+//! Sources run on a service thread and open prompts with the [`prompt::hub::Hub`]; the dialog runs on the
 //! main thread in [`ui`].
 pub mod askpass;
-pub mod hub;
 pub mod prompt;
-pub mod requester;
 pub mod screencast;
 pub mod secret;
 pub mod sources;
