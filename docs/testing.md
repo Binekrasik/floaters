@@ -69,8 +69,6 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/pointer-lock-smoke.py` | Wayland and X11 SDL2 pointer lock and unaccelerated relative motion | `cage`, Xwayland, SDL2 |
 | `scripts/chromium-decoration-smoke.py` | Wayland session inheritance and CSD maximize/restore in Chromium | `cage`, `grim`, `chromium-browser`, `gio`, `gsettings` |
 | `scripts/chromium-tab-smoke.py` | `xdg_toplevel_drag_v1` tab detach, reinsert, and merge (`--browser` defaults to Helium) | `cage`, `grim`, Chromium/Helium |
-| `scripts/calculator-resize-smoke.py` | Floating window size adoption across GNOME Calculator mode switches | `cage`, `grim`, `gnome-calculator`, GTK 3 |
-| `scripts/prism-startup-smoke.py` | SSD geometry alignment and wizard interaction in Prism Launcher | `cage`, `grim`, Prism Launcher |
 | `scripts/electron-drag-smoke.py` | Electron CSS drag/no-drag title bars and resizing (`--electron /path/to/electron`) | `cage`, `grim`, Electron, Xwayland |
 
 ## Native DRM smoke test
