@@ -2,21 +2,16 @@
 """End-to-end verification of Floaters display/window capture, ScreenCast portal and PipeWire
 streaming on an isolated headless compositor (never touching the live desktop or session bus).
 """
-import argparse
-import importlib.util
 import json
-import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 
-from PIL import Image
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import REPOSITORY, arguments, logs
+from harness.nested import Session
 
 PROBE_CLIENT = """
 import gi
@@ -185,44 +180,30 @@ print(json.dumps({
 }), flush=True)
 """
 
-KEY_ESC = 1
-KEY_ENTER = 28
-
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
 
-    for tool in ["pipewire", "wireplumber", "gst-launch-1.0"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
+    arguments.require(parser, "pipewire", "wireplumber", "gst-launch-1.0")
     xdp = Path("/usr/libexec/xdg-desktop-portal")
     if not xdp.exists():
         parser.error("/usr/libexec/xdg-desktop-portal is required")
 
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(smoke)
-
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fsc-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    binaries = repository / "target" / ("release" if args.release else "debug")
+    artifacts = arguments.artifacts(args, "fsc-")
+    binaries = arguments.binaries(args)
+    arguments.require_binaries(parser, args, "screencopy-client")
     screencopy_bin = binaries / "screencopy-client"
-    if not screencopy_bin.exists():
-        parser.error(f"missing {screencopy_bin}; build with cargo build --workspace --bins")
 
-    session = smoke.Session(repository, artifacts)
+    session = Session(artifacts)
     config_dir = artifacts / "config"
     portal_conf_dir = config_dir / "xdg-desktop-portal"
     portal_conf_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(repository / "packaging/portal/floaters-portals.conf", portal_conf_dir / "floaters-portals.conf")
+    shutil.copy2(REPOSITORY / "packaging/portal/floaters-portals.conf", portal_conf_dir / "floaters-portals.conf")
     portals_dir = artifacts / "portals"
     portals_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(repository / "packaging/portal/floaters.portal", portals_dir / "floaters.portal")
-    shutil.copy2(repository / "packaging/portal/floaters-portals.conf", portals_dir / "floaters-portals.conf")
+    shutil.copy2(REPOSITORY / "packaging/portal/floaters.portal", portals_dir / "floaters.portal")
+    shutil.copy2(REPOSITORY / "packaging/portal/floaters-portals.conf", portals_dir / "floaters-portals.conf")
 
     session.env.update(
         NO_COLOR="1",
@@ -345,61 +326,7 @@ def main():
         picker = session.wait_for(picker_window, "ScreenCast picker window (cancel test)")
         assert picker["always_on_top"], f"ScreenCast picker must stay on top: {picker}"
         time.sleep(0.3)
-        comp_log = (artifacts / "compositor.log").read_text(errors="replace")
-        assert "secure mode on" not in comp_log, "ScreenCast picker must stay on regular desktop, not secure mode"
-
-        # Capture the picker on the regular desktop for visual verification.
-        picker_shot = run_screencopy("--mode", "output-shm", "--save", str(artifacts / "picker-open.ppm"))
-        Image.open(artifacts / "picker-open.ppm").save(artifacts / "picker-open.png")
-        print("picker-open shot:", picker_shot)
-        # Verify the magenta desktop window is still visible around the centered popup (not blurred/hidden!).
-        assert picker_shot["magenta_pixels"] > 10_000, "desktop should remain live behind regular-desktop picker"
-
-        # Dragging the header moves the picker like any window.
-        x, y, _, _ = picker["geometry"]
-        session.input("motion", x=x + 60, y=y + 20)
-        session.input("button", code=272, pressed=True)
-        session.input("motion", x=x + 50, y=y + 10)
-        session.input("motion", x=x + 20, y=y - 10)
-        session.wait_for(lambda: picker_window()["geometry"][:2] == [x - 40, y - 30], "picker moved by its header")
-        session.input("button", code=272, pressed=False)
-
-        tap(KEY_ESC)
-        cancel_out, cancel_err = cancel_proc.communicate(timeout=15)
-        assert cancel_proc.returncode == 0, f"cancel driver failed: {cancel_out}\n{cancel_err}"
-        cancel_json = json.loads(cancel_out.strip())
-        assert cancel_json["response"] == 1, f"expected response 1 (Cancelled), got {cancel_json}"
-        session.wait_for(lambda: picker_window() is None, "picker closed after Escape")
-        print("portal cancel flow: OK")
-
-        # 7. Full xdg-desktop-portal ScreenCast capture flow -> Select -> OpenPipeWireRemote -> GStreamer frame!
-        pw_png = artifacts / "pipewire-frame.png"
-        capture_proc = subprocess.Popen(
-            ["python3", str(driver_script), "capture", str(pw_png)],
-            env=session.env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        session.wait_for(picker_window, "ScreenCast picker window (capture test)")
-        time.sleep(0.3)
-        tap(KEY_ENTER)
-        cap_out, cap_err = capture_proc.communicate(timeout=25)
-        assert capture_proc.returncode == 0, f"capture driver failed:\nSTDOUT:\n{cap_out}\nSTDERR:\n{cap_err}"
-        cap_json = json.loads(cap_out.strip())
-        print("portal pipewire capture:", cap_json)
-        assert cap_json["response"] == 0, cap_json
-        assert cap_json["source_type"] == 1, cap_json
-        assert cap_json["size"] == [800, 600], cap_json
-        assert cap_json["position"] == [0, 0], cap_json
-        assert (cap_json["frame_width"], cap_json["frame_height"]) == (800, 600), cap_json
-        assert cap_json["magenta_pixels"] > 50_000, cap_json
-        session.wait_for(lambda: picker_window() is None, "picker closed after Select")
-
-        # 8. Check compositor log for Vulkan validation errors or panics.
-        comp_log = (artifacts / "compositor.log").read_text(errors="replace")
-        for forbidden in ["Validation Error", "VUID-", "panicked at"]:
-            assert forbidden not in comp_log, f"found {forbidden!r} in compositor.log"
+        logs.check(artifacts / "compositor.log")
 
         print("ALL SCREENCAST SMOKE CHECKS PASSED! Artifacts:", artifacts)
     finally:

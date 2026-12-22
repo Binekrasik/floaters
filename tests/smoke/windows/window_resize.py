@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """Check resize geometry and cursor pixels for server, GTK and libadwaita decorations in Cage."""
-import argparse
-import importlib.util
 from pathlib import Path
 import re
-import shutil
 import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 
 from PIL import Image, ImageChops
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
 
 CLIENT = '''
 import gi
@@ -364,41 +363,22 @@ def leave_room_for_client_borders(session):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     parser.add_argument("--shell", action="store_true", help="Check resizing beneath the taskbar")
     args = parser.parse_args()
-    for tool in ["cage", "grim", "Xwayland", "xprop", "/usr/bin/python3"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-window-resize-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = smoke.Session(repository, artifacts)
+    arguments.require(parser, "cage", "grim", "Xwayland", "xprop", "/usr/bin/python3")
+    artifacts = arguments.artifacts(args, "floaters-window-resize-")
+    session = Session(artifacts)
     session.env.update(make_theme(artifacts))
     client_path = artifacts / "client.py"
     client_path.write_text(CLIENT)
-    profile = "release" if args.release else "debug"
+    binaries = arguments.binaries(args)
     try:
-        environment = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            environment["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input",
-                       *(["--shell"] if args.shell else [])], environment)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", *(["--shell"] if args.shell else []))
         if args.shell:
             session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar reservation")
         compositor_log = artifacts / "compositor.log"
-        match = session.wait_for(lambda: re.search(r"Xwayland ready.*?:(\d+)", compositor_log.read_text()),
-                                 "Xwayland readiness")
-        session.env["DISPLAY"] = ":" + match.group(1)
+        session.use_xwayland()
         cases = [("vulkan", "wayland", "server", False), ("gtk3", "x11", "server", False),
                  ("gtk3", "wayland", "client", False), ("gtk3", "x11", "client", False),
                  ("gtk4", "wayland", "client", False), ("adw", "wayland", "client", False),
@@ -406,7 +386,7 @@ def main():
         for toolkit, backend, decoration, fixed in cases:
             name = f"{toolkit}-{backend}-{decoration}-{'fixed' if fixed else 'resizable'}"
             title = "Floaters Vulkan client" if toolkit == "vulkan" else name
-            command = [str(repository / "target" / profile / "test-window")] if toolkit == "vulkan" else [
+            command = [str(binaries / "test-window")] if toolkit == "vulkan" else [
                 "/usr/bin/python3", str(client_path), toolkit, title, "fixed" if fixed else "resizable"]
             process = session.launch(name, command, dict(GDK_BACKEND=backend, WAYLAND_DEBUG="client"))
             window = session.wait_for(lambda: next((window for window in session.snapshot()["windows"]
@@ -451,8 +431,7 @@ def main():
             session.action("close")
             session.wait_for(lambda: all(window["id"] != session.window_id for window in session.snapshot()["windows"]),
                              name + " close")
-        for log in artifacts.glob("*.log"):
-            assert not re.search(r"Validation Error|VUID-|panicked at", log.read_text()), log
+        logs.check(artifacts)
         print(f"PASS: {artifacts}")
     finally:
         session.close()

@@ -5,17 +5,16 @@ The session bus, accessibility bus and registry are private to this run. Its ass
 libatspi, the library screen readers use. Orca itself is not exercised: this proves the tree and
 actions reach AT-SPI, not how a particular screen reader announces them.
 """
-import argparse
-import importlib.util
 import os
 from pathlib import Path
-import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, process
+from harness.nested import Session
 
 BROKER = "/usr/bin/dbus-broker-launch"
 SESSION_CONFIG = "/usr/share/dbus-1/session.conf"
@@ -78,15 +77,7 @@ class PrivateBuses:
         raise AssertionError(f"{name} did not appear on the private session bus")
 
     def close(self):
-        for process in reversed(self.processes):
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-        for process in self.processes:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        process.stop(self.processes)
         for log in self.logs:
             log.close()
 
@@ -194,20 +185,12 @@ def exercise(session, assistive, artifacts):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true")
-    parser.add_argument("--artifacts", type=Path)
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
     missing = [tool for tool in [BROKER, BUS_LAUNCHER, REGISTRY] if not Path(tool).exists()]
     if missing:
         parser.error(f"not installed: {missing}")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = (args.artifacts or Path(tempfile.mkdtemp(prefix="flat-spi-"))).resolve()
-    artifacts.mkdir(parents=True, exist_ok=True)
+    artifacts = arguments.artifacts(args, "flat-spi-")
     runtime = artifacts / "runtime"
     buses = PrivateBuses(artifacts)
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = buses.address
@@ -218,21 +201,12 @@ def main():
     data = artifacts / "data" / "applications"
     data.mkdir(parents=True)
     (data / "zenity.desktop").write_text("[Desktop Entry]\nType=Application\nName=Smoke app\nExec=true\n")
-    session = smoke.Session(repository, artifacts, private_bus=False)
+    session = Session(artifacts, private_bus=False)
     session.env.update(DBUS_SESSION_BUS_ADDRESS=buses.address, NO_COLOR="1")
-    profile = "release" if args.release else "debug"
-    environment = dict(
-        WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1",
-        XDG_DATA_HOME=str(artifacts / "data"), XDG_CONFIG_HOME=str(artifacts / "config"),
-        GSK_RENDERER="cairo", GTK_A11Y="none",
-    )
-    render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
-    if render_nodes:
-        environment["WLR_RENDER_DRM_DEVICE"] = str(render_nodes[0])
+    binaries = arguments.binaries(args)
     try:
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input", "--shell"], environment)
-        session.wait_for(session.snapshot, "compositor IPC")
+        session.start_compositor(binaries / "floaters", "--shell",
+                                 env=dict(XDG_DATA_HOME=str(artifacts / "data"), GSK_RENDERER="cairo"))
         session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar mapping")
         exercise(session, AssistiveClient(), artifacts)
         print(f"PASS real AT-SPI tree, names, roles, selection and click actions. Artifacts: {artifacts}")

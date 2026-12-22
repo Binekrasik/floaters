@@ -9,20 +9,21 @@ and focus back, a non-prompter client can't see floaters_prompt_manager_v1, and 
 restarted and shows its prompt again, centered, over a blurred snapshot of the desktop that stays
 still while the client keeps changing, and its close button cancels it.
 """
-import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import socket
 import struct
-import tempfile
+import sys
 import time
 
 from PIL import Image, ImageChops, ImageStat
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.keys import KEY_2, KEY_A, KEY_D, KEY_ENTER, KEY_ESC, KEY_LEFTALT, KEY_LEFTMETA, KEY_S, KEY_TAB
+from harness.nested import Session
 
 CLIENT = '''
 import gi
@@ -46,8 +47,6 @@ window.show_all()
 Gtk.main()
 '''
 
-KEY_ESC, KEY_TAB, KEY_ENTER, KEY_LEFTALT, KEY_LEFTMETA = 1, 15, 28, 56, 125
-KEY_A, KEY_S, KEY_D, KEY_2 = 30, 31, 32, 3
 PROBE_PINK = (255, 26, 153)
 # Where the dialog's parts sit in the prompt surface of the test prompt: the header's empty
 # right side, and the layout switcher at the end of the password field.
@@ -89,22 +88,13 @@ def pink_fraction(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "grim"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fsp-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = smoke.Session(repository, artifacts)
+    arguments.require(parser, "cage", "grim")
+    artifacts = arguments.artifacts(args, "fsp-")
+    session = Session(artifacts)
     session.env.update(NO_COLOR="1", GSK_RENDERER="cairo", XDG_CONFIG_HOME=str(artifacts / "config"))
-    binaries = repository / "target" / ("release" if args.release else "debug")
+    binaries = arguments.binaries(args)
     client = artifacts / "client.py"
     client.write_text(CLIENT)
     warden_log = artifacts / "compositor.log"
@@ -138,13 +128,7 @@ def main():
         return artifacts / f"{name}.png"
 
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if render_nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(render_nodes[0])
-        session.launch("compositor", ["cage", "--", str(binaries / "floaters"), "--wayland",
-                       "--socket", "wayland-floaters-test", "--test-input", "--test-prompt"], native_env)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", "--test-prompt")
         session.launch("client", ["python3", str(client)])
         session.wait_for(lambda: session.snapshot()["windows"], "probe client window")
         session.wait_for(prompt_layer, "the warden's prompt surface")
@@ -276,9 +260,7 @@ def main():
         session.wait_for(lambda: log_has("test prompt cancelled at the password", mark),
                          "the close button to cancel the prompt", timeout=3)
 
-        problems = [line for path in artifacts.glob("*.log") for line in path.read_text(errors="replace").splitlines()
-                    if "Validation Error" in line or "VUID-" in line or "panicked" in line]
-        assert not problems, problems[:5]
+        logs.check(artifacts)
         print(f"PASS secure mode hides clients, grabs input, survives prompt steps, restores focus, "
               f"hides the manager from ordinary clients and restarts the warden. Artifacts: {artifacts}")
     finally:

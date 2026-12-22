@@ -3,7 +3,6 @@
 import argparse
 from collections import Counter
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -18,6 +17,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "smoke"))
+from harness import REPOSITORY, ipc
+from harness.bus import start_private_bus
 
 COLORS = [0xE83048, 0x28B8E8]
 PROBE_TITLE = "Floaters latency probe"
@@ -311,15 +314,6 @@ class SystemTelemetry:
         return record
 
 
-def start_private_bus(artifacts, runtime, env):
-    """visual.py's private session bus, so the compositor's warden and activation environment
-    never reach the real one."""
-    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).resolve().parents[1] / "smoke/windows/visual.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.start_private_bus(artifacts, runtime, env)
-
-
 class Session:
     def __init__(self, artifacts, args):
         self.artifacts = artifacts
@@ -419,17 +413,7 @@ class Session:
             time.sleep(min(0.005, max(0.0, until - time.monotonic())))
 
     def request(self, command):
-        payload = (json.dumps(dict(version=1, command=command)) + "\n").encode()
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(self.args.timeout)
-            connection.connect(str(self.runtime / f"{self.display}.floaters-ipc"))
-            connection.sendall(payload)
-            chunks = bytearray()
-            while chunk := connection.recv(65536):
-                chunks.extend(chunk)
-                if len(chunks) > 1_048_576:
-                    raise RuntimeError("IPC response exceeds its bound")
-        response = json.loads(chunks)
+        response = ipc.request(self.runtime / f"{self.display}.floaters-ipc", command, timeout=self.args.timeout)
         if response["error"]:
             raise RuntimeError(response["error"])
         return response
@@ -636,8 +620,7 @@ def main():
     parser.add_argument("--validation", action="store_true")
     args = parser.parse_args()
 
-    repository = Path(__file__).resolve().parents[2]
-    binaries = repository / "target" / ("debug" if args.debug else "release")
+    binaries = REPOSITORY / "target" / ("debug" if args.debug else "release")
     required = [
         binaries / "floaters",
         binaries / "latency-probe",
@@ -648,7 +631,7 @@ def main():
 
     artifacts = (
         args.artifacts
-        or repository
+        or REPOSITORY
         / ".notes"
         / "baseline-165hz"
         / (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{args.composition}")
@@ -660,9 +643,9 @@ def main():
         "composition": args.composition,
         "target_hz": TARGET_HZ,
         "arguments": vars(args) | {"artifacts": str(artifacts)},
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip(),
-        "branch": subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repository, text=True).strip(),
-        "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repository)),
+        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip(),
+        "branch": subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPOSITORY, text=True).strip(),
+        "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPOSITORY)),
         "clock": "CLOCK_MONOTONIC",
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "binary_sha256": {},

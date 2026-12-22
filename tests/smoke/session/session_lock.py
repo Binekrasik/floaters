@@ -11,12 +11,11 @@ again afterwards. `--hyprlock` also runs the real hyprlock, without typing into 
 
 It never touches the real system or session bus or the running desktop.
 """
-import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,10 +24,13 @@ import time
 
 from PIL import Image, ImageChops
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.bus import start_private_bus
+from harness.headless import Compositor, Settings, rule
+from harness.keys import KEY_A, KEY_DELETE, KEY_ENTER, KEY_F4, KEY_L, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA
+
 sys.dont_write_bytecode = True
-REPOSITORY = Path(__file__).resolve().parents[3]
-KEY_ENTER, KEY_A, KEY_L, KEY_LEFTMETA = 28, 30, 38, 125
-KEY_LEFTCTRL, KEY_LEFTALT, KEY_DELETE, KEY_F4 = 29, 56, 111, 62
 OUTPUTS = {"Headless-1": (1920, 1080), "Headless-2": (1280, 1024)}
 
 LOGIND = r'''
@@ -124,13 +126,6 @@ Gtk.main()
 '''
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name.replace("/", "_"), REPOSITORY / "tests/smoke" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def fraction(image, wanted):
     """The share of pixels within a few steps of `wanted`."""
     image = image.convert("RGB")
@@ -148,10 +143,9 @@ def green(image):
 
 
 class Test:
-    def __init__(self, profile, artifacts):
+    def __init__(self, binaries, artifacts):
         self.artifacts = artifacts
-        self.binaries = REPOSITORY / "target" / profile
-        self.smoke = load("outputs/output_config")
+        self.binaries = binaries
         self.client_log = artifacts / "lock-client.log"
         self.client_log.touch()
         self.lock_client = str(self.binaries / "session-lock-client")
@@ -163,7 +157,7 @@ class Test:
         self.bus_runtime = Path(tempfile.mkdtemp(prefix="fl-", dir=f"/run/user/{os.getuid()}"))
         env = dict(os.environ)
         (artifacts / "system").mkdir(exist_ok=True)
-        self.bus = load("windows/visual").start_private_bus(artifacts / "system", self.bus_runtime, env)
+        self.bus = start_private_bus(artifacts / "system", self.bus_runtime, env)
         address = env["DBUS_SESSION_BUS_ADDRESS"]
         self.logind_log = artifacts / "logind.log"
         self.logind = subprocess.Popen(
@@ -172,7 +166,7 @@ class Test:
         self.compositor = None
         self.wait(lambda: "ready" in self.logind_log.read_text(), "the fake logind")
         os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
-        self.compositor = self.smoke.Compositor(profile, artifacts, ("--logind",))
+        self.compositor = Compositor(binaries, artifacts, ("--logind",))
         self.log = artifacts / "floaters.log"
 
     def wait(self, check, what, timeout=10):
@@ -375,8 +369,7 @@ class Test:
         # Outputs that change while locked.
         self.lock("outputs")
         identities = [output["identity"] for output in compositor.outputs()["outputs"]]
-        settings = self.smoke.Settings(compositor)
-        rule = self.smoke.rule
+        settings = Settings(compositor)
         request = settings.apply([rule(identities[0], mode="1280x720@60000"),
                                   rule(identities[1], position=(1280, 0))])
         settings.wait(request, {"trial", "committed"})
@@ -510,31 +503,24 @@ class Test:
         for process in (self.logind, self.bus):
             process.kill()
             process.wait()
-        load("outputs/output_config").shutil.rmtree(self.bus_runtime, ignore_errors=True)
+        shutil.rmtree(self.bus_runtime, ignore_errors=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     parser.add_argument("--hyprlock", action="store_true", help="also run the installed hyprlock")
     args = parser.parse_args()
-    profile = "release" if args.release else "debug"
-    for name in ("session-lock-client", "screencopy-client", "wlr-screencopy-client"):
-        if not (REPOSITORY / "target" / profile / name).exists():
-            parser.error(f"missing {name}; build with cargo build --workspace --bins")
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-lock-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    test = Test(profile, artifacts)
+    binaries = arguments.binaries(args)
+    arguments.require_binaries(parser, args, "session-lock-client", "screencopy-client", "wlr-screencopy-client")
+    artifacts = arguments.artifacts(args, "floaters-lock-")
+    test = Test(binaries, artifacts)
     try:
         test.run()
         if args.hyprlock:
             test.run_hyprlock()
     finally:
         test.close()
-    log = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-"):
-        assert marker not in log, f"{marker} in the compositor log"
+    logs.check(artifacts)
     print(f"PASS the session lock. Artifacts: {artifacts}")
 
 

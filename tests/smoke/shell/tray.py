@@ -6,24 +6,17 @@ them by colour in screenshots and checks pinning from settings, the chevron's dr
 the items' own menus, a check row that leaves its menu open, unpinning from a menu, dragging an icon from the drawer onto the
 taskbar and that one item's many icon updates leave the other icons alone.
 """
-import argparse
-import importlib.util
-import os
 from pathlib import Path
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 
 from PIL import Image
 
-KEY_HOME = 102
-KEY_END = 107
-KEY_UP = 103
-KEY_ENTER = 28
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.keys import KEY_END, KEY_ENTER, KEY_HOME, KEY_UP
+from harness.nested import Session
 
 
 # A StatusNotifierItem with a one-colour icon and a two-row dbusmenu, logging what it is asked.
@@ -161,37 +154,21 @@ COLORS = {"alpha": (255, 0, 255), "beta": (0, 255, 255), "gamma": (255, 255, 0)}
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "grim", "/usr/bin/dbus-broker-launch", "/usr/bin/python3"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-tray-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
+    arguments.require(parser, "cage", "grim", "/usr/bin/dbus-broker-launch", "/usr/bin/python3")
+    artifacts = arguments.artifacts(args, "floaters-tray-")
     (artifacts / "item.py").write_text(ITEM)
     (artifacts / "churn.py").write_text(CHURN)
     config = artifacts / "config" / "floaters"
     config.mkdir(parents=True)
     (config / "shell.toml").write_text('schema_version = 1\n\n[tray]\npins = ["alpha"]\n')
-    session = smoke.Session(repository, artifacts)
-    profile = "release" if args.release else "debug"
+    session = Session(artifacts)
+    binaries = arguments.binaries(args)
     session.env["XDG_CONFIG_HOME"] = str(artifacts / "config")
     session.env["XDG_DATA_HOME"] = str(artifacts / "data")
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input", "--no-xwayland",
-                       "--shell"], native_env)
+        session.start_compositor(binaries / "floaters", "--no-xwayland", "--shell")
         bar = session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar")["geometry"]
         width, top, height = bar[2], bar[1], bar[3]
         bar_y = top + height // 2
@@ -347,9 +324,7 @@ def main():
         session.wait_for(lambda: find("tray-churned", CHURN_COLORS["last"], region), "the last update's icon")
         assert find("tray-churned", CHURN_COLORS["still"], region), "a quiet item lost its icon to another item's updates"
 
-        for path in artifacts.glob("*.log"):
-            log = path.read_text(errors="replace")
-            assert "panicked at" not in log and "Validation Error" not in log, path
+        logs.check(artifacts)
         print(f"PASS tray pins, drawer, activation, item menus, unpinning, dragging and icon updates. Artifacts: {artifacts}")
     finally:
         session.close()

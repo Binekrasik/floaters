@@ -9,29 +9,23 @@ programs make, that the volume keys and scrolling over the icons turn the device
 goes with changes, and that the sound panel's sliders and mute buttons work. Captures land in the
 artifacts directory.
 """
-import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
-import tempfile
+import sys
 import time
 
-from PIL import ImageChops
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.headless import Compositor
+from harness.keys import (
+    KEY_END, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_LEFTMETA, KEY_RIGHT, KEY_T, KEY_VOLUMEDOWN, KEY_VOLUMEUP,
+)
+from harness.pixels import differs
 
-REPOSITORY = Path(__file__).resolve().parents[3]
-KEY_ESCAPE = 1
-KEY_T = 20
-KEY_ENTER = 28
-KEY_LEFT = 105
-KEY_RIGHT = 106
-KEY_END = 107
-KEY_VOLUMEDOWN = 114
-KEY_VOLUMEUP = 115
-KEY_LEFTMETA = 125
+
 # The panel's measures in the shell's sound.rs, at the default text size.
 MARGIN = 24
 PADDING = 8
@@ -48,13 +42,6 @@ wireplumber.profiles = {
   }
 }
 """
-
-
-def load(name):
-    spec = importlib.util.spec_from_file_location(name.replace("/", "_"), REPOSITORY / "tests/smoke" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class Sound:
@@ -106,11 +93,6 @@ class Sound:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=5)
-
-
-def differs(a, b):
-    """Whether two captures differ by more than the one step the compositor's dithering may add."""
-    return a.size != b.size or any(high > 1 for _, high in ImageChops.difference(a, b).getextrema())
 
 
 def popup(compositor, namespace):
@@ -275,7 +257,7 @@ def check_panel(compositor, sound):
     time.sleep(0.5)
     compositor.capture("Headless-1", "panel-dragged.png")
 
-    compositor.key(KEY_ESCAPE)
+    compositor.key(KEY_ESC)
     compositor.wait_for(lambda: panel() is None, "Escape closes the panel")
     open_panel()
     compositor.click(*status)
@@ -287,7 +269,7 @@ def check_panel(compositor, sound):
     compositor.wait_for(lambda: popup(compositor, "floaters-volume"), "slider before the panel")
     open_panel()
     compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "the panel replaces the slider")
-    compositor.key(KEY_ESCAPE)
+    compositor.key(KEY_ESC)
     compositor.wait_for(lambda: panel() is None, "Escape closes the panel again")
     compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
     sound.pactl("set-source-mute", "mic", "0")
@@ -308,14 +290,14 @@ def check_keyboard(compositor, sound):
     compositor.key(KEY_RIGHT)
     compositor.wait_for(lambda: sound.volume("sink", "out") == 51, "an arrow key moves the slider")
     compositor.capture("Headless-1", "panel-keyboard.png")
-    compositor.key(KEY_ESCAPE)
+    compositor.key(KEY_ESC)
     compositor.wait_for(lambda: popup(compositor, "floaters-sound") is None, "Escape closes the panel")
     print("keyboard: ok")
 
 
-def check_fullscreen(compositor, profile):
+def check_fullscreen(compositor, binaries):
     """The slider shows over a fullscreen window, without the taskbar."""
-    client = compositor.launch([str(REPOSITORY / "target" / profile / "test-window")])
+    client = compositor.launch([str(binaries / "test-window")])
     window = compositor.wait_for(lambda: compositor.snapshot()["windows"], "a window")[0]["id"]
     response = compositor.request({"type": "action", "action": "fullscreen", "window": window})
     assert response["error"] is None, response
@@ -332,13 +314,12 @@ def check_fullscreen(compositor, profile):
     print("fullscreen: ok")
 
 
-def run(profile, artifacts):
-    smoke = load("outputs/output_config")
+def run(binaries, artifacts):
     os.environ.pop("PULSE_SERVER", None)
-    compositor = smoke.Compositor(profile, artifacts, ("--shell",))
+    compositor = Compositor(binaries, artifacts, ("--shell",))
     sound = None
     try:
-        compositor.wait_for(lambda: ("floaters-taskbar", 1) in smoke.shell_layers(compositor), "taskbar", 20)
+        compositor.wait_for(lambda: ("floaters-taskbar", 1) in compositor.shell_layers(), "taskbar", 20)
         compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
 
         def capture(name):
@@ -391,7 +372,7 @@ def run(profile, artifacts):
         compositor.test_input({"type": "key", "code": KEY_VOLUMEUP, "pressed": False})
         print("volume keys: ok")
 
-        check_fullscreen(compositor, profile)
+        check_fullscreen(compositor, binaries)
         check_slider(compositor, sound)
         check_scrolling(compositor, sound)
         check_panel(compositor, sound)
@@ -408,23 +389,16 @@ def run(profile, artifacts):
         if sound:
             sound.close()
         compositor.close()
-    log = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-"):
-        assert marker not in log, f"{marker} in compositor log"
+    logs.check(artifacts)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true", help="use target/release binaries")
-    parser.add_argument("--artifacts", type=Path, help="fresh directory for logs and captures")
-    arguments = parser.parse_args()
-    for tool in ("pipewire", "wireplumber", "pipewire-pulse", "pactl"):
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    profile = "release" if arguments.release else "debug"
-    artifacts = arguments.artifacts or Path(tempfile.mkdtemp(prefix="floaters-sound-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    run(profile, artifacts)
+    parser = arguments.parser(__doc__)
+    args = parser.parse_args()
+    arguments.require(parser, "pipewire", "wireplumber", "pipewire-pulse", "pactl")
+    binaries = arguments.binaries(args)
+    artifacts = arguments.artifacts(args, "floaters-sound-")
+    run(binaries, artifacts)
     print(f"sound smoke passed; artifacts in {artifacts}")
 
 

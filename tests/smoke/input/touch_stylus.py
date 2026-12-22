@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Headless Cage smoke test for multi-touch, artist-mode stylus, mixed inputs and the stylus dot cursor."""
-import argparse
-import importlib.util
 from pathlib import Path
 import re
-import shutil
 import sys
-import tempfile
 import time
 
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
 
 CANVAS_CLIENT = '''
 import cairo
@@ -501,51 +500,21 @@ def test_stylus_window_management(session, csd_id, csd_log, ssd_id, artifacts):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "grim", "/usr/bin/python3"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
+    arguments.require(parser, "cage", "grim", "/usr/bin/python3")
 
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-touch-stylus-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
+    artifacts = arguments.artifacts(args, "floaters-touch-stylus-")
     client_path = artifacts / "canvas-client.py"
     client_path.write_text(CANVAS_CLIENT)
-    session = smoke.Session(repository, artifacts)
-    profile = "release" if args.release else "debug"
+    session = Session(artifacts)
+    binaries = arguments.binaries(args)
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
         # Keep the shell away from the user's own configuration and applications.
         (artifacts / "config" / "floaters").mkdir(parents=True)
         (artifacts / "data").mkdir()
-        native_env.update(XDG_DATA_HOME=str(artifacts / "data"), XDG_CONFIG_HOME=str(artifacts / "config"))
-        session.launch(
-            "compositor",
-            [
-                "cage",
-                "--",
-                str(repository / "target" / profile / "floaters"),
-                "--wayland",
-                "--socket",
-                "wayland-floaters-test",
-                "--test-input",
-                "--no-xwayland",
-                "--shell",
-            ],
-            native_env,
-        )
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
-        compositor_log = artifacts / "compositor.log"
+        session.start_compositor(binaries / "floaters", "--no-xwayland", "--shell",
+                                 env=dict(XDG_DATA_HOME=str(artifacts / "data")))
 
         # Launch two Wayland GTK3 clients: checker (Window A) and solid dark canvas (Window B).
         session.launch(
@@ -587,17 +556,14 @@ def main():
         test_input_latency(session, win_a, log_a)
         test_touch_window_management(session, win_a_info["id"], log_a)
         test_stylus_shell(session)
-        session.launch("ssd-client", [str(repository / "target" / profile / "test-window")])
+        session.launch("ssd-client", [str(binaries / "test-window")])
         ssd = session.wait_for(
             lambda: next((w for w in session.snapshot()["windows"] if w["title"] == "Floaters Vulkan client"), None),
             "Floaters Vulkan client",
         )
         test_stylus_window_management(session, win_a_info["id"], log_a, ssd["id"], artifacts)
 
-        comp_log = compositor_log.read_text(errors="replace")
-        assert not re.search(r"Validation Error|VUID-|panicked at", comp_log), (
-            f"Vulkan validation error or panic in compositor log: {artifacts}"
-        )
+        logs.check(artifacts / "compositor.log")
         print(f"PASS touch and stylus smoke suite: {artifacts}", flush=True)
     finally:
         session.close()

@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """Check Alt+Tab pixels, modal input, minimized previews and close on Wayland and X11 in Cage."""
-import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
-import subprocess
 import sys
-import tempfile
 import time
 
 from PIL import Image, ImageChops
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
 
 CLIENT = '''
 import gi
@@ -189,22 +187,13 @@ def timing_summary(artifacts, start):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     parser.add_argument("--shell", action="store_true")
     parser.add_argument("--bin-dir", type=Path, help="directory holding floaters, floaters-shell and test-window")
     args = parser.parse_args()
-    for tool in ["cage", "grim", "Xwayland", "/usr/bin/dbus-broker-launch", "/usr/bin/python3"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fat-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = smoke.Session(repository, artifacts)
+    arguments.require(parser, "cage", "grim", "Xwayland", "/usr/bin/dbus-broker-launch", "/usr/bin/python3")
+    artifacts = arguments.artifacts(args, "fat-")
+    session = Session(artifacts)
     session.env.update(NO_COLOR="1", XDG_CONFIG_HOME=str(artifacts / "config"),
                        XDG_STATE_HOME=str(artifacts / "state"),
                        RUST_LOG="info,floaters::switcher_chrome=debug")
@@ -227,7 +216,7 @@ color_bias = {bias!r}
             session.wait_for(reloaded, "switcher blur config reload")
 
     configure_blur(False, [0.0, 0.0, 0.0])
-    binaries = args.bin_dir or repository / "target" / ("release" if args.release else "debug")
+    binaries = args.bin_dir or arguments.binaries(args)
     client = artifacts / "client.py"
     client.write_text(CLIENT)
     applications = artifacts / "data/applications"
@@ -241,26 +230,17 @@ color_bias = {bias!r}
         (applications / f"{identity}.desktop").write_text(
             f"[Desktop Entry]\nType=Application\nName={identity}\nIcon={icon}\nStartupWMClass={identity}\n")
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1",
-                          XDG_DATA_HOME=str(artifacts / "data"))
-        render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if render_nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(render_nodes[0])
-        session.launch("compositor", ["cage", "--", str(binaries / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input",
-                       "--config", str(config),
-                       *(["--shell"] if args.shell else [])], native_env)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", "--config", str(config), *(["--shell"] if args.shell else []),
+                                 env=dict(XDG_DATA_HOME=str(artifacts / "data")))
         session.wait_for(lambda: session.child_pid("floaters-shell"), "shell at compositor startup")
-        session.wait_for(lambda: "Xwayland ready display=" in (artifacts / "compositor.log").read_text(), "Xwayland")
-        arguments = Path(f"/proc/{session.child_pid('floaters-shell')}/cmdline").read_text().split("\0")
-        assert args.shell != ("--switcher-only" in arguments), arguments
+        display = session.wait_for(lambda: logs.xwayland_display(artifacts / "compositor.log"), "Xwayland")
+        command_line = Path(f"/proc/{session.child_pid('floaters-shell')}/cmdline").read_text().split("\0")
+        assert args.shell != ("--switcher-only" in command_line), command_line
         if not args.shell:
             status = session.snapshot()
             assert not status["layers"], "a switcher-only shell maps no panels"
             for output in status["outputs"]:
                 assert output["work_area"] == output["geometry"], "a switcher-only shell reserves no space"
-        display = re.search(r"Xwayland ready display=(:\d+)", (artifacts / "compositor.log").read_text())[1]
         session.request(dict(type="workspace", index=1))
         session.launch("other-workspace", [sys.executable, str(client), "switcher-other", "Other workspace"])
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 1, "other workspace client")
@@ -741,9 +721,7 @@ color_bias = {bias!r}
 
         assert "clicked" not in (artifacts / "native.log").read_text()
         assert "clicked" not in (artifacts / "x11.log").read_text()
-        for log in artifacts.glob("*.log"):
-            text = log.read_text(errors="replace")
-            assert not re.search(r"Validation Error|VUID-|panicked at", text), log
+        logs.check(artifacts)
         session.request(dict(type="exit"))
         print(f"PASS Alt+Tab transparency, native blur reload, rounded sharp previews, titles, icons, workspace filtering, keyboard, mouse, close and immediate activation. Artifacts: {artifacts}")
     finally:

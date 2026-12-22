@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """Check session cursor defaults with GTK, SDL and Xlib clients in headless Cage, and the size of
 X11 cursors on a headless output scaled to 1.2."""
-import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.headless import Compositor, Settings, rule
+from harness.nested import Session
 
 THEME = "FloatersCursorDefaults"
 OVERRIDE = "FloatersCursorOverride"
@@ -153,7 +152,7 @@ def check_cursor(session, name, point, color, width):
     session.wait_for(presented, name + " theme, size and hotspot")
 
 
-def check_session(smoke, repository, artifacts, profile, override):
+def check_session(artifacts, binaries, override):
     artifacts.mkdir(parents=True)
     home, config = artifacts / "home", artifacts / "config"
     home.mkdir()
@@ -173,7 +172,7 @@ def check_session(smoke, repository, artifacts, profile, override):
     (applications / "cursor-defaults.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=Cursor defaults probe\nKeywords=cursorprobe;\n"
         f'Exec=/usr/bin/python3 "{client}" report "{report}"\n')
-    session = smoke.Session(repository, artifacts, private_bus=False)
+    session = Session(artifacts, private_bus=False)
     for variable in ["XCURSOR_THEME", "XCURSOR_SIZE", "XCURSOR_PATH", "XDG_DATA_HOME", "GTK_THEME"]:
         session.env.pop(variable, None)
     session.env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), GSETTINGS_BACKEND="keyfile",
@@ -185,16 +184,9 @@ def check_session(smoke, repository, artifacts, profile, override):
         session.env.update(XCURSOR_THEME=selected, XCURSOR_SIZE=str(size),
                            XCURSOR_PATH=f"{home}/.local/share/icons:/usr/share/icons:/usr/share/pixmaps")
     try:
-        native = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input", "--shell"], native)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", "--shell")
         log = artifacts / "compositor.log"
-        match = session.wait_for(lambda: re.search(r"Xwayland ready.*?:(\d+)", log.read_text()), "Xwayland readiness")
-        session.env["DISPLAY"] = ":" + match.group(1)
+        session.use_xwayland()
         check_cursor(session, "compositor", (100, 100), COLORS[selected], size // 3)
         bar = session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar")["geometry"]
         session.click(32, bar[1] + 22)
@@ -243,33 +235,24 @@ def check_session(smoke, repository, artifacts, profile, override):
             session.wait_for(lambda: not session.snapshot()["windows"], name + " disconnect")
     finally:
         session.close()
-    for log in artifacts.glob("*.log"):
-        content = log.read_text(errors="replace")
-        assert not any(marker in content for marker in ["Validation Error", "VUID-", "panicked at", "publish X11 defaults"]), log
+    logs.check(artifacts, "publish X11 defaults")
 
 
-def check_scaled(repository, artifacts, profile):
+def check_scaled(artifacts, binaries):
     """On an output at 1.2, X11 clients draw the 29 pixel cursor, the size the compositor draws."""
-    spec = importlib.util.spec_from_file_location("output_scale_smoke", repository / "tests/smoke/outputs/output_scale.py")
-    scale_smoke = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(scale_smoke)
-    smoke = scale_smoke.load("outputs/output_config")
     artifacts.mkdir(parents=True)
     theme_home = artifacts / "theme"
     make_theme(theme_home, THEME, COLORS[THEME], ((24, 8), (29, 13), (48, 16)))
     (artifacts / "client.py").write_text(CLIENT)
     os.environ.update(XCURSOR_THEME=THEME, XCURSOR_SIZE="24",
                       XCURSOR_PATH=f"{theme_home}/.local/share/icons:/usr/share/icons")
-    compositor = smoke.Compositor(profile, artifacts, xwayland=True)
+    compositor = Compositor(binaries, artifacts, xwayland=True)
     try:
-        log = artifacts / "floaters.log"
-        compositor.env["DISPLAY"] = ":" + compositor.wait_for(
-            lambda: re.search(r"Xwayland ready.*?:(\d+)", log.read_text(errors="replace")), "Xwayland ready").group(1)
+        compositor.use_xwayland()
         first, second = (output["identity"] for output in compositor.outputs()["outputs"])
-        entry = smoke.rule(first)
+        entry = rule(first)
         entry["scale"] = 1.2
-        scale_smoke.apply_scale(compositor, smoke.Settings(compositor),
-                                [entry, smoke.rule(second, position=(1600, 0))])
+        Settings(compositor).confirm([entry, rule(second, position=(1600, 0))])
         # What the shell passes on to launched apps.
         del compositor.env["XCURSOR_SIZE"]
         compositor.env.update(GDK_BACKEND="x11", SDL_VIDEODRIVER="x11")
@@ -307,28 +290,17 @@ def check_scaled(repository, artifacts, profile):
             compositor.wait_for(lambda: not compositor.snapshot()["windows"], name + " disconnect")
     finally:
         compositor.close()
-    content = log.read_text(errors="replace")
-    assert not any(marker in content for marker in ["Validation Error", "VUID-", "panicked at", "publish X11 defaults"]), log
+    logs.check(artifacts, "publish X11 defaults")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true")
-    parser.add_argument("--artifacts", type=Path)
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "grim", "Xwayland", "xrdb", "gsettings", "/usr/bin/python3"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fcursors-"))
+    arguments.require(parser, "cage", "grim", "Xwayland", "xrdb", "gsettings", "/usr/bin/python3")
+    artifacts = arguments.artifacts(args, "fcursors-")
     for override in [False, True]:
-        check_session(smoke, repository, artifacts / ("env" if override else "gtk"),
-                      "release" if args.release else "debug", override)
-    check_scaled(repository, artifacts / "scaled", "release" if args.release else "debug")
+        check_session(artifacts / ("env" if override else "gtk"), arguments.binaries(args), override)
+    check_scaled(artifacts / "scaled", arguments.binaries(args))
     print(f"PASS cursor defaults, search paths, X resources, GTK, SDL, Xlib and custom cursors. Artifacts: {artifacts}")
 
 

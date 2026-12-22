@@ -36,7 +36,23 @@ Build the release binaries first:
 cargo build --release --locked --workspace --bins
 ```
 
-Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts /tmp/<short-dir>` (keep artifact paths short because Unix socket paths have a 108-byte limit). Nested input injection uses `--test-input` and is disabled in normal runs.
+Run a script with `python3 -I tests/smoke/<group>/<name>.py`. Every script accepts `--release` and `--artifacts /tmp/<short-dir>` (keep artifact paths short because Unix socket paths have a 108-byte limit); without `--release` they use `target/debug`. `--help` lists a script's own options. Nested input injection uses `--test-input` and is disabled in normal runs.
+
+### Shared harness
+
+Scripts share the `tests/smoke/harness` package, and add `tests/smoke` to the import path themselves because `python3 -I` leaves it off.
+
+| Module | What it holds |
+| --- | --- |
+| `harness.arguments` | The common options, required tools and binaries, the artifact directory |
+| `harness.nested` | `Session`: Floaters inside headless Cage, captured with `grim` |
+| `harness.headless` | `Compositor`: Floaters on its headless backend with simulated outputs. `Settings` and `rule` change those outputs |
+| `harness.ipc` | Requests and configuration subscriptions over the private IPC socket |
+| `harness.bus` | A private D-Bus session bus |
+| `harness.logs` | The check for Vulkan validation errors and panics, and Xwayland's display |
+| `harness.keys`, `harness.shell`, `harness.pixels`, `harness.process` | Input codes, taskbar geometry, capture comparison, stopping process groups |
+
+A new script needs a parser from `arguments.parser`, one of the two session classes in a `try`/`finally` that closes it, and `logs.check` at the end.
 
 | Script | What it verifies | Key dependencies |
 | --- | --- | --- |
@@ -58,7 +74,7 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `tests/smoke/shell/keyboard_layout.py` | `Super+Space` cycling, layout popup pixels, cancellation, and live `[keyboard]` reload | `cage`, `grim`, Pillow, GTK 3 |
 | `tests/smoke/shell/accessibility.py` | AT-SPI tree inspection and shell actions on a private accessibility bus | `dbus-broker-launch`, `libatspi`, GI |
 | `tests/smoke/shell/shell_locale.py` | Arabic RTL shell layout at 200% text scaling | `cage`, `grim`, Pillow |
-| `tests/smoke/shell/session_name.py` | Shell session naming (pass the `floaters-shell` test binary path) | `cargo test -p floaters-shell --no-run` |
+| `tests/smoke/shell/session_name.py` | Shell session naming (pass the `floaters-shell` test binary path; the compositor is always the release build unless `--compositor` names one) | `cargo test -p floaters-shell --no-run` |
 | `tests/smoke/input/cursor.py` | GTK drag-preview placement, drop transfer, and disconnect cleanup | `cage`, `grim`, Pillow, GTK 3 |
 | `tests/smoke/input/cursor_defaults.py` | Cursor theme inheritance, XSETTINGS/Xresources, and custom cursors in GTK 3/4, SDL2, and Xlib; X11 cursor size on an output at 1.2 | `cage`, `grim`, Xwayland, GTK 3/4, SDL2, `xrdb`, `gsettings` |
 | `tests/smoke/input/touch_stylus.py` | Touch and stylus input, title-bar drags, and stylus acceleration | Vulkan render node |

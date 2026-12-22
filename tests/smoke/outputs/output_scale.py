@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise fractional output scaling on headless Floaters.
 
-Starts output_config.py's isolated headless compositor (1920x1080 and 1280x1024 outputs),
+Starts an isolated headless compositor with 1920x1080 and 1280x1024 outputs,
 checks that a scale leaving fractional logical pixels is refused, scales the first output to
 --scale (1.5 by default) in a confirmed trial, and checks the logical layout, the physical capture size, the protocol
 messages a winit client receives (`wp_fractional_scale_v1.preferred_scale`, `wl_surface.enter`,
@@ -10,16 +10,16 @@ drawn 1:1 into the output's physical pixels. An X11 client sees the scaled outpu
 pixels and the matching `Xft.dpi`, draws 1:1 and gets pointer input in its own pixels. It never
 touches the running desktop.
 """
-import argparse
-import importlib.util
 import json
 from pathlib import Path
 import re
 import subprocess
-import tempfile
+import sys
 
-REPOSITORY = Path(__file__).resolve().parents[3]
-KEY_ENTER = 28
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.headless import CARD_BACKGROUND, Compositor, Settings, rule
+
 # The first of test-window's four rectangles.
 CLIENT_BLUE = (0, 115, 217)
 
@@ -57,33 +57,25 @@ Gtk.main()
 STRIPES = 300
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name.replace("/", "_"), REPOSITORY / "tests/smoke" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def near(pixel, colour, tolerance=3):
     return all(abs(a - b) <= tolerance for a, b in zip(pixel, colour))
 
 
-def run(profile, artifacts, scale):
+def run(binaries, artifacts, scale):
     units = round(scale * 120)
     width, height = round(1920 / scale), round(1080 / scale)
-    smoke = load("outputs/output_config")
-    compositor = smoke.Compositor(profile, artifacts)
+    compositor = Compositor(binaries, artifacts)
     try:
         first, second = compositor.outputs()["outputs"]
         assert first["supports"]["scale"] == {"kind": "confirm"}, first
         assert first["current"]["scale"] == 1.0, first
-        settings = smoke.Settings(compositor)
+        settings = Settings(compositor)
         identity1, identity2 = first["identity"], second["identity"]
 
         def scaled(scale, position=(1920, 0)):
-            entry = smoke.rule(identity1)
+            entry = rule(identity1)
             entry["scale"] = scale
-            return [entry, smoke.rule(identity2, position=position)]
+            return [entry, rule(identity2, position=position)]
 
         def refused():
             # Startup work can still own the configuration for a moment.
@@ -94,25 +86,19 @@ def run(profile, artifacts, scale):
         assert result["state"] == "rejected" and result["error"]["code"] == "out_of_range", result
         print("fractional logical pixels refused: ok")
 
-        request = settings.apply(scaled(scale, position=(width, 0)))
-        result = settings.wait(request, {"trial", "rejected"})
-        assert result["state"] == "trial", result
-        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
-        compositor.key(KEY_ENTER)
-        result = settings.wait(request, {"committed", "reverted"})
-        assert result["state"] == "committed", result
-        layout = smoke.geometry(compositor)
+        settings.confirm(scaled(scale, position=(width, 0)))
+        layout = compositor.geometry()
         assert layout["Headless-1"] == [0, 0, width, height], layout
         assert layout["Headless-2"] == [width, 0, 1280, 1024], layout
         described = compositor.outputs()["outputs"][0]
         assert described["current"]["scale"] == scale, described
-        image = compositor.wait_for(lambda: smoke.try_capture(compositor, "Headless-1"), "scaled capture")
+        image = compositor.wait_for(lambda: compositor.try_capture("Headless-1"), "scaled capture")
         assert image.size == (1920, 1080), image.size
         print("scaled layout and capture: ok")
 
         compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
         compositor.env["WAYLAND_DEBUG"] = "client"
-        compositor.launch([str(REPOSITORY / "target" / profile / "test-window")])
+        compositor.launch([str(binaries / "test-window")])
         del compositor.env["WAYLAND_DEBUG"]
         window = compositor.wait_for(lambda: compositor.snapshot()["windows"], "client window")[0]
         log = artifacts / "test-window.log"
@@ -149,32 +135,13 @@ def run(profile, artifacts, scale):
         assert abs(width - expected) <= 1, (width, expected)
         print("client buffer drawn 1:1: ok")
 
-        request = settings.apply(scaled(1.0))
-        result = settings.wait(request, {"trial", "rejected"})
-        assert result["state"] == "trial", result
-        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
-        compositor.key(KEY_ENTER)
-        result = settings.wait(request, {"committed", "reverted"})
-        assert result["state"] == "committed", result
-        assert smoke.geometry(compositor)["Headless-1"] == [0, 0, 1920, 1080]
+        settings.confirm(scaled(1.0))
+        assert compositor.geometry()["Headless-1"] == [0, 0, 1920, 1080]
         compositor.wait_for(lambda: re.search(r"preferred_scale\(120\)", log.read_text(errors="replace")), "scale 1 sent")
         print("back to scale 1: ok")
     finally:
         compositor.close()
-    log = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-"):
-        assert marker not in log, f"{marker} in compositor log"
-
-
-def apply_scale(compositor, settings, rules):
-    """Applies `rules` as a trial and confirms it with Enter."""
-    request = settings.apply(rules)
-    result = settings.wait(request, {"trial", "rejected"})
-    assert result["state"] == "trial", result
-    compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
-    compositor.key(KEY_ENTER)
-    result = settings.wait(request, {"committed", "reverted"})
-    assert result["state"] == "committed", result
+    logs.check(artifacts)
 
 
 def stripes(image):
@@ -196,29 +163,25 @@ def stripes(image):
     return None
 
 
-def run_x11(profile, artifacts, scale):
+def run_x11(binaries, artifacts, scale):
     """An X11 client sees the scaled output in physical pixels and draws 1:1 into it."""
-    smoke = load("outputs/output_config")
     artifacts.mkdir(parents=True, exist_ok=True)
     width = round(1920 / scale)
     dpi = round(96 * scale)
-    compositor = smoke.Compositor(profile, artifacts, xwayland=True)
+    compositor = Compositor(binaries, artifacts, xwayland=True)
     try:
-        log = artifacts / "floaters.log"
-        display = ":" + compositor.wait_for(
-            lambda: re.search(r"Xwayland ready.*?:(\d+)", log.read_text(errors="replace")), "Xwayland ready"
-        ).group(1)
+        compositor.use_xwayland()
         first, second = (output["identity"] for output in compositor.outputs()["outputs"])
-        settings = smoke.Settings(compositor)
-        entry = smoke.rule(first)
+        settings = Settings(compositor)
+        entry = rule(first)
         entry["scale"] = scale
-        apply_scale(compositor, settings, [entry, smoke.rule(second, position=(width, 0))])
+        settings.confirm([entry, rule(second, position=(width, 0))])
 
         resources = compositor.wait_for(
             lambda: (
                 text := subprocess.run(
                     ["xprop", "-root", "RESOURCE_MANAGER"],
-                    env=dict(compositor.env, DISPLAY=display),
+                    env=compositor.env,
                     capture_output=True,
                     text=True,
                 ).stdout
@@ -230,7 +193,7 @@ def run_x11(profile, artifacts, scale):
         )
         print(f"X resources: {resources.strip()!r}")
 
-        compositor.env.update(DISPLAY=display, GDK_BACKEND="x11", GDK_SCALE="1")
+        compositor.env.update(GDK_BACKEND="x11", GDK_SCALE="1")
         compositor.launch(["python3", "-c", X11_CLIENT])
         client_log = artifacts / "python3.log"
         text = compositor.wait_for(
@@ -244,7 +207,7 @@ def run_x11(profile, artifacts, scale):
 
         def drawn():
             (artifacts / "Headless-1.png").unlink(missing_ok=True)
-            image = smoke.try_capture(compositor, "Headless-1")
+            image = compositor.try_capture("Headless-1")
             return image and stripes(image)
 
         left, top, length = compositor.wait_for(drawn, "X11 stripes drawn")
@@ -266,43 +229,34 @@ def run_x11(profile, artifacts, scale):
         print("X11 pointer input in client pixels: ok")
     finally:
         compositor.close()
-    text = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-"):
-        assert marker not in text, f"{marker} in compositor log"
+    logs.check(artifacts)
 
 
-def run_shell(profile, artifacts, scale):
+def run_shell(binaries, artifacts, scale):
     """The shell's taskbar and wallpaper follow a scaled output and draw at its scale."""
     width, height = round(1920 / scale), round(1080 / scale)
-    smoke = load("outputs/output_config")
     artifacts.mkdir(parents=True, exist_ok=True)
-    compositor = smoke.Compositor(profile, artifacts, ("--shell",))
+    compositor = Compositor(binaries, artifacts, ("--shell",))
     try:
         full = [
             ("floaters-taskbar", 1), ("floaters-taskbar", 2), ("floaters-wallpaper", 1), ("floaters-wallpaper", 2)
         ]
-        compositor.wait_for(lambda: smoke.shell_layers(compositor) == full, "shell layers on both outputs", 20)
+        compositor.wait_for(lambda: compositor.shell_layers() == full, "shell layers on both outputs", 20)
         first, second = (output["identity"] for output in compositor.outputs()["outputs"])
-        settings = smoke.Settings(compositor)
-        entry = smoke.rule(first)
+        settings = Settings(compositor)
+        entry = rule(first)
         entry["scale"] = scale
-        request = settings.apply([entry, smoke.rule(second, position=(width, 0))])
-        result = settings.wait(request, {"trial", "rejected"})
-        assert result["state"] == "trial", result
-        compositor.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
-        compositor.key(KEY_ENTER)
-        result = settings.wait(request, {"committed", "reverted"})
-        assert result["state"] == "committed", result
-        compositor.wait_for(lambda: smoke.shell_layers(compositor) == full, "shell layers after scaling", 20)
+        settings.confirm([entry, rule(second, position=(width, 0))])
+        compositor.wait_for(lambda: compositor.shell_layers() == full, "shell layers after scaling", 20)
         compositor.test_input({"type": "motion", "x": 1000.0, "y": 300.0})
         def settled():
             (artifacts / "Headless-1.png").unlink(missing_ok=True)
-            image = smoke.try_capture(compositor, "Headless-1")
+            image = compositor.try_capture("Headless-1")
             # The card is 480x152 logical pixels in the middle of the output.
             card = image and image.convert("RGB").getpixel(
                 (round((width / 2 - 200) * scale), round((height / 2 - 30) * scale))
             )
-            return image if image and card != smoke.CARD_BACKGROUND else None
+            return image if image and card != CARD_BACKGROUND else None
 
         image = compositor.wait_for(settled, "scaled shell capture without the card")
         assert image.size == (1920, 1080), image.size
@@ -312,23 +266,18 @@ def run_shell(profile, artifacts, scale):
         print("shell on a scaled output: ok")
     finally:
         compositor.close()
-    log = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-"):
-        assert marker not in log, f"{marker} in compositor log"
+    logs.check(artifacts)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true", help="use target/release binaries")
-    parser.add_argument("--artifacts", type=Path, help="fresh directory for logs and captures")
+    parser = arguments.parser(__doc__)
     parser.add_argument("--scale", type=float, default=1.5, help="scale of the 1920x1080 output")
-    arguments = parser.parse_args()
-    profile = "release" if arguments.release else "debug"
-    artifacts = arguments.artifacts or Path(tempfile.mkdtemp(prefix="floaters-scale-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    run(profile, artifacts, arguments.scale)
-    run_x11(profile, artifacts / "x11", arguments.scale)
-    run_shell(profile, artifacts / "shell", arguments.scale)
+    args = parser.parse_args()
+    binaries = arguments.binaries(args)
+    artifacts = arguments.artifacts(args, "floaters-scale-")
+    run(binaries, artifacts, args.scale)
+    run_x11(binaries, artifacts / "x11", args.scale)
+    run_shell(binaries, artifacts / "shell", args.scale)
     print(f"output scale smoke passed; artifacts in {artifacts}")
 
 

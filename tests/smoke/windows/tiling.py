@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Check tiled window resizing, resistance, swapping and untiling with real clients, headless."""
-import argparse
-import importlib.util
 from pathlib import Path
-import re
-import shutil
 import sys
-import tempfile
 import time
 
 from PIL import Image
 
-REPOSITORY = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.headless import Compositor
+from harness.keys import BTN_LEFT, BTN_RIGHT
+
 CLIENT = '''
 import gi
 import sys
@@ -34,15 +33,6 @@ window.show_all()
 Gtk.main()
 '''
 COLORS = {"red": (200, 40, 40), "blue": (40, 60, 200)}
-LEFT, RIGHT = 272, 273
-
-
-def load_compositor():
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("output_config", REPOSITORY / "tests/smoke/outputs/output_config.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.Compositor
 
 
 class Desktop:
@@ -65,7 +55,7 @@ class Desktop:
     def input(self, **event):
         self.compositor.test_input(event)
 
-    def drag(self, start, end, button=LEFT, steps=8):
+    def drag(self, start, end, button=BTN_LEFT, steps=8):
         """Presses at `start`, moves to `end` and waits for that to show, leaving the button down."""
         self.input(type="motion", x=start[0], y=start[1])
         self.input(type="button", code=button, pressed=True)
@@ -76,7 +66,7 @@ class Desktop:
         # A capture returns the last presented frame, which can predate the input just sent.
         time.sleep(0.3)
 
-    def release(self, button=LEFT):
+    def release(self, button=BTN_LEFT):
         self.input(type="button", code=button, pressed=False)
 
     def capture(self, name):
@@ -135,8 +125,8 @@ def check(desktop, title):
 
     # Super and the right button move the same edge from anywhere in a window.
     desktop.input(type="key", code=125, pressed=True)
-    desktop.drag((width - 60, hold), (width - 60 - 202, hold + 80), RIGHT)
-    desktop.release(RIGHT)
+    desktop.drag((width - 60, hold), (width - 60 - 202, hold + 80), BTN_RIGHT)
+    desktop.release(BTN_RIGHT)
     desktop.input(type="key", code=125, pressed=False)
     divider = middle - 200
     assert_tiles(desktop, divider, "red", "blue")
@@ -180,22 +170,15 @@ def check(desktop, title):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path, help="short path, such as /tmp/tiling")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ("/usr/bin/python3", "Xwayland"):
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-tiling-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
+    arguments.require(parser, "/usr/bin/python3", "Xwayland")
+    artifacts = arguments.artifacts(args, "floaters-tiling-")
     client = artifacts / "client.py"
     client.write_text(CLIENT)
-    compositor = load_compositor()("debug", artifacts, xwayland=True)
+    compositor = Compositor(arguments.binaries(args), artifacts, xwayland=True)
     try:
-        log = artifacts / "floaters.log"
-        display = compositor.wait_for(
-            lambda: re.search(r"Xwayland ready.*?:(\d+)", re.sub(r"\x1b\[[0-9;]*m", "", log.read_text())), "Xwayland")
-        compositor.env["DISPLAY"] = ":" + display.group(1)
+        compositor.use_xwayland()
         for backend, decoration in (("wayland", "client"), ("x11", "server")):
             title = f"{backend}-{decoration}"
             desktop = Desktop(compositor, artifacts)
@@ -211,7 +194,7 @@ def main():
                 compositor.request({"type": "action", "window": window, "action": "close"})
             compositor.wait_for(lambda: not compositor.snapshot()["windows"], "clients closing")
             print(f"{title}: resizing, resistance, swapping and untiling passed", flush=True)
-        assert not re.search(r"Validation Error|VUID-|panicked at", log.read_text()), "compositor error"
+        logs.check(artifacts / "floaters.log")
         print(f"PASS: {artifacts}")
     finally:
         compositor.close()

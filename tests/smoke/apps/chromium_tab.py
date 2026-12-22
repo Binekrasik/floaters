@@ -1,35 +1,25 @@
 #!/usr/bin/env python3
 """Check Chromium tab moves and reinsertion in an isolated headless Wayland session."""
-import argparse
-import importlib.util
 import json
 from pathlib import Path
 import re
-import shutil
 import sys
-import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = arguments.parser(__doc__)
     parser.add_argument("--browser", default="helium-browser-bin")
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
     parser.add_argument("--shell", action="store_true")
     args = parser.parse_args()
-    for tool in ["cage", "grim", args.browser]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = (args.artifacts or Path(tempfile.mkdtemp(prefix="ftabs-"))).resolve()
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = smoke.Session(repository, artifacts)
-    profile = "release" if args.release else "debug"
+    arguments.require(parser, "cage", "grim", args.browser)
+    artifacts = arguments.artifacts(args, "ftabs-")
+    session = Session(artifacts)
+    binaries = arguments.binaries(args)
 
     def windows():
         return session.snapshot()["windows"]
@@ -73,16 +63,7 @@ def main():
         session.wait_for_animations()
 
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        command = ["cage", "--", str(repository / "target" / profile / "floaters"),
-                   "--wayland", "--socket", "wayland-floaters-test", "--test-input"]
-        if args.shell:
-            command.append("--shell")
-        session.launch("compositor", command, native_env)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", *(["--shell"] if args.shell else []))
         if args.shell:
             session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar")
         session.launch("browser", [args.browser, "--no-sandbox", "--ozone-platform=wayland",
@@ -158,8 +139,7 @@ def main():
         assert not re.search(r"error \d+:|Error \d+.*protocol", protocol), "browser protocol error"
     finally:
         session.close()
-    for path in artifacts.glob("*.log"):
-        assert not re.search(r"Validation Error|VUID-|panicked at", path.read_text(errors="replace")), path
+    logs.check(artifacts)
     print(f"PASS single-tab moves, repeated detachment, reinsertion, last-tab merge and input recovery. Artifacts: {artifacts}")
 
 

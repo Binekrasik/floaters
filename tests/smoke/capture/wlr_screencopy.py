@@ -5,18 +5,19 @@ Starts output_config.py's isolated headless compositor and checks whole outputs,
 `copy_with_damage`, pacing, the cursor, and the buffer orientation of scaled and rotated outputs.
 It never touches the running desktop.
 """
-import argparse
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
-import tempfile
+import sys
 import time
 
 from PIL import Image, ImageChops
 
-REPOSITORY = Path(__file__).resolve().parents[3]
-KEY_ENTER = 28
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.headless import Compositor, Settings, rule
+from harness.keys import KEY_ENTER
+
 # Four different corners and an off-centre mark, so any wrong turn or offset shows.
 PROBE = '''
 import gi
@@ -41,13 +42,6 @@ Gtk.main()
 '''
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name.replace("/", "_"), REPOSITORY / "tests/smoke" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def assert_same(image, expected, what):
     assert image.size == expected.size, f"{what}: {image.size} instead of {expected.size}"
     assert len(expected.getcolors(1 << 24)) > 5, f"{what}: the reference shows no probe"
@@ -57,11 +51,10 @@ def assert_same(image, expected, what):
 
 
 class Test:
-    def __init__(self, profile, artifacts):
+    def __init__(self, binaries, artifacts):
         self.artifacts = artifacts
-        self.binaries = REPOSITORY / "target" / profile
-        self.smoke = load("outputs/output_config")
-        self.compositor = self.smoke.Compositor(profile, artifacts)
+        self.binaries = binaries
+        self.compositor = Compositor(binaries, artifacts)
         self.env = dict(self.compositor.env, WAYLAND_DISPLAY="wl-smoke")
 
     def start(self, client, *arguments):
@@ -85,17 +78,17 @@ class Test:
         return Image.open(path).convert("RGB")
 
     def configure(self, **first):
-        compositor, settings = self.compositor, self.smoke.Settings(self.compositor)
+        compositor, settings = self.compositor, Settings(self.compositor)
         identities = [output["identity"] for output in compositor.outputs()["outputs"]]
         scale = first.pop("scale", None)
-        rule = self.smoke.rule(identities[0], **first)
+        entry = rule(identities[0], **first)
         if scale:
-            rule["scale"] = scale
+            entry["scale"] = scale
         turned = first.get("transform") in ("90", "270")
         width = round((1080 if turned else 1920) / (scale or 1))
 
         def applied():
-            request = settings.apply([rule, self.smoke.rule(identities[1], position=(width, 0))])
+            request = settings.apply([entry, rule(identities[1], position=(width, 0))])
             result = settings.wait(request, {"trial", "committed", "rejected"})
             if (result.get("error") or {}).get("code") == "busy":
                 return None
@@ -232,24 +225,17 @@ class Test:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    profile = "release" if args.release else "debug"
-    for name in ("screencopy-client", "wlr-screencopy-client"):
-        if not (REPOSITORY / "target" / profile / name).exists():
-            parser.error(f"missing {name}; build with cargo build --workspace --bins")
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-wlr-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    test = Test(profile, artifacts)
+    binaries = arguments.binaries(args)
+    arguments.require_binaries(parser, args, "screencopy-client", "wlr-screencopy-client")
+    artifacts = arguments.artifacts(args, "floaters-wlr-")
+    test = Test(binaries, artifacts)
     try:
         test.run()
     finally:
         test.close()
-    log = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-", "screen capture submission failed"):
-        assert marker not in log, f"{marker} in the compositor log"
+    logs.check(artifacts, "screen capture submission failed")
     print(f"PASS wlr-screencopy. Artifacts: {artifacts}")
 
 

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Launch Chromium from a VT-style parent environment and check Wayland client decorations."""
-import argparse
-import importlib.util
 import json
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
 
 CLIENT = '''import json
 import os
@@ -29,20 +28,10 @@ os.execvp("chromium-browser", ["chromium-browser", "--user-data-dir=" + str(root
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "grim", "gio", "gsettings", "chromium-browser", "/usr/bin/python3"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = (args.artifacts or Path(tempfile.mkdtemp(prefix="fdecor-"))).resolve()
-    artifacts.mkdir(parents=True, exist_ok=True)
+    arguments.require(parser, "cage", "grim", "gio", "gsettings", "chromium-browser", "/usr/bin/python3")
+    artifacts = arguments.artifacts(args, "fdecor-")
     applications = artifacts / "data" / "applications"
     applications.mkdir(parents=True)
     client = artifacts / "launch.py"
@@ -50,8 +39,8 @@ def main():
     (applications / "floaters-decoration-probe.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=fdecprobe\n"
         f'Exec=/usr/bin/python3 "{client}"\n')
-    profile = "release" if args.release else "debug"
-    session = smoke.Session(repository, artifacts, private_bus=False)
+    binaries = arguments.binaries(args)
+    session = Session(artifacts, private_bus=False)
     session.env.update(XDG_SESSION_TYPE="tty", XDG_DATA_HOME=str(artifacts / "data"),
                        XDG_CONFIG_HOME=str(artifacts / "config"), XDG_CACHE_HOME=str(artifacts / "cache"),
                        GSETTINGS_BACKEND="keyfile", DBUS_SESSION_BUS_ADDRESS=f"unix:path={artifacts / 'no-bus'}")
@@ -59,13 +48,7 @@ def main():
     try:
         subprocess.run(["gsettings", "set", "org.gnome.desktop.wm.preferences", "button-layout",
                         ":minimize,maximize,close"], env=session.env, check=True, timeout=10)
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input", "--shell"], native_env)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", "--shell")
         session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar")
         bar = session.layer("floaters-taskbar")["geometry"]
         session.click(32, bar[1] + 22)
@@ -99,8 +82,7 @@ def main():
             session.wait_for(lambda: session.window()["placement"] == placement, f"client button {capture}")
             session.capture(capture)
         (artifacts / "snapshot.json").write_text(json.dumps(session.snapshot(), indent=2) + "\n")
-        log = (artifacts / "compositor.log").read_text()
-        assert not re.search(r"Validation Error|VUID-|panicked at", log), log
+        logs.check(artifacts / "compositor.log")
         print("PASS VT launcher environment, Chromium Wayland client decorations and maximize/restore. "
               f"Artifacts: {artifacts}")
     finally:

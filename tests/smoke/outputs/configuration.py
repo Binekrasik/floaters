@@ -1,62 +1,31 @@
 #!/usr/bin/env python3
 """Exercise configuration receipts, previews, file replacement and recovery in isolated Cage."""
-import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
-import select
 import signal
-import socket
 import subprocess
-import tempfile
+import sys
 import time
 
 from PIL import Image
 
-
-def load_session():
-    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).resolve().parents[1] / "windows/visual.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.Session
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, ipc, logs
+from harness.nested import Session
 
 
-class Settings:
+class Settings(ipc.Subscription):
     def __init__(self, session):
+        super().__init__(session.socket)
         self.session = session
-        self.subscription = socket.socket(socket.AF_UNIX)
-        self.subscription.settimeout(2)
-        self.subscription.connect(str(session.runtime / "wayland-floaters-test.floaters-ipc"))
-        self.subscription.sendall(b'{"version":2,"command":{"type":"config.subscribe"}}\n')
-        self.buffer = bytearray()
-        while b"\n" not in self.buffer:
-            self.buffer.extend(self.subscription.recv(65536))
-        line, _, self.buffer = self.buffer.partition(b"\n")
-        response = json.loads(line)
-        assert response["error"] is None, response
-        self.owner = response["result"]["owner"]
-        self.epoch = response["result"]["client_epoch"]
-        self.sequence = 0
-
-    def drain(self):
-        while select.select([self.subscription], [], [], 0)[0]:
-            chunk = self.subscription.recv(65536)
-            assert chunk, "subscription disconnected"
-            self.buffer.extend(chunk)
-        while b"\n" in self.buffer:
-            line, _, self.buffer = self.buffer.partition(b"\n")
-            assert json.loads(line)["error"] is None
 
     def request(self, kind, **fields):
         response = self.session.request(dict(type="config." + kind, **fields), version=2)
         assert response["error"] is None, response
-        self.drain()
+        for event in self.drain():
+            assert event["error"] is None, event
         return response["result"]
-
-    def identity(self):
-        self.sequence += 1
-        return dict(epoch=self.epoch, sequence=self.sequence)
 
     def snapshot(self):
         return self.request("get")
@@ -85,32 +54,21 @@ def percentiles(values):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     parser.add_argument("--supervisor", action="store_true", help="Also stop this isolated compositor to test supervisor recovery and termination")
     args = parser.parse_args()
-    repository = Path(__file__).resolve().parents[3]
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fcfg-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = load_session()(repository, artifacts)
-    profile = "release" if args.release else "debug"
+    artifacts = arguments.artifacts(args, "fcfg-")
+    session = Session(artifacts)
+    binaries = arguments.binaries(args)
     source = artifacts / "config.toml"
     source.write_text("# configuration smoke\nschema_version = 1\n")
     session.env.update(XDG_CONFIG_HOME=str(artifacts / "config"), XDG_STATE_HOME=str(artifacts / "state"))
     settings = None
     try:
-        native = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                                     "--wayland", "--socket", "wayland-floaters-test", "--test-input",
-                                     "--no-xwayland", "--config", str(source)], native)
-        session.wait_for(lambda: session.snapshot(), "desktop IPC")
+        session.start_compositor(binaries / "floaters", "--no-xwayland", "--config", str(source))
         settings = Settings(session)
         session.wait_for(lambda: settings.settled() if settings.snapshot()["initialized"] else None, "configuration startup")
-        session.launch("client", [str(repository / "target" / profile / "test-window")])
+        session.launch("client", [str(binaries / "test-window")])
         window = session.wait_for(lambda: session.snapshot()["windows"], "decorated client")[0]
         session.window_id = window["id"]
         session.wait_for_animations()
@@ -163,8 +121,7 @@ def main():
         generation = state["active_generation"]
         assert session.request(command, version=2)["result"]["state"] == "committed"
         assert settings.snapshot()["active_generation"] == generation
-        ipc_path = str(session.runtime / "wayland-floaters-test.floaters-ipc")
-        cli = [str(repository / "target" / profile / "floatersctl"), "--socket", ipc_path, "config"]
+        cli = [str(binaries / "floatersctl"), "--socket", str(session.socket), "config"]
         inspected = json.loads(subprocess.check_output(cli + ["get"], env=session.env))
         assert not inspected["result"]["effective"]["animations"]["enabled"]
         validated = json.loads(subprocess.check_output(cli + ["validate", str(source)], env=session.env))
@@ -177,7 +134,7 @@ def main():
         lease, expected = settings.acquire()
         settings.preview(lease, expected, 1, "animations.enabled", True)
         session.wait_for(lambda: settings.snapshot()["effective"]["animations"]["enabled"], "second owner preview")
-        settings.subscription.close()
+        settings.close()
         settings = None
         session.wait_for(lambda: session.request(dict(type="config.get"), version=2)["result"]["preview"] is None, "owner disconnect rollback")
         assert not session.request(dict(type="config.get"), version=2)["result"]["effective"]["animations"]["enabled"]
@@ -204,11 +161,9 @@ def main():
             assert not Path(f"/proc/{pid}").exists(), "supervisor did not terminate its stalled parent"
     finally:
         if settings is not None:
-            settings.subscription.close()
+            settings.close()
         session.close()
-    for log in artifacts.glob("*.log"):
-        text = log.read_text(errors="replace")
-        assert "Validation Error" not in text and "VUID-" not in text and "panicked at" not in text, log
+    logs.check(artifacts)
     print(f"PASS: {artifacts}")
 
 

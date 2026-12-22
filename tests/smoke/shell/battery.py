@@ -9,8 +9,6 @@ changes, and leaves when the device goes away, as on a desktop. Captures of the 
 in the artifacts directory. It never touches the
 real system or session bus or the running desktop.
 """
-import argparse
-import importlib.util
 import os
 from pathlib import Path
 import signal
@@ -19,9 +17,11 @@ import sys
 import tempfile
 import time
 
-from PIL import ImageChops
-
-REPOSITORY = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.bus import start_private_bus
+from harness.headless import Compositor
+from harness.pixels import differs
 
 UPOWER = r'''
 import sys
@@ -79,33 +79,17 @@ loop.run()
 '''
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name.replace("/", "_"), REPOSITORY / "tests/smoke" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def bar_end(image, height):
     """The taskbar's right half up to the clock, so the minute turning doesn't count as a change."""
     width, total = image.size
     return image.crop((width // 2, total - height, width - 100, total))
 
 
-def differs(a, b):
-    """Whether the images differ by more than the step the compositor's dither may add."""
-    if a.size != b.size:
-        return True
-    return any(high > 2 for _, high in ImageChops.difference(a, b).getextrema())
-
-
-def run(profile, artifacts):
-    smoke = load("outputs/output_config")
-    visual = load("windows/visual")
+def run(binaries, artifacts):
     runtime = Path(tempfile.mkdtemp(prefix="fb-", dir=f"/run/user/{os.getuid()}"))
     system_env = dict(os.environ)
     (artifacts / "system").mkdir(exist_ok=True)
-    system_bus = visual.start_private_bus(artifacts / "system", runtime, system_env)
+    system_bus = start_private_bus(artifacts / "system", runtime, system_env)
     address = system_env["DBUS_SESSION_BUS_ADDRESS"]
     (artifacts / "upower.py").write_text(UPOWER)
     upower_log = open(artifacts / "upower.log", "w")
@@ -128,9 +112,9 @@ def run(profile, artifacts):
         tell(f"profile {name}")
 
     os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
-    compositor = smoke.Compositor(profile, artifacts, ("--shell",))
+    compositor = Compositor(binaries, artifacts, ("--shell",))
     try:
-        compositor.wait_for(lambda: ("floaters-taskbar", 1) in smoke.shell_layers(compositor), "taskbar", 20)
+        compositor.wait_for(lambda: ("floaters-taskbar", 1) in compositor.shell_layers(), "taskbar", 20)
         compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
 
         def capture(name):
@@ -143,7 +127,7 @@ def run(profile, artifacts):
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 image = bar_end(capture(name), height)
-                if last is not None and not differs(image, last) and (previous is None or differs(image, previous)):
+                if last is not None and not differs(image, last, tolerance=2) and (previous is None or differs(image, previous, tolerance=2)):
                     image.save(artifacts / f"{name}-bar.png")
                     return image
                 last = image
@@ -157,19 +141,19 @@ def run(profile, artifacts):
         absent = settle("regular-absent", 44)
         set_battery(True, 85, 2)
         back = settle("regular-85-again", 44, absent)
-        assert not differs(back, regular), "the indicator came back different"
+        assert not differs(back, regular, tolerance=2), "the indicator came back different"
         set_profile("power-saver")
         saver = settle("regular-85-saver", 44, regular)
         set_profile("performance")
         performance = settle("regular-85-performance", 44, saver)
-        assert differs(performance, regular), "the performance profile looks balanced"
+        assert differs(performance, regular, tolerance=2), "the performance profile looks balanced"
         set_battery(True, 85, 1)
         charging = settle("regular-85-charging", 44, performance)
         set_profile("balanced")
         time.sleep(1)
-        assert not differs(settle("regular-85-charging-balanced", 44), charging), "charging hides the profile"
+        assert not differs(settle("regular-85-charging-balanced", 44), charging, tolerance=2), "charging hides the profile"
         set_battery(True, 85, 2)
-        assert not differs(settle("regular-85-balanced", 44, charging), regular), "balanced shows no badge"
+        assert not differs(settle("regular-85-balanced", 44, charging), regular, tolerance=2), "balanced shows no badge"
         print("regular taskbar: ok")
 
         config = Path(compositor.env["XDG_CONFIG_HOME"]) / "floaters" / "shell.toml"
@@ -194,20 +178,15 @@ def run(profile, artifacts):
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=5)
         upower_log.close()
-    log = (artifacts / "floaters.log").read_text(errors="replace")
-    for marker in ("panicked", "Validation Error", "VUID-"):
-        assert marker not in log, f"{marker} in compositor log"
+    logs.check(artifacts)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true", help="use target/release binaries")
-    parser.add_argument("--artifacts", type=Path, help="fresh directory for logs and captures")
-    arguments = parser.parse_args()
-    profile = "release" if arguments.release else "debug"
-    artifacts = arguments.artifacts or Path(tempfile.mkdtemp(prefix="floaters-battery-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    run(profile, artifacts)
+    parser = arguments.parser(__doc__)
+    args = parser.parse_args()
+    binaries = arguments.binaries(args)
+    artifacts = arguments.artifacts(args, "floaters-battery-")
+    run(binaries, artifacts)
     print(f"battery smoke passed; artifacts in {artifacts}")
 
 

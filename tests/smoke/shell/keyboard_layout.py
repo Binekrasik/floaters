@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Check Super+Space keyboard layout switching, its shell popup and live layout configuration in Cage."""
-import argparse
-import importlib.util
 from pathlib import Path
-import shutil
-import tempfile
+import sys
 
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.keys import KEY_2, KEY_ESC, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_SPACE
+from harness.nested import Session
 
 CLIENT = '''
 import gi
@@ -21,24 +22,13 @@ window.show_all()
 Gtk.main()
 '''
 
-KEY_ESC, KEY_2, KEY_LEFTSHIFT, KEY_SPACE, KEY_LEFTMETA = 1, 3, 42, 57, 125
-
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "grim"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="fkl-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = smoke.Session(repository, artifacts)
+    arguments.require(parser, "cage", "grim")
+    artifacts = arguments.artifacts(args, "fkl-")
+    session = Session(artifacts)
     session.env.update(NO_COLOR="1", XDG_CONFIG_HOME=str(artifacts / "config"),
                        XDG_STATE_HOME=str(artifacts / "state"), GSK_RENDERER="cairo")
     config = artifacts / "config.toml"
@@ -71,18 +61,11 @@ def main():
         session.wait_for(lambda: typed()[before:] == [expected], f"client to receive {expected}")
 
     configure(["us", "cz"])
-    binaries = repository / "target" / ("release" if args.release else "debug")
+    binaries = arguments.binaries(args)
     client = artifacts / "client.py"
     client.write_text(CLIENT)
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        render_nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if render_nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(render_nodes[0])
-        session.launch("compositor", ["cage", "--", str(binaries / "floaters"), "--wayland",
-                       "--socket", "wayland-floaters-test", "--test-input", "--config", str(config),
-                       "--shell"], native_env)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
+        session.start_compositor(binaries / "floaters", "--config", str(config), "--shell")
         session.wait_for(lambda: session.layer("floaters-taskbar"), "taskbar")
         layouts = keyboard()["layouts"]
         assert [(entry["layout"], entry["variant"]) for entry in layouts] == [("us", ""), ("cz", "")], layouts
@@ -138,10 +121,7 @@ def main():
         session.wait_for(lambda: keyboard()["active"] == 2, "Czech QWERTY layout")
         type_two("ecaron")
 
-        for log in artifacts.glob("*.log"):
-            text = log.read_text(errors="replace")
-            for marker in ("Validation Error", "VUID-", "panicked"):
-                assert marker not in text, f"{marker} in {log}"
+        logs.check(artifacts)
         print(f"PASS Super+Space layout switching, popup, cancellation and live layouts. Artifacts: {artifacts}")
     finally:
         session.close()

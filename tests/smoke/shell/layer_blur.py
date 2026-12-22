@@ -1,29 +1,24 @@
 #!/usr/bin/env python3
 """Verify layer blur config reload and translucent shell presentation in isolated Cage."""
-import argparse
-import importlib.util
 from pathlib import Path
-import tempfile
+import sys
 
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
+
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true")
-    parser.add_argument("--artifacts", type=Path)
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(smoke)
-    artifacts = (args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-blur-"))).resolve()
-    artifacts.mkdir(parents=True, exist_ok=True)
-    session = smoke.Session(repository, artifacts)
+    artifacts = arguments.artifacts(args, "floaters-blur-")
+    session = Session(artifacts)
     source = artifacts / "config.toml"
     source.write_text("schema_version = 1\n")
     session.env.update(NO_COLOR="1", XDG_CONFIG_HOME=str(artifacts / "config"), XDG_STATE_HOME=str(artifacts / "state"))
-    binaries = repository / "target" / ("release" if args.release else "debug")
+    binaries = arguments.binaries(args)
 
     def effective():
         response = session.request(dict(type="config.get"), version=2)
@@ -53,13 +48,7 @@ color_bias = {bias!r}
         return session.wait_for(capture_presented_pixel, f"{name} presentation at {point}")
 
     try:
-        native = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(binaries / "floaters"), "--wayland",
-                       "--socket", "wayland-floaters-test", "--test-input", "--no-xwayland", "--shell",
-                       "--config", str(source)], native)
+        session.start_compositor(binaries / "floaters", "--no-xwayland", "--shell", "--config", str(source))
         bar = session.wait_for(lambda: session.layer("floaters-taskbar"), "translucent taskbar")
         x, y, width, _ = bar["geometry"]
         point = (x + width // 2, y + 5)
@@ -98,9 +87,7 @@ color_bias = {bias!r}
         session.request(dict(type="exit"))
     finally:
         session.close()
-    for log in artifacts.glob("*.log"):
-        text = log.read_text(errors="replace")
-        assert not any(marker in text for marker in ["Validation Error", "VUID-", "panicked at"]), log
+    logs.check(artifacts)
     print(f"PASS blur reload, RGB bias, namespace selection, disable, shell transparency and validation. Artifacts: {artifacts}")
 
 

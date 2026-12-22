@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Check Electron CSS title-bar dragging with a blank app and isolated profiles in Cage."""
-import argparse
-import importlib.util
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
-import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.nested import Session
 
 MAIN = '''
 const { app, BrowserWindow, screen } = require('electron');
@@ -50,40 +50,21 @@ p { margin: 20px; }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = arguments.parser(__doc__)
     parser.add_argument("--electron", type=Path, default=shutil.which("electron"))
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
     if not args.electron or not args.electron.is_file():
         parser.error("--electron must name an Electron runtime executable")
-    for tool in ["cage", "Xwayland"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-electron-drag-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
+    arguments.require(parser, "cage", "Xwayland")
+    artifacts = arguments.artifacts(args, "floaters-electron-drag-")
     (artifacts / "main.cjs").write_text(MAIN)
     (artifacts / "index.html").write_text(PAGE)
-    session = smoke.Session(repository, artifacts)
+    session = Session(artifacts)
     session.env.pop("ELECTRON_RUN_AS_NODE", None)
-    profile = "release" if args.release else "debug"
+    binaries = arguments.binaries(args)
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
-        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                       "--wayland", "--socket", "wayland-floaters-test", "--test-input"], native_env)
-        session.wait_for(lambda: session.snapshot(), "compositor IPC")
-        compositor_log = artifacts / "compositor.log"
-        match = session.wait_for(lambda: re.search(r"Xwayland ready.*?:(\d+)", compositor_log.read_text()),
-                                 "Xwayland readiness")
-        session.env["DISPLAY"] = ":" + match.group(1)
+        session.start_compositor(binaries / "floaters")
+        session.use_xwayland()
         failures = []
         for backend in ["x11", "wayland"]:
             title = "Floaters Electron " + backend
@@ -162,7 +143,7 @@ def main():
             session.wait_for(lambda: "clicked" in client_log.read_text(), "Electron no-drag title-bar button")
             session.action("close")
             assert process.wait(timeout=10) == 0, client_log.read_text()
-        assert not re.search(r"Validation Error|VUID-|panicked at", compositor_log.read_text()), "validation error or panic"
+        logs.check(artifacts / "compositor.log")
         assert not failures, "; ".join(failures)
         print(f"PASS: {artifacts}")
     finally:

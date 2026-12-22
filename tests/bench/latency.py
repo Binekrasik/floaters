@@ -4,7 +4,6 @@ import argparse
 from collections import Counter
 import fcntl
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -20,6 +19,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "smoke"))
+from harness import REPOSITORY
+from harness.bus import start_private_bus
+from harness.nested import cage_environment
 
 COLORS = [0xE83048, 0x28B8E8]
 PROBE_TITLE = "Floaters latency probe"
@@ -84,18 +88,8 @@ class JsonTail:
         self.file.close()
 
 
-def start_private_bus(artifacts, runtime, env):
-    """visual.py's private session bus, so the compositor's warden and activation environment
-    never reach the real one."""
-    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).resolve().parents[1] / "smoke/windows/visual.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.start_private_bus(artifacts, runtime, env)
-
-
 class Session:
-    def __init__(self, repository, artifacts, args):
-        self.repository = repository
+    def __init__(self, artifacts, args):
         self.artifacts = artifacts
         self.args = args
         self.processes = {}
@@ -280,12 +274,9 @@ class VirtualMouse:
 
 def setup(session, binaries):
     if session.owns_runtime:
-        extra = dict(WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="vulkan")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            extra["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
         session.launch("compositor", ["cage", "--", str(binaries / "floaters"), "--wayland",
-                       "--socket", session.display, "--test-input", "--no-xwayland", "--safe-mode", "--latency-trace"], extra)
+                       "--socket", session.display, "--test-input", "--no-xwayland", "--safe-mode", "--latency-trace"],
+                       cage_environment())
     ipc = session.runtime / f"{session.display}.floaters-ipc"
     session.wait(ipc.exists, "Floaters IPC socket did not appear")
     session.launch("probe", [str(binaries / "latency-probe")])
@@ -414,27 +405,26 @@ def main():
         parser.error("native mode requires write access to /dev/uinput and an active Floaters seat")
     if args.mode == "native" and (not os.environ.get("XDG_RUNTIME_DIR") or not shutil.which("udevadm")):
         parser.error("native mode requires XDG_RUNTIME_DIR and udevadm")
-    repository = Path(__file__).resolve().parents[2]
-    binaries = repository / "target" / ("debug" if args.debug else "release")
+    binaries = REPOSITORY / "target" / ("debug" if args.debug else "release")
     required = [binaries / "latency-probe", binaries / "latency-capture", binaries / "floaters"]
     if not args.load_command:
         required.append(binaries / "latency-load")
     if any(not path.is_file() for path in required):
         parser.error("build first: cargo build --release --locked --workspace --bins")
-    artifacts = (args.artifacts or repository / ".notes" / "latency-runs" /
+    artifacts = (args.artifacts or REPOSITORY / ".notes" / "latency-runs" /
                  (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{args.mode}-{args.load}")).resolve()
     artifacts.mkdir(parents=True, exist_ok=False)
     metadata = dict(mode=args.mode, load="external" if args.load_command else args.load,
                     arguments=vars(args) | {"artifacts": str(artifacts)},
-                    revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip(),
-                    dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repository)),
+                    revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip(),
+                    dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPOSITORY)),
                     clock="CLOCK_MONOTONIC", endpoint="parent_pixel_observation_upper_bound" if args.mode == "headless"
                     else "hardware_presentation_feedback", started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     metadata["binary_sha256"] = {}
     for path in required:
         with path.open("rb") as binary:
             metadata["binary_sha256"][path.name] = hashlib.file_digest(binary, "sha256").hexdigest()
-    session = Session(repository, artifacts, args)
+    session = Session(artifacts, args)
     rows = []
     mouse = None
     status = "failed"

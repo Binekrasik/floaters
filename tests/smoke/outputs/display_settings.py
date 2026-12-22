@@ -17,24 +17,22 @@ Widget positions come from the app's fixed layout at scale 1 with the default th
 title bar, 18 px of padding, a 260 px arrangement canvas and the button row at the bottom.
 Every log is checked for panics, "Validation Error" and "VUID-".
 """
-import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import REPOSITORY, arguments, ipc, logs, process
+from harness.bus import start_private_bus
+from harness.keys import BTN_LEFT, KEY_ENTER, KEY_ESC
+
 APP_ID = "floaters-display-settings"
-BTN_LEFT = 272
-KEY_ENTER = 28
-KEY_ESC = 1
 OUTPUTS = ["1920x1080@60,1280x720@60", "1280x1024@60"]
 
 # The app's layout at scale 1, from apps/display-settings/src/app.rs.
@@ -60,20 +58,10 @@ class Failure(Exception):
     pass
 
 
-def start_private_bus(artifacts, runtime, env):
-    """visual.py's private session bus, so the compositor's warden and activation environment
-    never reach the real one."""
-    spec = importlib.util.spec_from_file_location("visual_smoke", Path(__file__).resolve().parents[1] / "windows/visual.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.start_private_bus(artifacts, runtime, env)
-
-
 class Session:
     def __init__(self, args):
         self.args = args
-        self.artifacts = Path(args.artifacts or tempfile.mkdtemp(prefix="fda-smoke-"))
-        self.artifacts.mkdir(parents=True, exist_ok=True)
+        self.artifacts = arguments.artifacts(args, "fda-smoke-")
         base = Path(f"/run/user/{os.getuid()}")
         self.runtime = Path(tempfile.mkdtemp(prefix="fda-", dir=base if base.is_dir() else None))
         os.chmod(self.runtime, 0o700)
@@ -101,32 +89,16 @@ class Session:
     def launch(self, name, command, env=None):
         log = (self.artifacts / f"{name}.log").open("ab")
         self.logs.append(self.artifacts / f"{name}.log")
-        process = subprocess.Popen(command, env=env or self.env, stdout=log, stderr=log,
-                                   stdin=subprocess.DEVNULL, start_new_session=True)
+        self.processes[name] = subprocess.Popen(command, env=env or self.env, stdout=log, stderr=log,
+                                                stdin=subprocess.DEVNULL, start_new_session=True)
         log.close()
-        self.processes[name] = process
-        return process
 
     def stop(self, name):
-        process = self.processes.pop(name, None)
-        if process is None:
-            return
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-        else:
-            # The process exited; its group may still hold children.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        started = self.processes.pop(name, None)
+        if started is not None:
+            process.stop([started])
+            # The group may still hold children.
+            process.signal_group(started, signal.SIGKILL)
 
     def close(self):
         for name in list(self.processes):
@@ -149,33 +121,23 @@ class Session:
 
     # IPC.
 
-    def exchange(self, payload):
-        raw = (json.dumps(payload) + "\n").encode()
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(3)
-            connection.connect(str(self.ipc_socket))
-            connection.sendall(raw)
-            chunks = bytearray()
-            while chunk := connection.recv(65536):
-                chunks.extend(chunk)
-                if b"\n" in chunks or len(chunks) > 1_048_576:
-                    break
-        response = json.loads(chunks.split(b"\n")[0])
+    def exchange(self, command, version=1):
+        response = ipc.request(self.ipc_socket, command, version, timeout=3)
         if response.get("error"):
-            raise Failure(f"IPC {payload['command']['type']} failed: {response['error']}")
+            raise Failure(f"IPC {command['type']} failed: {response['error']}")
         return response
 
     def snapshot(self):
-        return self.exchange(dict(version=1, command=dict(type="snapshot")))["snapshot"]
+        return self.exchange(dict(type="snapshot"))["snapshot"]
 
     def config(self, kind):
-        return self.exchange(dict(version=2, command=dict(type=kind)))["result"]
+        return self.exchange(dict(type=kind), version=2)["result"]
 
     def outputs(self):
         return {o["identity"]["connector"]: o for o in self.config("config.outputs")["outputs"]}
 
     def input(self, event):
-        self.exchange(dict(version=1, command=dict(type="test_input", event=event)))
+        self.exchange(dict(type="test_input", event=event))
 
     def move(self, x, y):
         self.input(dict(type="motion", x=float(x), y=float(y)))
@@ -223,8 +185,8 @@ class Session:
         return Window(self, window)
 
     def app_running(self):
-        process = self.processes.get("app")
-        return process is not None and process.poll() is None
+        app = self.processes.get("app")
+        return app is not None and app.poll() is None
 
     def wait_app_exit(self, description, timeout=6.0):
         self.wait(lambda: not self.app_running(), description, timeout)
@@ -254,7 +216,7 @@ class Window:
         outputs = {o["id"]: o["name"] for o in self.session.snapshot()["outputs"]}
         path = self.session.artifacts / f"{name}.png"
         path.unlink(missing_ok=True)
-        self.session.exchange(dict(version=1, command=dict(type="capture", output=outputs[self.output], path=str(path))))
+        self.session.exchange(dict(type="capture", output=outputs[self.output], path=str(path)))
         self.session.wait(lambda: path.exists() and path.stat().st_size > 0, f"the {name} capture", timeout=5)
 
     def canvas(self):
@@ -484,19 +446,17 @@ def check_logs(session):
     problems = []
     for log in sorted(set(session.logs)):
         text = log.read_text(errors="replace")
-        for marker in ("panicked", "Validation Error", "VUID-"):
+        for marker in logs.ERRORS:
             if marker in text:
                 problems.append(f"{log.name}: {marker}")
     return problems
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--release", action="store_true", help="use release binaries")
-    parser.add_argument("--target-dir", type=Path, default=ROOT / "target")
+    parser = arguments.parser(__doc__)
+    parser.add_argument("--target-dir", type=Path, default=REPOSITORY / "target")
     parser.add_argument("--floaters", type=Path, help="the floaters binary")
     parser.add_argument("--app", type=Path, help="the floaters-display-settings binary")
-    parser.add_argument("--artifacts", type=Path, help="where logs and the config go")
     args = parser.parse_args()
     profile = "release" if args.release else "debug"
     args.floaters = args.floaters or args.target_dir / profile / "floaters"

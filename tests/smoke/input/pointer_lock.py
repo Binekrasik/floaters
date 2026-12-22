@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """Check game-style pointer locking and raw motion through two nested Floaters seats."""
-import argparse
-import importlib.util
 import json
 from pathlib import Path
 import re
-import shutil
-import socket
 import sys
-import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, ipc, logs
+from harness.nested import Session, cage_environment
 
 CLIENT = r'''
 import ctypes as C
@@ -85,44 +83,22 @@ finally:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--release", action="store_true")
+    parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    for tool in ["cage", "Xwayland"]:
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required")
-    repository = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location("visual_smoke", repository / "tests/smoke/windows/visual.py")
-    smoke = importlib.util.module_from_spec(spec)
-    sys.dont_write_bytecode = True
-    spec.loader.exec_module(smoke)
-    artifacts = args.artifacts or Path(tempfile.mkdtemp(prefix="floaters-pointer-lock-"))
-    artifacts.mkdir(parents=True, exist_ok=True)
+    arguments.require(parser, "cage", "Xwayland")
+    artifacts = arguments.artifacts(args, "floaters-pointer-lock-")
     (artifacts / "client.py").write_text(CLIENT)
-    session = smoke.Session(repository, artifacts)
-    binary = repository / "target" / ("release" if args.release else "debug") / "floaters"
+    session = Session(artifacts)
+    binary = arguments.binaries(args) / "floaters"
 
     def parent_request(command):
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(3)
-            connection.connect(str(session.runtime / "wayland-floaters-parent.floaters-ipc"))
-            connection.sendall((json.dumps(dict(version=1, command=command)) + "\n").encode())
-            data = bytearray()
-            while chunk := connection.recv(65536):
-                data.extend(chunk)
-                assert len(data) <= 1_048_576
-        response = json.loads(data)
+        response = ipc.request(session.runtime / "wayland-floaters-parent.floaters-ipc", command, timeout=3)
         assert response["error"] is None, response
         return response
 
     try:
-        native_env = dict(WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1")
-        nodes = sorted(Path("/dev/dri").glob("renderD*"))
-        if nodes:
-            native_env["WLR_RENDER_DRM_DEVICE"] = str(nodes[0])
         session.launch("parent", ["cage", "--", str(binary), "--wayland", "--no-xwayland",
-                       "--socket", "wayland-floaters-parent", "--test-input"], native_env)
+                       "--socket", "wayland-floaters-parent", "--test-input"], cage_environment())
         session.wait_for(lambda: parent_request(dict(type="snapshot")), "parent compositor")
         session.launch("compositor", [str(binary), "--wayland", "--socket", "wayland-floaters-test",
                        "--test-input"], dict(WAYLAND_DISPLAY="wayland-floaters-parent"))
@@ -131,9 +107,7 @@ def main():
                                          "inner compositor window")
         parent_request(dict(type="action", action="maximize", window=parent_window["id"]))
         parent_request(dict(type="test_input", event=dict(type="motion", x=200, y=200)))
-        match = session.wait_for(lambda: re.search(r"Xwayland ready.*?:(\d+)", (artifacts / "compositor.log").read_text()),
-                                 "Xwayland readiness")
-        session.env["DISPLAY"] = ":" + match.group(1)
+        session.use_xwayland()
         for backend in ["wayland", "x11"]:
             log = artifacts / f"{backend}.log"
             title = "Floaters SDL pointer lock " + backend
@@ -194,8 +168,7 @@ def main():
             session.wait_for(lambda: not session.snapshot()["windows"], backend + " client cleanup")
             print(f"PASS {backend} raw pointer lock, nested relative input, confinement and release", flush=True)
         time.sleep(0.15)
-        for log in artifacts.glob("*.log"):
-            assert not re.search(r"Validation Error|VUID-|panicked at", log.read_text()), log
+        logs.check(artifacts)
         print(f"Artifacts: {artifacts}")
     finally:
         session.close()
