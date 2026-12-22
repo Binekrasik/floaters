@@ -62,7 +62,7 @@ const PRESS_DOWN: Transition =
 /// The release: nearly critically damped, so the icon grows back without lingering.
 const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.36, 0.82));
 /// How much a fully pressed icon shrinks.
-const PRESS_SHRINK: f32 = 0.1;
+const PRESS_SHRINK: f32 = 0.2;
 /// How much a fully pressed chrome mark shrinks.
 const MARK_PRESS_SHRINK: f32 = 0.2;
 /// How high Start's mark hops when Start opens, as a share of an opening window's hop.
