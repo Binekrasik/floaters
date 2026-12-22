@@ -20,8 +20,11 @@
 //!
 //! Window changes play a small gesture on a placed button: launching and new windows hop,
 //! minimizing nods down, restoring hops, maximizing swells and restoring from maximized
-//! shrinks. A press sinks the icon well into its tile, and the release lifts it back on a
-//! nearly critically damped spring.
+//! shrinks.
+//!
+//! Holding any pointer button on a control shrinks its icon about the icon's own centre, and the
+//! release brings it back on a nearly critically damped spring. The press is a scale apart from the
+//! gestures' poses and never moves anything, so it combines with whichever gesture is playing.
 use super::BarHit;
 use crate::{
     groups::{GroupKey, TaskGroup},
@@ -56,14 +59,12 @@ const SELECTED_TRANSITION: Transition =
     Transition::timed(Duration::from_millis(160), Easing::STANDARD);
 const PRESS_DOWN: Transition =
     Transition::timed(Duration::from_millis(110), Easing::Out(Curve::Cubic));
-/// The release: nearly critically damped, so the icon comes back up with only a trace of give.
+/// The release: nearly critically damped, so the icon grows back without lingering.
 const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.36, 0.82));
 /// How much a fully pressed icon shrinks.
 const PRESS_SHRINK: f32 = 0.1;
 /// How much a fully pressed chrome mark shrinks.
 const MARK_PRESS_SHRINK: f32 = 0.2;
-/// How far a fully pressed chrome mark sinks, as a share of an icon's press depth.
-const MARK_PRESS_DEPTH: f32 = 0.75;
 /// How high Start's mark hops when Start opens, as a share of an opening window's hop.
 const START_HOP: f32 = 0.75;
 /// How high an exiting icon lifts before it falls, as a share of the entrance's peak.
@@ -127,8 +128,6 @@ struct Depth {
     below: f32,
     /// How far the entrance rises above the icon's place.
     peak: f32,
-    /// How far a pressed icon sinks.
-    press: f32,
     launch_hop: f32,
     open_hop: f32,
     restore_hop: f32,
@@ -143,7 +142,6 @@ impl Depth {
             BarDensity::Regular => Self {
                 below,
                 peak: 5.0,
-                press: 1.5,
                 launch_hop: 3.0,
                 open_hop: 3.0,
                 restore_hop: 3.0,
@@ -153,7 +151,6 @@ impl Depth {
             BarDensity::Compact => Self {
                 below,
                 peak: 4.0,
-                press: 1.5,
                 launch_hop: 2.5,
                 open_hop: 2.5,
                 restore_hop: 2.5,
@@ -420,9 +417,11 @@ pub(crate) struct AppVisual {
     pub(crate) x: f32,
     /// How far the icon sits below its place; negative is above.
     pub(crate) y_offset: f32,
-    /// The icon's width and height as fractions of its size.
+    /// The icon's width and height as fractions of its size, before the press.
     pub(crate) scale_x: f32,
     pub(crate) scale_y: f32,
+    /// How much of its size a press leaves the icon, about the icon's centre.
+    pub(crate) press_scale: f32,
     pub(crate) opacity: f32,
     pub(crate) hover: f32,
     pub(crate) press: f32,
@@ -438,8 +437,10 @@ pub(crate) struct ChromeVisual {
     pub(crate) hover: f32,
     pub(crate) press: f32,
     pub(crate) selected: f32,
-    /// The mark's size as a fraction of its own.
+    /// The mark's size as a fraction of its own, before the press.
     pub(crate) mark_scale: f32,
+    /// How much of its size a press leaves the mark, about the mark's centre.
+    pub(crate) press_scale: f32,
     /// How far the mark sits below its place; negative is above.
     pub(crate) mark_y: f32,
 }
@@ -714,11 +715,7 @@ impl AppAnim {
         reduced_motion: bool,
         now: Instant,
     ) -> AppVisual {
-        // The release may carry the press a trace below zero, which lifts the icon a hair past
-        // its place; the tile's highlight only takes the pressed part.
-        let press = self.press.value(now);
-        let press_scale = 1.0 - PRESS_SHRINK * press;
-        let press_drop = press * Depth::for_density(density).press;
+        let press = self.press.value(now).clamp(0.0, 1.0);
         let pose = self.pose(now);
 
         let mut pill_width = self.pill_width.value(now).max(0.0);
@@ -742,12 +739,13 @@ impl AppAnim {
 
         AppVisual {
             x: self.x.value(now),
-            y_offset: pose.y + press_drop,
-            scale_x: (pose.scale_x * press_scale).max(0.05),
-            scale_y: (pose.scale_y * press_scale).max(0.05),
+            y_offset: pose.y,
+            scale_x: pose.scale_x.max(0.05),
+            scale_y: pose.scale_y.max(0.05),
+            press_scale: 1.0 - PRESS_SHRINK * press,
             opacity: pose.opacity.clamp(0.0, 1.0),
             hover: self.hover.value(now).clamp(0.0, 1.0),
-            press: press.clamp(0.0, 1.0),
+            press,
             selected: self.selected.value(now).clamp(0.0, 1.0),
             pill_width,
             pill_color,
@@ -822,18 +820,19 @@ impl ChromeAnim {
         self.hop = None;
     }
 
-    fn sample(&self, density: BarDensity, now: Instant) -> ChromeVisual {
-        let press = self.press.value(now);
+    fn sample(&self, now: Instant) -> ChromeVisual {
+        let press = self.press.value(now).clamp(0.0, 1.0);
         let hop = self
             .hop
             .as_ref()
             .map_or(Pose::REST, |gesture| gesture.sample(now));
         ChromeVisual {
             hover: self.hover.value(now).clamp(0.0, 1.0),
-            press: press.clamp(0.0, 1.0),
+            press,
             selected: self.selected.value(now).clamp(0.0, 1.0),
-            mark_scale: (1.0 - MARK_PRESS_SHRINK * press) * hop.scale_y,
-            mark_y: hop.y + press * Depth::for_density(density).press * MARK_PRESS_DEPTH,
+            mark_scale: hop.scale_y,
+            press_scale: 1.0 - MARK_PRESS_SHRINK * press,
+            mark_y: hop.y,
         }
     }
 }
@@ -1226,37 +1225,38 @@ impl TaskbarAnim {
     }
 
     pub(crate) fn start_visual(&self, now: Instant) -> ChromeVisual {
-        self.start.sample(self.density, now)
+        self.start.sample(now)
     }
 
     pub(crate) fn search_visual(&self, now: Instant) -> ChromeVisual {
-        self.search.sample(self.density, now)
+        self.search.sample(now)
     }
 
     pub(crate) fn overflow_visual(&self, now: Instant) -> ChromeVisual {
-        self.overflow.sample(self.density, now)
+        self.overflow.sample(now)
     }
 
     pub(crate) fn desktop_visual(&self, now: Instant) -> ChromeVisual {
-        self.desktop.sample(self.density, now)
+        self.desktop.sample(now)
     }
 
     /// The chevron's highlight; its `selected` is how far it has turned toward pointing down.
     pub(crate) fn chevron_visual(&self, now: Instant) -> ChromeVisual {
-        self.chevron.sample(self.density, now)
+        self.chevron.sample(now)
     }
 
     pub(crate) fn status_visual(&self, now: Instant) -> ChromeVisual {
-        self.status.sample(self.density, now)
+        self.status.sample(now)
     }
 
     pub(crate) fn tray_visual(&self, address: &str, now: Instant) -> ChromeVisual {
         self.tray.get(address).map_or(
             ChromeVisual {
                 mark_scale: 1.0,
+                press_scale: 1.0,
                 ..ChromeVisual::default()
             },
-            |icon| icon.sample(self.density, now),
+            |icon| icon.sample(now),
         )
     }
 
@@ -1290,6 +1290,7 @@ impl TaskbarAnim {
             y_offset: 0.0,
             scale_x: 1.0,
             scale_y: 1.0,
+            press_scale: 1.0,
             opacity: 1.0,
             hover: 0.0,
             press: 0.0,
@@ -1748,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn press_sinks_deep_releases_without_bouncing_and_reduced_motion_snaps() {
+    fn press_only_scales_releases_without_bouncing_and_reduced_motion_snaps() {
         let t0 = Instant::now();
         let theme = Theme::new(ThemeOptions::default());
         let mut anim = TaskbarAnim::default();
@@ -1766,12 +1767,8 @@ mod tests {
         let pressed = visual(&anim, t_down);
         assert!(pressed.press > 0.95);
         assert!(
-            (pressed.scale_y - (1.0 - PRESS_SHRINK)).abs() < 0.01,
+            (pressed.press_scale - (1.0 - PRESS_SHRINK)).abs() < 0.01,
             "{pressed:?}"
-        );
-        assert!(
-            (pressed.y_offset - Depth::for_density(BarDensity::Compact).press).abs() < 0.01,
-            "sinks into its tile: {pressed:?}"
         );
         assert!(
             pressed.pill_width > 0.0,
@@ -1782,14 +1779,14 @@ mod tests {
         anim.set_pointer(Some(&hit), None, false, t_down);
         let mut largest = 0.0_f32;
         let t_up = until_still(t_down, |now| {
-            largest = largest.max(visual(&anim, now).scale_y);
+            largest = largest.max(visual(&anim, now).press_scale);
             anim.apps.get_mut(&key).expect("the button").settle(now)
         });
         assert!(
-            largest < 1.005,
+            largest <= 1.0,
             "the release comes back without springing past: {largest}"
         );
-        assert!((visual(&anim, t_up).scale_y - 1.0).abs() < 0.002);
+        assert!((visual(&anim, t_up).press_scale - 1.0).abs() < 0.002);
 
         // Pending stays active while waiting for a window; reduced motion stops the frames.
         assert!(anim.settle(t_up, false));
@@ -1806,7 +1803,51 @@ mod tests {
     }
 
     #[test]
-    fn opening_start_hops_its_mark_and_pressing_sinks_it() {
+    fn a_press_leaves_every_gesture_where_it_was() {
+        let t0 = Instant::now();
+        let theme = Theme::new(ThemeOptions::default());
+        let density = BarDensity::Regular;
+        let g = vec![group("one", &[1], true, false)];
+        let state = |minimized, placement| snapshot(&[(1, "one", minimized, placement)]);
+        let hit = BarHit::App(g[0].key.clone());
+        let arrived = |anim: &mut TaskbarAnim| {
+            sync_frame(anim, &[], &snapshot(&[]), density, false, t0);
+            sync_frame(anim, &g, &state(false, "floating"), density, false, t0);
+        };
+        let play = |changed: Option<Snapshot>, pressed: bool| {
+            let mut anim = TaskbarAnim::default();
+            arrived(&mut anim);
+            let mut start = t0;
+            if let Some(changed) = changed {
+                start = until_still(t0, |now| anim.settle(now, false));
+                sync_frame(&mut anim, &g, &changed, density, false, start);
+            }
+            if pressed {
+                anim.set_pointer(Some(&hit), Some(&hit), false, start);
+                anim.set_pointer(Some(&hit), None, false, start + ms(150));
+            }
+            (0..80)
+                .map(|frame| {
+                    let now = start + ms(frame * 8);
+                    let visual = anim.app_visual(&g[0], 0, &theme, density, false, now);
+                    (visual.y_offset, visual.scale_x, visual.scale_y)
+                })
+                .collect::<Vec<_>>()
+        };
+        // The entrance, a nod and a swell.
+        for changed in [
+            None,
+            Some(state(true, "floating")),
+            Some(state(false, "maximized")),
+        ] {
+            let alone = play(changed.clone(), false);
+            assert!(alone.iter().any(|pose| *pose != (0.0, 1.0, 1.0)), "plays");
+            assert_eq!(play(changed, true), alone);
+        }
+    }
+
+    #[test]
+    fn opening_start_hops_its_mark_and_pressing_only_scales_it() {
         let t0 = Instant::now();
         let mut anim = TaskbarAnim::default();
         let g = vec![group("one", &[1], true, false)];
@@ -1815,10 +1856,12 @@ mod tests {
         anim.set_pointer(Some(&BarHit::Start), Some(&BarHit::Start), false, t0);
         let t_down = t0 + timed(&PRESS_DOWN);
         let depth = Depth::for_density(BarDensity::Regular);
-        let sunk = anim.start_visual(t_down).mark_y;
+        let pressed = anim.start_visual(t_down);
         assert!(
-            (sunk - depth.press * MARK_PRESS_DEPTH).abs() < 0.01,
-            "pressing sinks the mark: {sunk}"
+            (pressed.press_scale - (1.0 - MARK_PRESS_SHRINK)).abs() < 0.01
+                && pressed.mark_y.abs() < f32::EPSILON
+                && (pressed.mark_scale - 1.0).abs() < f32::EPSILON,
+            "pressing shrinks the mark in place: {pressed:?}"
         );
         anim.set_pointer(Some(&BarHit::Start), None, false, t_down);
         anim.set_start_open(true, false, t_down);

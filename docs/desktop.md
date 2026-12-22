@@ -93,6 +93,7 @@ The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact tas
 | Click (one window) | Activate/restore, or minimize if already focused |
 | Click (multiple windows) | Open live-preview window picker |
 | Hover (350 ms) | Open preview panel |
+| Hold any mouse button | Close the preview or tooltip and open neither until the button is released |
 | Middle-click | Launch a new instance if the desktop entry allows it |
 | Right-click / `Shift+F10` | Open context menu |
 | Drag pinned button (8+ px) | Reorder pins |

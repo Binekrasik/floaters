@@ -18,6 +18,7 @@ use crate::{
         input::{KeyEvent, PointerButton, PointerEvent},
     },
     shell::{BarTarget, Shell},
+    squish::squished,
     surface_protocols::BlurRequest,
 };
 use accesskit::{Action, Role};
@@ -91,8 +92,9 @@ impl StartMark {
         image
     }
 
-    /// Draws the mark in `color`, `size` logical pixels square and centred in `slot`.
-    fn paint(&self, scene: &mut Scene, slot: Bounds, size: f32, color: Rgba) {
+    /// Draws the mark in `color`, `size` logical pixels square and centred in `slot`, with
+    /// `press_scale` of that size left by a press.
+    fn paint(&self, scene: &mut Scene, slot: Bounds, size: f32, press_scale: f32, color: Rgba) {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -105,7 +107,7 @@ impl StartMark {
             size,
             size,
         );
-        scene.mask(bounds, &self.at(physical), color);
+        scene.mask(bounds, &squished(&self.at(physical), press_scale), color);
     }
 }
 
@@ -141,7 +143,11 @@ struct PinPress {
 #[derive(Default)]
 pub(crate) struct TaskbarState {
     hovered: Option<BarHit>,
+    /// The control whose click the next release of this button completes.
     pressed: Option<(PointerButton, BarHit)>,
+    /// Buttons held down since they were pressed on the taskbar, including ones whose click was
+    /// called off by a drag or another button. No preview or tooltip opens meanwhile.
+    held: Vec<PointerButton>,
     pin_press: Option<PinPress>,
     pub(crate) anim: anim::TaskbarAnim,
 }
@@ -150,6 +156,7 @@ impl TaskbarState {
     pub(crate) fn clear_pointer(&mut self) {
         self.hovered = None;
         self.pressed = None;
+        self.held.clear();
     }
 }
 
@@ -158,10 +165,7 @@ impl Shell {
         let reduced_motion = self.preferences.reduced_motion;
         if let Some(panel) = self.panels.get_mut(&display) {
             let hovered = panel.ui.hovered.clone();
-            let pressed =
-                panel.ui.pressed.as_ref().and_then(|(button, hit)| {
-                    (*button == PointerButton::Left).then(|| hit.clone())
-                });
+            let pressed = panel.ui.pressed.as_ref().map(|(_, hit)| hit.clone());
             panel.ui.anim.set_pointer(
                 hovered.as_ref(),
                 pressed.as_ref(),
@@ -326,20 +330,37 @@ impl Shell {
         }
         self.sync_taskbar_pointer(display, cx);
 
-        // Update hover-picker timers. Only buttons with open windows have a picker, so a pinned
-        // app without any counts as leaving the button the picker belongs to.
         self.cancel_hover_timer(cx);
+        self.cancel_tooltip_timer(cx);
+        self.hide_bar_tooltip(cx);
+        // Only buttons with open windows have a picker, so a pinned app without any counts as
+        // leaving the button the picker belongs to.
         if matches!(previous, Some(BarHit::App(_))) {
             self.picker_schedule_hide(cx);
         }
-        let previewed = match &hit_kind {
-            Some(BarHit::App(key)) => self
+        self.await_hover(display, hit, cx);
+    }
+
+    /// Starts the timers that open the window picker and the tooltip of the control `hit` under
+    /// the pointer. While a button is held nothing opens, so no timer starts.
+    fn await_hover(
+        &mut self,
+        display: DisplayId,
+        hit: Option<(BarHit, Rect)>,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let holding = self
+            .panels
+            .get(&display)
+            .is_none_or(|panel| !panel.ui.held.is_empty());
+        let Some((kind, rect)) = hit.filter(|_| !holding) else {
+            return;
+        };
+        if let BarHit::App(key) = &kind
+            && self
                 .group(display, key)
                 .is_some_and(|group| !group.windows.is_empty())
-                .then_some(key),
-            _ => None,
-        };
-        if let Some(key) = previewed {
+        {
             if let Some(timer) = self.picker_hide_timer.take() {
                 cx.cancel_timer(timer);
             }
@@ -361,13 +382,7 @@ impl Shell {
                 },
             ));
         }
-
-        // Update bar tooltip timers.
-        self.cancel_tooltip_timer(cx);
-        self.hide_bar_tooltip(cx);
-        if let Some((kind, rect)) = hit
-            && let Some(text) = self.taskbar_tooltip_text(display, &kind)
-        {
+        if let Some(text) = self.taskbar_tooltip_text(display, &kind) {
             self.tooltip_timer = Some(cx.schedule_after(
                 TOOLTIP_DELAY,
                 TimerAction::BarTooltip {
@@ -380,10 +395,13 @@ impl Shell {
     }
 
     fn taskbar_pointer_leave(&mut self, display: DisplayId, cx: &mut ShellContext<'_>) {
-        let was_hovered = self
-            .panels
-            .get_mut(&display)
-            .and_then(|panel| panel.ui.hovered.take());
+        let was_hovered = self.panels.get_mut(&display).and_then(|panel| {
+            let hovered = panel.ui.hovered.take();
+            // The compositor keeps a pressed pointer here until its last release, so one that
+            // leaves has nothing left to release.
+            panel.ui.clear_pointer();
+            hovered
+        });
         self.cancel_hover_timer(cx);
         self.cancel_tooltip_timer(cx);
         self.hide_bar_tooltip(cx);
@@ -401,6 +419,7 @@ impl Shell {
         y: f32,
         cx: &mut ShellContext<'_>,
     ) {
+        self.cancel_hover_timer(cx);
         self.cancel_tooltip_timer(cx);
         self.hide_bar_tooltip(cx);
         // A menu takes the keyboard but not the pointer, so a click on the taskbar beside it
@@ -409,6 +428,10 @@ impl Shell {
             self.close_all_menus(cx);
         }
         let hit = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
+        // An open preview gives way to the press; a click that wants the picker opens it again.
+        if matches!(hit, Some(BarHit::App(_))) {
+            self.close_picker(cx);
+        }
         let keep_drawer = hit == Some(BarHit::Chevron)
             || (button == PointerButton::Left && matches!(hit, Some(BarHit::Tray(_))));
         if !keep_drawer {
@@ -430,6 +453,9 @@ impl Shell {
         }
         if let Some(panel) = self.panels.get_mut(&display) {
             panel.ui.pressed = hit.clone().map(|h| (button, h));
+            if !panel.ui.held.contains(&button) {
+                panel.ui.held.push(button);
+            }
             if button == PointerButton::Left
                 && let Some(BarHit::App(key)) = &hit
                 && panel
@@ -446,9 +472,7 @@ impl Shell {
                 });
             }
         }
-        if button == PointerButton::Left {
-            self.sync_taskbar_pointer(display, cx);
-        }
+        self.sync_taskbar_pointer(display, cx);
     }
 
     fn taskbar_pointer_release(
@@ -459,6 +483,9 @@ impl Shell {
         y: f32,
         cx: &mut ShellContext<'_>,
     ) {
+        if let Some(panel) = self.panels.get_mut(&display) {
+            panel.ui.held.retain(|held| *held != button);
+        }
         if button == PointerButton::Left
             && let Some(drag) = self
                 .tray
@@ -492,6 +519,8 @@ impl Shell {
             if let GroupKey::Desktop(desktop_id) = press.key {
                 self.move_pin(desktop_id, press.target, cx);
             }
+            let under = self.taskbar_hit(display, x, y);
+            self.await_hover(display, under, cx);
             return;
         }
 
@@ -500,16 +529,15 @@ impl Shell {
             .get_mut(&display)
             .and_then(|panel| panel.ui.pressed.take());
         self.sync_taskbar_pointer(display, cx);
-        let Some((pressed_button, target)) = pressed else {
+        let under = self.taskbar_hit(display, x, y);
+        let clicked = pressed.filter(|(pressed_button, target)| {
+            *pressed_button == button && under.as_ref().is_some_and(|(kind, _)| kind == target)
+        });
+        let Some((_, target)) = clicked else {
+            // Nothing was clicked, so the pointer goes back to hovering.
+            self.await_hover(display, under, cx);
             return;
         };
-        if pressed_button != button {
-            return;
-        }
-        let current = self.taskbar_hit(display, x, y).map(|(kind, _)| kind);
-        if current.as_ref() != Some(&target) {
-            return;
-        }
         match (button, target) {
             (PointerButton::Left, BarHit::Chevron) => self.toggle_tray_drawer(display, cx),
             (PointerButton::Left, BarHit::Status) => self.toggle_sound_panel(display, false, cx),
@@ -757,6 +785,7 @@ pub(crate) fn paint(
             scene,
             mark_slot(rect, visual),
             mark_size * visual.mark_scale,
+            visual.press_scale,
             theme.text_primary,
         );
         let id = tree.alloc();
@@ -781,6 +810,7 @@ pub(crate) fn paint(
             SEARCH_MARK,
             mark_slot(rect, visual),
             mark_size * ROUND_MARK_SCALE * visual.mark_scale,
+            visual.press_scale,
             theme.text_primary,
         );
         let id = tree.alloc();
@@ -878,6 +908,7 @@ pub(crate) fn paint(
             MORE_MARK,
             glyph_bounds,
             mark_size * ROUND_MARK_SCALE * visual.mark_scale,
+            visual.press_scale,
             theme.text_primary,
         );
         let id = tree.alloc();
@@ -905,6 +936,7 @@ pub(crate) fn paint(
         let stroke = crate::status::stroke_width(&theme, density, scale);
         let slot = mark_slot(rect, visual);
         let mask = crate::tray::view::chevron_mask(physical, stroke, visual.selected);
+        let mask = squished(&mask, visual.press_scale);
         crate::stroke::draw(
             scene,
             &mask,
@@ -937,7 +969,7 @@ pub(crate) fn paint(
             size,
             size,
         );
-        let icon = shell.tray_icon(item, scale);
+        let icon = squished(&shell.tray_icon(item, scale), visual.press_scale);
         let alpha = if dragged == Some(item.address.as_str()) {
             0.3
         } else {
@@ -982,6 +1014,7 @@ pub(crate) fn paint(
             &shell.status,
             density,
             mark_slot(rect, visual),
+            visual.press_scale,
         );
         let id = tree.alloc();
         let sound = shell.status.has_sound();
@@ -1142,6 +1175,7 @@ fn paint_mark(
     icon: Icon,
     slot: Bounds,
     size: f32,
+    press_scale: f32,
     color: Rgba,
 ) {
     #[expect(
@@ -1159,7 +1193,7 @@ fn paint_mark(
         size,
         size,
     );
-    scene.mask(bounds, &mask, color);
+    scene.mask(bounds, &squished(&mask, press_scale), color);
 }
 
 fn paint_app_slot(
@@ -1196,7 +1230,11 @@ fn paint_app_slot(
         width,
         height,
     );
-    scene.image(icon_bounds, icon, visual.opacity);
+    scene.image(
+        icon_bounds,
+        &squished(icon, visual.press_scale),
+        visual.opacity,
+    );
     paint_pill(scene, density, tile, visual);
 }
 

@@ -9,7 +9,7 @@
 pub(crate) mod audio;
 pub(crate) mod power;
 
-use crate::{icons, layout::BarDensity, locale::Strings};
+use crate::{icons, layout::BarDensity, locale::Strings, squish::squished};
 use audio::{AudioEvent, Device, Level};
 use std::{cell::RefCell, collections::HashMap};
 use thornyui::{
@@ -368,7 +368,12 @@ pub(crate) fn device_at(
 }
 
 /// Draws the indicators centred in `bounds`: the microphone, the volume, then a white battery
-/// filled to its charge, badged with its state, and its percentage.
+/// filled to its charge, badged with its state, and its percentage. A press leaves each symbol
+/// `press_scale` of its size about its own centre.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the indicators' content, where they go and how far they are pressed"
+)]
 pub(crate) fn paint(
     scene: &mut Scene,
     text: &mut TextSystem,
@@ -377,6 +382,7 @@ pub(crate) fn paint(
     status: &Status,
     density: BarDensity,
     bounds: Bounds,
+    press_scale: f32,
 ) {
     let metrics = Metrics::of(density);
     let size = (metrics.text)(theme);
@@ -423,6 +429,7 @@ pub(crate) fn paint(
     for icon in icons {
         if let Some(mask) = crate::symbol::icon(icon, icon_pixels) {
             let middle = place(before, metrics.icon) + metrics.icon / 2.0;
+            let mask = squished(&mask, press_scale);
             crate::stroke::draw(scene, &mask, middle, visual_centre, WHITE);
         }
         before += metrics.icon + metrics.gap;
@@ -445,7 +452,7 @@ pub(crate) fn paint(
         let top = (visual_centre_px - height / 2.0).round();
         scene.mask(
             Bounds::new(left / scale, top / scale, width / scale, height / scale),
-            &mask,
+            &squished(&mask, press_scale),
             WHITE,
         );
     }

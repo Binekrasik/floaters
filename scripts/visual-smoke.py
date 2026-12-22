@@ -409,6 +409,33 @@ class Session:
 
         self.wait_for(centred, f"picker centred over button {slot}", timeout=2)
 
+    def check_held_buttons(self, bar_y):
+        # Holding any button on an app closes its preview and keeps previews and tooltips away, also
+        # over the next app. Letting go there clicks nothing and goes back to hovering.
+        def shown():
+            return [name for name in ("floaters-picker", "floaters-tooltip") if self.layer(name)]
+
+        for code in (272, 273, 274):
+            before = self.snapshot()
+            self.motion(self.app_x(0, 2), bar_y)
+            self.wait_for(lambda: self.layer("floaters-picker"), "preview before holding a button", timeout=3)
+            self.input("button", code=code, pressed=True)
+            self.wait_for(lambda: not shown(), f"button {code} closing the preview", timeout=2)
+            for slot in (0, 1):
+                self.motion(self.app_x(slot, 2), bar_y)
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline:
+                    assert not shown(), f"{shown()} opened over app {slot} while button {code} was held"
+                    time.sleep(0.02)
+            self.input("button", code=code, pressed=False)
+            self.wait_for(lambda: (self.layer("floaters-picker") or {}).get("previews") == [self.window_id],
+                          f"preview after letting go of button {code}", timeout=3)
+            after = self.snapshot()
+            assert after["windows"] == before["windows"], f"button {code} let go elsewhere clicked an app"
+            assert not self.layer("floaters-menu"), f"button {code} let go elsewhere opened a menu"
+            self.motion(600, 200)
+            self.wait_for(lambda: not shown(), "preview closing after a held button", timeout=3)
+
     def check_popups(self, bar_y):
         # A multi-window group opens its picker on click and is never minimized as a whole.
         self.click(self.app_x(0, 2), bar_y)
@@ -445,6 +472,7 @@ class Session:
         self.capture("shell-picker-grown")
         self.motion(600, 200)
         self.wait_for(lambda: not self.layer("floaters-picker"), "hover picker dismissal", timeout=3)
+        self.check_held_buttons(bar_y)
         # Keyboard selection in a clicked picker activates the chosen window.
         windows = [window for window in self.snapshot()["windows"] if window["id"] != self.window_id]
         ordered = sorted(windows, key=lambda window: window["id"])

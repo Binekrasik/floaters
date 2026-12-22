@@ -24,6 +24,7 @@ mod runtime;
 mod service;
 mod shell;
 mod sound;
+mod squish;
 mod start;
 mod status;
 mod stroke;
