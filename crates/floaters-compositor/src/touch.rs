@@ -12,7 +12,7 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
 };
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 
 /// Maximum simultaneous touch slots tracked to bound memory and client state.
 const MAX_TOUCH_SLOTS: usize = 32;
@@ -549,14 +549,7 @@ impl State {
         let Some(edge) = self.interaction_edge(id, edge) else {
             return TouchSlotTarget::Consumed;
         };
-        let geometry = if edge.is_some() && placement != Placement::Floating {
-            window.geometry()
-        } else {
-            self.animations
-                .rect(id, window.geometry(), Instant::now())
-                .rounded_rect()
-                .unwrap_or(window.geometry())
-        };
+        let geometry = self.grabbed_geometry(window, edge, position);
         self.set_resizing(id, edge.is_some());
         TouchSlotTarget::Drag {
             id,

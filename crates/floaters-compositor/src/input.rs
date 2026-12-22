@@ -2073,29 +2073,7 @@ impl State {
         let Some(edge) = self.interaction_edge(id, edge) else {
             return;
         };
-        let visual = self
-            .animations
-            .rect(id, window.geometry(), std::time::Instant::now());
-        let settled = window.geometry();
-        let geometry = visual.rounded_rect().unwrap_or(settled);
-        if placement == Placement::Floating
-            && geometry != window.geometry()
-            && let Err(error) = self.policy.move_resize(id, window.output(), geometry)
-        {
-            tracing::debug!(?error, "take over animated window geometry");
-            return;
-        }
-        let geometry = if placement == Placement::Floating {
-            self.policy
-                .window(id)
-                .expect("interaction window exists")
-                .geometry()
-        } else if edge.is_some() {
-            // Dividers move from where they are, not from where an animation shows them.
-            settled
-        } else {
-            geometry
-        };
+        let geometry = self.grabbed_geometry(window, edge, pointer);
         self.interaction = Some(Interaction {
             id,
             geometry,
@@ -2108,6 +2086,32 @@ impl State {
         self.install_interaction_grab(source.button(), pointer);
         self.set_resizing(id, edge.is_some());
         self.motion(self.pointer_location, self.clock.now().as_millis());
+    }
+
+    /// The geometry a move or resize of `window` grabbed at `pointer` starts from. A move takes the
+    /// window from where an animation shows it, but only a tiled or maximized one takes the size
+    /// shown too: a floating window keeps its own, with the grabbed point under the pointer.
+    pub(crate) fn grabbed_geometry(
+        &self,
+        window: &floaters_core::Window,
+        edge: Option<ResizeEdge>,
+        pointer: Point<f64, Logical>,
+    ) -> Rect {
+        let settled = window.geometry();
+        if edge.is_some() {
+            return settled;
+        }
+        let shown = self
+            .animations
+            .rect(window.id(), settled, std::time::Instant::now())
+            .rounded_rect()
+            .unwrap_or(settled);
+        let resized = (shown.width(), shown.height()) != (settled.width(), settled.height());
+        if resized && window.placement() == Placement::Floating {
+            restored_drag_geometry(shown, settled, pointer).unwrap_or(settled)
+        } else {
+            shown
+        }
     }
 
     /// The edge an interaction started with `edge` resizes, where `Some(None)` is a move. `None`

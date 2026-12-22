@@ -1399,3 +1399,56 @@ fn client_self_resize_during_move_drag_updates_window_and_drag_geometry() -> any
     );
     Ok(())
 }
+
+#[test]
+fn dragging_a_window_mid_animation_keeps_its_own_size() -> anyhow::Result<()> {
+    use smithay::backend::input::TouchSlot;
+    let settled = Rect::new(100, 100, 200, 200)?;
+    let grabbed = (150.0, 120.0);
+    for (opening, touch) in [(true, false), (true, true), (false, false), (false, true)] {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (_wire, _, id) = window_client(&mut display, &mut state, true)?;
+        state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+        if opening {
+            state.animations = crate::animations::Animations::default();
+        } else {
+            state.policy.maximize(id)?;
+            state.sync_animations();
+            state.animations.finish();
+            state.policy.restore(id)?;
+        }
+        state.sync_animations();
+        let shown = state
+            .animations
+            .rect(id, settled, std::time::Instant::now())
+            .rounded_rect()
+            .expect("shown geometry");
+        assert!(
+            shown.width().abs_diff(200) > 5,
+            "the window should still be changing size: {shown:?}"
+        );
+
+        let slot = TouchSlot::from(Some(1));
+        if touch {
+            state.touch_down(slot, grabbed.into(), 1);
+            state.touch_motion(slot, (190.0, 150.0).into(), 2);
+        } else {
+            hover(&mut state, grabbed.0, grabbed.1);
+            assert!(state.start_pointer_interaction(id, None));
+            state.motion((190.0, 150.0).into(), 2);
+        }
+        let dragged = state.policy.window(id).expect("test window").geometry();
+        assert_eq!(
+            (dragged.width(), dragged.height()),
+            (200, 200),
+            "opening {opening}, touch {touch}"
+        );
+        assert!(
+            dragged.contains(190.0, 150.0),
+            "the pointer left the window it drags: {dragged:?}"
+        );
+    }
+    Ok(())
+}

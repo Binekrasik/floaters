@@ -106,16 +106,19 @@ def main():
                                            "Electron client bounds")
                 bounds = json.loads(samples[-1])
                 return geometry[1] + geometry[3] - bounds["height"]
-            for placement, action in [("floating", None), ("maximized", "maximize"), ("snapped", "snap_left")]:
+            # A tile stays in place while it is dragged and floats once released outside its pull.
+            for placement, action, distance in [("floating", None, 60), ("maximized", "maximize", 60),
+                                                ("snapped", "snap_left", 240)]:
                 if action:
                     session.action(action)
                     time.sleep(0.2)
                 before = session.window()["geometry"]
                 x, y = before[0] + before[2] // 2, content_top(before) + 20
+                dropped = dict(x=x + distance, y=y + distance)
                 session.motion(x, y)
                 session.button(True)
                 for step in range(1, 7):
-                    session.motion(x + step * 10, y + step * 10)
+                    session.motion(x + step * distance // 6, y + step * distance // 6)
                     time.sleep(0.05)
                 during = session.window()
                 time.sleep(0.15)
@@ -129,16 +132,20 @@ def main():
                 print(json.dumps(dict(backend=backend, placement=placement, before=before,
                                       during=during["geometry"], after=after["geometry"],
                                       pointer_during=pointer_during, pointer_after=pointer_after)), flush=True)
-                if during["geometry"][:2] == before[:2]:
+                if placement == "snapped" and during["geometry"] != before:
+                    failures.append(f"{backend} tile left its place before the release")
+                dragged = after if placement == "snapped" else during
+                if dragged["geometry"][:2] == before[:2]:
                     failures.append(f"{backend} {placement} title bar did not move")
-                if during["geometry"][2:] != window["geometry"][2:] or after["placement"] != "floating":
+                if dragged["geometry"][2:] != window["geometry"][2:] or after["placement"] != "floating":
                     failures.append(f"{backend} {placement} drag did not retain floating size")
-                if backend == "x11" and pointer_during == dict(x=x + 60, y=y + 60):
+                if backend == "x11" and pointer_during == dropped:
                     failures.append(f"X11 pointer updated during drag: {pointer_during}")
-                if backend == "x11" and pointer_after != dict(x=x + 60, y=y + 60):
-                    failures.append(f"X11 pointer after release is {pointer_after}, expected {dict(x=x + 60, y=y + 60)}")
-                session.motion(x + 80, y + 80)
+                if backend == "x11" and pointer_after != dropped:
+                    failures.append(f"X11 pointer after release is {pointer_after}, expected {dropped}")
+                session.motion(x + distance + 20, y + distance + 20)
                 assert session.window()["geometry"] == after["geometry"], "window follows the pointer after release"
+            session.wait_for_animations()
             before = session.window()["geometry"]
             x, y = before[0] + before[2] - 2, before[1] + before[3] - 2
             session.motion(x, y)
