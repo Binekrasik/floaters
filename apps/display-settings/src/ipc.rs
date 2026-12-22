@@ -15,13 +15,13 @@
 //! through the sink the caller supplies, which runs on the worker thread.
 use crate::model::Topology;
 use anyhow::{Context as _, Result, anyhow, bail};
-use floaters_ipc::config::{self, Command, Edit, Expected, RequestId, Response, VERSION};
+use floaters_ipc::client::{self, configuration};
+use floaters_ipc::config::{Command, Edit, Expected, RequestId, Response};
 use floaters_ipc::outputs::Outputs;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    io::{ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
@@ -39,8 +39,6 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(200);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// A transaction that hasn't ended after this long is reported as unknown.
 const TRANSACTION_LIMIT: Duration = Duration::from_secs(60);
-/// The compositor caps subscription queues at 64 KiB; one event can't be longer.
-const MAX_EVENT: usize = 1_048_576;
 /// Resubscribe this long before the client epoch expires, so requests never name a dead epoch.
 const EPOCH_MARGIN: Duration = Duration::from_secs(30);
 /// Requests the UI may queue before [`Client::send`] refuses more.
@@ -189,7 +187,7 @@ impl Snapshot {
 /// An open subscription.
 struct Session {
     stream: UnixStream,
-    buffer: Vec<u8>,
+    lines: client::Lines,
     owner: String,
     epoch: String,
     sequence: u64,
@@ -634,37 +632,14 @@ impl From<Failure> for anyhow::Error {
     }
 }
 
-fn connect(socket: &Path) -> Result<UnixStream> {
-    let stream =
-        UnixStream::connect(socket).with_context(|| format!("connect to {}", socket.display()))?;
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    Ok(stream)
+impl From<client::Error> for Failure {
+    fn from(error: client::Error) -> Self {
+        Self::Io(error.into())
+    }
 }
 
-fn encode(command: Command) -> Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(&config::Request {
-        version: VERSION,
-        command,
-    })?;
-    bytes.push(b'\n');
-    if bytes.len() > floaters_ipc::MAX_REQUEST {
-        bail!("the request exceeds 64 KiB");
-    }
-    Ok(bytes)
-}
-
-/// Parses one response line into its result, or the compositor's refusal.
-fn decode(line: &[u8]) -> Result<Value, Failure> {
-    let response: Response = serde_json::from_slice(line)
-        .context("parse a compositor response")
-        .map_err(Failure::Io)?;
-    if response.version != VERSION {
-        return Err(Failure::Io(anyhow!(
-            "unsupported configuration version {}",
-            response.version
-        )));
-    }
+/// The result in a reply, or the compositor's refusal.
+fn accepted(response: Response) -> Result<Value, Failure> {
     if let Some(error) = response.error {
         return Err(Failure::Refused(if error.message.is_empty() {
             error.code
@@ -678,42 +653,18 @@ fn decode(line: &[u8]) -> Result<Value, Failure> {
 }
 
 /// Sends `command` on its own connection and waits up to [`REQUEST_TIMEOUT`] per read or write
-/// for the reply, which is at most 1 MiB.
+/// for the reply.
 fn one_shot(socket: &Path, command: Command) -> Result<Value, Failure> {
-    let exchange = || -> Result<Vec<u8>> {
-        let mut stream = connect(socket)?;
-        stream.write_all(&encode(command)?)?;
-        let mut reply = Vec::new();
-        (&mut stream)
-            .take(u64::try_from(floaters_ipc::MAX_RESPONSE + 1)?)
-            .read_to_end(&mut reply)
-            .or_else(|error| {
-                // The compositor closes after one line; a timeout after a full line is fine.
-                if reply.contains(&b'\n') {
-                    Ok(reply.len())
-                } else {
-                    Err(error)
-                }
-            })
-            .context("read the compositor's reply")?;
-        let end = reply
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .context("the reply ended without a newline")?;
-        reply.truncate(end);
-        Ok(reply)
-    };
-    let line = exchange().map_err(Failure::Io)?;
-    decode(&line)
+    accepted(configuration::request(socket, command, REQUEST_TIMEOUT)?)
 }
 
 /// Opens a subscription and returns it with its initial snapshot.
 fn subscribe(socket: &Path) -> Result<(Session, Snapshot)> {
-    let mut stream = connect(socket)?;
-    stream.write_all(&encode(Command::Subscribe)?)?;
+    let stream = client::connect(socket, REQUEST_TIMEOUT)?;
+    configuration::send(&stream, Command::Subscribe)?;
     let mut session = Session {
         stream,
-        buffer: Vec::new(),
+        lines: client::Lines::default(),
         owner: String::new(),
         epoch: String::new(),
         sequence: 0,
@@ -728,7 +679,7 @@ fn subscribe(socket: &Path) -> Result<(Session, Snapshot)> {
             bail!("the compositor didn't answer config.subscribe");
         }
     };
-    let mut result = decode(&first)?;
+    let mut result = accepted(configuration::decode(&first)?)?;
     result["owner"]
         .as_str()
         .context("the subscription has no owner")?
@@ -749,26 +700,16 @@ fn subscribe(socket: &Path) -> Result<(Session, Snapshot)> {
 /// complete lines.
 ///
 /// # Errors
-/// When the connection closed or failed, or a line grew past [`MAX_EVENT`].
+/// When the connection closed or failed, or a line grew too long.
 fn read_lines(session: &mut Session) -> Result<Vec<Vec<u8>>> {
-    let mut chunk = [0_u8; 16 * 1024];
-    match session.stream.read(&mut chunk) {
-        Ok(0) => bail!("the compositor closed the subscription"),
-        Ok(count) => session.buffer.extend_from_slice(&chunk[..count]),
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-        Err(error) => return Err(error).context("read the subscription"),
+    let batch = session
+        .lines
+        .read(&session.stream)
+        .context("read the subscription")?;
+    if batch.closed && batch.lines.is_empty() {
+        bail!("the compositor closed the subscription");
     }
-    let mut lines = Vec::new();
-    while let Some(end) = session.buffer.iter().position(|&byte| byte == b'\n') {
-        let rest = session.buffer.split_off(end + 1);
-        let mut line = std::mem::replace(&mut session.buffer, rest);
-        line.pop();
-        lines.push(line);
-    }
-    if session.buffer.len() > MAX_EVENT {
-        bail!("a subscription event exceeds 1 MiB");
-    }
-    Ok(lines)
+    Ok(batch.lines)
 }
 
 #[cfg(test)]
@@ -776,33 +717,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_are_newline_framed_version_two_json() {
-        let bytes = encode(Command::Outputs).expect("encodes");
-        assert_eq!(bytes.last(), Some(&b'\n'));
-        let value: Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(value["version"], 2);
-        assert_eq!(value["command"]["type"], "config.outputs");
-    }
-
-    #[test]
-    fn oversized_requests_are_refused() {
-        let mut fields = BTreeMap::new();
-        fields.insert("outputs.rules".into(), Value::String("x".repeat(70_000)));
-        let command = Command::Validate {
-            edit: Edit::Patch { fields },
-        };
-        assert!(encode(command).is_err());
-    }
-
-    #[test]
     fn responses_split_into_results_and_refusals() {
         let ok = br#"{"version":2,"event_sequence":3,"error":null,"result":{"state":"received"}}"#;
-        assert_eq!(decode(ok).expect("ok")["state"], "received");
+        let answer = |line: &[u8]| accepted(configuration::decode(line)?);
+        assert_eq!(answer(ok).expect("ok")["state"], "received");
         let refused = br#"{"version":2,"event_sequence":3,"error":{"code":"unsupported","field":"","span":null,"message":"Not yet"},"result":null}"#;
-        assert!(matches!(decode(refused), Err(Failure::Refused(m)) if m == "Not yet"));
+        assert!(matches!(answer(refused), Err(Failure::Refused(m)) if m == "Not yet"));
         let wrong = br#"{"version":1,"event_sequence":3,"error":null,"result":{}}"#;
-        assert!(matches!(decode(wrong), Err(Failure::Io(_))));
-        assert!(matches!(decode(b"garbage"), Err(Failure::Io(_))));
+        assert!(matches!(answer(wrong), Err(Failure::Io(_))));
+        assert!(matches!(answer(b"garbage"), Err(Failure::Io(_))));
     }
 
     #[test]

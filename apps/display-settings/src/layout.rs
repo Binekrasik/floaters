@@ -5,10 +5,11 @@
 //! so the pointer can travel between all outputs. Everything here is pure and works on any
 //! input: arithmetic runs in `i64` and results saturate to `i32`, so hostile positions from IPC
 //! can't overflow.
-use floaters_ipc::outputs::Transform;
+use floaters_ipc::{
+    arrangement::{self, Area, MIN_SHARED_EDGE},
+    outputs::Transform,
+};
 
-/// Shortest common edge two neighbouring outputs need.
-pub const MIN_SHARED_EDGE: i64 = 64;
 /// Largest overscan percentage the math accepts; larger values are clamped.
 const MAX_OVERSCAN: u8 = 40;
 
@@ -56,6 +57,15 @@ impl Rect {
 
     fn bottom(self) -> i64 {
         i64::from(self.y) + i64::from(self.height)
+    }
+
+    fn area(self) -> Area {
+        Area {
+            left: self.left(),
+            top: self.top(),
+            right: self.right(),
+            bottom: self.bottom(),
+        }
     }
 
     fn center(self) -> (i64, i64) {
@@ -111,57 +121,20 @@ fn to_side(length: f64) -> i32 {
     side.max(1)
 }
 
-/// Whether `a` and `b` share any area.
-pub fn overlaps(a: Rect, b: Rect) -> bool {
-    a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
-}
-
-/// How long the edge `a` and `b` share is, or 0 when they don't touch along an edge.
-pub fn shared_edge(a: Rect, b: Rect) -> i64 {
-    let span = |start_a: i64, end_a: i64, start_b: i64, end_b: i64| {
-        (end_a.min(end_b) - start_a.max(start_b)).max(0)
-    };
-    if a.right() == b.left() || b.right() == a.left() {
-        span(a.top(), a.bottom(), b.top(), b.bottom())
-    } else if a.bottom() == b.top() || b.bottom() == a.top() {
-        span(a.left(), a.right(), b.left(), b.right())
-    } else {
-        0
-    }
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.area().overlaps(b.area())
 }
 
 /// Whether `a` and `b` are neighbours the pointer can cross between.
 fn adjoins(a: Rect, b: Rect) -> bool {
-    shared_edge(a, b) >= MIN_SHARED_EDGE
+    a.area().adjoins(b.area())
 }
 
 /// Whether `rects` neither overlap nor fall apart into groups the pointer can't cross between.
 /// An empty layout and a single rectangle are valid.
 pub fn is_valid(rects: &[Rect]) -> bool {
-    for (i, a) in rects.iter().enumerate() {
-        if rects.iter().skip(i + 1).any(|b| overlaps(*a, *b)) {
-            return false;
-        }
-    }
-    is_connected(rects)
-}
-
-fn is_connected(rects: &[Rect]) -> bool {
-    let Some(first) = rects.first() else {
-        return true;
-    };
-    let mut reached = vec![false; rects.len()];
-    reached[0] = true;
-    let mut queue = vec![*first];
-    while let Some(current) = queue.pop() {
-        for (index, other) in rects.iter().enumerate() {
-            if !reached[index] && adjoins(current, *other) {
-                reached[index] = true;
-                queue.push(*other);
-            }
-        }
-    }
-    reached.into_iter().all(|reached| reached)
+    let areas: Vec<Area> = rects.iter().map(|rect| rect.area()).collect();
+    !arrangement::any_overlap(&areas) && arrangement::is_connected(&areas)
 }
 
 /// Moves every rectangle by the same amount so `rects[anchor]` sits at `(0, 0)`.
@@ -368,18 +341,6 @@ mod tests {
         assert_eq!(logical_size(0, 0, 255, Transform::Normal, 1e-300), (1, 1));
         let (w, h) = logical_size(u32::MAX, u32::MAX, 0, Transform::Normal, 1e-9);
         assert_eq!((w, h), (i32::MAX, i32::MAX));
-    }
-
-    #[test]
-    fn shared_edges_measure_contact() {
-        let a = rect(0, 0, FHD);
-        assert_eq!(shared_edge(a, rect(1920, 0, FHD)), 1080);
-        assert_eq!(shared_edge(a, rect(1920, 1000, FHD)), 80);
-        assert_eq!(shared_edge(a, rect(0, 1080, FHD)), 1920);
-        assert_eq!(shared_edge(a, rect(-1920, -1080, FHD)), 0, "corner only");
-        assert_eq!(shared_edge(a, rect(1921, 0, FHD)), 0, "a gap");
-        assert!(overlaps(a, rect(1919, 0, FHD)));
-        assert!(!overlaps(a, rect(1920, 0, FHD)));
     }
 
     #[test]

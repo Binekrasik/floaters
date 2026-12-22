@@ -10,6 +10,7 @@
 //! most every [`RESTART_INTERVAL`], and a process that doesn't take the lock within [`STARTUP`]
 //! is replaced. None of that unlocks: without a working lock screen the session stays locked,
 //! and the outputs explain how to unlock it through logind.
+use super::child;
 use crate::state::{ClientState, State};
 use anyhow::{Context as _, Result};
 use smithay::reexports::{
@@ -21,11 +22,8 @@ use smithay::reexports::{
 };
 use std::{
     ffi::{OsStr, OsString},
-    os::{
-        fd::AsRawFd as _,
-        unix::{net::UnixStream, process::CommandExt as _},
-    },
-    process::{Child, Command, Stdio},
+    os::unix::process::CommandExt as _,
+    process::{Child, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -120,24 +118,15 @@ impl Locker {
 
     fn spawn(&mut self, command: &[String], display: &mut DisplayHandle) -> Result<Child> {
         let (program, arguments) = command.split_first().context("lock.command is empty")?;
-        let (ours, theirs) = UnixStream::pair().context("create the lock screen's socket pair")?;
-        // The child inherits only descriptors without close-on-exec. The event loop thread is the
-        // only one that spawns children, so no other child can inherit this one meanwhile.
-        rustix::io::fcntl_setfd(&theirs, rustix::io::FdFlags::empty())?;
-        let child = Command::new(program)
+        let mut command = child::command(program);
+        command
             .args(arguments)
             .envs(self.environment.iter().cloned())
-            .env("WAYLAND_SOCKET", theirs.as_raw_fd().to_string())
             .env("WAYLAND_DISPLAY", &self.socket)
-            .env_remove("DISPLAY")
-            .env("XDG_SESSION_TYPE", "wayland")
-            .env("XDG_CURRENT_DESKTOP", "Floaters")
             .stdin(Stdio::null())
-            .process_group(0)
-            .spawn()
+            .process_group(0);
+        let (child, ours) = child::spawn_connected(&mut command)
             .with_context(|| format!("start the lock screen {program:?}"))?;
-        drop(theirs);
-        crate::runtime::fd_limit::restore_for(child.id());
         if let Err(error) = display.insert_client(ours, Arc::new(ClientState::locker())) {
             self.kill(child);
             return Err(error).context("insert the lock screen's connection");

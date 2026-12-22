@@ -5,11 +5,12 @@
 //! Alt+Tab finds the overlay already mapped and drawn. A switcher opened after the child has exited
 //! replaces it with a switcher-only shell, rate limited because an Alt+Tab press must never wait on
 //! the spawn. Dropping the companion stops and reaps the child.
+use super::child;
 use anyhow::{Context, Result};
 use std::{
     ffi::{OsStr, OsString},
     path::PathBuf,
-    process::{Child, Command},
+    process::Child,
     time::{Duration, Instant},
 };
 
@@ -43,7 +44,7 @@ impl Companion {
     ) -> Result<Self> {
         let mut companion = Self {
             launch: Launch {
-                executable: std::env::current_exe()?.with_file_name("floaters-shell"),
+                executable: child::sibling("floaters-shell")?,
                 socket: socket.to_owned(),
                 x11_display: x11_display.map(str::to_owned),
                 environment: cursor.environment().collect(),
@@ -94,27 +95,18 @@ impl Companion {
     fn spawn(&mut self, arguments: &[&str]) -> Result<()> {
         self.last_start = Some(Instant::now());
         let launch = &self.launch;
-        let mut command = Command::new(&launch.executable);
+        let mut command = child::command(&launch.executable);
         command
             .args(arguments)
             .envs(launch.environment.iter().cloned())
-            .env("WAYLAND_DISPLAY", &launch.socket)
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .env("XDG_SESSION_TYPE", "wayland")
-            .env("XDG_CURRENT_DESKTOP", "Floaters");
+            .env("WAYLAND_DISPLAY", &launch.socket);
         if let Some(display) = &launch.x11_display {
             // Launched apps inherit this environment. XCURSOR_SIZE overrides the Xcursor.size
             // resource, which holds the size at the X11 scale.
             command.env("DISPLAY", display).env_remove("XCURSOR_SIZE");
         }
-        let child = command.spawn().with_context(|| {
-            format!(
-                "start {}; build with cargo build --workspace --bins",
-                launch.executable.display()
-            )
-        })?;
-        crate::runtime::fd_limit::restore_for(child.id());
+        let child =
+            child::spawn(&mut command).with_context(|| child::missing(&launch.executable))?;
         tracing::info!(pid = child.id(), "shell process started");
         self.child = Some(child);
         Ok(())

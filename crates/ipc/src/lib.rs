@@ -1,22 +1,12 @@
 //! Versioned, bounded desktop commands and snapshots. Window IDs are opaque and never reused in a session.
 use serde::{Deserialize, Serialize};
 
+pub mod arrangement;
+pub mod client;
 pub mod config;
 pub mod outputs;
 
-use std::path::PathBuf;
-
-/// Socket of the running compositor: `FLOATERS_SOCKET`, else
-/// `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.floaters-ipc`.
-pub fn default_socket_path() -> Option<PathBuf> {
-    std::env::var_os("FLOATERS_SOCKET")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-            let display = std::env::var("WAYLAND_DISPLAY").ok()?;
-            Some(PathBuf::from(runtime).join(format!("{display}.floaters-ipc")))
-        })
-}
+pub use client::default_socket_path;
 
 /// Current wire contract version.
 pub const VERSION: u32 = 1;

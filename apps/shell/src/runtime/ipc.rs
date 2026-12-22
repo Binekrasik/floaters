@@ -4,92 +4,34 @@
 //! changes, so the taskbar follows the compositor without polling. All calls here block,
 //! so they run on the worker threads in [`crate::runtime::service`], never on the UI thread.
 use anyhow::{Context, Result, bail};
-use floaters_ipc::{Command, MAX_REQUEST, MAX_RESPONSE, Request, Response, Snapshot, VERSION};
-use std::{
-    io::{ErrorKind, Read, Write},
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use floaters_ipc::{Command, Request, Response, Snapshot, VERSION, client};
+use std::{os::unix::net::UnixStream, path::Path, time::Duration};
 
+/// How long one read or write of a request may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long [`Watch::read`] blocks waiting for data before letting its caller check for stop.
 const WATCH_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(crate) fn socket_path() -> Result<PathBuf> {
-    let display = std::env::var_os("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is required")?;
-    let display = Path::new(&display);
-    let mut name = display.as_os_str().to_os_string();
-    name.push(".floaters-ipc");
-    if display.is_absolute() {
-        Ok(name.into())
-    } else {
-        Ok(PathBuf::from(
-            std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is required")?,
-        )
-        .join(name))
-    }
-}
-
 /// A timeout returns `None`; the compositor may already have applied the command.
 pub(crate) fn request(path: &Path, command: Command) -> Result<Option<Response>> {
-    match exchange(path, command) {
-        Ok(response) => Ok(Some(response)),
-        Err(error)
-            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                )
-            }) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+    match client::request(path, command, REQUEST_TIMEOUT) {
+        Ok(response) => accepted(response).map(Some),
+        Err(error) if error.timed_out() => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn send(path: &Path, command: Command) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(path).context("connect to Floaters IPC")?;
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    let mut bytes = serde_json::to_vec(&Request {
-        version: VERSION,
-        command,
-    })?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_REQUEST {
-        bail!("Floaters IPC request exceeds its size limit");
-    }
-    stream.write_all(&bytes)?;
-    Ok(stream)
-}
-
-fn parse(bytes: &[u8]) -> Result<Response> {
-    let response: Response = serde_json::from_slice(bytes)?;
-    if response.version != VERSION {
-        bail!("unsupported Floaters IPC version");
-    }
+/// The reply, or the compositor's refusal as an error.
+fn accepted(response: Response) -> Result<Response> {
     if let Some(error) = &response.error {
         bail!("Floaters: {error}");
     }
     Ok(response)
 }
 
-fn exchange(path: &Path, command: Command) -> Result<Response> {
-    let stream = send(path, command)?;
-    let mut bytes = Vec::new();
-    stream
-        .take(u64::try_from(MAX_RESPONSE)? + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_RESPONSE {
-        bail!("Floaters IPC reply exceeds its size limit");
-    }
-    parse(&bytes)
-}
-
 /// An open snapshot subscription, read by repeated calls to [`Watch::read`].
 pub(crate) struct Watch {
-    received: Vec<u8>,
+    lines: client::Lines,
     /// Whether the compositor has accepted the subscription with its first snapshot.
     accepted: bool,
 }
@@ -107,11 +49,13 @@ pub(crate) enum WatchEvent {
 impl Watch {
     /// Subscribes to snapshot changes and returns the stream to pass to [`Watch::read`].
     pub(crate) fn connect(path: &Path) -> Result<(Self, UnixStream)> {
-        let stream = send(path, Command::Watch)?;
+        let stream = client::connect(path, REQUEST_TIMEOUT)?;
+        let (version, command) = (VERSION, Command::Watch);
+        client::send(&stream, &Request { version, command })?;
         stream.set_read_timeout(Some(WATCH_READ_TIMEOUT))?;
         Ok((
             Self {
-                received: Vec::new(),
+                lines: client::Lines::default(),
                 accepted: false,
             },
             stream,
@@ -119,29 +63,14 @@ impl Watch {
     }
 
     /// Waits for data, at most [`WATCH_READ_TIMEOUT`], and returns each complete line received.
-    pub(crate) fn read(&mut self, mut stream: &UnixStream) -> WatchEvent {
-        let mut buffer = [0; 16_384];
-        let mut closed = false;
-        loop {
-            match stream.read(&mut buffer) {
-                Ok(0) => closed = true,
-                Ok(count) => self.received.extend_from_slice(&buffer[..count]),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(_) => closed = true,
-            }
-            break;
-        }
+    pub(crate) fn read(&mut self, stream: &UnixStream) -> WatchEvent {
+        let Ok(batch) = self.lines.read(stream) else {
+            return WatchEvent::Closed;
+        };
         let mut latest = None;
-        loop {
-            let line: Vec<u8> = match self.received.iter().position(|byte| *byte == b'\n') {
-                Some(end) => self.received.drain(..=end).collect(),
-                // A rejection is the connection's only reply, unterminated before it closes.
-                None if closed && !self.received.is_empty() => std::mem::take(&mut self.received),
-                None => break,
-            };
-            match parse(&line).ok().and_then(|response| response.snapshot) {
+        for line in batch.lines {
+            let reply = client::decode(&line).map_err(Into::into).and_then(accepted);
+            match reply.ok().and_then(|response| response.snapshot) {
                 Some(snapshot) => {
                     self.accepted = true;
                     latest = Some(snapshot);
@@ -150,11 +79,8 @@ impl Watch {
                 None => return WatchEvent::Closed,
             }
         }
-        if self.received.len() > MAX_RESPONSE {
-            return WatchEvent::Closed;
-        }
         // A final snapshot is applied first; the next read reports the closed stream.
-        if closed && latest.is_none() {
+        if batch.closed && latest.is_none() {
             return WatchEvent::Closed;
         }
         WatchEvent::Snapshots(latest.map(Box::new))
@@ -177,7 +103,7 @@ mod tests {
     use super::*;
     use floaters_ipc::WindowAction;
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write as _},
         os::unix::net::UnixListener,
         sync::mpsc,
         thread,

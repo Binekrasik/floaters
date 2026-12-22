@@ -7,13 +7,13 @@
 //! `WAYLAND_SOCKET`. Only that client sees `floaters_prompt_manager_v1`, so only the compositor's
 //! own child can enter secure mode. A warden that exits is restarted at most every
 //! [`RESTART_INTERVAL`].
+use super::child;
 use crate::state::State;
 use anyhow::{Context as _, Result};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use std::{
-    os::{fd::AsRawFd as _, unix::net::UnixStream},
     path::PathBuf,
-    process::{Child, Command},
+    process::Child,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -38,7 +38,7 @@ impl Warden {
             arguments.push(String::from("--test-prompt"));
         }
         Ok(Self {
-            executable: std::env::current_exe()?.with_file_name("floaters-warden"),
+            executable: child::sibling("floaters-warden")?,
             arguments,
             child: None,
             last_start: None,
@@ -129,28 +129,18 @@ fn spawn(
     warden: &Warden,
     display: &mut smithay::reexports::wayland_server::DisplayHandle,
 ) -> Result<Child> {
-    let (ours, theirs) = UnixStream::pair().context("create the warden's socket pair")?;
-    // The child inherits only descriptors without close-on-exec. The event loop thread is the
-    // only one that spawns children, so no other child can inherit this one meanwhile.
-    rustix::io::fcntl_setfd(&theirs, rustix::io::FdFlags::empty())?;
-    let child = Command::new(&warden.executable)
+    let mut command = child::command(&warden.executable);
+    command
         .args(&warden.arguments)
-        .env("WAYLAND_SOCKET", theirs.as_raw_fd().to_string())
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DISPLAY")
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("XDG_CURRENT_DESKTOP", "Floaters")
-        .spawn()
-        .with_context(|| {
-            format!(
-                "start {}; build with cargo build --workspace --bins",
-                warden.executable.display()
-            )
-        })?;
-    drop(theirs);
-    crate::runtime::fd_limit::restore_for(child.id());
-    display
-        .insert_client(ours, Arc::new(crate::state::ClientState::prompter()))
-        .context("insert the warden's connection")?;
+        .env_remove("WAYLAND_DISPLAY");
+    let (mut child, ours) =
+        child::spawn_connected(&mut command).with_context(|| child::missing(&warden.executable))?;
+    if let Err(error) = display.insert_client(ours, Arc::new(crate::state::ClientState::prompter()))
+    {
+        // Without its connection the warden can't show a prompt.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).context("insert the warden's connection");
+    }
     Ok(child)
 }

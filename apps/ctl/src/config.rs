@@ -1,52 +1,22 @@
 //! Blocking command-line configuration client. GUI clients must use asynchronous I/O.
-use floaters_ipc::config::{Command, Edit, Expected, Request, RequestId, Response, VERSION};
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
-    path::Path,
-    time::Duration,
+use crate::TIMEOUT;
+use floaters_ipc::{
+    client::{self, configuration},
+    config::{Command, Edit, Expected, RequestId, Response},
 };
+use std::{io::Read as _, os::unix::net::UnixStream, path::Path, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn connect(path: &Path) -> Result<UnixStream> {
-    let stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    Ok(stream)
-}
-fn send(stream: &mut UnixStream, command: Command) -> Result<()> {
-    let mut bytes = serde_json::to_vec(&Request {
-        version: VERSION,
-        command,
-    })?;
-    bytes.push(b'\n');
-    if bytes.len() > floaters_ipc::MAX_REQUEST {
-        return Err("request exceeds 64 KiB including its JSON envelope".into());
-    }
-    stream.write_all(&bytes)?;
-    Ok(())
-}
-fn receive(stream: &mut UnixStream) -> Result<Response> {
-    let mut bytes = Vec::new();
-    BufReader::new(stream.take(u64::try_from(floaters_ipc::MAX_RESPONSE + 1)?))
-        .read_until(b'\n', &mut bytes)?;
-    if bytes.len() > floaters_ipc::MAX_RESPONSE {
-        return Err("response exceeds 1 MiB".into());
-    }
-    let response: Response = serde_json::from_slice(&bytes)?;
-    if response.version != VERSION {
-        return Err("unsupported configuration response version".into());
-    }
+/// The reply, or the compositor's refusal as an error.
+fn accepted(response: Response) -> Result<Response> {
     if let Some(error) = &response.error {
         return Err(format!("{} {}: {}", error.code, error.field, error.message).into());
     }
     Ok(response)
 }
 fn request(path: &Path, command: Command) -> Result<Response> {
-    let mut stream = connect(path)?;
-    send(&mut stream, command)?;
-    receive(&mut stream)
+    accepted(configuration::request(path, command, TIMEOUT)?)
 }
 
 /// Executes a version-two command, returning a receipt for asynchronous mutations.
@@ -64,13 +34,13 @@ pub(crate) fn run(path: &Path, mut arguments: impl Iterator<Item = String>) -> R
         "apply"|"patch"|"reset"=>{
             let edit=match action.as_str(){"apply"=>Some(read_document(arguments.next().ok_or("apply needs a TOML file path")?)?),"patch"=>Some(Edit::Patch{fields:serde_json::from_str(&arguments.next().ok_or("patch needs a JSON object of schema paths")?)?}),_=>None};
             let mut save=false;for argument in arguments.by_ref(){if argument!="--save"{return Err(format!("unknown configuration argument {argument:?}").into());}save=true;}
-            let mut subscription=connect(path)?;send(&mut subscription,Command::Subscribe)?;
-            let subscription_state=receive(&mut subscription)?.result.ok_or("subscription has no result")?;
+            let subscription=client::connect(path,TIMEOUT)?;configuration::send(&subscription,Command::Subscribe)?;
+            let subscription_state=accepted(configuration::decode(&client::receive(&subscription)?)?)?.result.ok_or("subscription has no result")?;
             let id=RequestId{epoch:subscription_state["client_epoch"].as_str().ok_or("subscription has no client epoch")?.into(),sequence:1};
             let expected:Expected=serde_json::from_value(subscription_state["snapshot"]["identities"].clone())?;
             let command=match edit{Some(edit)=>Command::Apply{request_id:id.clone(),expected,edit,save},None=>Command::Reset{request_id:id.clone(),expected,save}};
             let mut response=request(path,command)?;
-            response=follow(path,subscription,&id,response)?;
+            response=follow(path,&subscription,&id,response)?;
             if let Some(result)=&mut response.result{result["request_id"]=serde_json::to_value(id)?;}
             response
         }
@@ -90,7 +60,7 @@ const FOLLOW_LIMIT: Duration = Duration::from_secs(30);
 /// the subscription's unconfirmed work, such as a display trial.
 fn follow(
     path: &Path,
-    subscription: UnixStream,
+    subscription: &UnixStream,
     id: &RequestId,
     mut response: Response,
 ) -> Result<Response> {
@@ -107,7 +77,7 @@ fn follow(
             })
     };
     subscription.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut events = BufReader::new(subscription.take(u64::MAX));
+    let mut events = client::Lines::default();
     let deadline = std::time::Instant::now() + FOLLOW_LIMIT;
     let mut announced = false;
     while !terminal(&response) && std::time::Instant::now() < deadline {
@@ -122,15 +92,7 @@ fn follow(
         }
         // Drain events so the subscription isn't disconnected as a slow reader; their content
         // is not needed here.
-        let mut line = Vec::new();
-        if let Err(error) = (&mut events).take(65_536).read_until(b'\n', &mut line)
-            && !matches!(
-                error.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            )
-        {
-            return Err(error.into());
-        }
+        events.read(subscription)?;
         response = request(
             path,
             Command::Status {

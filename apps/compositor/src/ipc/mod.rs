@@ -36,9 +36,7 @@ impl Drop for Socket {
 }
 pub(crate) fn listen(handle: &LoopHandle<'static, State>, name: &OsStr) -> Result<Socket> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is required")?;
-    let mut filename = name.to_os_string();
-    filename.push(".floaters-ipc");
-    let path = PathBuf::from(runtime).join(filename);
+    let path = PathBuf::from(runtime).join(floaters_ipc::client::socket_name(name));
     listen_at(handle, path)
 }
 fn listen_at(handle: &LoopHandle<'static, State>, path: PathBuf) -> Result<Socket> {

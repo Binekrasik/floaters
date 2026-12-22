@@ -45,7 +45,8 @@ fn main() -> Result<()> {
         Mode::Full
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let socket = runtime::ipc::socket_path()?;
+    let socket = floaters_ipc::default_socket_path()
+        .context("set FLOATERS_SOCKET, or XDG_RUNTIME_DIR and WAYLAND_DISPLAY")?;
     let snapshot = runtime::ipc::snapshot(&socket)
         .context("read initial shell desktop snapshot")?
         .unwrap_or(Snapshot {

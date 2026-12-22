@@ -2,10 +2,11 @@
 use super::Planned;
 use crate::config::schema::{Scale, Transform, error};
 use floaters_core::Rect;
-use floaters_ipc::config::Diagnostic;
+use floaters_ipc::{
+    arrangement::{self, Area},
+    config::Diagnostic,
+};
 
-/// Shared edge, in logical pixels, that two neighbouring outputs need so the pointer can cross.
-pub(crate) const MIN_SHARED_EDGE: i64 = 64;
 /// Most outputs enabled at once.
 pub(crate) const MAX_ENABLED: usize = 16;
 /// Largest logical coordinate of any output edge.
@@ -257,65 +258,41 @@ pub(crate) const fn smithay_transform(transform: Transform) -> smithay::utils::T
     }
 }
 
-fn edges(rect: Rect) -> (i64, i64, i64, i64) {
-    let x = i64::from(rect.x());
-    let y = i64::from(rect.y());
-    (
-        x,
-        y,
-        x + i64::from(rect.width()),
-        y + i64::from(rect.height()),
-    )
-}
-
-/// Length of the edge two rectangles share, or zero when they don't touch.
-pub(crate) fn shared_edge(a: Rect, b: Rect) -> i64 {
-    let (al, at, ar, ab) = edges(a);
-    let (bl, bt, br, bb) = edges(b);
-    let overlap = |a0: i64, a1: i64, b0: i64, b1: i64| (a1.min(b1) - a0.max(b0)).max(0);
-    if ar == bl || br == al {
-        overlap(at, ab, bt, bb)
-    } else if ab == bt || bb == at {
-        overlap(al, ar, bl, br)
-    } else {
-        0
-    }
-}
-
-fn overlaps(a: Rect, b: Rect) -> bool {
-    let (al, at, ar, ab) = edges(a);
-    let (bl, bt, br, bb) = edges(b);
-    al < br && bl < ar && at < bb && bt < ab
+fn area(rect: Rect) -> Area {
+    Area::new(rect.x(), rect.y(), rect.width(), rect.height())
 }
 
 /// Checks the arrangement of enabled outputs.
 ///
 /// # Errors
 /// `invalid_layout` when nothing is enabled, outputs overlap, an output can't be reached
-/// through shared edges of at least [`MIN_SHARED_EDGE`] pixels, or an edge leaves the
-/// coordinate range; `resource_limit` past [`MAX_ENABLED`] outputs.
+/// through shared edges of at least [`MIN_SHARED_EDGE`](arrangement::MIN_SHARED_EDGE)
+/// pixels, or an edge leaves the coordinate range; `resource_limit` past [`MAX_ENABLED`] outputs.
 pub(crate) fn validate(outputs: &[Planned]) -> Result<(), Diagnostic> {
     if outputs.is_empty() {
         return Ok(());
     }
-    let rects: Vec<Rect> = outputs.iter().filter_map(Planned::logical).collect();
-    if rects.is_empty() {
+    let areas: Vec<Area> = outputs
+        .iter()
+        .filter_map(Planned::logical)
+        .map(area)
+        .collect();
+    if areas.is_empty() {
         return Err(error(
             "invalid_layout",
             "outputs.rules.enabled",
             "At least one display must stay enabled",
         ));
     }
-    if rects.len() > MAX_ENABLED {
+    if areas.len() > MAX_ENABLED {
         return Err(error(
             "resource_limit",
             "outputs.rules",
             "At most 16 displays can be enabled",
         ));
     }
-    for rect in &rects {
-        let (left, top, right, bottom) = edges(*rect);
-        if [left, top, right, bottom]
+    for area in &areas {
+        if [area.left, area.top, area.right, area.bottom]
             .into_iter()
             .any(|edge| !(-COORDINATE_LIMIT - 1..=COORDINATE_LIMIT).contains(&edge))
         {
@@ -326,38 +303,14 @@ pub(crate) fn validate(outputs: &[Planned]) -> Result<(), Diagnostic> {
             ));
         }
     }
-    for (index, a) in rects.iter().enumerate() {
-        for b in rects.iter().skip(index + 1) {
-            if overlaps(*a, *b) {
-                return Err(error(
-                    "invalid_layout",
-                    "outputs.rules.position",
-                    "Displays can't overlap",
-                ));
-            }
-        }
+    if arrangement::any_overlap(&areas) {
+        return Err(error(
+            "invalid_layout",
+            "outputs.rules.position",
+            "Displays can't overlap",
+        ));
     }
-    let mut reached = vec![false; rects.len()];
-    let mut stack = vec![0usize];
-    if let Some(first) = reached.first_mut() {
-        *first = true;
-    }
-    while let Some(current) = stack.pop() {
-        let Some(rect) = rects.get(current).copied() else {
-            continue;
-        };
-        for (other, flag) in reached.iter_mut().enumerate() {
-            if !*flag
-                && rects
-                    .get(other)
-                    .is_some_and(|candidate| shared_edge(rect, *candidate) >= MIN_SHARED_EDGE)
-            {
-                *flag = true;
-                stack.push(other);
-            }
-        }
-    }
-    if reached.iter().all(|flag| *flag) {
+    if arrangement::is_connected(&areas) {
         Ok(())
     } else {
         Err(error(

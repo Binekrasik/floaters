@@ -1,13 +1,11 @@
 //! `floatersctl`: sends one bounded JSON command to the compositor's private runtime socket.
 mod config;
 
-use floaters_ipc::{Command, Request, Response, VERSION, WindowAction};
-use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-    path::PathBuf,
-    time::Duration,
-};
+use floaters_ipc::{Command, WindowAction, client};
+use std::{path::PathBuf, time::Duration};
+
+/// How long one read or write may take.
+const TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
@@ -62,28 +60,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let socket = socket
-        .or_else(floaters_ipc::default_socket_path)
+        .or_else(client::default_socket_path)
         .ok_or("use --socket PATH or set FLOATERS_SOCKET")?;
     if configuration {
         return config::run(&socket, arguments);
     }
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let mut request = serde_json::to_vec(&Request {
-        version: VERSION,
-        command,
-    })?;
-    request.push(b'\n');
-    stream.write_all(&request)?;
-    let mut bytes = Vec::new();
-    stream
-        .take(u64::try_from(floaters_ipc::MAX_RESPONSE + 1)?)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > floaters_ipc::MAX_RESPONSE {
-        return Err("response exceeds maximum size".into());
-    }
-    let response: Response = serde_json::from_slice(&bytes)?;
+    let response = client::request(&socket, command, TIMEOUT)?;
     println!("{}", serde_json::to_string_pretty(&response)?);
     if let Some(error) = response.error {
         return Err(error.into());
