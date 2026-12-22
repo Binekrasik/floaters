@@ -250,8 +250,10 @@ def run_x11(profile, artifacts, scale):
         left, top, length = compositor.wait_for(drawn, "X11 stripes drawn")
         compositor.capture("Headless-1", "x11-window.png")
         # Drawn 1:1, every one of the client's pixel columns is one physical column; stretched,
-        # neighbouring columns blend into grey and the run breaks.
-        assert abs(length - STRIPES) <= 1, (left, top, length)
+        # neighbouring columns blend into grey and the run breaks. The window's outline covers the
+        # first and last column.
+        assert abs(length - (STRIPES - 2)) <= 1, (left, top, length)
+        left -= 1
         print("X11 client drawn 1:1: ok")
 
         target = (left + STRIPES / 2, top + 10.5)

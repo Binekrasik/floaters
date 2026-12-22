@@ -64,6 +64,22 @@ def magenta_bounds(path):
     return min(x for x, _ in points), min(y for _, y in points), max(x for x, _ in points), max(y for _, y in points)
 
 
+def wait_for_preview(session, name, expected):
+    """Captures `name` until the drag preview covers `expected`; None means no preview is left."""
+    found = []
+
+    def matches():
+        session.capture(name)
+        found[:] = [magenta_bounds(session.artifacts / f"{name}.png")]
+        return found[0] == expected
+
+    # Input is acknowledged before the frame that shows it reaches the parent compositor.
+    try:
+        session.wait_for(matches, f"{name} at {expected}")
+    except AssertionError as error:
+        raise AssertionError(f"{error}; last preview: {found}") from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
@@ -102,18 +118,14 @@ def main():
             time.sleep(0.03)
         session.wait_for(lambda: "begin" in (artifacts / "drag-client.log").read_text(), "drag start")
         session.motion(x + 260, y + 110)
-        session.capture("drag-preview")
-        bounds = magenta_bounds(artifacts / "drag-preview.png")
-        assert bounds == (x + 248, y + 92, x + 295, y + 131), bounds
+        wait_for_preview(session, "drag-preview", (x + 248, y + 92, x + 295, y + 131))
         session.motion(x + 290, y + 130)
-        session.capture("drag-moved")
-        assert magenta_bounds(artifacts / "drag-moved.png") == (x + 278, y + 112, x + 325, y + 151)
+        wait_for_preview(session, "drag-moved", (x + 278, y + 112, x + 325, y + 151))
         session.motion(x + 400, y + 110)
         time.sleep(0.1)
         session.button(False)
         session.wait_for(lambda: "received" in (artifacts / "drag-client.log").read_text(), "drop data transfer")
-        session.capture("after-drop")
-        assert magenta_bounds(artifacts / "after-drop.png") is None
+        wait_for_preview(session, "after-drop", None)
         session.window_id = window["id"]
         session.motion(x + 60, y + 110)
         session.button(True)
@@ -126,20 +138,17 @@ def main():
         assert (artifacts / "drag-client.log").read_text().splitlines().count("received") == 1, "cancellation performed a drop"
         session.button(False)
         session.action("activate")
-        session.capture("after-cancellation-restore")
-        assert magenta_bounds(artifacts / "after-cancellation-restore.png") is None
+        wait_for_preview(session, "after-cancellation-restore", None)
         session.motion(x + 60, y + 110)
         session.button(True)
         session.motion(x + 100, y + 110)
         session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("begin") == 3, "drag after cancellation")
         session.motion(40, 40)
-        session.capture("drag-outside-window")
-        assert magenta_bounds(artifacts / "drag-outside-window.png") == (28, 22, 75, 61)
+        wait_for_preview(session, "drag-outside-window", (28, 22, 75, 61))
         client.terminate()
         client.wait(timeout=5)
         session.wait_for(lambda: not session.snapshot()["windows"], "drag client disconnect")
-        session.capture("after-disconnect")
-        assert magenta_bounds(artifacts / "after-disconnect.png") is None
+        wait_for_preview(session, "after-disconnect", None)
         session.button(False)
     finally:
         session.close()

@@ -38,6 +38,7 @@ KEY_ESC = 1
 OUTPUTS = ["1920x1080@60,1280x720@60", "1280x1024@60"]
 
 # The app's layout at scale 1, from crates/floaters-display/src/app.rs.
+BORDER = 1  # around the whole window
 TITLE_BAR = 44
 PADDING = 18
 CANVAS_HEIGHT = 260
@@ -257,7 +258,8 @@ class Window:
         self.session.wait(lambda: path.exists() and path.stat().st_size > 0, f"the {name} capture", timeout=5)
 
     def canvas(self):
-        return (self.x + PADDING, self.y + TITLE_BAR + PADDING, self.width - 2 * PADDING, CANVAS_HEIGHT)
+        inset = BORDER + PADDING
+        return (self.x + inset, self.y + TITLE_BAR + inset, self.width - 2 * inset, CANVAS_HEIGHT)
 
     def fit(self, rects):
         cx, cy, cw, ch = self.canvas()

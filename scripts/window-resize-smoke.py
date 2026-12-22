@@ -441,7 +441,11 @@ def main():
                 if args.shell:
                     check_taskbar(session, name, margins, inset)
             if toolkit != "vulkan":
+                session.wait_for_animations()
                 x, y, width, height = session.window()["geometry"]
+                session.motion(x + width // 2, y + height // 2)
+                # A client still leaving its resize border can miss a press sent along with the motion.
+                time.sleep(0.2)
                 session.click(x + width // 2, y + height // 2)
                 session.wait_for(lambda: "clicked" in (artifacts / f"{name}.log").read_text(), name + " content input")
             session.action("close")

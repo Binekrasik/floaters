@@ -64,6 +64,10 @@ fn adaptive_lanes_alternate_frames_without_losing_uploads_or_target_contents() -
         draw_full(&mut frame, &texture, size, &damage)?;
         let _sync = frame.finish()?;
     }
+    // The readback needs a submission slot too.
+    while !renderer.has_submission_capacity() {
+        renderer.reap()?;
+    }
     let pixels = renderer.readback(&target)?;
     for index in 40..48 {
         let expected = checker(size, 4, index);

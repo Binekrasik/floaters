@@ -99,7 +99,9 @@ class Session:
         # Helpers outside the compositor's process tree, stopped after it.
         self.services = []
         self.logs = []
+        # The user's own settings, such as a compact taskbar or a wallpaper, would change the pixels.
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime),
+                        XDG_CONFIG_HOME=str(artifacts / "config"), XDG_STATE_HOME=str(artifacts / "state"),
                         WAYLAND_DISPLAY="wayland-floaters-test", GDK_BACKEND="wayland",
                         GTK_A11Y="none", VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation")
         self.env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
@@ -255,11 +257,11 @@ class Session:
         self.wait_for(lambda: not self.snapshot()["windows"], "caption close")
         self.capture("closed")
         assert self.request(dict(type="snapshot"), version=999)["error"]
-        self.input("key", code=29, pressed=True)
-        self.input("key", code=56, pressed=True)
-        self.input("key", code=111, pressed=True)
-        for code in (111, 56, 29):
-            self.input("key", code=code, pressed=False)
+        self.exit_with_shortcut()
+
+    def exit_with_shortcut(self):
+        """Ends the compositor, the first process launched, with Ctrl+Alt+Delete and the prompt's Enter."""
+        self.combination(29, 56, 111)
         self.capture("exit-prompt")
         assert self.processes[0].poll() is None, "Ctrl+Alt+Delete exited without asking"
         self.input("key", code=28, pressed=True)

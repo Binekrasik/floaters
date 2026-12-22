@@ -106,17 +106,15 @@ def check_startup_failure(smoke, repository, artifacts, profile, client_path, na
     executable.chmod(0o755)
     session = smoke.Session(repository, artifacts)
     try:
-        process = session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
-                     "--wayland", "--socket", "wayland-floaters-test", "--test-input"],
-                     native_env | dict(PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]))
+        session.launch("compositor", ["cage", "--", str(repository / "target" / profile / "floaters"),
+                       "--wayland", "--socket", "wayland-floaters-test", "--test-input"],
+                       native_env | dict(PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]))
         session.wait_for(lambda: session.snapshot(), "IPC after Xwayland startup failure")
         session.wait_for(lambda: "Xwayland failed during startup" in (artifacts / "compositor.log").read_text(),
                          "Xwayland startup failure handling")
         session.launch("wayland-client", ["/usr/bin/python3", str(client_path), "Wayland after Xwayland failure"])
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 1, "Wayland client after Xwayland startup failure")
-        for key in [29, 56, 111]:
-            session.input("key", code=key, pressed=True)
-        assert process.wait(timeout=10) == 0
+        session.exit_with_shortcut()
         assert "panicked at" not in (artifacts / "compositor.log").read_text()
     finally:
         session.close()
@@ -206,10 +204,11 @@ def main():
         client_click(x11["id"], 60, 98)
         menu_match = session.wait_for(lambda: re.search(r"menu (\[.*\])", log_path.read_text()), "X11 menu mapping")
         menu = json.loads(menu_match.group(1))
-        session.capture("x11-menu")
-        with Image.open(artifacts / "x11-menu.png").convert("RGB") as screenshot:
-            magenta = sum(1 for r, g, b in screenshot.get_flattened_data() if r > 240 and g < 15 and b > 240)
-        assert magenta > 500, "X11 override-redirect menu was not rendered"
+        def menu_pixels():
+            session.capture("x11-menu")
+            with Image.open(artifacts / "x11-menu.png").convert("RGB") as screenshot:
+                return sum(1 for r, g, b in screenshot.get_flattened_data() if r > 240 and g < 15 and b > 240)
+        session.wait_for(lambda: menu_pixels() > 500, "X11 override-redirect menu drawn")
         session.click(menu[0] + menu[2] / 2, menu[1] + menu[3] / 2)
         session.wait_for(lambda: "menu activated" in log_path.read_text(), "X11 menu pointer input")
         session.combination(64)
@@ -291,9 +290,7 @@ def main():
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 1, "Xwayland disconnect cleanup")
         activate(wayland["id"])
         assert window_named("Floaters Wayland test"), "Wayland peer disappeared with Xwayland"
-        for key in [29, 56, 111]:
-            session.input("key", code=key, pressed=True)
-        assert compositor.wait(timeout=10) == 0
+        session.exit_with_shortcut()
         for path in artifacts.glob("*.log"):
             log = path.read_text(errors="replace")
             assert not re.search(r"Validation Error|VUID-|panicked at|Xwayland failed", log), path
