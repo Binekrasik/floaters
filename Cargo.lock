@@ -1169,7 +1169,7 @@ dependencies = [
  "chrono",
  "drm-ffi",
  "floaters-core",
- "floaters-icons",
+ "floaters-desktop",
  "floaters-ipc",
  "floaters-protocols",
  "floaters-render",
@@ -1204,6 +1204,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "floaters-desktop"
+version = "0.21.5-dev"
+dependencies = [
+ "freedesktop-icons",
+ "thornyui",
+]
+
+[[package]]
 name = "floaters-display"
 version = "0.21.5-dev"
 dependencies = [
@@ -1215,14 +1223,6 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "floaters-icons"
-version = "0.21.5-dev"
-dependencies = [
- "freedesktop-icons",
- "thornyui",
 ]
 
 [[package]]
@@ -1239,11 +1239,15 @@ name = "floaters-latency"
 version = "0.21.5-dev"
 dependencies = [
  "anyhow",
+ "ash",
+ "floaters-vulkan",
  "rustix 1.1.6",
  "serde_json",
+ "smithay",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "winit",
 ]
 
 [[package]]
@@ -1271,7 +1275,7 @@ dependencies = [
  "async-io",
  "chrono",
  "env_logger",
- "floaters-icons",
+ "floaters-desktop",
  "floaters-ipc",
  "floaters-protocols",
  "futures-lite",
@@ -1292,6 +1296,22 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zbus",
+]
+
+[[package]]
+name = "floaters-test-clients"
+version = "0.21.5-dev"
+dependencies = [
+ "anyhow",
+ "floaters-vulkan",
+ "libc",
+ "rustix 1.1.6",
+ "serde_json",
+ "smithay",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "winit",
 ]
 
 [[package]]
@@ -1336,10 +1356,17 @@ dependencies = [
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-wlr",
  "xkbcommon",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "floatersctl"
+version = "0.21.5-dev"
+dependencies = [
+ "floaters-ipc",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,19 @@
+[package]
+name = "floaters-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+smithay = { workspace = true, features = ["backend_drm", "wayland_frontend"] }
+thiserror.workspace = true
+tracing.workspace = true
+libc.workspace = true
+winit.workspace = true
+ash-window = "=0.13.0"
+raw-window-handle.workspace = true
+
+[lints]
+workspace = true

@@ -10,18 +10,16 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 - **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, tiles that resize together and swap by dragging, workspaces, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
 - **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), volume, microphone and battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
-- **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L` or `loginctl lock-session`. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/desktop.md#session-lock).
+- **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L` or `loginctl lock-session`. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/guide/desktop.md#session-lock).
 - **Display and live config.** Graphical display settings (`floaters-display-settings`), live-reloading `config.toml` with 15-second confirmation trials for risky display changes, and private JSON IPC (`floatersctl`).
 - **X11 support.** Rootless Xwayland with Glamor/GLX acceleration, bidirectional clipboard, work-area publishing, and desktop controls.
 
 ## Build
 
-Clone [`thornyui`](https://github.com/Binekrasik/thornyui) next to this repository; `floaters-shell` and `floaters-display` depend on it locally.
-
 Use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml):
 
 ```sh
-cargo build --release --locked --workspace --bins --examples
+cargo build --release --locked --workspace --bins
 cargo test --workspace --locked
 ```
 
@@ -38,7 +36,7 @@ For maximum optimization, `cargo build --profile dist --locked --workspace --bin
 Launch a client against it from another terminal:
 
 ```sh
-WAYLAND_DISPLAY=wayland-floaters ./target/release/examples/window
+WAYLAND_DISPLAY=wayland-floaters ./target/release/test-window
 ```
 
 ### On a local virtual terminal
@@ -66,7 +64,7 @@ sudo setcap cap_sys_nice=ep ./target/release/floaters
 To register Floaters with `xdg-desktop-portal` (Access and ScreenCast):
 
 ```sh
-sudo ./scripts/install-portal.sh
+sudo ./packaging/portal/install.sh
 ```
 
 ## Key shortcuts
@@ -91,33 +89,38 @@ sudo ./scripts/install-portal.sh
 
 ## Workspace
 
-| Crate | Purpose |
-| --- | --- |
-| `floaters-compositor` | `floaters` binary: event loop, backends, Wayland protocols, input, scheduling, config |
-| `floaters-core` | Window state, focus, stacking, snapping, workspaces, geometry |
-| `floaters-render` | Frame admission |
-| `floaters-vulkan` | Vulkan renderer, adaptive compute/graphics composition, layer blur, buffer import |
-| `floaters-ipc` | `floatersctl` CLI and versioned JSON IPC protocol |
-| `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |
-| `floaters-shell` | `floaters-shell` binary: taskbar, Start, tray, wallpaper, pickers, switcher chrome |
-| `floaters-warden` | `floaters-warden`, `floaters-askpass`, and `pinentry-floaters` binaries |
-| `floaters-display` | `floaters-display-settings` graphical display arrangement and mode utility |
-| `floaters-latency` | Synthetic latency probe and measurement helpers |
+Programs live in `apps/`, the libraries they share in `crates/`, and developer tools in `tools/`. Smoke tests and benchmarks are in `tests/`, and desktop integration files in `packaging/`.
+
+| Directory | Package | Purpose |
+| --- | --- | --- |
+| `apps/compositor` | `floaters-compositor` | `floaters` binary: event loop, backends, Wayland protocols, input, scheduling, config |
+| `apps/shell` | `floaters-shell` | `floaters-shell` binary: taskbar, Start, tray, wallpaper, pickers, switcher chrome |
+| `apps/warden` | `floaters-warden` | `floaters-warden`, `floaters-askpass`, and `pinentry-floaters` binaries |
+| `apps/display-settings` | `floaters-display` | `floaters-display-settings` graphical display arrangement and mode utility |
+| `apps/ctl` | `floatersctl` | `floatersctl` command-line client |
+| `crates/core` | `floaters-core` | Window state, focus, stacking, snapping, workspaces, geometry |
+| `crates/render` | `floaters-render` | Frame admission |
+| `crates/vulkan` | `floaters-vulkan` | Vulkan renderer, adaptive compute/graphics composition, layer blur, buffer import |
+| `crates/ipc` | `floaters-ipc` | Versioned JSON IPC protocol |
+| `crates/protocols` | `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |
+| `crates/desktop` | `floaters-desktop` | Application icon lookup |
+| `tools/latency` | `floaters-latency` | Latency probe, capture and load generators |
+| `tools/test-clients` | `floaters-test-clients` | Wayland clients the smoke tests run |
 
 ## Documentation
 
 | Document | Topic |
 | --- | --- |
-| [Desktop, shell, and X11](docs/desktop.md) | Window behavior, shell UI, warden prompts and portals, display settings, Xwayland, IPC |
-| [Compositor configuration](docs/configuration-usage.md) | `config.toml` schema, outputs, layer blur, keyboard, stylus, `floatersctl`, settings IPC |
-| [Shell settings](docs/shell-settings.md) | `shell.toml` options for taskbar, tray, Start tiles, appearance, clock, and wallpaper |
-| [Input and cursor latency](input-latency.md) | Scheduling, adaptive composition, hardware cursors, trace flags, diagnostics |
-| [Testing and verification](docs/testing.md) | Unit tests, GPU pixel tests, and headless/Cage smoke test scripts |
-| [Latency testing](docs/latency-testing.md) | Synthetic input-to-response pipeline and workload modes |
-| [165 Hz latency baseline](docs/baseline-165hz.md) | Dual 1080p 165 Hz headless benchmark results |
-| [Window animations](docs/window-animations.md) | Animation curves, durations, and Windows 10 reference measurements |
-| [Configuration specification](docs/configuration.md) | Internal live-configuration design, transaction state machine, and crash contract |
-| [Design proposal](design-proposal.md) | Overall architecture and scope |
+| [Desktop, shell, and X11](docs/guide/desktop.md) | Window behavior, shell UI, warden prompts and portals, display settings, Xwayland, IPC |
+| [Compositor configuration](docs/guide/configuration.md) | `config.toml` schema, outputs, layer blur, keyboard, stylus, `floatersctl`, settings IPC |
+| [Shell settings](docs/guide/shell-settings.md) | `shell.toml` options for taskbar, tray, Start tiles, appearance, clock, and wallpaper |
+| [Input and cursor latency](docs/design/input-latency.md) | Scheduling, adaptive composition, hardware cursors, trace flags, diagnostics |
+| [Testing and verification](docs/testing/README.md) | Unit tests, GPU pixel tests, and headless/Cage smoke test scripts |
+| [Latency testing](docs/testing/latency.md) | Synthetic input-to-response pipeline and workload modes |
+| [165 Hz latency baseline](docs/testing/baseline-165hz.md) | Dual 1080p 165 Hz headless benchmark results |
+| [Window animations](docs/design/window-animations.md) | Animation curves, durations, and Windows 10 reference measurements |
+| [Configuration specification](docs/design/live-configuration.md) | Internal live-configuration design, transaction state machine, and crash contract |
+| [Design proposal](docs/design/architecture.md) | Overall architecture and scope |
 | [Vendored patches](vendor/README.md) | Local patches to Smithay, `wayland-backend`, and Naga |
 
 ## Current gaps

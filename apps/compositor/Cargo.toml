@@ -1,0 +1,49 @@
+[package]
+name = "floaters-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "floaters"
+path = "src/main.rs"
+
+[dependencies]
+ab_glyph = "0.2.32"
+floaters-desktop.workspace = true
+floaters-ipc.workspace = true
+floaters-protocols = { workspace = true, features = ["server"] }
+serde_json.workspace = true
+serde.workspace = true
+serde_path_to_error = "0.1"
+toml_edit.workspace = true
+sha2.workspace = true
+signal-hook-registry = "1.4"
+notify = "8"
+rustix = { workspace = true, features = ["fs", "net", "process", "event", "rand"] }
+floaters-core.workspace = true
+floaters-render.workspace = true
+floaters-vulkan.workspace = true
+smithay = { workspace = true, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "desktop", "wayland_frontend", "xwayland"] }
+anyhow.workspace = true
+async-channel.workspace = true
+async-io.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+winit.workspace = true
+xcursor = "0.3.12"
+tracing-subscriber.workspace = true
+resvg = { version = "0.45", default-features = false }
+futures-lite.workspace = true
+libdisplay-info = { version = "0.3", features = ["v0_3"] }
+lcms2 = "6.3"
+thornyui.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+drm-ffi = "=0.9.1"
+proptest = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "floaters-test-clients"
+description = "Wayland clients the smoke tests run against a Floaters session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+floaters-vulkan.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde_json.workspace = true
+smithay.workspace = true
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { workspace = true, features = ["client"] }
+winit.workspace = true
+
+[lints]
+workspace = true

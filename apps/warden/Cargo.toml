@@ -1,0 +1,57 @@
+[package]
+name = "floaters-warden"
+description = "Draws the authentication and permission prompts of a Floaters session in the compositor's secure mode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "floaters-warden"
+path = "src/main.rs"
+
+[[bin]]
+name = "floaters-askpass"
+path = "src/bin/floaters-askpass.rs"
+
+[[bin]]
+name = "pinentry-floaters"
+path = "src/bin/pinentry-floaters.rs"
+
+[features]
+# The Credentials portal backend. Nothing registers it until a released browser calls the portal.
+passkeys = []
+
+[dependencies]
+aes = "0.8"
+anyhow.workspace = true
+async-channel.workspace = true
+async-executor = "1"
+async-io.workspace = true
+base64 = "0.22"
+cbc = { version = "0.1", features = ["std"] }
+floaters-protocols = { workspace = true, features = ["client"] }
+futures-lite.workspace = true
+getrandom = "0.3"
+hkdf = "0.12"
+libc.workspace = true
+num-bigint = "0.4"
+rustix = { workspace = true, features = ["fs", "mm", "net", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smithay-client-toolkit.workspace = true
+thornyui-app.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
+xkbcommon = { version = "0.8", default-features = false }
+zbus.workspace = true
+zeroize = "1"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

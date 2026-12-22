@@ -1,0 +1,39 @@
+[package]
+name = "floaters-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+accesskit = "0.24"
+accesskit_unix = "0.22"
+anyhow.workspace = true
+async-channel.workspace = true
+async-io.workspace = true
+chrono = { workspace = true, features = ["unstable-locales"] }
+env_logger = { version = "0.11", default-features = false }
+floaters-ipc.workspace = true
+floaters-protocols = { workspace = true, features = ["client"] }
+floaters-desktop.workspace = true
+futures-lite.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libpulse-binding = "2.30"
+pollster = "1"
+pure-rust-locales = "0.8"
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smithay-client-toolkit.workspace = true
+thornyui = { workspace = true, default-features = true }
+thornyui-widgets.workspace = true
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+usvg = { version = "0.45", default-features = false }
+toml_edit.workspace = true
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging"] }
+zbus.workspace = true
+
+[lints]
+workspace = true
