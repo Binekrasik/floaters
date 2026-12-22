@@ -17,12 +17,13 @@ For current status and usage, see [README.md](../../README.md) and [desktop.md](
 | `floaters-core` | Pure window policy: focus, stacking, snapping, workspaces, geometry, and action rules (no graphics, Smithay, filesystem, or socket dependencies). |
 | `floaters-vulkan` | Vulkan device and resource ownership (`ash`), Smithay renderer integration, adaptive compute/graphics composition, layer blur, DMA-BUF import, and SHM upload. |
 | `floaters-compositor` | `floaters` binary: calloop event loop, DRM/Wayland/headless backends, Wayland protocols, Xwayland, input routing, scheduling, live config, and diagnostics. |
-| `floaters-ipc` | Versioned JSON IPC protocol (v1 desktop commands, v2 live configuration). |
+| `floaters-ipc` | Versioned JSON IPC protocol (v1 desktop commands, v2 live configuration), its client, and the rules output arrangements follow. |
 | `floaters-protocols` | Private Wayland protocols for shell surface shapes, switcher layouts, and isolated secure prompts. |
 | `floaters-shell` | Separate-process desktop shell (taskbar, Start menu, system tray, wallpaper, pickers, Alt+Tab chrome, layout switcher) rendered via `thornyui`. |
 | `floaters-warden` | Separate-process secure prompt daemon (`floaters-warden`, `floaters-askpass`, `pinentry-floaters`) handling polkit, keyring, askpass/pinentry, and `xdg-desktop-portal` Access/ScreenCast. |
 | `floaters-display` | Standalone `floaters-display-settings` graphical monitor arrangement and mode utility. |
-| `floaters-desktop` | Application icon lookup and decoding. |
+| `floaters-desktop` | XDG directories, desktop entries, and application icon lookup and decoding. |
+| `floaters-ui` | What the shell, warden, and display settings share between `thornyui` and Wayland: key translation, CPU-drawn frames, and the shell's appearance settings. |
 | `floatersctl` | Command-line IPC client. |
 | `floaters-latency` | Latency probe, capture and load generators. |
 | `floaters-test-clients` | Wayland clients the smoke tests run. |

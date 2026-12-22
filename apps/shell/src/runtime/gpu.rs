@@ -1,4 +1,5 @@
-//! GPU presentation via `thornyui::Renderer` (wgpu) with CPU `wl_shm` fallback.
+//! GPU presentation via `thornyui::Renderer` (wgpu). When it is unusable, surfaces draw with
+//! [`floaters_ui::shm`] instead.
 //!
 //! One wgpu device serves every shell layer surface. Raw Wayland display and surface pointers are
 //! isolated in this module: `Display` holds a cloned `Connection` so `wl_display` outlives the
@@ -11,10 +12,6 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle, RawWindowHandle,
     WaylandDisplayHandle, WaylandWindowHandle,
 };
-use smithay_client_toolkit::shm::{
-    Shm,
-    slot::{Buffer, SlotPool},
-};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -25,23 +22,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use thornyui::{
-    Renderer, Rgba, Scene,
-    software::{ChannelOrder, render_into},
-    wgpu,
-};
-use wayland_client::{
-    Connection, Proxy,
-    protocol::{
-        wl_shm,
-        wl_surface::{self, WlSurface},
-    },
-};
+use thornyui::{Renderer, Rgba, Scene, wgpu};
+use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 
 /// How many device losses trigger a permanent fallback to CPU rendering.
 const MAX_RESETS: u32 = 3;
-/// The most CPU shared-memory buffers a surface rotates between.
-const MAX_SHM_BUFFERS: usize = 3;
 
 #[derive(Debug)]
 pub(super) enum GpuError {
@@ -434,146 +419,4 @@ fn alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
         .find(|mode| modes.contains(mode))
         .or_else(|| modes.first().copied())
         .unwrap_or(Auto)
-}
-
-/// CPU shared-memory buffers for a surface when the GPU is unavailable.
-pub(super) struct SoftwareBuffers {
-    pool: SlotPool,
-    slots: Vec<Buffer>,
-    size: (u32, u32),
-}
-
-/// Draws `scene` into a free shared-memory buffer and commits it to `surface`.
-pub(super) fn present_software(
-    buffers: &mut Option<SoftwareBuffers>,
-    shm: &Shm,
-    surface: &WlSurface,
-    physical: (u32, u32),
-    scene: &Scene,
-    clear: Rgba,
-) -> bool {
-    let (Ok(width), Ok(height)) = (i32::try_from(physical.0), i32::try_from(physical.1)) else {
-        return false;
-    };
-    let Some(stride) = width.checked_mul(4) else {
-        return false;
-    };
-    let Some(len) = usize::try_from(stride)
-        .ok()
-        .zip(usize::try_from(height).ok())
-        .and_then(|(stride, height)| stride.checked_mul(height))
-    else {
-        return false;
-    };
-    if buffers
-        .as_ref()
-        .is_none_or(|current| current.size != physical)
-    {
-        *buffers = match SlotPool::new(len, shm) {
-            Ok(pool) => Some(SoftwareBuffers {
-                pool,
-                slots: Vec::new(),
-                size: physical,
-            }),
-            Err(error) => {
-                eprintln!("floaters-shell: allocate shared memory: {error}");
-                return false;
-            }
-        };
-    }
-    let Some(state) = buffers.as_mut() else {
-        return false;
-    };
-    let free = state
-        .slots
-        .iter()
-        .position(|buffer| buffer.canvas(&mut state.pool).is_some());
-    let index = match free {
-        Some(index) => index,
-        None if state.slots.len() < MAX_SHM_BUFFERS => {
-            match state
-                .pool
-                .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
-            {
-                Ok((buffer, _)) => {
-                    state.slots.push(buffer);
-                    state.slots.len() - 1
-                }
-                Err(error) => {
-                    eprintln!("floaters-shell: create shared memory buffer: {error}");
-                    return false;
-                }
-            }
-        }
-        None => return false,
-    };
-    let Some(buffer) = state.slots.get(index) else {
-        return false;
-    };
-    let Some(canvas) = buffer.canvas(&mut state.pool) else {
-        return false;
-    };
-    if !render_into(
-        scene,
-        physical.0,
-        physical.1,
-        clear,
-        canvas,
-        ChannelOrder::Bgra,
-    ) {
-        return false;
-    }
-    if buffer.attach_to(surface).is_err() {
-        return false;
-    }
-    surface.damage_buffer(0, 0, width, height);
-    surface.commit();
-    true
-}
-
-/// Draws a single drag-icon frame into a shared-memory buffer and commits it with `offset`.
-pub(super) fn present_drag_icon(
-    shm: &Shm,
-    surface: &WlSurface,
-    physical: (u32, u32),
-    offset: (i32, i32),
-    scene: &Scene,
-) -> Option<SoftwareBuffers> {
-    let (Ok(width), Ok(height)) = (i32::try_from(physical.0), i32::try_from(physical.1)) else {
-        return None;
-    };
-    let stride = width.checked_mul(4)?;
-    let len = usize::try_from(stride)
-        .ok()
-        .zip(usize::try_from(height).ok())
-        .and_then(|(stride, height)| stride.checked_mul(height))?;
-    let mut pool = SlotPool::new(len, shm).ok()?;
-    let (buffer, canvas) = pool
-        .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
-        .ok()?;
-    if !render_into(
-        scene,
-        physical.0,
-        physical.1,
-        Rgba::TRANSPARENT,
-        canvas,
-        ChannelOrder::Bgra,
-    ) {
-        return None;
-    }
-    if surface.version() >= wl_surface::REQ_OFFSET_SINCE {
-        if buffer.attach_to(surface).is_err() {
-            return None;
-        }
-        surface.offset(offset.0, offset.1);
-    } else {
-        surface.attach(Some(buffer.wl_buffer()), offset.0, offset.1);
-    }
-    surface.damage_buffer(0, 0, width, height);
-    surface.commit();
-    Some(SoftwareBuffers {
-        pool,
-        slots: vec![buffer],
-        size: physical,
-    })
 }

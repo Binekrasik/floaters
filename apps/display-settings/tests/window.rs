@@ -6,10 +6,10 @@
 )]
 use floaters_display::{
     app::{DisplaySettings, Field, Message, Source, window},
-    appearance::Appearance,
     ipc::{Event, Progress},
     model::{Display, Topology},
 };
+use floaters_ui::appearance::Appearance;
 use std::{
     collections::BTreeMap,
     path::PathBuf,

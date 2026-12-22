@@ -1,18 +1,19 @@
-//! The look the shell's `shell.toml` asks for, so the app matches the taskbar and Start.
+//! The look the shell's `shell.toml` asks for, so other windows match the taskbar and Start.
 //!
 //! Only `[appearance]`'s `accent`, `high_contrast`, `large_targets` and `text_percent` are read.
 //! The file belongs to the shell, which validates the rest; anything missing or malformed here
-//! falls back to the shell's defaults, and a broken file never stops the app.
+//! falls back to the shell's defaults, and a broken file never stops a program.
+use floaters_desktop::dirs;
 use serde::Deserialize;
 use std::{io::Read, path::Path};
-use thornyui_app::thornyui::{Accent, Theme, ThemeOptions, Transparency};
+use thornyui::{Accent, Theme, ThemeOptions, Transparency};
 
 /// The shell's accent when `shell.toml` sets none.
 pub const DEFAULT_ACCENT: u32 = 0xe1_a042;
-/// The shell refuses larger files, and so does this reader.
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// Largest accepted `shell.toml`, in bytes.
+pub const MAX_FILE_BYTES: usize = 256 * 1024;
 
-/// The appearance preferences the app follows.
+/// The appearance preferences every Floaters window follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
     /// Accent as `0xRRGGBB`.
@@ -54,21 +55,17 @@ impl Appearance {
     /// Reads `$XDG_CONFIG_HOME/floaters/shell.toml`, else `~/.config/floaters/shell.toml`.
     /// Blocks on one bounded file read.
     pub fn load() -> Self {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")));
-        base.map_or_else(Self::default, |base| {
-            Self::read(&base.join("floaters/shell.toml"))
-        })
+        dirs::shell_settings().map_or_else(Self::default, |path| Self::read(&path))
     }
 
     fn read(path: &Path) -> Self {
         let mut text = String::new();
-        let read = std::fs::File::open(path)
-            .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text));
+        let read = std::fs::File::open(path).and_then(|file| {
+            file.take(MAX_FILE_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        });
         match read {
-            Ok(_) if text.len() as u64 <= MAX_FILE_BYTES => Self::parse(&text),
+            Ok(_) if text.len() <= MAX_FILE_BYTES => Self::parse(&text),
             Ok(_) => {
                 tracing::warn!(path = %path.display(), "shell.toml is too large; using the default look");
                 Self::default()
@@ -119,8 +116,8 @@ impl Appearance {
     }
 }
 
-/// Parses `#RRGGBB`, as the shell does.
-fn parse_color(text: &str) -> Option<u32> {
+/// Parses `#RRGGBB`.
+pub fn parse_color(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#')?;
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;

@@ -100,9 +100,10 @@ Programs live in `apps/`, the libraries they share in `crates/`, and developer t
 | `apps/ctl` | `floatersctl` | `floatersctl` command-line client |
 | `crates/core` | `floaters-core` | Window state, focus, stacking, snapping, workspaces, geometry |
 | `crates/vulkan` | `floaters-vulkan` | Vulkan renderer, adaptive compute/graphics composition, layer blur, buffer import |
-| `crates/ipc` | `floaters-ipc` | Versioned JSON IPC protocol |
+| `crates/ipc` | `floaters-ipc` | Versioned JSON IPC protocol, its client, and output arrangement rules |
 | `crates/protocols` | `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |
-| `crates/desktop` | `floaters-desktop` | Application icon lookup |
+| `crates/desktop` | `floaters-desktop` | XDG directories, desktop entries, and application icons |
+| `crates/ui` | `floaters-ui` | Key translation, CPU-drawn frames, and the shell appearance settings other windows follow |
 | `tools/latency` | `floaters-latency` | Latency probe, capture and load generators |
 | `tools/test-clients` | `floaters-test-clients` | Wayland clients the smoke tests run |
 

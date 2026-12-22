@@ -19,7 +19,6 @@ use handlers::describe_output;
 
 use self::{
     gpu::Gpu,
-    input::Modifiers,
     surface::{Scale, Surface},
 };
 use crate::{
@@ -70,6 +69,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thornyui::{Glyphs, Image, Rect, Rgba, TextSystem};
+use thornyui_widgets::Modifiers;
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     backend::ObjectId,
@@ -280,7 +280,7 @@ impl BackgroundTasks {
 struct ActiveDrag {
     source: DragSource,
     icon_surface: WlSurface,
-    _icon_buffers: Option<gpu::SoftwareBuffers>,
+    _icon_buffers: floaters_ui::shm::Buffers,
 }
 
 impl Drop for ActiveDrag {

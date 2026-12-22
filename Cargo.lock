@@ -1216,10 +1216,10 @@ version = "0.21.6-dev"
 dependencies = [
  "anyhow",
  "floaters-ipc",
+ "floaters-ui",
  "serde",
  "serde_json",
  "thornyui-app",
- "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1273,6 +1273,7 @@ dependencies = [
  "floaters-desktop",
  "floaters-ipc",
  "floaters-protocols",
+ "floaters-ui",
  "futures-lite",
  "image",
  "libpulse-binding",
@@ -1310,6 +1311,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "floaters-ui"
+version = "0.21.6-dev"
+dependencies = [
+ "floaters-desktop",
+ "serde",
+ "smithay-client-toolkit 0.20.0",
+ "thiserror 2.0.21",
+ "thornyui",
+ "thornyui-widgets",
+ "toml_edit",
+ "tracing",
+ "wayland-client",
+]
+
+[[package]]
 name = "floaters-vulkan"
 version = "0.21.6-dev"
 dependencies = [
@@ -1337,6 +1353,7 @@ dependencies = [
  "cc",
  "floaters-desktop",
  "floaters-protocols",
+ "floaters-ui",
  "futures-lite",
  "getrandom 0.3.4",
  "hkdf",

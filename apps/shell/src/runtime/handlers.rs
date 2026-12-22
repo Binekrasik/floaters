@@ -3,7 +3,7 @@ use super::{
     DisplayId, DisplayInfo, RuntimeState, SurfaceId,
     context::{ShellContext, TRAY_DRAG_MIME},
     input,
-    input::{DragEvent, KeyEvent, Modifiers, PointerButton, PointerEvent},
+    input::{DragEvent, KeyEvent, PointerButton, PointerEvent},
     surface::Scale,
 };
 use smithay_client_toolkit::{
@@ -441,7 +441,7 @@ impl KeyboardHandler for RuntimeState {
         _: u32,
     ) {
         if let Some(seat) = self.keyboard_seat(keyboard) {
-            self.inner.seats[seat].modifiers = Modifiers::from(modifiers);
+            self.inner.seats[seat].modifiers = floaters_ui::keys::modifiers(modifiers);
         }
     }
 

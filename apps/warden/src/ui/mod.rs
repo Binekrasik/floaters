@@ -46,6 +46,7 @@ use anyhow::{Context as _, Result};
 use floaters_protocols::client::{
     floaters_prompt_manager_v1::FloatersPromptManagerV1, floaters_prompt_v1::FloatersPromptV1,
 };
+use floaters_ui::shm::{self, Buffers};
 use smithay_client_toolkit::{
     compositor::CompositorState,
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
@@ -66,7 +67,7 @@ use smithay_client_toolkit::{
             window::{Window, WindowDecorations},
         },
     },
-    shm::{Shm, slot::SlotPool},
+    shm::Shm,
 };
 use std::{
     collections::HashSet,
@@ -76,17 +77,13 @@ use std::{
 };
 use thornyui_app::{
     AppHost, HostOptions, HostRequest, Input, LayerSettings, Size, WindowAction, WindowId,
-    thornyui::{
-        Rgba, Scene, TextSystem,
-        software::{ChannelOrder, render_into},
-    },
+    thornyui::{Rgba, Scene, TextSystem},
 };
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
     protocol::{
-        wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_shm, wl_surface::WlSurface,
-        wl_touch::WlTouch,
+        wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_surface::WlSurface, wl_touch::WlTouch,
     },
 };
 
@@ -210,7 +207,7 @@ struct Active {
     /// The logical size last asked for.
     requested: (u32, u32),
     scale: i32,
-    pool: Option<SlotPool>,
+    buffers: Buffers,
     frame_pending: bool,
     needs_draw: bool,
     presented: bool,
@@ -227,7 +224,7 @@ struct ActivePicker {
     /// The content's logical size, the card and its shadow margin.
     requested: (u32, u32),
     scale: i32,
-    pool: Option<SlotPool>,
+    buffers: Buffers,
     frame_pending: bool,
     needs_draw: bool,
 }
@@ -338,7 +335,7 @@ impl Runtime {
             size: None,
             requested: (dialog_width(), INITIAL_HEIGHT),
             scale: 1,
-            pool: None,
+            buffers: Buffers::default(),
             frame_pending: false,
             needs_draw: true,
             presented: false,
@@ -441,7 +438,7 @@ impl Runtime {
             size: None,
             requested: (width, INITIAL_HEIGHT),
             scale: 1,
-            pool: None,
+            buffers: Buffers::default(),
             frame_pending: false,
             needs_draw: true,
         });
@@ -593,13 +590,22 @@ impl Runtime {
         let mut scene = Scene::new(scale as f32);
         active.host.paint(WindowId::MAIN, &mut scene);
         active.host.end_frame();
-        if !commit_frame(shm, &qh, active, &scene, (pixel_width, pixel_height), scale) {
-            // Retrying at once would fail the same way; the next change draws again.
-            active.needs_draw = false;
+        let surface = active.layer.wl_surface();
+        let pixels = (pixel_width, pixel_height);
+        let drawn = commit_frame(
+            shm,
+            &qh,
+            surface,
+            &mut active.buffers,
+            &scene,
+            pixels,
+            scale,
+        );
+        active.needs_draw = drawn == Drawn::Later;
+        if drawn != Drawn::Committed {
             return;
         }
         active.frame_pending = true;
-        active.needs_draw = false;
         if !active.presented {
             active.presented = true;
             if let Some(prompt) = &active.prompt {
@@ -659,20 +665,19 @@ impl Runtime {
         let mut scene = Scene::new(scale as f32);
         picker.host.paint(WindowId::MAIN, &mut scene);
         picker.host.end_frame();
-        if !commit_surface_frame(
+        let surface = picker.window.wl_surface();
+        let pixels = (pixel_width, pixel_height);
+        let drawn = commit_frame(
             shm,
             &qh,
-            picker.window.wl_surface(),
-            &mut picker.pool,
+            surface,
+            &mut picker.buffers,
             &scene,
-            (pixel_width, pixel_height),
+            pixels,
             scale,
-        ) {
-            picker.needs_draw = false;
-            return;
-        }
-        picker.frame_pending = true;
-        picker.needs_draw = false;
+        );
+        picker.needs_draw = drawn == Drawn::Later;
+        picker.frame_pending = drawn == Drawn::Committed;
     }
 
     fn input(&mut self, input: Input) {
@@ -708,96 +713,38 @@ impl Runtime {
     }
 }
 
-/// Draws `scene` into a shared memory buffer of `pixel_width` by `pixel_height` and commits it to
-/// `surface`. Returns whether a frame went out.
-fn commit_surface_frame(
-    shm: &Shm,
-    qh: &QueueHandle<Runtime>,
-    surface: &WlSurface,
-    pool_slot: &mut Option<SlotPool>,
-    scene: &Scene,
-    (pixel_width, pixel_height): (u32, u32),
-    scale: i32,
-) -> bool {
-    let Some(stride) = pixel_width.checked_mul(4) else {
-        return false;
-    };
-    let Some(len) = usize::try_from(stride)
-        .ok()
-        .zip(usize::try_from(pixel_height).ok())
-        .and_then(|(stride, height)| stride.checked_mul(height))
-    else {
-        return false;
-    };
-    let pool = match pool_slot {
-        Some(pool) => pool,
-        None => match SlotPool::new(len, shm) {
-            Ok(pool) => pool_slot.insert(pool),
-            Err(error) => {
-                tracing::warn!(%error, "create a shared memory pool");
-                return false;
-            }
-        },
-    };
-    let (Ok(width_i32), Ok(height_i32), Ok(stride_i32)) = (
-        i32::try_from(pixel_width),
-        i32::try_from(pixel_height),
-        i32::try_from(stride),
-    ) else {
-        return false;
-    };
-    let (buffer, canvas) =
-        match pool.create_buffer(width_i32, height_i32, stride_i32, wl_shm::Format::Argb8888) {
-            Ok(created) => created,
-            Err(error) => {
-                tracing::warn!(%error, "create a shared memory buffer");
-                return false;
-            }
-        };
-    // The pool rounds slots up to 64 bytes, and the renderer takes exactly one frame's pixels.
-    let Some(canvas) = canvas.get_mut(..len) else {
-        tracing::warn!(len, "the shared memory slot is smaller than the frame");
-        return false;
-    };
-    if !render_into(
-        scene,
-        pixel_width,
-        pixel_height,
-        Rgba::TRANSPARENT,
-        canvas,
-        ChannelOrder::Bgra,
-    ) {
-        tracing::warn!(pixel_width, pixel_height, "draw the dialog");
-        return false;
-    }
-    surface.set_buffer_scale(scale);
-    surface.damage_buffer(0, 0, width_i32, height_i32);
-    surface.frame(qh, surface.clone());
-    if let Err(error) = buffer.attach_to(surface) {
-        tracing::warn!(%error, "attach the dialog buffer");
-        return false;
-    }
-    surface.commit();
-    true
+/// What [`commit_frame`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drawn {
+    Committed,
+    /// The compositor holds every buffer; releasing one wakes the event loop.
+    Later,
+    /// Trying again would fail the same way, so the next change draws.
+    Failed,
 }
 
+/// Draws `scene` at `pixels`, commits it to `surface` and asks for a frame callback.
 fn commit_frame(
     shm: &Shm,
     qh: &QueueHandle<Runtime>,
-    active: &mut Active,
+    surface: &WlSurface,
+    buffers: &mut Buffers,
     scene: &Scene,
-    size: (u32, u32),
+    pixels: (u32, u32),
     scale: i32,
-) -> bool {
-    commit_surface_frame(
-        shm,
-        qh,
-        active.layer.wl_surface(),
-        &mut active.pool,
-        scene,
-        size,
-        scale,
-    )
+) -> Drawn {
+    match buffers.attach(shm, surface, pixels, scene, Rgba::TRANSPARENT) {
+        Ok(()) => {}
+        Err(shm::Error::Busy) => return Drawn::Later,
+        Err(error) => {
+            tracing::warn!(%error, "draw a dialog frame");
+            return Drawn::Failed;
+        }
+    }
+    surface.set_buffer_scale(scale);
+    surface.frame(qh, surface.clone());
+    surface.commit();
+    Drawn::Committed
 }
 
 /// Gives the picker window the geometry of its card inside the `size` surface, shadow margin

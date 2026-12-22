@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "apps/compositor", "apps/ctl", "apps/display-settings", "apps/shell", "apps/warden",
-    "crates/core", "crates/desktop", "crates/ipc", "crates/protocols", "crates/vulkan",
+    "crates/core", "crates/desktop", "crates/ipc", "crates/protocols", "crates/ui", "crates/vulkan",
     "tools/latency", "tools/test-clients",
 ]
 resolver = "3"
@@ -23,6 +23,7 @@ floaters-core = { path = "crates/core" }
 floaters-desktop = { path = "crates/desktop" }
 floaters-ipc = { path = "crates/ipc" }
 floaters-protocols = { path = "crates/protocols" }
+floaters-ui = { path = "crates/ui" }
 floaters-vulkan = { path = "crates/vulkan" }
 
 # One revision for every ThornyUI crate, so their types match.

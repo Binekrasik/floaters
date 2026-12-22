@@ -12,7 +12,6 @@
 //! - [`apply`]: what OK, Cancel and Apply do while a change is on its way.
 //! - [`app`]: the window.
 pub mod app;
-pub mod appearance;
 pub mod apply;
 pub mod arrangement;
 pub mod dropdown;

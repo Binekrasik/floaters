@@ -1,10 +1,11 @@
 //! Per-surface Wayland state: layer role, wgpu/software target, scaling, private protocols,
 //! frame deduplication and AT-SPI adapter.
-use super::gpu::{SoftwareBuffers, Target};
+use super::gpu::Target;
 use crate::{
     runtime::surface_protocols::{NamedSession, SessionName, SurfaceEffects},
     ui::a11y::SurfaceA11y,
 };
+use floaters_ui::shm::Buffers;
 use smithay_client_toolkit::shell::{WaylandSurface, wlr_layer::LayerSurface};
 use std::time::Instant;
 use thornyui::{Rect, Rgba, Scene};
@@ -80,7 +81,7 @@ pub(super) enum LastSessionName {
 )]
 pub(super) struct Surface {
     pub(super) target: Option<Target>,
-    pub(super) software: Option<SoftwareBuffers>,
+    pub(super) software: Buffers,
     pub(super) effects: Option<SurfaceEffects>,
     pub(super) session_name: Option<SessionName>,
     /// Last session name sent to the compositor, so unchanged frames skip re-sending and repainting.
@@ -140,7 +141,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         self.target = None;
-        self.software = None;
+        self.software = Buffers::default();
         self.effects = None;
         self.session_name = None;
         if let Some(viewport) = self.viewport.take() {

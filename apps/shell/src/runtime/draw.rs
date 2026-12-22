@@ -1,13 +1,15 @@
 //! Painting dirty surfaces and presenting them.
 use super::{
     InputRegionUpdate, PaintOutput, RuntimeState, SessionNameUpdate, SurfaceId,
-    gpu::{Presented, present_software},
+    gpu::Presented,
     surface,
     surface::{AppliedScale, Scale, Surface},
 };
+use floaters_ui::shm;
 use smithay_client_toolkit::{
     compositor::{CompositorState, Region as WlRegion},
     shell::WaylandSurface,
+    shm::Shm,
 };
 use std::time::{Duration, Instant};
 use thornyui::{Rect, Rgba, Scene};
@@ -184,14 +186,7 @@ impl RuntimeState {
             }
             Presented::No => {
                 if self.gpu.is_unusable()
-                    && present_software(
-                        &mut surface.software,
-                        &self.inner.globals.shm,
-                        surface.layer.wl_surface(),
-                        physical,
-                        &scene,
-                        clear,
-                    )
+                    && draw_software(surface, &self.inner.globals.shm, physical, &scene, clear)
                 {
                     finish_presented(surface, scene, clear, physical);
                     DrawOutcome::Presented
@@ -203,6 +198,31 @@ impl RuntimeState {
                     DrawOutcome::Skipped
                 }
             }
+        }
+    }
+}
+
+/// Draws `scene` with the CPU and commits it. Returns whether a frame went out.
+fn draw_software(
+    surface: &mut Surface,
+    shm: &Shm,
+    physical: (u32, u32),
+    scene: &Scene,
+    clear: Rgba,
+) -> bool {
+    let wl_surface = surface.layer.wl_surface();
+    match surface
+        .software
+        .attach(shm, wl_surface, physical, scene, clear)
+    {
+        Ok(()) => {
+            wl_surface.commit();
+            true
+        }
+        Err(shm::Error::Busy) => false,
+        Err(error) => {
+            eprintln!("floaters-shell: draw with the CPU: {error}");
+            false
         }
     }
 }

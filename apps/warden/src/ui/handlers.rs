@@ -347,7 +347,7 @@ impl KeyboardHandler for Runtime {
         _: u32,
         event: SctkKeyEvent,
     ) {
-        self.input(Input::Key(keys::key_event(
+        self.input(Input::Key(floaters_ui::keys::key_event(
             &event,
             true,
             false,
@@ -363,7 +363,7 @@ impl KeyboardHandler for Runtime {
         _: u32,
         event: SctkKeyEvent,
     ) {
-        self.input(Input::Key(keys::key_event(
+        self.input(Input::Key(floaters_ui::keys::key_event(
             &event,
             true,
             true,
@@ -379,7 +379,7 @@ impl KeyboardHandler for Runtime {
         _: u32,
         event: SctkKeyEvent,
     ) {
-        self.input(Input::Key(keys::key_event(
+        self.input(Input::Key(floaters_ui::keys::key_event(
             &event,
             false,
             false,
@@ -397,7 +397,7 @@ impl KeyboardHandler for Runtime {
         _: RawModifiers,
         layout: u32,
     ) {
-        self.modifiers = keys::modifiers(modifiers);
+        self.modifiers = floaters_ui::keys::modifiers(modifiers);
         let changed = self.caps_lock != modifiers.caps_lock || self.layout != layout;
         self.caps_lock = modifiers.caps_lock;
         self.layout = layout;

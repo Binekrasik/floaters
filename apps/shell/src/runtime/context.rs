@@ -3,16 +3,16 @@ use super::{
     ActiveDrag, BackgroundResult, DisplayId, DisplayInfo, LayerSpec, RuntimeInner, SurfaceId,
     TimerAction, TimerEntry, TimerId,
     draw::apply_input_region,
-    gpu::present_drag_icon,
     surface,
     surface::{AppliedScale, Frames, Scale, Surface},
 };
+use floaters_ui::shm::Buffers;
 use smithay_client_toolkit::shell::WaylandSurface;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use thornyui::{Bounds, Image, Rect, Scene, TextSystem, geometry::coordinate};
+use thornyui::{Bounds, Image, Rect, Rgba, Scene, TextSystem, geometry::coordinate};
 use wayland_client::{Proxy, protocol::wl_data_device_manager::DndAction};
 
 /// Private MIME type for internal tray-icon drag-and-drop operations.
@@ -93,7 +93,7 @@ impl ShellContext<'_> {
             id,
             Surface {
                 target: None,
-                software: None,
+                software: Buffers::default(),
                 effects,
                 session_name,
                 last_session_name: surface::LastSessionName::Unset,
@@ -266,13 +266,18 @@ impl ShellContext<'_> {
         scene.image(Bounds::new(0.0, 0.0, size, size), icon, 1.0);
         icon_surface.set_buffer_scale(i32::try_from(scale).unwrap_or(2));
         let half = i32::try_from(logical_size / 2).unwrap_or(8);
-        let buffers = present_drag_icon(
+        let mut buffers = Buffers::default();
+        match buffers.attach_at(
             &self.inner.globals.shm,
             &icon_surface,
             (physical, physical),
             (-half, -half),
             &scene,
-        );
+            Rgba::TRANSPARENT,
+        ) {
+            Ok(()) => icon_surface.commit(),
+            Err(error) => eprintln!("floaters-shell: draw the drag icon: {error}"),
+        }
         self.inner.active_drag = Some(ActiveDrag {
             source,
             icon_surface,

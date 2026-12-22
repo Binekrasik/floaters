@@ -5,10 +5,10 @@
 //! scene. Each frame the owner rebuilds the view from its own state with [`WidgetHost::view`],
 //! and the [`Ui`] keeps hover, focus, scroll positions, carets and running animations across the
 //! rebuilds.
-use crate::runtime::input::{KeyEvent, Modifiers, PointerEvent};
+use crate::runtime::input::{KeyEvent, PointerEvent};
 use std::time::Instant;
 use thornyui::{Bounds, Scene, TextSystem, Theme};
-use thornyui_widgets::{Element, Input, Size, Ui, Unhandled, WindowKind, WindowState};
+use thornyui_widgets::{Element, Input, Modifiers, Size, Ui, Unhandled, WindowKind, WindowState};
 
 /// What one painted frame of a [`WidgetHost`] still needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,8 +97,7 @@ impl<M: 'static> WidgetHost<M> {
     pub(crate) fn key(&mut self, event: &KeyEvent, text: &mut TextSystem) -> Option<Unhandled> {
         if event.modifiers != self.modifiers {
             self.modifiers = event.modifiers;
-            self.ui
-                .input(Input::Modifiers(event.modifiers.widget()), text);
+            self.ui.input(Input::Modifiers(event.modifiers), text);
         }
         self.ui.input(Input::Key(event.widget.clone()), text)
     }
@@ -156,7 +155,6 @@ impl<M: 'static> WidgetHost<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::input::Modifiers;
     use thornyui::{Theme, ThemeOptions};
     use thornyui_widgets::{Key, KeyEvent as WidgetKey, WidgetExt, widgets::text_input};
 

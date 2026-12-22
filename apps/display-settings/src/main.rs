@@ -10,9 +10,9 @@
 use anyhow::{Context as _, Result, bail};
 use floaters_display::{
     app::{DisplaySettings, Source, window},
-    appearance::Appearance,
     model::Topology,
 };
+use floaters_ui::appearance::Appearance;
 use std::{collections::BTreeMap, io::Read, path::Path};
 
 const USAGE: &str = "floaters-display-settings [--fixture PATH]";

@@ -209,7 +209,7 @@ When `Xwayland` is on `PATH`, Floaters starts a private rootless X server by def
 
 ## Private IPC (`floatersctl`)
 
-Floaters creates an owner-only Unix socket beside its Wayland socket (`$XDG_RUNTIME_DIR/<WAYLAND_DISPLAY>.floaters-ipc`). Version 1 handles desktop queries and window actions; version 2 handles live configuration (see [configuration.md](configuration.md#command-line-client)).
+Floaters creates an owner-only Unix socket beside its Wayland socket (`$XDG_RUNTIME_DIR/<WAYLAND_DISPLAY>.floaters-ipc`). Clients, including the shell, connect to `FLOATERS_SOCKET` instead when it is set. Version 1 handles desktop queries and window actions; version 2 handles live configuration (see [configuration.md](configuration.md#command-line-client)).
 
 ```sh
 ./target/release/floatersctl --socket "$XDG_RUNTIME_DIR/wayland-floaters.floaters-ipc" snapshot

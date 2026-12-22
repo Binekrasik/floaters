@@ -6,7 +6,6 @@
 //! compositor commits, refuses or reverts them. With `--fixture`, a canned description stands in
 //! for the compositor and Apply takes effect at once.
 use crate::{
-    appearance::Appearance,
     apply::{Action, Flow, Phase},
     arrangement::{self, arrangement},
     dropdown::{dropdown, list_layer},
@@ -14,6 +13,7 @@ use crate::{
     model::{Display, Model, Resolution, Topology, refresh_labels},
 };
 use floaters_ipc::outputs::{Support, Transform};
+use floaters_ui::appearance::Appearance;
 use std::{
     path::PathBuf,
     sync::Arc,

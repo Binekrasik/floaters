@@ -32,6 +32,7 @@ base64 = "0.22"
 cbc = { version = "0.1", features = ["std"] }
 floaters-desktop.workspace = true
 floaters-protocols = { workspace = true, features = ["client"] }
+floaters-ui.workspace = true
 futures-lite.workspace = true
 getrandom = "0.3"
 hkdf = "0.12"

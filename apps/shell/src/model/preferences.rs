@@ -4,7 +4,8 @@
 //! into the validated [`Preferences`], so the rest of the shell trusts its fields. Every list and
 //! string is bounded. A file that fails validation changes nothing, and [`save_atomically`] writes
 //! through a synced temporary file, so a crash never leaves a torn file behind.
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
+use floaters_ui::appearance::{self, DEFAULT_ACCENT};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -17,7 +18,7 @@ use thornyui::{Accent, Direction, ThemeOptions, Transparency};
 /// Schema version this shell reads and writes.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// Largest accepted file, in bytes.
-pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = appearance::MAX_FILE_BYTES;
 pub(crate) const MAX_PINS: usize = 128;
 /// Tray icons remembered in each of the taskbar's and the drawer's orders.
 pub(crate) const MAX_TRAY_ITEMS: usize = 128;
@@ -164,7 +165,7 @@ impl Default for Preferences {
             reduced_motion: false,
             large_targets: false,
             text_percent: 100,
-            accent: 0xe1_a042,
+            accent: DEFAULT_ACCENT,
             language: "auto".to_owned(),
             taskbar_scope: TaskbarScope::Output,
             hour_cycle: HourCycle::Locale,
@@ -265,7 +266,7 @@ impl Default for AppearanceSection {
             reduced_motion: false,
             large_targets: false,
             text_percent: 100,
-            accent: "#e1a042".to_owned(),
+            accent: color_text(DEFAULT_ACCENT),
             language: "auto".to_owned(),
         }
     }
@@ -444,15 +445,16 @@ fn wallpaper_spec(spec: WallpaperSpec) -> Result<WallpaperSpec> {
 }
 
 /// Parses `#RRGGBB`.
+///
+/// # Errors
+/// When `text` has another form.
 pub(crate) fn parse_color(text: &str) -> Result<u32> {
-    let Some(hex) = text.strip_prefix('#') else {
-        bail!("colors use the form #RRGGBB");
-    };
-    ensure!(
-        hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()),
-        "colors use the form #RRGGBB"
-    );
-    u32::from_str_radix(hex, 16).context("colors use the form #RRGGBB")
+    appearance::parse_color(text).context("colors use the form #RRGGBB")
+}
+
+/// `color` as [`parse_color`] reads it.
+fn color_text(color: u32) -> String {
+    format!("#{:06x}", color & 0xff_ffff)
 }
 
 /// Serializes valid preferences to the file's text.
@@ -479,7 +481,7 @@ pub(crate) fn to_text(preferences: &Preferences) -> Result<String> {
             reduced_motion: preferences.reduced_motion,
             large_targets: preferences.large_targets,
             text_percent: preferences.text_percent,
-            accent: format!("#{:06x}", preferences.accent & 0xff_ffff),
+            accent: color_text(preferences.accent),
             language: preferences.language.clone(),
         },
         clock: ClockSection {
