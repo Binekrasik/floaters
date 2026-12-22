@@ -1,9 +1,14 @@
 //! Wayland WSI ownership. Acquire never waits; each swapchain image owns its present semaphore.
 pub(in crate::ffi) mod presenter;
 
-use super::{Device, Engine, Flight, Image, Instance, color_range};
-use crate::Error;
-use crate::PresentationWindow;
+use super::{
+    Engine,
+    barrier::color_range,
+    device::{Device, Instance},
+    flight::Flight,
+    image::Image,
+};
+use crate::{Error, PresentationWindow};
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smithay::backend::allocator::Fourcc;
@@ -251,7 +256,7 @@ impl WindowState {
         } else {
             capabilities.current_extent
         };
-        super::pixel_len(extent.width, extent.height)?;
+        super::formats::pixel_len(extent.width, extent.height)?;
         if extent.width == 0 || extent.height == 0 {
             return Err(Error::Busy);
         }

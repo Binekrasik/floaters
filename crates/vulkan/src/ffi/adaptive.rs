@@ -21,7 +21,7 @@
 //! advantage when little is at stake. Every switch doubles the cost of the next one, which
 //! halves again every [`COST_HALF_LIFE`], so loads that make each lane look better while the
 //! other is in use settle on one.
-use super::{Device, WAIT_NS};
+use super::{WAIT_NS, device::Device};
 use crate::Error;
 use ash::vk;
 use std::{
@@ -224,7 +224,8 @@ impl ProbePipeline {
                 None,
             )
         }?;
-        let module = super::shader(device, include_bytes!("../../shaders/spirv/probe.comp.spv"))?;
+        let module =
+            super::pipelines::shader(device, include_bytes!("../../shaders/spirv/probe.comp.spv"))?;
         let info = [vk::ComputePipelineCreateInfo::default()
             .stage(
                 vk::PipelineShaderStageCreateInfo::default()
@@ -333,7 +334,7 @@ impl Probe {
         }?;
         // SAFETY: The buffer is live and unbound.
         let requirements = unsafe { device.raw.get_buffer_memory_requirements(probe.buffer) };
-        let index = super::memory_type(
+        let index = super::image::memory_type(
             device,
             requirements.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,

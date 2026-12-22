@@ -23,8 +23,12 @@
 //!
 //! Each flight owns its scratch images, grows them on demand and keeps them for reuse.
 use super::{
-    Composition, Device, Draw, Engine, Error, Flight, Image, Role, RoundedMask, barrier,
-    color_layers, create_image, memory_type, shader, target_layout,
+    Composition, Draw, Engine, Error, RoundedMask,
+    barrier::{barrier, color_layers},
+    device::Device,
+    flight::Flight,
+    image::{Image, Role, create_image, memory_type, target_layout},
+    pipelines::shader,
 };
 use ash::vk;
 use smithay::backend::{allocator::Fourcc, renderer::TextureFilter};
@@ -980,7 +984,7 @@ pub(super) fn clear_captures(flight: &mut Flight, draws: &[Draw]) {
                 capture.raw,
                 destination,
                 &clear,
-                &[super::color_range()],
+                &[super::barrier::color_range()],
             );
         };
         transition(flight, capture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -1086,7 +1090,7 @@ fn create_scratch(
                 .image(image.raw)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(format)
-                .subresource_range(super::color_range()),
+                .subresource_range(super::barrier::color_range()),
             None,
         )
     }?;

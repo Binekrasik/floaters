@@ -8,7 +8,7 @@
 //! dispatches only the tiles it has commands for. GPU work therefore scales with the
 //! commands each tile needs rather than with tiles times batch length. Encoding allocates
 //! and never touches Vulkan handles.
-use super::{Draw, Image, RoundedMask};
+use super::{Draw, RoundedMask, image::Image};
 use crate::Error;
 use smithay::backend::renderer::TextureFilter;
 use std::{collections::HashMap, hash::Hash, ops::Range, rc::Rc};
@@ -480,7 +480,7 @@ impl Coverage {
         }
         match image {
             None => Self::Opaque,
-            Some(image) if super::opaque_format(image.format) => Self::Opaque,
+            Some(image) if super::formats::opaque_format(image.format) => Self::Opaque,
             Some(_) => Self::OpaqueRegions,
         }
     }
