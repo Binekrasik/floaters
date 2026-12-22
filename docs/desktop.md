@@ -73,6 +73,8 @@ Interrupted transitions continue from their current visual state, and hit testin
 
 Layouts load from `XKB_DEFAULT_*`, then `/etc/vconsole.conf`, then `/etc/X11/xorg.conf.d/00-keyboard.conf`, and can be overridden live in `[keyboard]` in `config.toml`. `Super+Space` and `Super+Shift+Space` cycle layouts in most-recently-used order, showing a centered popup while `Super` is held when `--shell` is active. With a single layout, `Super+Space` passes through to the focused app.
 
+`Caps Lock` turns on and off the moment the key is pressed. When a press turns it off, apps see the key released immediately, even while it is still held. The Caps, Num and Scroll Lock LEDs of all connected keyboards follow the compositor's state.
+
 ## Companion shell (`floaters-shell`)
 
 Pass `--shell` to start `floaters-shell` alongside the compositor. Without `--shell`, Floaters starts `floaters-shell --switcher-only` so `Alt+Tab` still renders themed chrome without mapping a taskbar or reserving screen space. You can also launch or restart the shell manually against a running compositor:

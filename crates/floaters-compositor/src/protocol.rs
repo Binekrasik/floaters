@@ -310,6 +310,8 @@ pub(crate) struct State {
     pub(crate) native_session: Option<smithay::backend::session::libseat::LibSeatSession>,
     pub(crate) native_input: Option<smithay::backend::libinput::LibinputInputBackend>,
     pub(crate) native_input_token: Option<RegistrationToken>,
+    /// The connected keyboards, whose lock LEDs follow the seat's keyboard state.
+    pub(crate) led_keyboards: Vec<smithay::reexports::input::Device>,
     pub(crate) deferred_acquires: Vec<DeferredAcquire>,
     pub(crate) input_pending: bool,
     pub(crate) clients_readable: bool,
@@ -332,6 +334,8 @@ pub(crate) struct State {
     pub(crate) last_caption_hover: Option<(WindowId, crate::actions::Action)>,
     pub(crate) title_bar_click: Option<crate::input::TitleBarClick>,
     pub(crate) shortcut_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// Held keys already reported as released, whose real release is dropped.
+    pub(crate) early_releases: std::collections::HashSet<smithay::backend::input::Keycode>,
     /// Repeats the volume key that was pressed last while it stays held.
     pub(crate) key_repeat: Option<RegistrationToken>,
     /// A Super key held since nothing else was pressed; its release opens Start.
@@ -496,6 +500,7 @@ impl State {
             native_session: None,
             native_input: None,
             native_input_token: None,
+            led_keyboards: Vec::new(),
             deferred_acquires: Vec::new(),
             input_pending: false,
             clients_readable: true,
@@ -520,6 +525,7 @@ impl State {
             last_caption_hover: None,
             title_bar_click: None,
             shortcut_keys: std::collections::HashSet::new(),
+            early_releases: std::collections::HashSet::new(),
             key_repeat: None,
             super_tap: None,
             consumed_buttons: std::collections::HashSet::new(),
@@ -2005,6 +2011,11 @@ impl SeatHandler for State {
                 .and_then(WaylandFocus::wl_surface)
                 .and_then(|surface| surface.client()),
         );
+    }
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, leds: smithay::input::keyboard::LedState) {
+        for keyboard in &mut self.led_keyboards {
+            keyboard.led_update(leds.into());
+        }
     }
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.client_cursor = image;

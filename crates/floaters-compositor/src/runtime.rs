@@ -432,6 +432,8 @@ fn register_native_sources(
                 Event::PauseSession => {
                     tracing::info!("pausing native session");
                     session_input.suspend();
+                    // Removal events are ignored while paused; resuming adds every device again.
+                    state.led_keyboards.clear();
                     for output in &mut backend.outputs {
                         output.cancel_prepared();
                     }

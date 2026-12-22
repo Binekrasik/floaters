@@ -286,8 +286,14 @@ impl State {
             return;
         }
         match event {
-            InputEvent::DeviceAdded { device } => self.configure_device(device),
+            InputEvent::DeviceAdded { device } => {
+                if device.has_capability(smithay::reexports::input::DeviceCapability::Keyboard) {
+                    self.add_led_keyboard(device.clone());
+                }
+                self.configure_device(device);
+            }
             InputEvent::DeviceRemoved { device } => {
+                self.led_keyboards.retain(|keyboard| *keyboard != device);
                 if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
                     self.remove_tablet(&TabletDescriptor::from(&device));
                 }
@@ -489,6 +495,14 @@ impl State {
         (position.x.is_finite() && position.y.is_finite()).then_some(position)
     }
 
+    /// Tracks a keyboard for LED updates and lights the LEDs of the locks already on.
+    fn add_led_keyboard(&mut self, mut device: smithay::reexports::input::Device) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            device.led_update(keyboard.led_state().into());
+        }
+        self.led_keyboards.push(device);
+    }
+
     fn configure_device(&self, mut device: smithay::reexports::input::Device) {
         let tap_fingers = device.config_tap_finger_count();
         if tap_fingers > 0 {
@@ -553,6 +567,11 @@ impl State {
         );
     }
 
+    /// Handles a key from any backend: runs shortcuts and forwards the rest to clients.
+    ///
+    /// XKB turns Caps Lock on when its key goes down but off only when it comes back up. A press
+    /// that turns it off is therefore followed by its release right away, and the real release is
+    /// dropped. Clients and Xwayland run their own XKB state, so they see the same early release.
     #[expect(
         clippy::too_many_lines,
         reason = "the keyboard filter and its shortcut, tap and modal handling share one closure"
@@ -563,6 +582,9 @@ impl State {
         state: KeyState,
         time: u32,
     ) {
+        if self.early_releases.remove(&keycode) && state == KeyState::Released {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -596,6 +618,8 @@ impl State {
         let layouts_open = self.keyboard_layouts.is_open();
         let mut layout_key = None;
         let mut volume_key = false;
+        let caps_was_on = keyboard.modifier_state().caps_lock;
+        let mut turns_caps_off = false;
         let action = keyboard.input(
             self,
             keycode,
@@ -610,6 +634,8 @@ impl State {
                         FilterResult::Forward
                     };
                 }
+                turns_caps_off = caps_was_on
+                    && key.modified_sym().raw() == smithay::input::keyboard::keysyms::KEY_Caps_Lock;
                 if isolated {
                     // Only VT and keyboard layout switching work over the lock screen or a
                     // prompt, and locking over a prompt; every other key goes to the lock
@@ -818,6 +844,10 @@ impl State {
         if tapped_super && self.taskbar_mapped() {
             self.publish_super_tap();
         }
+        if turns_caps_off {
+            self.keyboard_input(keycode, KeyState::Released, time);
+            self.early_releases.insert(keycode);
+        }
     }
 
     /// Runs `action` again and again until `keycode` is released or another volume key takes over.
@@ -852,6 +882,7 @@ impl State {
             }
         }
         self.shortcut_keys.clear();
+        self.early_releases.clear();
     }
     pub(crate) fn caption_hover(&self) -> Option<(WindowId, Action)> {
         caption_hover_from(self.pointer_target().as_ref())
@@ -2624,6 +2655,45 @@ mod tests {
             assert_eq!(action, Some(Some(Action::SwitchVt(vt))));
             state.keyboard_input((code + 8).into(), KeyState::Released, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn caps_lock_turns_on_and_off_on_press() -> anyhow::Result<()> {
+        const CAPS: u32 = 58 + 8;
+        let event_loop = EventLoop::<State>::try_new()?;
+        let display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let keyboard = state.seat.get_keyboard().expect("test keyboard");
+        let caps = || {
+            let on = keyboard.modifier_state().caps_lock;
+            assert_eq!(keyboard.led_state().caps, Some(on), "the LED follows");
+            on
+        };
+        for _ in 0..2 {
+            state.keyboard_input(CAPS.into(), KeyState::Pressed, 0);
+            assert!(caps(), "on when pressed");
+            state.keyboard_input(CAPS.into(), KeyState::Released, 0);
+            assert!(caps(), "still on when released");
+            state.keyboard_input(CAPS.into(), KeyState::Pressed, 0);
+            assert!(!caps(), "off when pressed again");
+            // Typing before the key comes back up is lowercase.
+            state.keyboard_input((30u32 + 8).into(), KeyState::Pressed, 0);
+            assert!(!caps());
+            state.keyboard_input((30u32 + 8).into(), KeyState::Released, 0);
+            state.keyboard_input(CAPS.into(), KeyState::Released, 0);
+            assert!(!caps(), "still off when released");
+            assert!(keyboard.pressed_keys().is_empty());
+        }
+
+        // Losing input while the key is down must not swallow a later release.
+        state.keyboard_input(CAPS.into(), KeyState::Pressed, 0);
+        state.keyboard_input(CAPS.into(), KeyState::Released, 0);
+        state.keyboard_input(CAPS.into(), KeyState::Pressed, 0);
+        state.release_keyboard_input();
+        state.keyboard_input(CAPS.into(), KeyState::Pressed, 0);
+        state.keyboard_input(CAPS.into(), KeyState::Released, 0);
+        assert!(caps() && keyboard.pressed_keys().is_empty());
         Ok(())
     }
 
