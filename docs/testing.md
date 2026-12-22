@@ -71,16 +71,6 @@ Most scripts accept `--release`, `--shell` (where applicable), and `--artifacts 
 | `scripts/chromium-tab-smoke.py` | `xdg_toplevel_drag_v1` tab detach, reinsert, and merge (`--browser` defaults to Helium) | `cage`, `grim`, Chromium/Helium |
 | `scripts/electron-drag-smoke.py` | Electron CSS drag/no-drag title bars and resizing (`--electron /path/to/electron`) | `cage`, `grim`, Electron, Xwayland |
 
-## Native DRM smoke test
-
-Run from an active local virtual terminal (takes control of the monitor):
-
-```sh
-python3 scripts/native-shell-smoke.py --release --max-refresh-rate
-```
-
-Checks taskbar mapping on every output, reserved work areas, a Vulkan client, clean shutdown, and console display/keyboard restoration.
-
 ## Latency and benchmark scripts
 
 - `python3 -I scripts/test_latency_pipeline.py` and `python3 -I scripts/test_baseline_165hz.py`: Unit tests for latency accounting and benchmark parsing.
