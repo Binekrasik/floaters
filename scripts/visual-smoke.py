@@ -523,8 +523,8 @@ class Session:
         self.wait_for(lambda: not self.layer("floaters-picker"), "Escape closing the shrunk picker")
 
     def check_menu_highlight(self):
-        # The pointer crosses the panel's padding, which is no row, on its way out. A highlight at
-        # rest has to fade then too, though no frame was on its way.
+        # A highlight at rest has to fade when the pointer moves off its row, whether onto the
+        # panel's padding, which is no row, or straight out of the menu.
         x, y, width, _ = self.layer("floaters-menu")["geometry"]
         right, row_y = x + width - MENU_SHADOW, y + MENU_SHADOW + 16
 
@@ -537,14 +537,13 @@ class Session:
 
         self.motion(600, 200)
         dark = brightness("shell-menu-dark")
-        self.motion(x + width // 2, row_y)
-        lit = brightness("shell-menu-lit")
-        assert lit > dark + 4, f"the hovered row did not light up: {dark} to {lit}"
-        self.motion(right - 2, row_y)
-        time.sleep(0.6)
-        self.motion(right + 4, row_y)
-        left = brightness("shell-menu-left")
-        assert abs(left - dark) < 1.5, f"the row stayed lit after the pointer left: {dark}, {lit}, {left}"
+        for name, target in (("padding", (right - 2, row_y)), ("outside", (600, 200))):
+            self.motion(x + width // 2, row_y)
+            lit = brightness(f"shell-menu-lit-{name}")
+            assert lit > dark + 4, f"the hovered row did not light up: {dark} to {lit}"
+            self.motion(*target)
+            left = brightness(f"shell-menu-{name}")
+            assert abs(left - dark) < 1.5, f"the row stayed lit with the pointer {name}: {dark}, {lit}, {left}"
 
     def check_window_menu(self, bar_y):
         # A right click on a server-drawn title bar opens the window menu at the pointer. Close

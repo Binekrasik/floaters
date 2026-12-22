@@ -309,6 +309,20 @@ impl MenuState {
             y - thornyui::geometry::coordinate(panel.y),
         )
     }
+
+    /// Moves the pointer onto row `hit`, or onto none: blank space in the panel or outside it.
+    ///
+    /// The pointer's selection follows it, while one made with the keyboard stays until the
+    /// pointer reaches a row. Returns whether the menu has to repaint.
+    fn point_at(&mut self, hit: Option<usize>) -> bool {
+        let before = (self.hovered, self.selected, self.keyboard);
+        self.hovered = hit;
+        if hit.is_some() || !self.keyboard {
+            self.selected = hit;
+            self.keyboard = false;
+        }
+        before != (self.hovered, self.selected, self.keyboard)
+    }
 }
 
 /// The tooltip shown above a taskbar control.
@@ -1217,29 +1231,16 @@ impl Shell {
             PointerEvent::Enter { x, y } | PointerEvent::Motion { x, y } => {
                 if let Some(menu) = self.menus.get_mut(level) {
                     let hit = menu.hit_row(x, y, &theme);
-                    let mut dirty = menu.hovered != hit;
-                    menu.hovered = hit;
-                    if let Some(index) = hit
-                        && (menu.selected != Some(index) || menu.keyboard)
-                    {
-                        menu.selected = Some(index);
-                        menu.keyboard = false;
-                        dirty = true;
-                    }
-                    if dirty {
+                    if menu.point_at(hit) {
                         cx.mark_dirty(menu.surface);
                     }
                 }
             }
             PointerEvent::Leave => {
-                if let Some(menu) = self.menus.get_mut(level) {
-                    let had_hover = menu.hovered.take().is_some();
-                    // A pointer selection follows the pointer out; a keyboard one stays. It can
-                    // outlive the hover, since the padding and separators are no row.
-                    let had_selection = !menu.keyboard && menu.selected.take().is_some();
-                    if had_hover || had_selection {
-                        cx.mark_dirty(menu.surface);
-                    }
+                if let Some(menu) = self.menus.get_mut(level)
+                    && menu.point_at(None)
+                {
+                    cx.mark_dirty(menu.surface);
                 }
             }
             PointerEvent::Press { button, x, y } => {
