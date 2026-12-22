@@ -1234,11 +1234,10 @@ impl Shell {
             PointerEvent::Leave => {
                 if let Some(menu) = self.menus.get_mut(level) {
                     let had_hover = menu.hovered.take().is_some();
-                    // A pointer selection follows the pointer out; a keyboard one stays.
-                    if !menu.keyboard {
-                        menu.selected = None;
-                    }
-                    if had_hover {
+                    // A pointer selection follows the pointer out; a keyboard one stays. It can
+                    // outlive the hover, since the padding and separators are no row.
+                    let had_selection = !menu.keyboard && menu.selected.take().is_some();
+                    if had_hover || had_selection {
                         cx.mark_dirty(menu.surface);
                     }
                 }

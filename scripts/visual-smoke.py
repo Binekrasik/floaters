@@ -30,6 +30,8 @@ SHELL_SETTLE = 1.0
 # application slots centred on the bar.
 START_X = 22
 SEARCH_X = 62
+# Transparent space around a menu's panel for its shadow, inside the menu's surface.
+MENU_SHADOW = 24
 
 
 def app_x(slot, count, width):
@@ -487,6 +489,7 @@ class Session:
         self.click(self.app_x(1, 2), bar_y, code=273)
         self.wait_for(lambda: self.layer("floaters-menu"), "group context menu")
         self.capture("shell-menu")
+        self.check_menu_highlight()
         focused = self.snapshot()["focused"]
         self.click(600, 200)
         self.wait_for(lambda: not self.layer("floaters-menu"), "outside click closing the menu")
@@ -518,6 +521,30 @@ class Session:
         self.capture("shell-picker-shrunk")
         self.combination(KEY_ESCAPE)
         self.wait_for(lambda: not self.layer("floaters-picker"), "Escape closing the shrunk picker")
+
+    def check_menu_highlight(self):
+        # The pointer crosses the panel's padding, which is no row, on its way out. A highlight at
+        # rest has to fade then too, though no frame was on its way.
+        x, y, width, _ = self.layer("floaters-menu")["geometry"]
+        right, row_y = x + width - MENU_SHADOW, y + MENU_SHADOW + 16
+
+        def brightness(name):
+            """The mean level of the first row's empty end."""
+            time.sleep(0.6)
+            self.capture(name)
+            with Image.open(self.artifacts / f"{name}.png").convert("L") as shot:
+                return ImageStat.Stat(shot.crop((right - 28, row_y - 6, right - 10, row_y + 6))).mean[0]
+
+        self.motion(600, 200)
+        dark = brightness("shell-menu-dark")
+        self.motion(x + width // 2, row_y)
+        lit = brightness("shell-menu-lit")
+        assert lit > dark + 4, f"the hovered row did not light up: {dark} to {lit}"
+        self.motion(right - 2, row_y)
+        time.sleep(0.6)
+        self.motion(right + 4, row_y)
+        left = brightness("shell-menu-left")
+        assert abs(left - dark) < 1.5, f"the row stayed lit after the pointer left: {dark}, {lit}, {left}"
 
     def check_window_menu(self, bar_y):
         # A right click on a server-drawn title bar opens the window menu at the pointer. Close
