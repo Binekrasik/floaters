@@ -60,8 +60,10 @@ def main():
         key(code, False)
 
     def typed():
-        return [line.split()[1] for line in (artifacts / "client.log").read_text().splitlines()
+        # The client may log the modifiers of a layout switch only after the next key was sent.
+        keys = [line.split()[1] for line in (artifacts / "client.log").read_text().splitlines()
                 if line.startswith("key ")]
+        return [key for key in keys if key not in ("Super_L", "Shift_L")]
 
     def type_two(expected):
         before = len(typed())
