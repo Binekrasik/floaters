@@ -1,10 +1,12 @@
 //! Bounded desktop-entry discovery, on a background executor. GIO handles desktop-file launch
 //! semantics. [`DirectoryStamp`] is a cheap, bounded fingerprint of the application directories.
-use anyhow::{Context, Result};
+use floaters_desktop::{
+    dirs,
+    entries::{self, Entry, Fields},
+};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -146,25 +148,9 @@ impl Catalog {
     }
 }
 
-/// Roots of the XDG application directories, user first.
-fn data_roots() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let local = std::env::var_os("XDG_DATA_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(".local/share")));
-    let mut roots: Vec<_> = local.into_iter().collect();
-    roots.extend(std::env::split_paths(
-        &std::env::var_os("XDG_DATA_DIRS")
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| "/usr/local/share:/usr/share".into()),
-    ));
-    roots
-}
-
 pub(crate) fn discover() -> Catalog {
     let mut apps = discover_in(
-        &data_roots(),
+        &dirs::data_dirs(),
         &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "Floaters".into()),
     );
     if let Ok(executable) = std::env::current_exe() {
@@ -188,48 +174,27 @@ pub(crate) fn discover() -> Catalog {
 
 /// Directory and file metadata used to detect catalog additions, removals and entry edits.
 ///
-/// Uses the discovery limits: 32 roots, 128 directories per root and 8,192 entries in total.
+/// Covers what [`entries::scan`] finds, within its limits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DirectoryStamp(Vec<(PathBuf, u128, u64)>);
 
 impl DirectoryStamp {
     /// Reads directory and entry metadata off the UI thread.
     pub(crate) fn read() -> Self {
-        Self::read_in(&data_roots())
+        Self::read_in(&dirs::data_dirs())
     }
 
-    fn read_in(roots: &[PathBuf]) -> Self {
-        let mut stamps = Vec::new();
-        let mut remaining = 8192usize;
-        for root in roots.iter().take(32).filter(|root| root.is_absolute()) {
-            let mut directories = VecDeque::from([root.join("applications")]);
-            let mut directory_budget = 128;
-            while let Some(directory) = directories.pop_front() {
-                if directory_budget == 0 || remaining == 0 {
-                    break;
-                }
-                directory_budget -= 1;
-                stamps.push(entry_stamp(directory.clone()));
-                let Ok(entries) = fs::read_dir(directory) else {
-                    continue;
-                };
-                for entry in entries.take(remaining).filter_map(Result::ok) {
-                    remaining = remaining.saturating_sub(1);
-                    let path = entry.path();
-                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) && directories.len() < 128
-                    {
-                        directories.push_back(path);
-                    } else if path
-                        .extension()
-                        .is_some_and(|extension| extension == "desktop")
-                    {
-                        stamps.push(entry_stamp(path));
-                    }
-                }
-            }
-        }
-        stamps.sort_by(|a, b| a.0.cmp(&b.0));
-        Self(stamps)
+    fn read_in(data_dirs: &[PathBuf]) -> Self {
+        let found = entries::scan(data_dirs);
+        let files = found.entries.into_iter().map(|entry| entry.path);
+        Self(
+            found
+                .directories
+                .into_iter()
+                .chain(files)
+                .map(entry_stamp)
+                .collect(),
+        )
     }
 }
 
@@ -244,67 +209,25 @@ fn entry_stamp(path: PathBuf) -> (PathBuf, u128, u64) {
     (path, modified, length)
 }
 
-fn discover_in(roots: &[PathBuf], desktop: &str) -> Vec<Application> {
-    let mut seen = HashSet::new();
-    let mut applications = Vec::new();
-    let mut remaining = 8192usize;
-    for root in roots.iter().take(32).filter(|root| root.is_absolute()) {
-        let root = root.join("applications");
-        let mut directories = VecDeque::from([root.clone()]);
-        let mut directory_budget = 128;
-        while let Some(directory) = directories.pop_front() {
-            if directory_budget == 0 || remaining == 0 {
-                break;
-            }
-            directory_budget -= 1;
-            let Ok(entries) = fs::read_dir(directory) else {
-                continue;
-            };
-            let mut entries: Vec<_> = entries.take(remaining).filter_map(Result::ok).collect();
-            remaining = remaining.saturating_sub(entries.len());
-            entries.sort_by_key(std::fs::DirEntry::file_name);
-            for entry in entries {
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let path = entry.path();
-                if kind.is_dir() && directories.len() < 128 {
-                    directories.push_back(path);
-                } else if path
-                    .extension()
-                    .is_some_and(|extension| extension == "desktop")
-                {
-                    let Ok(relative) = path.strip_prefix(&root) else {
-                        continue;
-                    };
-                    let id = relative.to_string_lossy().replace('/', "-");
-                    if seen.insert(id.clone())
-                        && let Ok(Some(application)) = read_entry(&path, &id, desktop)
-                    {
-                        applications.push(application);
-                    }
-                }
-            }
-        }
-    }
+fn discover_in(data_dirs: &[PathBuf], desktop: &str) -> Vec<Application> {
+    let mut applications: Vec<_> = entries::scan(data_dirs)
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            let text = entries::read(&entry.path)?;
+            application(entry, &Fields::parse(&text), desktop)
+        })
+        .collect();
     applications.sort_by_cached_key(|application| application.name_key.clone());
     applications
 }
 
-fn read_entry(path: &Path, id: &str, desktop: &str) -> Result<Option<Application>> {
-    let mut text = String::new();
-    fs::File::open(path)?
-        .take(65_537)
-        .read_to_string(&mut text)
-        .context("read desktop entry")?;
-    if text.len() > 65_536 {
-        return Ok(None);
-    }
-    let fields = fields(&text);
-    if fields.get("Type") != Some(&"Application")
+/// The application an entry starts, or `None` when `desktop` shouldn't show it.
+fn application(entry: Entry, fields: &Fields<'_>, desktop: &str) -> Option<Application> {
+    if fields.get("Type") != Some("Application")
         || ["Hidden", "NoDisplay"]
             .iter()
-            .any(|key| fields.get(key) == Some(&"true"))
+            .any(|key| fields.is_true(key))
         || fields
             .get("OnlyShowIn")
             .is_some_and(|list| !desktop_matches(list, desktop))
@@ -314,13 +237,11 @@ fn read_entry(path: &Path, id: &str, desktop: &str) -> Result<Option<Application
         || fields
             .get("TryExec")
             .is_some_and(|executable| !executable_exists(executable))
-        || (!fields.contains_key("Exec") && fields.get("DBusActivatable") != Some(&"true"))
+        || (fields.get("Exec").is_none() && !fields.is_true("DBusActivatable"))
     {
-        return Ok(None);
+        return None;
     }
-    let Some(name) = fields.get("Name").filter(|name| !name.is_empty()) else {
-        return Ok(None);
-    };
+    let name = fields.get("Name")?;
     let name: String = name
         .chars()
         .filter(|character| !character.is_control())
@@ -328,48 +249,28 @@ fn read_entry(path: &Path, id: &str, desktop: &str) -> Result<Option<Application
         .collect();
     let search: String = format!(
         "{name} {} {}",
-        fields.get("GenericName").unwrap_or(&""),
-        fields.get("Keywords").unwrap_or(&"")
+        fields.get("GenericName").unwrap_or_default(),
+        fields.get("Keywords").unwrap_or_default()
     )
     .chars()
     .take(640)
     .collect::<String>()
     .to_lowercase();
     let name_key = name.to_lowercase();
-    let id = id.strip_suffix(".desktop").unwrap_or(id).to_owned();
-    let bounded = |value: &&&str| !value.is_empty() && value.chars().count() <= 512;
-    Ok(Some(Application {
-        id,
+    let bounded = |value: &&str| value.chars().count() <= 512;
+    Some(Application {
+        id: entry.id,
         name,
-        icon: fields
-            .get("Icon")
-            .filter(bounded)
-            .map(|value| (*value).to_owned()),
+        icon: fields.get("Icon").filter(bounded).map(str::to_owned),
         wm_class: fields
             .get("StartupWMClass")
             .filter(bounded)
-            .map(|class| class.to_lowercase()),
-        single_main_window: fields.get("SingleMainWindow") == Some(&"true"),
+            .map(str::to_lowercase),
+        single_main_window: fields.is_true("SingleMainWindow"),
         search,
         name_key,
-        target: LaunchTarget::DesktopFile(path.to_owned()),
-    }))
-}
-
-fn fields(text: &str) -> HashMap<&str, &str> {
-    let mut active = false;
-    let mut fields = HashMap::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            active = line == "[Desktop Entry]";
-        } else if active
-            && !line.starts_with('#')
-            && let Some((key, value)) = line.split_once('=')
-        {
-            fields.insert(key.trim(), value.trim());
-        }
-    }
-    fields
+        target: LaunchTarget::DesktopFile(entry.path),
+    })
 }
 
 fn desktop_matches(list: &str, desktop: &str) -> bool {
@@ -415,6 +316,7 @@ pub(crate) fn test_catalog(entries: &[(&str, &str, Option<&str>)]) -> Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
 
     fn app(id: &str, name: &str, class: Option<&str>, search_extra: &str) -> Application {
         Application {
@@ -482,15 +384,6 @@ mod tests {
         assert!(apps[0].matches("visible drawing"));
         assert!(!apps[0].matches("visible missing"));
         Ok(())
-    }
-
-    #[test]
-    fn desktop_actions_do_not_replace_application_fields() {
-        let parsed = fields(
-            "[Desktop Entry]\nName=Editor\nExec=editor\n[Desktop Action Private]\nName=Private window\nExec=editor --private\n",
-        );
-        assert_eq!(parsed.get("Name"), Some(&"Editor"));
-        assert_eq!(parsed.get("Exec"), Some(&"editor"));
     }
 
     #[test]

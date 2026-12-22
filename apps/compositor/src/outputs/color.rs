@@ -115,10 +115,7 @@ fn curves_ramp(curves: [&ToneCurveRef; 3], size: usize) -> Ramp {
 /// Directories searched for profiles, most specific first.
 fn profile_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-    {
+    if let Some(data) = floaters_desktop::dirs::data_home() {
         directories.push(data.join("icc"));
     }
     directories.push(PathBuf::from("/usr/local/share/color/icc"));

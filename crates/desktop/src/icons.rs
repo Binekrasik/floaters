@@ -3,13 +3,17 @@
 //!
 //! Loading reads files and rasterizes, so callers run it off their event loop. Files are bounded
 //! in size and SVG references to other files are ignored.
+use crate::{
+    dirs,
+    entries::{self, Fields},
+};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 pub use thornyui::Image;
-use thornyui::images::{fallback_icon, load_icon, read_bounded};
+use thornyui::images::{fallback_icon, load_icon};
 
 /// Separator between ordered fallback icon candidates in one icon spec.
 pub const CANDIDATE_SEP: char = '\0';
@@ -124,88 +128,21 @@ fn aliases() -> &'static HashMap<String, String> {
 }
 
 fn discover() -> HashMap<String, String> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
-        roots.push(PathBuf::from(home));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".local/share"));
-    }
-    roots.extend(std::env::split_paths(
-        &std::env::var_os("XDG_DATA_DIRS")
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| "/usr/local/share:/usr/share".into()),
-    ));
     let mut aliases = HashMap::new();
-    let mut seen = HashSet::new();
-    let mut budget = 8192usize;
-    for root in roots.iter().take(32).filter(|root| root.is_absolute()) {
-        let root = root.join("applications");
-        let mut directories = VecDeque::from([root.clone()]);
-        let mut directory_budget = 128usize;
-        while let Some(directory) = directories.pop_front() {
-            if budget == 0 || directory_budget == 0 {
-                break;
-            }
-            directory_budget -= 1;
-            let Ok(entries) = std::fs::read_dir(directory) else {
-                continue;
-            };
-            let mut entries: Vec<_> = entries.take(budget).filter_map(Result::ok).collect();
-            budget = budget.saturating_sub(entries.len());
-            entries.sort_by_key(std::fs::DirEntry::file_name);
-            for entry in entries {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    if directories.len() < 128 {
-                        directories.push_back(path);
-                    }
-                    continue;
-                }
-                if path.extension().is_none_or(|ext| ext != "desktop") {
-                    continue;
-                }
-                let Ok(relative) = path.strip_prefix(&root) else {
-                    continue;
-                };
-                let id = relative.to_string_lossy().replace('/', "-");
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                let Some(bytes) = read_bounded(&path, 65_536) else {
-                    continue;
-                };
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                add_entry(&mut aliases, &id, text);
-            }
+    for entry in entries::scan(&dirs::data_dirs()).entries {
+        if let Some(text) = entries::read(&entry.path) {
+            add_entry(&mut aliases, &entry.id, &Fields::parse(&text));
         }
     }
     aliases
 }
 
-fn add_entry(aliases: &mut HashMap<String, String>, id: &str, text: &str) {
-    let mut active = false;
-    let mut icon = None;
-    let mut class = None;
-    let mut hidden = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            active = line == "[Desktop Entry]";
-        } else if active && let Some((key, value)) = line.split_once('=') {
-            match key {
-                "Icon" => icon = Some(value),
-                "StartupWMClass" => class = Some(value),
-                "Hidden" => hidden = value == "true",
-                _ => {}
-            }
-        }
-    }
-    if hidden {
+fn add_entry(aliases: &mut HashMap<String, String>, id: &str, fields: &Fields<'_>) {
+    if fields.is_true("Hidden") {
         return;
     }
-    if let Some(icon) = icon.filter(|icon| !icon.is_empty()) {
-        for alias in [Some(id.strip_suffix(".desktop").unwrap_or(id)), class]
+    if let Some(icon) = fields.get("Icon") {
+        for alias in [Some(id), fields.get("StartupWMClass")]
             .into_iter()
             .flatten()
         {
@@ -252,8 +189,10 @@ mod tests {
         let mut aliases = HashMap::new();
         add_entry(
             &mut aliases,
-            "org.example.App.desktop",
-            "[Desktop Entry]\nIcon=example-icon\nStartupWMClass=ExampleApp\n[Desktop Action New]\nIcon=other-icon\n",
+            "org.example.App",
+            &Fields::parse(
+                "[Desktop Entry]\nIcon=example-icon\nStartupWMClass=ExampleApp\n[Desktop Action New]\nIcon=other-icon\n",
+            ),
         );
         assert_eq!(
             aliases.get("org.example.app").map(String::as_str),
@@ -265,8 +204,8 @@ mod tests {
         );
         add_entry(
             &mut aliases,
-            "hidden.desktop",
-            "[Desktop Entry]\nHidden=true\nIcon=hidden\n",
+            "hidden",
+            &Fields::parse("[Desktop Entry]\nHidden=true\nIcon=hidden\n"),
         );
         assert!(!aliases.contains_key("hidden"));
     }

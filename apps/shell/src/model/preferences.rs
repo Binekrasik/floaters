@@ -500,13 +500,12 @@ pub(crate) fn to_text(preferences: &Preferences) -> Result<String> {
 }
 
 /// `$XDG_CONFIG_HOME/floaters/shell.toml`, or under `~/.config`.
+///
+/// # Errors
+/// When neither `XDG_CONFIG_HOME` nor `HOME` is an absolute path.
 pub(crate) fn config_path() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("neither XDG_CONFIG_HOME nor HOME is set")?;
-    Ok(base.join("floaters/shell.toml"))
+    floaters_desktop::dirs::shell_settings()
+        .context("neither XDG_CONFIG_HOME nor HOME is an absolute path")
 }
 
 /// Writes `text` to `path` through a synced temporary file in the same directory.

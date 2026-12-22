@@ -14,7 +14,9 @@ mod tests;
 mod trial;
 
 use crate::outputs::{Class, Topology};
+use anyhow::Context as _;
 use files::{Event, Job, Phase, Recovery, Source, Startup, Storage};
+use floaters_desktop::dirs;
 use floaters_ipc::config::{
     Command, Diagnostic, Edit, Expected, RequestId, Response, Revision, VERSION,
 };
@@ -187,21 +189,10 @@ impl Coordinator {
         cursor: &crate::cursor::Settings,
         wake: Option<smithay::reexports::calloop::ping::Ping>,
     ) -> anyhow::Result<Self> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|p| p.join(".config")))
-            .ok_or_else(|| {
-                anyhow::anyhow!("HOME or XDG_CONFIG_HOME is required for configuration")
-            })?;
-        let state_home = std::env::var_os("XDG_STATE_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.map(|p| p.join(".local/state")))
-            .ok_or_else(|| {
-                anyhow::anyhow!("HOME or XDG_STATE_HOME is required for configuration recovery")
-            })?;
+        let config_home =
+            dirs::config_home().context("HOME or XDG_CONFIG_HOME is required for configuration")?;
+        let state_home = dirs::state_home()
+            .context("HOME or XDG_STATE_HOME is required for configuration recovery")?;
         let path = options
             .config
             .clone()

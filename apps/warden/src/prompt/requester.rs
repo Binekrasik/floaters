@@ -3,6 +3,10 @@
 //! The dialog only claims what the source can vouch for: a process ID from polkitd, an app ID
 //! verified by xdg-desktop-portal, or nothing.
 use crate::prompt::{Basis, Requester};
+use floaters_desktop::{
+    dirs,
+    entries::{self, Fields},
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -50,14 +54,13 @@ pub fn from_app_id(app_id: &str) -> Requester {
     if app_id.is_empty() || !valid_app_id(app_id) {
         return Requester::unknown();
     }
-    let entry = find_desktop_entry(app_id).and_then(|path| fs::read_to_string(path).ok());
-    let (name, icon) = entry
-        .as_deref()
-        .map(parse_desktop_entry)
+    let text = entries::find(&dirs::data_dirs(), app_id)
+        .and_then(|path| entries::read(&path))
         .unwrap_or_default();
+    let fields = Fields::parse(&text);
     Requester {
-        name: name.unwrap_or_else(|| app_id.to_owned()),
-        icon,
+        name: fields.get("Name").unwrap_or(app_id).to_owned(),
+        icon: fields.get("Icon").map(str::to_owned),
         sandbox_id: None,
         basis: Basis::AppId,
     }
@@ -89,61 +92,9 @@ fn valid_app_id(app_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn find_desktop_entry(app_id: &str) -> Option<PathBuf> {
-    let file = format!("{app_id}.desktop");
-    let home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    let dirs = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| String::from("/usr/local/share:/usr/share"));
-    home.into_iter()
-        .chain(
-            dirs.split(':')
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from),
-        )
-        .map(|dir| dir.join("applications").join(&file))
-        .find(|path| path.is_file())
-}
-
-/// `Name` and `Icon` from a desktop entry's `[Desktop Entry]` group, untranslated.
-fn parse_desktop_entry(entry: &str) -> (Option<String>, Option<String>) {
-    let (mut name, mut icon) = (None, None);
-    let mut in_entry = false;
-    for line in entry.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("Name=") {
-            name.get_or_insert_with(|| value.to_owned());
-        } else if let Some(value) = line.strip_prefix("Icon=") {
-            icon.get_or_insert_with(|| value.to_owned());
-        }
-    }
-    (
-        name.filter(|n| !n.is_empty()),
-        icon.filter(|i| !i.is_empty()),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn desktop_entries_give_the_untranslated_name_and_icon() {
-        let entry = "[Desktop Entry]\nName[cs]=Kalkulačka\nName=Calculator\nIcon=calc\n\
-                     [Desktop Action new]\nName=New\nIcon=other\n";
-        assert_eq!(
-            parse_desktop_entry(entry),
-            (Some("Calculator".to_owned()), Some("calc".to_owned()))
-        );
-    }
 
     #[test]
     fn app_ids_cannot_name_other_paths() {

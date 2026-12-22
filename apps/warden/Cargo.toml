@@ -30,6 +30,7 @@ async-executor = "1"
 async-io.workspace = true
 base64 = "0.22"
 cbc = { version = "0.1", features = ["std"] }
+floaters-desktop.workspace = true
 floaters-protocols = { workspace = true, features = ["client"] }
 futures-lite.workspace = true
 getrandom = "0.3"

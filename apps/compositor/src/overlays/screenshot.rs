@@ -277,8 +277,7 @@ fn span(a: Point<f64, Logical>, b: Point<f64, Logical>, bounds: Rect) -> Rect {
 
 /// Where screenshots are saved: `~/Pictures/Screenshots`.
 fn directory() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(Path::new(&home).join("Pictures").join("Screenshots"))
+    Some(floaters_desktop::dirs::home()?.join("Pictures/Screenshots"))
 }
 
 /// A new file in `directory` named after the local time, numbered when the name is taken.

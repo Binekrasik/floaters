@@ -1,5 +1,6 @@
 //! Cursor defaults resolved once at startup and passed to the session's child processes.
-use std::{env, ffi::OsString, path::PathBuf};
+use floaters_desktop::dirs;
+use std::{env, ffi::OsString};
 
 pub(crate) struct Settings {
     pub(crate) name: String,
@@ -24,10 +25,7 @@ impl Settings {
         }
     }
     pub(super) fn desktop() -> Self {
-        let config = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        let settings = config
+        let settings = dirs::config_home()
             .into_iter()
             .flat_map(|config| {
                 [
@@ -78,26 +76,18 @@ fn search_path() -> Option<OsString> {
     if let Some(path) = env::var_os("XCURSOR_PATH").filter(|path| !path.is_empty()) {
         return Some(path);
     }
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let data = env::var_os("XDG_DATA_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
+    let home = dirs::home();
     let mut paths = Vec::new();
-    if let Some(data) = data {
+    if let Some(data) = dirs::data_home() {
         paths.push(data.join("icons"));
     }
     if let Some(home) = &home {
         paths.push(home.join(".icons"));
     }
     paths.extend(
-        env::split_paths(
-            &env::var_os("XDG_DATA_DIRS")
-                .filter(|dirs| !dirs.is_empty())
-                .unwrap_or_else(|| "/usr/local/share:/usr/share".into()),
-        )
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(|path| path.join("icons")),
+        dirs::system_data_dirs()
+            .into_iter()
+            .map(|path| path.join("icons")),
     );
     paths.push("/usr/share/pixmaps".into());
     if let Some(home) = home {
