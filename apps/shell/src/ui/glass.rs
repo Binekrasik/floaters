@@ -21,9 +21,8 @@ pub(crate) const TOOLTIP_RADIUS: u32 = 6;
 const DARK_ALPHAS: (f32, f32, f32) = (0.8, 0.84, 0.94);
 /// The light scheme needs a little more tint to keep dark text readable over bright backdrops.
 const LIGHT_ALPHAS: (f32, f32, f32) = (0.82, 0.86, 0.95);
-/// How far a popup's shadow spreads, and how far below the popup it falls.
+/// How far a popup's shadow spreads.
 const POPUP_SHADOW_BLUR: f32 = 20.0;
-const POPUP_SHADOW_DROP: f32 = 3.0;
 /// Side of the grain tile in physical pixels.
 const GRAIN_SIZE: u32 = 128;
 /// Opacity of each grain pixel, about 3 %.
@@ -138,17 +137,14 @@ pub(crate) fn panel(
     );
 }
 
-/// The shadow under a popup at `bounds`: soft, and falling a little below it as if lit from
-/// above. It needs [`SHADOW_MARGIN`](crate::ui::layout::SHADOW_MARGIN) around the popup.
+/// The soft shadow around a popup at `bounds`. It needs
+/// [`SHADOW_MARGIN`](crate::ui::layout::SHADOW_MARGIN) around the popup.
+///
+/// The shadow is hollow so it doesn't darken a translucent popup. Its box must be the popup's
+/// own: moving it leaves an unshaded strip along the edge it moves away from.
 pub(crate) fn popup_shadow(scene: &mut Scene, bounds: impl Into<Bounds>, radius: u32) {
-    let bounds = bounds.into();
     scene.shadow(Shadow {
-        bounds: Bounds::new(
-            bounds.x,
-            bounds.y + POPUP_SHADOW_DROP,
-            bounds.width,
-            bounds.height,
-        ),
+        bounds: bounds.into(),
         corner_radius: coordinate(radius),
         blur: POPUP_SHADOW_BLUR,
         color: rgba(0x0000_0059),
@@ -238,6 +234,29 @@ mod tests {
         }
         let without_blur = translucent.with_blur_available(false);
         assert_eq!(material(&without_blur), without_blur);
+    }
+
+    #[test]
+    fn popup_shadows_meet_every_edge_of_the_popup() {
+        let mut scene = Scene::new(1.0);
+        popup_shadow(&mut scene, Bounds::new(30.0, 30.0, 60.0, 60.0), 8);
+        let image = thornyui::software::render(&scene, 120, 120, rgba(0)).expect("rendered");
+        let alpha = |x, y| image.pixel(x, y).expect("in image")[3];
+        for distance in 1..20 {
+            let top = alpha(60, 30 - distance);
+            for (side, value) in [
+                ("bottom", alpha(60, 89 + distance)),
+                ("left", alpha(30 - distance, 60)),
+                ("right", alpha(89 + distance, 60)),
+            ] {
+                assert!(
+                    top.abs_diff(value) <= 1,
+                    "{side} at {distance}: {value}, top {top}"
+                );
+            }
+        }
+        assert!(alpha(60, 90) > 20, "no shadow right below the popup");
+        assert_eq!(alpha(60, 60), 0, "the popup's interior is shaded");
     }
 
     #[test]
