@@ -3,7 +3,7 @@
 //! Workspaces only exist while they are useful: every workspace except the current one holds at
 //! least one window, so leaving an empty workspace or closing the last window of one in the
 //! background removes it. That also bounds the row by the number of windows plus one.
-use crate::{WindowManager, windows::Window};
+use crate::{OutputId, PolicyError, WindowId, WindowManager, windows::Window};
 
 /// Workspace identity. It stays the same while workspaces around it come and go, so it says
 /// nothing about where the workspace sits in the row.
@@ -39,6 +39,16 @@ impl Workspaces {
             next: first.0 + 1,
             vacated: false,
         }
+    }
+    /// Adds a workspace at `side` with an identity of its own.
+    fn add(&mut self, side: Side) -> WorkspaceId {
+        let id = WorkspaceId(self.next);
+        self.next += 1;
+        match side {
+            Side::Left => self.order.insert(0, id),
+            Side::Right => self.order.push(id),
+        }
+        id
     }
     /// Adds `id` at the right end unless it is in the row already.
     pub(crate) fn admit(&mut self, id: WorkspaceId) {
@@ -84,14 +94,81 @@ impl WindowManager {
         if !self.can_create_workspace(side) {
             return false;
         }
-        let id = WorkspaceId(self.workspaces.next);
-        self.workspaces.next += 1;
-        match side {
-            Side::Left => self.workspaces.order.insert(0, id),
-            Side::Right => self.workspaces.order.push(id),
-        }
+        let id = self.workspaces.add(side);
         self.switch_workspace(id);
         true
+    }
+    /// Moves a window, with the window it belongs to and all their dialogs, to the top of
+    /// `workspace` on `output`. The current workspace stays; when it loses its last window it is
+    /// [vacated](Self::workspace_is_vacated).
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
+    pub fn move_to_workspace(
+        &mut self,
+        id: WindowId,
+        workspace: WorkspaceId,
+        output: OutputId,
+    ) -> Result<(), PolicyError> {
+        let window = self.window(id).ok_or(PolicyError::UnknownWindow)?;
+        if self.work_area(output).is_none() {
+            return Err(PolicyError::UnknownOutput);
+        }
+        if window.workspace() == workspace && window.output() == output {
+            return Ok(());
+        }
+        self.reset_unused_split(output, workspace);
+        let mut left = Vec::new();
+        for relative in self.relatives(id) {
+            left.extend(self.window(relative).map(Window::workspace));
+            self.reassign(relative, workspace, output)?;
+        }
+        self.raise(id);
+        self.workspace_gained_window(workspace);
+        for old in left {
+            if old != workspace {
+                self.workspace_lost_window(old);
+            }
+        }
+        self.repair_focus();
+        Ok(())
+    }
+    /// Whether [`Self::move_to_new_workspace`] would move `id`. The last window of the last
+    /// workspace would only trade that one for an equal one.
+    pub fn can_move_to_new_workspace(&self, id: WindowId) -> bool {
+        let moving = self.relatives(id);
+        let last = self.workspaces.order.last();
+        self.can_create_workspace(Side::Right)
+            && self
+                .windows()
+                .any(|window| Some(&window.workspace()) == last && !moving.contains(&window.id()))
+    }
+    /// Adds a workspace at the right end and [moves](Self::move_to_workspace) `id` there, if
+    /// [`Self::can_move_to_new_workspace`]. Returns whether it did.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
+    pub fn move_to_new_workspace(
+        &mut self,
+        id: WindowId,
+        output: OutputId,
+    ) -> Result<bool, PolicyError> {
+        if self.window(id).is_none() {
+            return Err(PolicyError::UnknownWindow);
+        }
+        if self.work_area(output).is_none() {
+            return Err(PolicyError::UnknownOutput);
+        }
+        if !self.can_move_to_new_workspace(id) {
+            return Ok(false);
+        }
+        let workspace = self.workspaces.add(Side::Right);
+        self.move_to_workspace(id, workspace, output)?;
+        Ok(true)
+    }
+    /// `id`, the window it belongs to at the top, and everything that belongs to that.
+    fn relatives(&self, id: WindowId) -> Vec<WindowId> {
+        self.family(self.lineage(id).last().unwrap_or(id))
     }
     /// Switches to the workspace `steps` to the right of the current one, or to the left when
     /// negative. Steps past an end create one workspace there. Returns whether the workspace
@@ -292,6 +369,93 @@ mod tests {
         assert!(desktop.step_workspace(1));
         assert_eq!(desktop.workspaces().first(), Some(&home));
         assert_eq!(desktop.workspaces().len(), 2);
+    }
+
+    #[test]
+    fn a_moved_window_takes_its_dialogs_and_ends_on_top() {
+        let mut desktop = desktop();
+        let first = desktop.workspace();
+        let resident = open(&mut desktop);
+        desktop.create_workspace(Side::Right);
+        let second = desktop.workspace();
+        let (stays, parent, dialog) = (open(&mut desktop), open(&mut desktop), open(&mut desktop));
+        desktop.set_parent(dialog, Some(parent)).unwrap();
+        desktop.move_to_workspace(dialog, first, OUTPUT).unwrap();
+        let of = |desktop: &WindowManager, workspace| -> Vec<_> {
+            desktop
+                .windows()
+                .filter(|window| window.workspace() == workspace)
+                .map(Window::id)
+                .collect()
+        };
+        assert_eq!(of(&desktop, first), [resident, parent, dialog]);
+        assert_eq!(of(&desktop, second), [stays]);
+        assert_eq!(desktop.workspace(), second, "the view stays");
+        assert_eq!(desktop.focused(), Some(stays));
+    }
+
+    #[test]
+    fn moving_the_last_window_away_removes_its_workspace() {
+        let mut desktop = desktop();
+        let first = desktop.workspace();
+        let background = open(&mut desktop);
+        desktop.create_workspace(Side::Right);
+        let second = desktop.workspace();
+        let window = open(&mut desktop);
+        desktop
+            .move_to_workspace(background, second, OUTPUT)
+            .unwrap();
+        assert_eq!(desktop.workspaces(), [second]);
+        assert!(!desktop.workspace_is_vacated());
+
+        assert!(desktop.move_to_new_workspace(window, OUTPUT).unwrap());
+        let third = desktop.window(window).unwrap().workspace();
+        assert_ne!(third, first, "identities aren't reused");
+        assert_eq!(desktop.workspaces(), [second, third]);
+        desktop
+            .move_to_workspace(background, third, OUTPUT)
+            .unwrap();
+        assert!(desktop.workspace_is_vacated());
+        assert!(desktop.leave_vacated_workspace());
+        assert_eq!(desktop.workspaces(), [third]);
+        assert_eq!(desktop.focused(), Some(background));
+    }
+
+    #[test]
+    fn a_window_alone_at_the_end_needs_no_new_workspace() {
+        let mut desktop = desktop();
+        let window = open(&mut desktop);
+        assert!(!desktop.can_move_to_new_workspace(window));
+        assert!(!desktop.move_to_new_workspace(window, OUTPUT).unwrap());
+        desktop.create_workspace(Side::Right);
+        assert!(!desktop.can_move_to_new_workspace(window), "it is empty");
+        open(&mut desktop);
+        assert!(desktop.can_move_to_new_workspace(window));
+    }
+
+    #[test]
+    fn a_moved_window_keeps_its_placement_on_another_output() {
+        const OTHER: OutputId = OutputId(2);
+        let mut desktop = desktop();
+        let area = Rect::new(1280, 0, 1000, 1000).unwrap();
+        desktop.add_output(OTHER, area).unwrap();
+        let first = desktop.workspace();
+        open(&mut desktop);
+        desktop.create_workspace(Side::Right);
+        let window = open(&mut desktop);
+        desktop.maximize(window).unwrap();
+        desktop.move_to_workspace(window, first, OTHER).unwrap();
+        let moved = desktop.window(window).unwrap();
+        assert_eq!((moved.output(), moved.geometry()), (OTHER, area));
+        assert!(area.contains(
+            f64::from(moved.restore_geometry().x()),
+            f64::from(moved.restore_geometry().y())
+        ));
+        assert!(
+            desktop
+                .move_to_workspace(window, first, OutputId(9))
+                .is_err()
+        );
     }
 
     #[test]

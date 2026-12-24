@@ -448,11 +448,11 @@ impl WindowManager {
         Ok(())
     }
     /// `id` and its ancestors, nearest first. [`Self::set_parent`] keeps the chain free of cycles.
-    fn lineage(&self, id: WindowId) -> impl Iterator<Item = WindowId> + '_ {
+    pub(crate) fn lineage(&self, id: WindowId) -> impl Iterator<Item = WindowId> + '_ {
         std::iter::successors(Some(id), |id| self.window(*id)?.parent)
     }
     /// `id` and its descendants in stacking order.
-    fn family(&self, id: WindowId) -> Vec<WindowId> {
+    pub(crate) fn family(&self, id: WindowId) -> Vec<WindowId> {
         self.stack
             .iter()
             .copied()
@@ -507,7 +507,7 @@ impl WindowManager {
     }
     /// Moves `id` to the top of its stacking band, below its own descendants. The window it
     /// belongs to rises with it.
-    fn raise(&mut self, id: WindowId) {
+    pub(crate) fn raise(&mut self, id: WindowId) {
         let mut lineage: Vec<_> = self.lineage(id).collect();
         while let Some(ancestor) = lineage.pop() {
             let family = self.take_family(ancestor);
@@ -615,6 +615,24 @@ impl WindowManager {
     pub fn fullscreen_on(&mut self, id: WindowId, output: OutputId) -> Result<(), PolicyError> {
         self.relocate(id, output)?;
         self.set_fullscreen(id, true)
+    }
+    /// Assigns `id` to `workspace` and `output`, where it keeps its placement.
+    pub(crate) fn reassign(
+        &mut self,
+        id: WindowId,
+        workspace: WorkspaceId,
+        output: OutputId,
+    ) -> Result<(), PolicyError> {
+        let target = *self
+            .outputs
+            .get(&output)
+            .ok_or(PolicyError::UnknownOutput)?;
+        self.relocate(id, output)?;
+        let split = split_of(&self.splits, output, workspace);
+        let window = self.window_mut(id)?;
+        window.workspace = workspace;
+        Self::fit(window, target, split);
+        Ok(())
     }
     /// Assigns `id` to `output` without applying its placement there. Its floating geometry keeps
     /// its position relative to the work area and fits the new one.
