@@ -11,6 +11,7 @@ const CURSOR_RUN_GAP: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy)]
 pub(crate) enum Metric {
     InputDispatch,
+    InputToFlush,
     ClientDispatch,
     SceneCpu,
     SubmitCpu,
@@ -22,8 +23,9 @@ pub(crate) enum Metric {
     CursorInterval,
 }
 impl Metric {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::InputDispatch,
+        Self::InputToFlush,
         Self::ClientDispatch,
         Self::SceneCpu,
         Self::SubmitCpu,
@@ -37,6 +39,7 @@ impl Metric {
     fn name(self) -> &'static str {
         match self {
             Self::InputDispatch => "input_dispatch",
+            Self::InputToFlush => "input_to_flush",
             Self::ClientDispatch => "client_dispatch",
             Self::SceneCpu => "scene_cpu",
             Self::SubmitCpu => "submit_cpu",
@@ -86,7 +89,7 @@ pub(crate) struct Diagnostics {
     pub(crate) enabled: bool,
     /// Log every completed flip; independent of the rolling reports.
     pub(crate) frames: bool,
-    samples: [Samples; 10],
+    samples: [Samples; 11],
     last_report: Duration,
     hardware: u64,
     fallback: u64,

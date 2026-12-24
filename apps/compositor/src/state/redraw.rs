@@ -1,5 +1,6 @@
 //! Which outputs a change touches, and asking them for a frame.
 use super::State;
+use crate::backend::{drm::NativeBackend, headless::HeadlessBackend};
 use floaters_core::Rect;
 use smithay::{
     desktop::find_popup_root_surface,
@@ -47,46 +48,43 @@ impl State {
                 .any(|output| overlapping(&output.schedule))
     }
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
-        #[cfg(test)]
-        if let Some(area) = self.test_output_area {
-            return vec![area];
-        }
-        if let Some(backend) = &self.backend {
-            backend.areas().collect()
-        } else if let Some(headless) = &self.headless {
-            headless.areas().collect()
-        } else {
-            self.nested
-                .as_ref()
-                .map(|backend| vec![(backend.id, backend.area())])
-                .unwrap_or_default()
-        }
+        self.each_output_area().collect()
     }
-    /// Finds the output containing `position` without allocating.
+    /// The desktop area of every output, without allocating.
+    pub(crate) fn each_output_area(
+        &self,
+    ) -> impl Iterator<Item = (floaters_core::OutputId, Rect)> + '_ {
+        #[cfg(test)]
+        let fixed = self.test_output_area;
+        #[cfg(not(test))]
+        let fixed: Option<(floaters_core::OutputId, Rect)> = None;
+        // A session runs on one backend.
+        let native = self.backend.iter().flat_map(NativeBackend::areas);
+        let headless = self.headless.iter().flat_map(HeadlessBackend::areas);
+        let nested = self.nested.iter().map(|nested| (nested.id, nested.area()));
+        fixed.into_iter().chain(
+            native
+                .chain(headless)
+                .chain(nested)
+                .filter(move |_| fixed.is_none()),
+        )
+    }
+    /// The output containing `position` and its area.
     pub(crate) fn output_at(
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(floaters_core::OutputId, Rect)> {
-        #[cfg(test)]
-        if let Some(area) = self.test_output_area {
-            return area.1.contains(position.x, position.y).then_some(area);
-        }
-        if let Some(backend) = &self.backend {
-            backend
-                .areas()
-                .find(|(_, area)| area.contains(position.x, position.y))
-        } else if let Some(headless) = &self.headless {
-            headless
-                .areas()
-                .find(|(_, area)| area.contains(position.x, position.y))
-        } else {
-            self.nested
-                .as_ref()
-                .map(|backend| (backend.id, backend.area()))
-                .filter(|(_, area)| area.contains(position.x, position.y))
-        }
+        self.each_output_area()
+            .find(|(_, area)| area.contains(position.x, position.y))
+    }
+    /// Notes that what is on the outputs changed: which outputs show a surface and what is under
+    /// the pointer may differ now.
+    pub(crate) fn scene_changed(&mut self) {
+        self.surface_outputs_dirty = true;
+        self.unverify_pointer_constraint();
     }
     pub(crate) fn request_redraw(&mut self) {
+        self.scene_changed();
         self.capture.mark_all_dirty();
         if let Some(nested) = &mut self.nested {
             nested.dirty = true;
@@ -107,6 +105,9 @@ impl State {
         self.request_output_frame(id, false);
     }
     pub(super) fn request_output_frame(&mut self, id: floaters_core::OutputId, damage_known: bool) {
+        // A commit can move the surface under the pointer. It doesn't move the window to other
+        // outputs, and every commit of a fullscreen client comes through here.
+        self.unverify_pointer_constraint();
         if damage_known {
             self.capture.mark_output_dirty(id);
         }
@@ -151,12 +152,27 @@ impl State {
         let Some(window) = self.window_id(&root).and_then(|id| self.policy.window(id)) else {
             return Vec::new();
         };
+        self.window_outputs(window)
+    }
+    /// The outputs that show `window` where it is drawn now, animations included.
+    pub(super) fn window_outputs(
+        &self,
+        window: &floaters_core::Window,
+    ) -> Vec<floaters_core::OutputId> {
         let visual = self
             .animations
             .rect(window.id(), window.geometry(), Instant::now());
         self.policy
             .outputs()
-            .filter(|output| crate::scene::shows_on(&self.policy, window.output(), visual, *output))
+            .filter(|output| {
+                crate::scene::shows_on(
+                    &self.policy,
+                    window.output(),
+                    window.placement(),
+                    visual,
+                    *output,
+                )
+            })
             .collect()
     }
     /// The outputs a client is told its window is on: the window's own and any that its final

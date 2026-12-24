@@ -754,6 +754,7 @@ impl State {
                 mapped: false,
             });
         }
+        self.surface_outputs_dirty = true;
         self.focus_lock_surface(None);
     }
 

@@ -1160,7 +1160,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "floaters-compositor"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1199,14 +1199,14 @@ dependencies = [
 
 [[package]]
 name = "floaters-core"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "floaters-desktop"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "freedesktop-icons",
  "thornyui",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-display"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "anyhow",
  "floaters-ipc",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-ipc"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-latency"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "anyhow",
  "ash",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-protocols"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "wayland-backend",
  "wayland-client",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-shell"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-test-clients"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "anyhow",
  "floaters-vulkan",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-ui"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "floaters-desktop",
  "serde",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-vulkan"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "ash",
  "ash-window",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "floaters-warden"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "aes",
  "anyhow",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "floatersctl"
-version = "0.21.10-dev"
+version = "0.21.11-dev"
 dependencies = [
  "floaters-ipc",
  "serde_json",

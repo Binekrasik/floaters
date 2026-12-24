@@ -50,24 +50,22 @@ impl State {
                 );
             }
             InputEvent::Keyboard { event } => {
+                self.trace_input_dispatch(event.time());
                 self.keyboard_input(event.key_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerMotion { event } => {
                 self.reveal_pointer();
-                let now = std::time::Duration::from_micros(self.clock.now().as_micros());
-                self.pointer_sample = Some(std::time::Duration::from_micros(event.time()));
-                self.latency.record(
-                    crate::frame::latency::Metric::InputDispatch,
-                    now.saturating_sub(self.pointer_sample.expect("input timestamp set")),
-                );
+                self.record_input_dispatch(event.time());
                 let delta = event.delta();
                 tracing::trace!(dx = delta.x, dy = delta.y, "native pointer motion");
-                self.relative_motion(&RelativeMotionEvent {
-                    delta,
-                    delta_unaccel: event.delta_unaccel(),
-                    utime: event.time(),
-                });
-                self.motion(self.pointer_location + delta, event.time_msec());
+                self.device_motion(
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: event.delta_unaccel(),
+                        utime: event.time(),
+                    },
+                    event.time_msec(),
+                );
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 self.reveal_pointer();
@@ -213,14 +211,20 @@ impl State {
         }
     }
 
+    /// Takes the time of a pointer, touch or stylus event as the pointer position's age.
     fn record_input_dispatch(&mut self, event_time_usec: u64) {
-        let now = std::time::Duration::from_micros(self.clock.now().as_micros());
-        let sample = std::time::Duration::from_micros(event_time_usec);
-        self.pointer_sample = Some(sample);
-        self.latency.record(
-            crate::frame::latency::Metric::InputDispatch,
-            now.saturating_sub(sample),
-        );
+        self.pointer_sample = Some(std::time::Duration::from_micros(event_time_usec));
+        self.trace_input_dispatch(event_time_usec);
+    }
+
+    fn trace_input_dispatch(&mut self, event_time_usec: u64) {
+        if self.latency.enabled {
+            let now = std::time::Duration::from_micros(self.clock.now().as_micros());
+            self.latency.record(
+                crate::frame::latency::Metric::InputDispatch,
+                now.saturating_sub(std::time::Duration::from_micros(event_time_usec)),
+            );
+        }
     }
 
     /// The area an absolute device's coordinates span.
@@ -243,7 +247,7 @@ impl State {
         {
             return Some(area);
         }
-        let mut areas = self.output_areas().into_iter().map(|(_, area)| area);
+        let mut areas = self.each_output_area().map(|(_, area)| area);
         if is_open_tablet_driver(device.name())
             || device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool)
         {

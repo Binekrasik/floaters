@@ -101,4 +101,4 @@ Captured on 2026-12-07 on the same machine, workload, and seed after adding adap
 
 1. **Normal-priority graphics-queue wait.** Without `CAP_SYS_NICE`, graphics composition executes in 0.1 ms but waits 7.2..7.8 ms behind app submits, exceeding the 6.06 ms refresh.
 2. **CPU contention tail.** Under 16 busy threads, p99 CPU render time reaches 2.0..2.9 ms; real-time event-loop scheduling (`RLIMIT_RTPRIO` / RealtimeKit) is still unexplored.
-3. **Native DRM verification.** Hardware cursor planes, direct scanout, and Navi 14 overlay planes require a native DRM benchmark run.
+3. **Native DRM verification.** Hardware cursor planes and Navi 14 overlay planes require a native DRM benchmark run. [baseline-fullscreen.md](baseline-fullscreen.md) covers direct scanout, on other hardware.

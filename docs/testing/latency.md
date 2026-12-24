@@ -43,6 +43,8 @@ python3 -I tests/bench/latency.py --load-command 'my-app --arg'
 - `compute`: Offscreen compute composition shader on a compute-only queue (fails if unavailable rather than silently falling back).
 - `both`: Independent graphics and compute loads contending concurrently.
 
+The window paces the load, which stalls once another window covers it. `--no-window` as the last argument runs the offscreen workloads alone.
+
 The runner verifies that all renderers use the same GPU and that load jobs keep making progress across the load phase; a stalled workload fails the run.
 
 ## Native presentation mode
@@ -59,9 +61,45 @@ python3 -I tests/bench/latency.py --mode native --socket wayland-floaters \
 - For a second active logind seat (`--seat seat1`), pass that session's `XDG_RUNTIME_DIR` and socket; the runner checks the virtual device's udev seat before sending any input.
 - **Measurement limits.** Native mode measures software injection to hardware-reported presentation. It excludes physical mouse USB/polling delay and display scanout/pixel response.
 
+## Fullscreen client on native DRM
+
+`tests/bench/fullscreen_latency.py` measures the whole path from an injected mouse movement to the page flip that shows a fullscreen client's answer, once with direct scanout and once composited. Run it from a terminal inside an active, unlocked native Floaters session:
+
+```sh
+cargo build --release --locked --workspace --bins
+python3 -I tests/bench/fullscreen_latency.py
+```
+
+It covers the first output with solid colors for about a minute at 60 Hz. Keep the mouse still meanwhile; `Alt+F4` closes the probe and ends the run.
+
+- **Client.** `latency-fullscreen` shows XRGB8888 DMA-BUFs at the output's native mode, allocated from the compositor's scanout feedback and filled in advance, so client rendering adds nothing. Real games add their own frame time.
+- **Paths.** `composited` runs the same client with a 16x16 shared-memory subsurface on top, which no KMS plane can show. The presentation feedback's zero-copy flag must match the path for every sample. Samples that took another path are rejected and fail the run.
+- **Phases.** Both paths run idle, then under `latency-load --no-window` (`--load none|graphics|compute|both`).
+- **Stages.** With `--frame-trace` on the compositor, each sample is joined to its traced frame by flip timestamp, which adds the stages between commit and flip and confirms that the *primary* plane showed the buffer. The trace is read from the user journal of the compositor's process, or from `--compositor-log FILE` when its stderr goes to a file. Without the trace the run still reports end-to-end times.
+- **Requirements.** An unrotated first output, write access to `/dev/uinput`, and nothing drawn over the window (`--perf-overlay`, for example).
+- **Measurement limits.** The run starts at the uinput write and ends at the flip's hardware timestamp. It excludes USB polling, panel scanout and pixel response. With variable refresh the flip isn't tied to a fixed interval, so don't compare such runs with fixed-refresh ones.
+
+`metadata.json` records which compositor binary was measured, as it may not be the one in this checkout.
+
+### On a simulated output
+
+`--rehearse [WxH@HZ]` runs the same measurement on a private headless compositor, without touching the active session, a VT or KMS. The default is 1920x1080 at 165 Hz with variable refresh and a simulated primary plane. The shell, a second 72 Hz output and six idle windows run next to the client, because they add work to every frame of a real desktop.
+
+```sh
+cargo build --release --locked --workspace --bins
+python3 -I tests/bench/fullscreen_latency.py --rehearse --path direct
+```
+
+- **What it covers.** Input dispatch, the client's answer and Floaters up to the point where it would call KMS. A simulated flip on a variable refresh output that is ready for one takes no time, so real hardware adds the atomic commit and the display on top.
+- **Input to KMS.** The table lists this time separately. It leaves out the wait for the display, so it can be compared between native and simulated runs.
+- **Comparing builds.** `--floaters PATH` measures another binary, such as a `dist` build; `floaters-shell` has to be next to it. Alternate between the builds over several runs: other programs on the machine move the medians by more than most changes do.
+- **Options.** `--fixed-refresh` turns variable refresh off, and `--windows N` sets the number of idle windows. The shortest pause between movements (`--dwell`) is 6.5 ms here and 20 ms on native DRM.
+
+[baseline-fullscreen.md](baseline-fullscreen.md) has the recorded results.
+
 ## Artifacts and accounting tests
 
-Each run writes a fresh directory under `.notes/latency-runs/` (override with `--artifacts PATH`):
+Each run writes a fresh directory under `.notes/latency-runs/`, or `.notes/fullscreen-latency/` for the fullscreen benchmark (override with `--artifacts PATH`):
 
 - `metadata.json`: Arguments, git revision, binary hashes, output geometry, phase bounds, load progress, and failures.
 - `samples.jsonl`: Per-attempt injection bounds, response timestamps (`CLOCK_MONOTONIC`), endpoint evidence, and status.
@@ -73,4 +111,5 @@ Any missing response, stalled load, Vulkan validation error, or panic exits nonz
 
 ```sh
 python3 -I tests/bench/test_latency.py
+python3 -I tests/bench/test_fullscreen_latency.py
 ```

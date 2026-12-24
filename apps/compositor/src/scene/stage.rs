@@ -4,7 +4,7 @@ use crate::{
     animation::{VisualRect, WorkspaceSlide},
     overlays::overview::Overview,
 };
-use floaters_core::{OutputId, Rect, Window, WindowManager, WorkspaceId};
+use floaters_core::{OutputId, Placement, Rect, Window, WindowManager, WorkspaceId};
 use std::time::Instant;
 
 /// One output's view of the row of workspaces, on the desktop or in the overview.
@@ -47,16 +47,17 @@ impl<'a> Stage<'a> {
     pub(crate) fn shift(&self, workspace: WorkspaceId) -> Option<f64> {
         Some((self.slide.displacement(workspace, self.now)? * self.width).round())
     }
-    /// Where to draw something of `workspace` that the desktop shows at `visual` on the output
-    /// `assigned`, or `None` when this output doesn't show it.
+    /// Where to draw something of `workspace` with `placement` that the desktop shows at `visual`
+    /// on the output `assigned`, or `None` when this output doesn't show it.
     pub(crate) fn place(
         &self,
         workspace: WorkspaceId,
         assigned: OutputId,
+        placement: Placement,
         visual: VisualRect,
     ) -> Option<VisualRect> {
         let shift = self.shift(workspace)?;
-        shows_on(self.policy, assigned, visual, self.output).then_some(VisualRect {
+        shows_on(self.policy, assigned, placement, visual, self.output).then_some(VisualRect {
             x: visual.x + shift,
             ..visual
         })
@@ -78,6 +79,11 @@ impl<'a> Stage<'a> {
         } else {
             visual
         };
-        self.place(window.workspace(), window.output(), visual)
+        self.place(
+            window.workspace(),
+            window.output(),
+            window.placement(),
+            visual,
+        )
     }
 }

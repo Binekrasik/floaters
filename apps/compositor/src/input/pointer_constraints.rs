@@ -1,5 +1,12 @@
 //! Seat constraints keep absolute motion inside the focused surface while preserving relative input.
 //! Constraint state belongs to the event-loop thread; cursor hints apply only when a lock ends.
+//!
+//! An active constraint holds only while its surface is what the pointer is over. Finding that
+//! out takes a hit test, which [`State::sync_pointer_constraint_with`] does after client
+//! requests, window changes, scenes drawn and pointer motion. In between nothing can have
+//! changed the answer, so an event that finds the constraint still verified skips the test.
+//! Everything that redraws an output calls [`State::unverify_pointer_constraint`].
+use super::targets::{PointerHit, SurfaceTarget};
 use crate::state::State;
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
@@ -18,10 +25,66 @@ pub(crate) struct ActiveConstraint {
     surface: WlSurface,
     origin: Point<f64, Logical>,
     cursor_hint: Option<Point<f64, Logical>>,
+    /// The pointer position the constraint was last found to hold at, `None` once the scene
+    /// changed.
+    verified_at: Option<Point<f64, Logical>>,
+    /// Room for a copy of the client's confinement region, reused between motions.
+    region: RegionAttributes,
 }
 
 impl State {
+    /// Makes the constraint match the scene: ends one that no longer holds, or starts the one
+    /// the surface under the pointer asks for.
     pub(crate) fn sync_pointer_constraint(&mut self) {
+        self.sync_pointer_constraint_with(PointerHit::Unknown);
+    }
+
+    /// Has the next pointer event check the constraint against the scene again.
+    pub(crate) fn unverify_pointer_constraint(&mut self) {
+        if let Some(active) = &mut self.pointer_constraint {
+            active.verified_at = None;
+        }
+    }
+
+    /// Ends the active constraint if it no longer holds.
+    pub(super) fn verify_pointer_constraint(&mut self) {
+        if self.pointer_constraint.is_some() && !self.constraint_verified() {
+            self.sync_pointer_constraint();
+        }
+    }
+
+    /// The constrained surface and its origin.
+    pub(super) fn constraint_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.pointer_constraint
+            .as_ref()
+            .map(|active| (active.surface.clone(), active.origin))
+    }
+
+    /// Whether the active constraint is known to hold without a hit test.
+    fn constraint_verified(&self) -> bool {
+        let (Some(active), Some(pointer)) = (&self.pointer_constraint, self.seat.get_pointer())
+        else {
+            return false;
+        };
+        active.verified_at == Some(self.pointer_location)
+            && active.surface.is_alive()
+            && !self.is_locked()
+            && !self.secure.is_active()
+            && self.recovery_prompt.is_none()
+            && self.confirm.is_none()
+            && self.screenshot.is_none()
+            // Whatever is in motion can reach the pointer at any time.
+            && self.animation_timer.is_none()
+            && self.layer_transition_timer.is_none()
+            && pointer.current_focus().as_ref() == Some(&active.surface)
+            && self.constraint_allowed(&active.surface)
+            && with_pointer_constraint(&active.surface, &pointer, |constraint| {
+                constraint.is_some_and(|constraint| constraint.is_active())
+            })
+    }
+
+    /// [`Self::sync_pointer_constraint`] with what the caller found under the pointer.
+    pub(super) fn sync_pointer_constraint_with(&mut self, hit: PointerHit<'_>) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -34,9 +97,24 @@ impl State {
             return;
         }
         let focus = focused.and_then(|surface| {
-            let origin = self.surface_origin(&surface)?;
-            self.constraint_allowed(&surface)
-                .then_some((surface, origin))
+            if !self.constraint_allowed(&surface) {
+                return None;
+            }
+            let found;
+            let target = match hit {
+                PointerHit::Known(target) => target,
+                PointerHit::Unknown => {
+                    found = self.pointer_target();
+                    found.as_ref()
+                }
+            };
+            match target {
+                Some(SurfaceTarget::Surface {
+                    focus: (under, origin),
+                    ..
+                }) if *under == surface => Some((surface, *origin)),
+                Some(SurfaceTarget::Surface { .. } | SurfaceTarget::Decoration(..)) | None => None,
+            }
         });
         if let Some(active) = &self.pointer_constraint {
             let valid = focus.as_ref().is_some_and(|(surface, origin)| {
@@ -53,11 +131,11 @@ impl State {
             });
             if !valid {
                 self.release_pointer_constraint();
-            } else if let Some((_, origin)) = focus {
-                self.pointer_constraint
-                    .as_mut()
-                    .expect("active constraint checked")
-                    .origin = origin;
+            } else if let Some((_, origin)) = focus
+                && let Some(active) = &mut self.pointer_constraint
+            {
+                active.origin = origin;
+                active.verified_at = Some(self.pointer_location);
             }
             return;
         }
@@ -88,6 +166,8 @@ impl State {
             surface,
             origin,
             cursor_hint,
+            verified_at: Some(self.pointer_location),
+            region: RegionAttributes::default(),
         });
     }
 
@@ -146,41 +226,48 @@ impl State {
         self.request_cursor_update(old);
     }
 
+    /// Where a motion to `position` leaves the pointer, `None` when a lock holds it.
     pub(crate) fn constrained_pointer_position(
-        &self,
+        &mut self,
         position: Point<f64, Logical>,
     ) -> Option<Point<f64, Logical>> {
-        let Some(active) = &self.pointer_constraint else {
+        let Some(active) = &mut self.pointer_constraint else {
             return Some(position);
         };
         let pointer = self.seat.get_pointer()?;
-        let region =
+        let copy = &mut active.region;
+        // The constraint and the input region sit behind the same lock of the surface's data, so
+        // one of the two has to be copied.
+        let has_region =
             with_pointer_constraint(
                 &active.surface,
                 &pointer,
                 |constraint| match &*constraint? {
                     PointerConstraint::Locked(_) => None,
-                    PointerConstraint::Confined(confined) => Some(confined.region().cloned()),
+                    PointerConstraint::Confined(confined) => {
+                        copy.rects.clear();
+                        let region = confined.region();
+                        if let Some(region) = region {
+                            copy.rects.extend_from_slice(&region.rects);
+                        }
+                        Some(region.is_some())
+                    }
                 },
             )?;
+        let region = has_region.then_some(&active.region);
         let size =
             with_renderer_surface_state(&active.surface, |state| state.surface_size()).flatten()?;
-        let input = compositor::with_states(&active.surface, |states| {
-            states
-                .cached_state
-                .get::<SurfaceAttributes>()
-                .current()
-                .input_region
-                .clone()
-        });
         let local = self.pointer_location - active.origin;
-        let clipped = confine_motion(
-            local,
-            position - active.origin,
-            Rectangle::from_size(size),
-            input.as_ref(),
-            region.as_ref(),
-        );
+        let clipped = compositor::with_states(&active.surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            confine_motion(
+                local,
+                position - active.origin,
+                Rectangle::from_size(size),
+                attributes.current().input_region.as_ref(),
+                region,
+            )
+        });
         Some(active.origin + clipped)
     }
 }
@@ -235,6 +322,9 @@ fn confine_motion(
     )
 }
 
+/// Crossings held on the stack: both ends of a motion and the edges of 15 rectangles.
+const INLINE_CROSSINGS: usize = 2 + 4 * 15;
+
 fn confine_segment(
     start: Point<f64, Logical>,
     end: Point<f64, Logical>,
@@ -249,7 +339,22 @@ fn confine_segment(
             && input.is_none_or(|input| input.contains(point.to_i32_floor()))
             && region.is_none_or(|region| region.contains(point.to_i32_floor()))
     };
-    let mut crossings = vec![0.0, 1.0];
+    if input.is_none() && region.is_none() && contains(start) && contains(end) {
+        return end;
+    }
+    let region_rects =
+        |region: Option<&RegionAttributes>| region.map_or(0, |region| region.rects.len());
+    let capacity = 2 + 4 * (1 + region_rects(input) + region_rects(region));
+    let mut inline = [0.0; INLINE_CROSSINGS];
+    let mut heap = Vec::new();
+    let buffer = if capacity <= INLINE_CROSSINGS {
+        &mut inline[..]
+    } else {
+        heap.resize(capacity, 0.0);
+        &mut heap[..]
+    };
+    buffer[1] = 1.0;
+    let mut count = 2;
     let rectangles = std::iter::once(&bounds).chain(
         input
             .into_iter()
@@ -263,15 +368,16 @@ fn confine_segment(
             (start.y, delta.y, rect.loc.y, rect.loc.y + rect.size.h),
         ] {
             if movement != 0.0 {
-                crossings.extend(
-                    [low, high]
-                        .map(|edge| (edge - offset) / movement)
-                        .into_iter()
-                        .filter(|t| *t > 0.0 && *t < 1.0),
-                );
+                for crossing in [low, high].map(|edge| (edge - offset) / movement) {
+                    if crossing > 0.0 && crossing < 1.0 {
+                        buffer[count] = crossing;
+                        count += 1;
+                    }
+                }
             }
         }
     }
+    let crossings = &mut buffer[..count];
     crossings.sort_unstable_by(f64::total_cmp);
     for interval in crossings.windows(2) {
         let [enter, exit] = *interval else {
@@ -295,6 +401,28 @@ fn confine_segment(
 mod tests {
     use super::*;
     use smithay::wayland::compositor::RectangleKind::{Add, Subtract};
+
+    #[test]
+    fn a_region_of_many_rectangles_confines_like_a_plain_one() {
+        let bounds = Rectangle::from_size((200, 200).into());
+        let plain = RegionAttributes {
+            rects: vec![(Add, Rectangle::from_size((100, 200).into()))],
+        };
+        // Columns that touch cover the same area with far more edges to cross.
+        let columns = RegionAttributes {
+            rects: (0..100)
+                .map(|x| (Add, Rectangle::new((x, 0).into(), (1, 200).into())))
+                .collect(),
+        };
+        let start = (20.5, 20.0).into();
+        for end in [(300.0, 20.0), (90.0, 150.0), (-40.0, 260.0), (20.5, 20.0)] {
+            assert_eq!(
+                confine_motion(start, end.into(), bounds, None, Some(&columns)),
+                confine_motion(start, end.into(), bounds, None, Some(&plain)),
+                "{end:?}"
+            );
+        }
+    }
 
     #[test]
     fn confinement_clips_to_surface_input_and_constraint_regions_without_crossing_holes() {

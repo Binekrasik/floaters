@@ -287,6 +287,90 @@ fn write_and_sample_scanout_modifiers(
     assert!(verified > 0, "no scanout modifier could be sampled back");
 }
 
+/// A client's buffer reaches KMS only if the import marks it with the node the exporter expects.
+/// When the two disagree nothing fails: every fullscreen window is silently composited.
+///
+/// Creating a framebuffer needs neither DRM master nor a modeset, so the display is untouched.
+#[test]
+#[ignore = "requires a GPU with a primary and a render node"]
+fn imported_client_buffers_become_kms_framebuffers() {
+    use smithay::{
+        backend::{
+            allocator::{
+                Allocator, Buffer,
+                dmabuf::{AsDmabuf, DmabufFlags},
+            },
+            drm::exporter::{ExportBuffer, ExportFramebuffer},
+        },
+        reexports::wayland_server::{Display, protocol::wl_buffer::WlBuffer},
+    };
+    let node = (0..64)
+        .filter_map(|minor| DrmNode::from_path(format!("/dev/dri/card{minor}")).ok())
+        .find(DrmNode::has_render)
+        .expect("GPU with a primary and a render node");
+    let render_node = node.node_with_type(NodeType::Render).unwrap().unwrap();
+    let mut renderer = VulkanRenderer::new(&render_node.dev_path().unwrap()).unwrap();
+    let open = |node: DrmNode| {
+        let path = node.dev_path().unwrap();
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)))
+    };
+    let modifiers: Vec<_> = renderer
+        .dmabuf_formats()
+        .iter()
+        .filter(|format| format.code == Fourcc::Xrgb8888)
+        .map(|format| format.modifier)
+        .collect();
+    let allocated = GbmAllocator::new(
+        GbmDevice::new(open(render_node)).unwrap(),
+        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+    )
+    .create_buffer(256, 256, Fourcc::Xrgb8888, &modifiers)
+    .unwrap()
+    .export()
+    .unwrap();
+    // The protocol passes planes and a modifier, but not the GPU they came from.
+    let mut received = Dmabuf::builder(
+        allocated.size(),
+        allocated.format().code,
+        allocated.format().modifier,
+        DmabufFlags::empty(),
+    );
+    for (index, ((plane, offset), stride)) in allocated
+        .handles()
+        .zip(allocated.offsets())
+        .zip(allocated.strides())
+        .enumerate()
+    {
+        let plane = plane.try_clone_to_owned().unwrap();
+        assert!(received.add_plane(plane, u32::try_from(index).unwrap(), offset, stride));
+    }
+    let received = received.build().unwrap();
+
+    let display = Display::<State>::new().unwrap();
+    let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+    let client = display
+        .handle()
+        .insert_client(server, crate::state::client_data())
+        .unwrap();
+    let buffer = client
+        .create_resource::<WlBuffer, Dmabuf, State>(&display.handle(), 1, received.clone())
+        .unwrap();
+
+    let kms = open(node);
+    let exporter = framebuffer_exporter(&GbmDevice::new(kms.clone()).unwrap(), render_node);
+    assert!(
+        !exporter.can_add_framebuffer(&ExportBuffer::Wayland(&buffer)),
+        "a buffer the renderer hasn't accepted must stay off the planes"
+    );
+    assert!(import_client_buffer(&mut renderer, render_node, &received));
+    assert!(exporter.can_add_framebuffer(&ExportBuffer::Wayland(&buffer)));
+    let framebuffer = exporter
+        .add_framebuffer(&kms, ExportBuffer::Wayland(&buffer), true)
+        .unwrap();
+    assert!(framebuffer.is_some());
+}
+
 fn draw_blurred_test_scene<T>(
     renderer: &mut VulkanRenderer,
     target: &mut T,

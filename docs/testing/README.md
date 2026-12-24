@@ -18,6 +18,9 @@ These tests require a host Vulkan render node or the `Xwayland` executable, with
 # Offscreen Vulkan pixel, composition, blur, and scanout modifier tests
 cargo test -p floaters-vulkan --locked -- --ignored --test-threads=1
 
+# Client buffers become KMS framebuffers, which direct scanout depends on
+cargo test --locked -p floaters-compositor imported_client_buffers -- --ignored
+
 # Xwayland shutdown ownership regression tests
 cargo test --locked -p floaters-compositor xwm_shutdown -- --ignored
 
@@ -84,6 +87,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/windows/xwayland.py` | X11 launch, keyboard, menus, bidirectional clipboard, work areas, GLX acceleration, Xwayland crash cleanup | `cage`, `grim`, Xwayland, `glxinfo`, `glxgears`, `gio`, `xprop`, Pillow, GTK 3 |
 | `tests/smoke/windows/window_drag.py` | Wayland/X11 title-bar drags, tiling zones, retraction, offscreen drags, and hover suppression | `cage`, `grim`, Xwayland, Pillow, GTK 3 |
 | `tests/smoke/windows/tiling.py` | Tiled windows: shared-edge and `Super+right-drag` resizing, drag resistance, swapping, untiling | Xwayland, Pillow, GTK 3 |
+| `tests/smoke/windows/covered_window.py` | A window behind a directly scanned out fullscreen client pauses and resumes once uncovered | GTK 3 |
 | `tests/smoke/windows/window_resize.py` | All 8 resize cursors/directions on SSD, GTK 3/4, and libadwaita CSD, `Super+right-drag`, size limits | `cage`, `grim`, Xwayland, `xprop`, Pillow, GTK 3/4, libadwaita |
 | `tests/smoke/input/pointer_lock.py` | Wayland and X11 SDL2 pointer lock and unaccelerated relative motion | `cage`, Xwayland, SDL2 |
 | `tests/smoke/apps/chromium_decoration.py` | Wayland session inheritance and CSD maximize/restore in Chromium | `cage`, `grim`, `chromium-browser`, `gio`, `gsettings` |
@@ -92,8 +96,9 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 
 ## Latency and benchmark scripts
 
-- `python3 -I tests/bench/test_latency.py` and `python3 -I tests/bench/test_baseline_165hz.py`: Unit tests for latency accounting and benchmark parsing.
+- `python3 -I tests/bench/test_latency.py`, `python3 -I tests/bench/test_fullscreen_latency.py` and `python3 -I tests/bench/test_baseline_165hz.py`: Unit tests for latency accounting and benchmark parsing.
 - `tests/bench/latency.py`: Synthetic input-to-response latency pipeline (see [latency.md](latency.md)).
+- `tests/bench/fullscreen_latency.py`: Input to page flip of a fullscreen client, scanned out directly and composited, on native DRM or with `--rehearse` on a simulated output (see [latency.md](latency.md#fullscreen-client-on-native-drm) and [baseline-fullscreen.md](baseline-fullscreen.md)).
 - `tests/bench/baseline_165hz.py`: Dual 1080p 165 Hz headless cadence and latency benchmark (see [baseline-165hz.md](baseline-165hz.md)).
 - `tests/bench/cursor_cadence.py`: How evenly a 165 Hz headless output shows a steadily moving pointer while idle, dragging, and under GPU or CPU load, with fixed and variable refresh. `held%` counts refreshes that kept an old cursor position, and `age_spread` is how much the age of the shown positions varies; about 0.9 ms is the floor with a 1000 Hz pointer. Under the `heavy` GPU load the cursor gives up some refreshes to late windows by design. Repeat `--floaters PATH` to compare builds. Start it in the session slice, as a real compositor runs there, or the CPU scenarios measure something else:
 

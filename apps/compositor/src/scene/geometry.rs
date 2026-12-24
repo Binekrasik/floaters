@@ -8,11 +8,13 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
 
-/// Whether a window assigned to `assigned` and drawn at `visual` shows on `output`. It always
-/// shows on its own output, and on any other output that it or its shadow overlaps.
+/// Whether a window assigned to `assigned` with `placement` and drawn at `visual` shows on
+/// `output`. It always shows on its own output, and on any other output that it or its shadow
+/// overlaps. A fullscreen window has no shadow, so its frames don't redraw the output next to it.
 pub(crate) fn shows_on(
     policy: &floaters_core::WindowManager,
     assigned: floaters_core::OutputId,
+    placement: Placement,
     visual: crate::animation::VisualRect,
     output: floaters_core::OutputId,
 ) -> bool {
@@ -24,10 +26,15 @@ pub(crate) fn shows_on(
     };
     let (x, y) = (f64::from(bounds.x()), f64::from(bounds.y()));
     let (w, h) = (f64::from(bounds.width()), f64::from(bounds.height()));
-    visual.x - SHADOW_REACH < x + w
-        && visual.x + visual.w + SHADOW_REACH > x
-        && visual.y - SHADOW_REACH < y + h
-        && visual.y + visual.h + SHADOW_REACH > y
+    let reach = if placement == Placement::Fullscreen {
+        0.0
+    } else {
+        SHADOW_REACH
+    };
+    visual.x - reach < x + w
+        && visual.x + visual.w + reach > x
+        && visual.y - reach < y + h
+        && visual.y + visual.h + reach > y
 }
 
 /// Whether a window with geometry `rect`, its title bar or its shadow overlaps `area`.
@@ -114,4 +121,35 @@ pub(crate) fn window_content_viewport(
             && !content_size_matches(managed, rect, window.placement()))
         .then_some(rect)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use floaters_core::{OutputId, WindowManager};
+
+    #[test]
+    fn a_fullscreen_window_leaves_the_output_next_to_it_alone() {
+        let mut policy = WindowManager::new(8);
+        let left = Rect::new(0, 0, 1920, 1080).unwrap();
+        let right = Rect::new(1920, 0, 1920, 1080).unwrap();
+        policy.add_output(OutputId(1), left).unwrap();
+        policy.add_output(OutputId(2), right).unwrap();
+        let shows = |placement, rect: Rect, output| {
+            shows_on(
+                &policy,
+                OutputId(1),
+                placement,
+                rect.into(),
+                OutputId(output),
+            )
+        };
+        assert!(shows(Placement::Fullscreen, left, 1));
+        assert!(!shows(Placement::Fullscreen, left, 2));
+        // The shadow of a floating window at the same place falls on the other output.
+        assert!(shows(Placement::Floating, left, 2));
+        // While it still moves to its output, it shows wherever it is drawn.
+        let moving = Rect::new(100, 0, 1920, 1080).unwrap();
+        assert!(shows(Placement::Fullscreen, moving, 2));
+    }
 }

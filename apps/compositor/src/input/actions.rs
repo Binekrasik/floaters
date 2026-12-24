@@ -88,10 +88,7 @@ fn publish_shell_event(
 impl State {
     /// The output under the pointer.
     pub(crate) fn pointer_output(&self) -> Option<floaters_core::OutputId> {
-        self.output_areas()
-            .into_iter()
-            .find(|(_, area)| area.contains(self.pointer_location.x, self.pointer_location.y))
-            .map(|(id, _)| id)
+        self.output_at(self.pointer_location).map(|(id, _)| id)
     }
 
     /// The output Start, the taskbar shortcuts and keyboard-opened overlays act on: the one

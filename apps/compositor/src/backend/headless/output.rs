@@ -6,7 +6,10 @@ use crate::{
         latency::{Diagnostics, FrameTiming, Metric},
         scheduling::{PreparedState, Schedule},
     },
-    scene::{Scene, partition_buffers, update_surface_outputs},
+    scene::{
+        RenderedScene, Scene, SceneElement, partition_buffers, scanout::Scanout,
+        update_surface_outputs,
+    },
     state::State,
 };
 use anyhow::{Context, Result};
@@ -18,23 +21,25 @@ use smithay::{
         renderer::{
             Bind, Color32F, Offscreen,
             damage::OutputDamageTracker,
-            element::{Element, Kind},
+            element::{
+                Element, Id, Kind, RenderElement, RenderElementPresentationState,
+                RenderElementState, RenderElementStates, UnderlyingStorage,
+            },
             sync::SyncPoint,
-            utils::Buffer,
+            utils::{Buffer, CommitCounter},
         },
     },
     desktop::utils::{
-        OutputPresentationFeedback, send_frames_surface_tree,
-        surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
-        take_presentation_feedback_surface_tree,
+        OutputPresentationFeedback, surface_presentation_feedback_flags_from_states,
+        surface_primary_scanout_output, take_presentation_feedback_surface_tree,
     },
     output::Output,
     reexports::{
         calloop::LoopHandle,
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     },
-    utils::{Logical, Monotonic, Point, Time},
-    wayland::presentation::Refresh,
+    utils::{Logical, Monotonic, Point, Rectangle, Scale, Time},
+    wayland::{dmabuf::get_dmabuf, presentation::Refresh},
 };
 use std::time::{Duration, Instant};
 
@@ -129,6 +134,29 @@ pub(super) struct HeadlessPrepared {
     hardware_cursor: bool,
 }
 
+/// The states of a frame whose primary plane shows the element `shown` in front of all others.
+fn plane_states(elements: &[SceneElement], shown: &Id) -> RenderElementStates {
+    let scale = Scale::from(1.0);
+    let states = elements.iter().map(|element| {
+        let size = element.geometry(scale).size;
+        let state = if element.id() == shown {
+            RenderElementState {
+                visible_area: usize::try_from(i64::from(size.w) * i64::from(size.h)).unwrap_or(0),
+                presentation_state: RenderElementPresentationState::ZeroCopy,
+            }
+        } else {
+            RenderElementState {
+                visible_area: 0,
+                presentation_state: RenderElementPresentationState::Skipped,
+            }
+        };
+        (element.id().clone(), state)
+    });
+    RenderElementStates {
+        states: states.collect(),
+    }
+}
+
 /// The pending flip: a desktop frame, or only a new cursor position.
 pub(super) struct HeadlessQueued {
     feedback: OutputPresentationFeedback,
@@ -161,6 +189,9 @@ pub(crate) struct HeadlessOutput {
     pub(super) queued: Option<HeadlessQueued>,
     /// Where the latest commit put the pointer on the simulated cursor plane.
     pub(super) plane_cursor: Option<(f64, f64)>,
+    /// The client buffer on the simulated primary plane in the latest rendered frame, `None`
+    /// when that was composited.
+    pub(super) direct: Option<(Id, CommitCounter)>,
     pub(super) rendering_buffers: Vec<(SyncPoint, Vec<Buffer>)>,
     pub(super) displayed_buffers: Vec<Buffer>,
     pub(super) last_rendered: Duration,
@@ -545,8 +576,90 @@ impl HeadlessOutput {
         if let Some(mut frame) = self.prepared.take() {
             frame.feedback.discarded();
             self.swapchain.discard_prepared();
+            if self.direct.take().is_some() {
+                // The plane may still show an older client buffer, so the next frame counts as new.
+                self.swapchain.reset_ages();
+            }
             self.schedule.cancel_render();
         }
+    }
+
+    /// The frontmost of `elements` if the simulated primary plane can show it: a DMA-BUF that
+    /// fills the output 1:1 and hides everything behind it.
+    fn scanout_candidate<'a>(
+        &self,
+        renderer: &mut VulkanRenderer,
+        elements: &'a [SceneElement],
+    ) -> Option<&'a SceneElement> {
+        if !self.spec.direct_scanout
+            || self.pixel_probe.is_some()
+            || self.transform != crate::config::schema::Transform::Normal
+        {
+            return None;
+        }
+        let output = Rectangle::from_size(self.output.current_mode()?.size);
+        let scale = Scale::from(1.0);
+        let element = elements.first()?;
+        if element.geometry(scale) != output
+            || element.src().size
+                != output
+                    .size
+                    .to_f64()
+                    .to_logical(1.0)
+                    .to_buffer(1.0, smithay::utils::Transform::Normal)
+            || !element
+                .opaque_regions(scale)
+                .iter()
+                .any(|region| region.contains_rect(output))
+        {
+            return None;
+        }
+        match element.underlying_storage(renderer)? {
+            UnderlyingStorage::Wayland(buffer) if get_dmabuf(buffer).is_ok() => Some(element),
+            _ => None,
+        }
+    }
+
+    /// Renders `elements` into swapchain buffer `slot`. The sync point is `None` when nothing
+    /// changed in `age` frames.
+    fn composite(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        elements: &[SceneElement],
+        slot: usize,
+        mut age: usize,
+    ) -> Result<(RenderElementStates, Option<SyncPoint>)> {
+        let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
+        let mut retried = false;
+        renderer.set_pixel_probe(self.pixel_probe);
+        let render_result = loop {
+            let result = {
+                let target = self.swapchain.buffer_mut(slot);
+                let mut framebuffer = renderer.bind(target)?;
+                self.damage
+                    .render_output(renderer, &mut framebuffer, age, elements, clear)
+            };
+            // An exhausted command budget and a backdrop drawn over partial damage both
+            // abort before GPU submission and render cleanly when repainted in full.
+            let retry = matches!(
+                &result,
+                Err(smithay::backend::renderer::damage::Error::Rendering(
+                    floaters_vulkan::Error::CommandCapacity
+                        | floaters_vulkan::Error::PartialBackdrop,
+                ))
+            );
+            if !retry || retried {
+                break result;
+            }
+            tracing::debug!(output = %self.output.name(), "repainting headless frame in full");
+            retried = true;
+            self.swapchain.reset_ages();
+            age = 0;
+        };
+        renderer.set_pixel_probe(None);
+        let result = render_result.context("render headless output")?;
+        let sync = result.damage.is_some().then_some(result.sync);
+        Ok((result.states, sync))
     }
 
     #[expect(
@@ -564,11 +677,12 @@ impl HeadlessOutput {
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &LoopHandle<'static, State>,
         capture_active: bool,
-        has_fifo: bool,
-        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
-    ) -> Result<bool> {
+    ) -> Result<RenderedScene> {
         let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
-            return Ok(false);
+            return Ok(RenderedScene {
+                drawn: false,
+                surfaces: Vec::new(),
+            });
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let locked = scene.lock.is_some();
@@ -596,52 +710,36 @@ impl HeadlessOutput {
         self.latency.record(Metric::SceneCpu, scene_cpu);
         let submission_before = renderer.submission_id();
         let overlap = self.schedule.pending();
-        let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
-        let mut age = initial_age;
-        let mut retried = false;
-        renderer.set_pixel_probe(self.pixel_probe);
-        let render_result = loop {
-            let result = {
-                let target = self.swapchain.buffer_mut(slot);
-                let mut framebuffer = renderer.bind(target)?;
-                self.damage
-                    .render_output(renderer, &mut framebuffer, age, &elements, clear)
+        let direct = self
+            .scanout_candidate(renderer, &elements)
+            .map(|element| (element.id().clone(), element.current_commit()));
+        let scanned_out = direct.is_some();
+        let (states, sync, empty) = if let Some((id, _)) = &direct {
+            (plane_states(&elements, id), None, direct == self.direct)
+        } else {
+            // The damage since a composited frame says nothing about what the plane showed since.
+            let age = if self.direct.is_some() {
+                0
+            } else {
+                initial_age
             };
-            // An exhausted command budget and a backdrop drawn over partial damage both
-            // abort before GPU submission and render cleanly when repainted in full.
-            let retry = matches!(
-                &result,
-                Err(smithay::backend::renderer::damage::Error::Rendering(
-                    floaters_vulkan::Error::CommandCapacity
-                        | floaters_vulkan::Error::PartialBackdrop,
-                ))
-            );
-            if !retry || retried {
-                break result;
-            }
-            tracing::debug!(output = %self.output.name(), "repainting headless frame in full");
-            retried = true;
-            self.swapchain.reset_ages();
-            age = 0;
+            let (states, sync) = self.composite(renderer, &elements, slot, age)?;
+            let empty = sync.is_none();
+            (states, sync, empty)
         };
-        renderer.set_pixel_probe(None);
-        let result = render_result.context("render headless output")?;
+        self.direct = direct;
         let submitted = Instant::now();
-        let empty = result.damage.is_none();
-        let sync = (!empty).then(|| result.sync.clone());
-        update_surface_outputs(&surfaces, &self.output, &result.states);
+        update_surface_outputs(&surfaces, &self.output, &states);
         let mut feedback = OutputPresentationFeedback::new(&self.output);
         for surface in &surfaces {
             take_presentation_feedback_surface_tree(
                 surface,
                 &mut feedback,
                 surface_primary_scanout_output,
-                |surface, _| {
-                    surface_presentation_feedback_flags_from_states(surface, &result.states)
-                },
+                |surface, _| surface_presentation_feedback_flags_from_states(surface, &states),
             );
         }
-        let (mut scanout_guards, rendering_guards) = partition_buffers(guards, &result.states);
+        let (mut scanout_guards, rendering_guards) = partition_buffers(guards, &states);
         let mut watched_sync = false;
         if let Some(sync) = &sync {
             self.rendering_buffers
@@ -657,7 +755,6 @@ impl HeadlessOutput {
         } else if !empty {
             scanout_guards.extend(rendering_guards);
         }
-        drop(result);
         if sync.is_none() {
             self.observe_render_wait(Duration::ZERO);
         }
@@ -670,9 +767,11 @@ impl HeadlessOutput {
             }
             feedback.discarded();
         } else {
-            self.swapchain.mark_prepared(slot);
-            self.last_capture_sync.clone_from(&sync);
-            self.last_capture_eligible = capture_eligible;
+            if !scanned_out {
+                self.swapchain.mark_prepared(slot);
+                self.last_capture_sync.clone_from(&sync);
+            }
+            self.last_capture_eligible = capture_eligible && !scanned_out;
             self.schedule.render_started(now);
             self.latency.record(
                 Metric::SubmitCpu,
@@ -701,6 +800,11 @@ impl HeadlessOutput {
             timing.rendered = submitted.saturating_duration_since(render_started);
             timing.cursor = shown_cursor;
             timing.overlap = overlap;
+            timing.scanout = self.spec.direct_scanout.then_some(if scanned_out {
+                Scanout::Direct
+            } else {
+                Scanout::NotAttempted
+            });
             timing.trial_card = trial_card;
             timing.locked = locked;
             timing.watched_sync = watched_sync;
@@ -713,27 +817,13 @@ impl HeadlessOutput {
                 hardware_cursor,
             });
         }
-        let now_time = clock.now();
-        for surface in surfaces {
-            send_frames_surface_tree(
-                &surface,
-                &self.output,
-                now_time,
-                None,
-                surface_primary_scanout_output,
-            );
-            if has_fifo {
-                crate::protocols::fifo::clear_surface_tree(
-                    &surface,
-                    Some(&self.output),
-                    fifo_signaled,
-                );
-            }
-        }
         let schedule = &mut self.schedule;
         self.backdrops
             .schedule(handle, || schedule.request_damage());
-        Ok(!empty)
+        Ok(RenderedScene {
+            drawn: !empty,
+            surfaces,
+        })
     }
 }
 

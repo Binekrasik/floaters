@@ -16,11 +16,15 @@ pub(crate) use outputs::connector_name;
 use outputs::{KeptSettings, drm_description};
 use smithay::{
     backend::{
-        allocator::gbm::{GbmAllocator, GbmDevice},
+        allocator::{
+            dmabuf::Dmabuf,
+            gbm::{GbmAllocator, GbmDevice},
+        },
         drm::{
             DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType,
             compositor::DrmCompositor, exporter::gbm::GbmFramebufferExporter,
         },
+        renderer::ImportDma,
         session::{Session, libseat::LibSeatSession},
         udev::primary_gpu,
     },
@@ -49,7 +53,6 @@ pub(crate) struct OutputFeedback {
 impl OutputFeedback {
     fn new(renderer: &VulkanRenderer, drm_device: u64, scanout: &Scanout) -> Result<Self> {
         use smithay::{
-            backend::renderer::ImportDma,
             reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
             wayland::dmabuf::DmabufFeedbackBuilder,
         };
@@ -262,8 +265,35 @@ impl DisabledOutput {
         self.kept = KeptSettings::planned(planned);
     }
 }
+/// The exporter that turns buffers into KMS framebuffers. It takes client buffers only when they
+/// carry `render_node`, which [`import_client_buffer`] gives them; any other client buffer is
+/// composited without KMS being asked.
+fn framebuffer_exporter(
+    gbm: &GbmDevice<DrmDeviceFd>,
+    render_node: DrmNode,
+) -> GbmFramebufferExporter<DrmDeviceFd> {
+    GbmFramebufferExporter::new(gbm.clone(), Some(render_node))
+}
+
+/// Imports a client's DMA-BUF for composition and marks it as readable by the GPU of
+/// `render_node`, so [`framebuffer_exporter`] considers it for direct scanout. Returns whether the
+/// renderer accepted it.
+fn import_client_buffer(
+    renderer: &mut VulkanRenderer,
+    render_node: DrmNode,
+    dmabuf: &Dmabuf,
+) -> bool {
+    let imported = renderer.import_dmabuf(dmabuf, None).is_ok();
+    if imported {
+        dmabuf.set_node(render_node);
+    }
+    imported
+}
+
 pub(crate) struct NativeBackend {
     pub(crate) renderer: VulkanRenderer,
+    /// Render node of the GPU that both composites and scans out.
+    render_node: DrmNode,
     pub(crate) device: DrmDevice,
     pub(crate) outputs: Vec<NativeOutput>,
     pub(crate) active: bool,
@@ -322,6 +352,7 @@ impl NativeBackend {
             .map_err(|error| anyhow::anyhow!("register DRM events: {error}"))?;
         let mut backend = Self {
             renderer,
+            render_node,
             device,
             outputs: Vec::new(),
             active: true,
@@ -338,6 +369,10 @@ impl NativeBackend {
             bail!("no connected outputs with usable CRTCs");
         }
         Ok(backend)
+    }
+    /// Imports a client's DMA-BUF; see [`import_client_buffer`].
+    pub(crate) fn import_client_buffer(&mut self, dmabuf: &Dmabuf) -> bool {
+        import_client_buffer(&mut self.renderer, self.render_node, dmabuf)
     }
     pub(crate) fn areas(&self) -> impl Iterator<Item = (OutputId, Rect)> + '_ {
         self.outputs

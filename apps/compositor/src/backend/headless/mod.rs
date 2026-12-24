@@ -32,7 +32,7 @@ use smithay::{
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
-        calloop::{EventLoop, Interest, Mode, PostAction, RegistrationToken, generic::Generic},
+        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         wayland_server::{Display, DisplayHandle},
     },
     utils::{DeviceFd, Transform},
@@ -58,9 +58,8 @@ const MAX_INPUT_CLIENTS: usize = 4;
 pub(crate) struct HeadlessBackend {
     pub(crate) renderer: VulkanRenderer,
     pub(crate) outputs: Vec<HeadlessOutput>,
-    input_clients: usize,
+    input_clients: Vec<input_socket::InputClient>,
     next_input_id: u64,
-    input_tokens: Vec<(u64, RegistrationToken)>,
     display: DisplayHandle,
 }
 
@@ -173,6 +172,7 @@ impl HeadlessBackend {
                 prepared: None,
                 queued: None,
                 plane_cursor: None,
+                direct: None,
                 rendering_buffers: Vec::new(),
                 displayed_buffers: Vec::new(),
                 last_rendered: Duration::ZERO,
@@ -198,9 +198,8 @@ impl HeadlessBackend {
             Self {
                 renderer,
                 outputs,
-                input_clients: 0,
+                input_clients: Vec::new(),
                 next_input_id: 1,
-                input_tokens: Vec::new(),
                 display: display.clone(),
             },
             render_path,
@@ -444,7 +443,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
-    let _cpu_priority = crate::runtime::cpu_priority::prioritize_event_loop();
+    let _cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(options.realtime);
 
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
@@ -457,8 +456,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .context("dispatch headless events")?;
         if input_paused {
             if let Some(headless) = &state.headless {
-                for (_, token) in &headless.input_tokens {
-                    let _ = state.handle.enable(token);
+                for client in &headless.input_clients {
+                    let _ = state.handle.enable(&client.token);
                 }
             }
             input_paused = false;
@@ -484,9 +483,14 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             timeout = Some(wait);
             continue;
         }
+        // Input went out as it was dispatched; this covers whoever else heard of the events.
+        if state.non_drag_event {
+            display.flush_clients().context("flush events")?;
+        }
         let dispatched_clients = if state.clients_readable || clients_pending {
             state.clients_readable = false;
             clients_pending = crate::runtime::dispatch_clients(&mut display, &mut state)?;
+            state.poll_input_if_ready()?;
             true
         } else {
             false
@@ -503,15 +507,23 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         }
         let rendered = state.render_headless()?;
         state.confirm_lock();
+        state.poll_input_if_ready()?;
+        if !state.running {
+            break;
+        }
         // Also without sessions: a copy whose client is gone still has to be reaped.
         let captured = state.service_captures();
         if state.switcher.is_open() {
             state.follow_switcher_chrome();
         }
-        if rendered || captured || !dispatched_clients {
+        if rendered || captured || !dispatched_clients || state.non_drag_event {
             display
                 .flush_clients()
                 .context("flush headless frame events")?;
+        }
+        if state.latency.enabled {
+            let now = Duration::from_micros(state.clock.now().as_micros());
+            state.latency.report(now, "event_loop");
         }
         let now = Duration::from_micros(state.clock.now().as_micros());
         let deadline = state.next_deadline(now);
@@ -519,12 +531,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             Some(Duration::ZERO)
         } else if state.is_window_operation_active()
             && let Some(headless) = &state.headless
-            && !headless.input_tokens.is_empty()
+            && !headless.input_clients.is_empty()
             && let Some(deadline) = deadline
             && deadline > now.saturating_add(Duration::from_micros(600))
         {
-            for (_, token) in &headless.input_tokens {
-                let _ = state.handle.disable(token);
+            for client in &headless.input_clients {
+                let _ = state.handle.disable(&client.token);
             }
             input_paused = true;
             let wake_at = deadline
@@ -588,7 +600,7 @@ impl State {
             self.fifo.prune();
             return Ok(did_work);
         }
-        self.sync_surface_outputs();
+        self.sync_decoration_scales();
         let Some(backend) = &self.headless else {
             return Ok(did_work);
         };
@@ -604,6 +616,8 @@ impl State {
         let mut fifo_signaled = Vec::new();
         for step in 0..output_count {
             let index = multi_order.as_ref().map_or(step, |order| order[step]);
+            // Rendering the previous output can take longer than the time between input events.
+            self.poll_input_if_ready()?;
             let now = Duration::from_micros(self.clock.now().as_micros());
             let pre_release = {
                 let Some(backend) = &self.headless else {
@@ -639,7 +653,14 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
-            let hover = *caption_hover.get_or_insert_with(|| self.caption_hover());
+            // A client buffer alone on the output leaves no caption to highlight, so looking up what
+            // is under the pointer waits until the frame is on its way.
+            let hover_waits = caption_hover.is_none() && output.direct.is_some();
+            let hover = if hover_waits {
+                None
+            } else {
+                *caption_hover.get_or_insert_with(|| self.refresh_hover())
+            };
             let Some(backend) = &mut self.headless else {
                 break;
             };
@@ -701,22 +722,34 @@ impl State {
                 &self.clock,
                 &self.handle,
                 capture_active,
-                has_fifo,
-                &mut fifo_signaled,
             );
-            match rendered {
+            let scene = match rendered {
+                Ok(scene) => scene,
                 Err(error) => {
                     output.cancel_prepared();
                     return Err(error);
                 }
-                // A drawn frame is the ground truth for changed output contents; drags and
-                // animations repaint without reporting damage to captures.
-                Ok(true) => self.capture.mark_output_dirty(output_id),
-                Ok(false) => {}
-            }
+            };
             let commit_now = Duration::from_micros(self.clock.now().as_micros());
             output.advance_prepared((self.pointer_location, self.pointer_sample), commit_now);
+            // A drawn frame is the ground truth for changed output contents; drags and
+            // animations repaint without reporting damage to captures.
+            if scene.drawn {
+                self.capture.mark_output_dirty(output_id);
+            }
+            crate::scene::answer_frames(
+                &scene.surfaces,
+                &output.output,
+                self.clock.now(),
+                has_fifo,
+                &mut fifo_signaled,
+            );
+            let still_direct = output.direct.is_some();
+            if hover_waits && self.refresh_hover().is_some() && !still_direct {
+                self.request_output_redraw(output_id);
+            }
         }
+        self.sync_surface_outputs();
         self.finish_blocker_clears(fifo_signaled);
         self.fifo.prune();
         let now = Duration::from_micros(self.clock.now().as_micros());
@@ -747,6 +780,9 @@ impl HeadlessBackend {
             .iter()
             .find(|output| output.output.name() == output_name && output.enabled)
             .context("unknown or disabled output")?;
+        if output.direct.is_some() {
+            anyhow::bail!("the output shows a client buffer directly and has no composited frame");
+        }
         let slot = output
             .swapchain
             .displayed

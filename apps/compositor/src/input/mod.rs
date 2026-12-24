@@ -1,5 +1,6 @@
 //! Input dispatch and interactive geometry run on the protocol owner, without frame timers.
 pub(crate) mod actions;
+pub(crate) mod batch;
 mod devices;
 mod geometry;
 mod interaction;

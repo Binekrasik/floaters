@@ -14,14 +14,42 @@ use anyhow::{Context, Result};
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
     backend::renderer::element::{
-        Kind,
+        Element as _, Kind,
         solid::{SolidColorBuffer, SolidColorRenderElement},
         texture::TextureBuffer,
     },
-    desktop::PopupManager,
+    desktop::{
+        PopupManager,
+        utils::{surface_primary_scanout_output, with_surfaces_surface_tree},
+    },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point, Rectangle},
+    utils::{Logical, Point, Rectangle, Scale},
 };
+
+/// Adds a covered surface tree to `surfaces` if an output still counts as showing part of it, so
+/// that it learns otherwise. Once it did, it costs the frames above it nothing.
+fn push_if_shown(root: &WlSurface, surfaces: &mut Vec<WlSurface>) {
+    let mut shown = false;
+    with_surfaces_surface_tree(root, |surface, states| {
+        shown |= surface_primary_scanout_output(surface, states).is_some();
+    });
+    if shown {
+        surfaces.push(root.clone());
+    }
+}
+
+/// Whether nothing behind `element` shows within `area`.
+pub(super) fn hides_everything_in(
+    element: &SceneElement,
+    area: Rectangle<i32, smithay::utils::Physical>,
+) -> bool {
+    let scale = Scale::from(1.0);
+    let location = element.geometry(scale).loc;
+    element
+        .opaque_regions(scale)
+        .iter()
+        .any(|region| Rectangle::new(region.loc + location, region.size).contains_rect(area))
+}
 
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
@@ -418,6 +446,7 @@ impl Scene<'_> {
             output_id,
             origin,
             true,
+            false,
             backdrops,
             &mut elements,
             &mut surfaces,
@@ -439,22 +468,25 @@ impl Scene<'_> {
             retain_buffers(&popup.surface, &mut guards);
             surfaces.push(popup.surface.clone());
         }
-        if let Some((window_elements, window_surfaces, window_guards)) = early_windows {
+        let covered = if let Some((window_elements, window_surfaces, window_guards)) = early_windows
+        {
             elements.extend(window_elements);
             surfaces.extend(window_surfaces);
             guards.extend(window_guards);
+            false
         } else {
             scene.push_window_elements(
                 renderer,
                 output_id,
                 placement,
+                true,
                 backdrops,
                 now,
                 &mut elements,
                 &mut surfaces,
                 &mut guards,
-            );
-        }
+            )
+        };
         if overview > 0.0 {
             let (overview, mut view) = scene.overview_view(output_id, placement, now);
             let (behind, behind_surfaces, behind_guards) =
@@ -468,6 +500,7 @@ impl Scene<'_> {
             output_id,
             origin,
             false,
+            covered,
             backdrops,
             &mut elements,
             &mut surfaces,
@@ -630,10 +663,12 @@ impl Scene<'_> {
         let mut elements = Vec::new();
         let mut surfaces = Vec::new();
         let mut guards = Vec::new();
+        // Thumbnails draw covered windows too.
         self.push_window_elements(
             renderer,
             output_id,
             placement,
+            false,
             backdrops,
             now,
             &mut elements,
@@ -643,8 +678,12 @@ impl Scene<'_> {
         (elements, surfaces, guards)
     }
 
+    /// Appends the windows of `output_id` from front to back. Returns whether an opaque
+    /// fullscreen window covers the output, which only happens with `skip_covered`: what is
+    /// behind it then adds no elements, and only surfaces that must learn they aren't shown.
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "appends directly into the caller's scene element, surface and buffer lists"
     )]
     fn push_window_elements(
@@ -652,12 +691,15 @@ impl Scene<'_> {
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
         placement: ScenePlacement,
+        skip_covered: bool,
         backdrops: &mut blur::Backdrops,
         now: std::time::Instant,
         elements: &mut Vec<SceneElement>,
         surfaces: &mut Vec<WlSurface>,
         guards: &mut Vec<SurfaceBuffer>,
-    ) {
+    ) -> bool {
+        let output = self.output_local(output_id).filter(|_| skip_covered);
+        let mut covered = false;
         let origin = placement.origin;
         let stage = Stage::new(
             self.policy,
@@ -679,6 +721,14 @@ impl Scene<'_> {
                 continue;
             };
             let rect = window.geometry();
+            if covered
+                && !self.has_popups
+                && self.windows.get(&id).is_some_and(|managed| {
+                    managed.settled_behind && managed.snapshot.rect == Some(rect)
+                })
+            {
+                continue;
+            }
             let visual = self.animations.rect(window.id(), rect, now);
             if stage.place_window(window, rect, visual).is_none() {
                 continue;
@@ -709,6 +759,13 @@ impl Scene<'_> {
                     surfaces.push(popup.wl_surface().clone());
                 }
             }
+            // An outdated snapshot is taken again even so: it holds on to a buffer that the client
+            // may be waiting for.
+            managed.settled_behind = covered && managed.snapshot.is_current(rect);
+            if managed.settled_behind {
+                push_if_shown(managed.surface.wl_surface(), surfaces);
+                continue;
+            }
             let viewport = window_content_viewport(self.animations, managed, window, now);
             let snapshot = window_snapshot(
                 renderer,
@@ -731,6 +788,7 @@ impl Scene<'_> {
                 visual
             };
             let visual = stage.place_window(window, rect, visual).unwrap_or(visual);
+            let first = elements.len();
             elements.extend(snapshot.elements.iter().map(|element| {
                 crate::animation::MotionElement::new(
                     std::rc::Rc::clone(element),
@@ -740,6 +798,12 @@ impl Scene<'_> {
                 )
                 .into()
             }));
+            covered |= window.placement() == floaters_core::Placement::Fullscreen
+                && output.is_some_and(|output| {
+                    elements[first..]
+                        .iter()
+                        .any(|element| hides_everything_in(element, output))
+                });
             guards.extend(snapshot.buffers.iter().cloned());
             managed.snapshot = snapshot;
             surfaces.push(managed.surface.wl_surface().clone());
@@ -755,8 +819,11 @@ impl Scene<'_> {
                 ));
             }
         }
+        covered
     }
 
+    /// Appends the layers of `output_id` above (`foreground`) or below the windows. `covered`
+    /// ones add no elements, as in [`Self::push_window_elements`].
     #[expect(
         clippy::too_many_arguments,
         reason = "appends directly into the caller's scene element, surface and buffer lists"
@@ -767,6 +834,7 @@ impl Scene<'_> {
         output_id: floaters_core::OutputId,
         origin: (i32, i32),
         foreground: bool,
+        covered: bool,
         backdrops: &mut blur::Backdrops,
         elements: &mut Vec<SceneElement>,
         surfaces: &mut Vec<WlSurface>,
@@ -798,6 +866,10 @@ impl Scene<'_> {
                     && entry.layer_kind == kind
                     && crate::protocols::layers::layer_visible(entry, self.layers, self.policy)
             }) {
+                if covered {
+                    push_if_shown(entry.surface.wl_surface(), surfaces);
+                    continue;
+                }
                 let visual = entry.visual(motion, now).faded(fade);
                 let location = entry.location + Point::from((0, visual.y_offset));
                 // Previews sit above the picker's own surface; the list is front to back.

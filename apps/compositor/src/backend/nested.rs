@@ -365,7 +365,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     state.test_input = options.test_input;
     state.latency.enabled = options.latency_trace;
     application.state = Some(state);
-    let _cpu_priority = crate::runtime::cpu_priority::prioritize_event_loop();
+    let _cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(false);
     loop {
         if let PumpStatus::Exit(_) =
             host_loop.pump_app_events(Some(Duration::ZERO), &mut application)
@@ -528,7 +528,7 @@ impl State {
         reason = "Scene assembly, damage retry and frame feedback share one nested frame"
     )]
     fn render_nested(&mut self) -> Result<()> {
-        let caption_hover = self.caption_hover();
+        let caption_hover = self.refresh_hover();
         let Some(nested) = &mut self.nested else {
             return Ok(());
         };
@@ -548,6 +548,7 @@ impl State {
         if !nested.dirty || nested.pending.len() >= 2 || now < nested.callback_deadline {
             return Ok(());
         }
+        self.sync_decoration_scales();
         self.sync_surface_outputs();
         let Some(nested) = &mut self.nested else {
             return Ok(());

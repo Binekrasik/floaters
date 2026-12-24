@@ -91,6 +91,7 @@ pub(super) fn take_commit_ack_serial(surface: &WlSurface) -> Option<Option<Seria
 
 impl State {
     pub(crate) fn configure_windows(&mut self) {
+        self.scene_changed();
         self.show_desktop.sync(&self.policy);
         if self.popup_workspace != self.policy.workspace() {
             self.popup_workspace = self.policy.workspace();
@@ -211,6 +212,7 @@ impl State {
         old_output: floaters_core::OutputId,
         moved_from: Option<floaters_core::Rect>,
     ) {
+        self.scene_changed();
         let window = self.policy.window(id);
         let new_output = window.map(floaters_core::Window::output);
         let new_geometry = window.map(floaters_core::Window::geometry);

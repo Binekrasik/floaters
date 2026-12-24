@@ -84,6 +84,7 @@ fn pointer_client(
             last_frame_size: None,
             decoration: Decoration::new(),
             snapshot: crate::animation::Snapshot::default(),
+            settled_behind: false,
             probe: crate::window::responsiveness::Probe::default(),
             foreign_toplevel: None,
         },
@@ -181,6 +182,87 @@ fn a_lock_freezes_absolute_motion_and_preserves_raw_motion_buttons_and_axes() ->
                 .windows(8)
                 .any(|event| event == words(&[7, (size << 16) | opcode]))
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn device_motion_reports_the_motion_before_the_position_it_leads_to() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (mut wire, _surface) = pointer_client(&mut display, &mut state)?;
+    state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+    let event = RelativeMotionEvent {
+        delta: (12.0, 8.0).into(),
+        delta_unaccel: (3.0, 2.0).into(),
+        utime: 7,
+    };
+    let mut received = |state: &mut State| -> anyhow::Result<Vec<(u32, u32)>> {
+        state.device_motion(&event, 2);
+        display.flush_clients()?;
+        Ok(crate::state::tests::fixture::events(&drain(&mut wire)?)?
+            .into_iter()
+            .map(|(object, opcode, _)| (object, opcode))
+            .collect())
+    };
+    let (relative, motion, frame) = ((10, 0), (7, 2), (7, 5));
+    assert_eq!(received(&mut state)?, [relative, motion, frame]);
+    assert_eq!(state.pointer_location, (132.0, 128.0).into());
+    Ok(())
+}
+
+#[test]
+fn a_verified_lock_ends_with_the_first_motion_after_the_scene_changed() -> anyhow::Result<()> {
+    type Change = fn(&mut State) -> anyhow::Result<()>;
+    let changes: [(&str, Change); 5] = [
+        ("nothing", |_| Ok(())),
+        ("redraw", |state| {
+            state.request_redraw();
+            Ok(())
+        }),
+        ("window moved away", |state| {
+            let id = state.policy.focused().expect("focused test window");
+            state.policy.move_resize(
+                id,
+                floaters_core::OutputId(1),
+                Rect::new(700, 400, 200, 200)?,
+            )?;
+            state.animations.finish();
+            state.request_redraw();
+            Ok(())
+        }),
+        ("keyboard focus", |state| {
+            let keyboard = state.seat.get_keyboard().expect("test keyboard");
+            keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
+            Ok(())
+        }),
+        ("screenshot", |state| {
+            state.screenshot = Some(crate::overlays::screenshot::Screenshot::default());
+            Ok(())
+        }),
+    ];
+    for (index, (change, apply)) in changes.into_iter().enumerate() {
+        let event_loop = EventLoop::<State>::try_new()?;
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+        let (mut wire, surface) = pointer_client(&mut display, &mut state)?;
+        state.test_output_area = Some((floaters_core::OutputId(1), Rect::new(0, 0, 1280, 800)?));
+        request_lock(&mut wire, 2, 0)?;
+        crate::runtime::dispatch_clients(&mut display, &mut state)?;
+        let event = RelativeMotionEvent {
+            delta: (5.0, 0.0).into(),
+            delta_unaccel: (5.0, 0.0).into(),
+            utime: 1,
+        };
+        state.device_motion(&event, 1);
+        assert!(active(&state, &surface), "{change}");
+        assert_eq!(state.pointer_location, (120.0, 120.0).into());
+        apply(&mut state)?;
+        state.device_motion(&event, 2);
+        let holds = index < 2;
+        assert_eq!(active(&state, &surface), holds, "{change}");
+        assert_eq!(state.pointer_constraint.is_some(), holds, "{change}");
     }
     Ok(())
 }

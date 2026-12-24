@@ -5,6 +5,8 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::Write};
 
+pub mod buffers;
+
 /// Fixed response colors in XRGB8888, indexed by the pointer's half of the probe window.
 pub const COLORS: [u32; 2] = [0x00e8_3048, 0x0028_b8e8];
 
@@ -20,6 +22,13 @@ pub fn monotonic_ns() -> u64 {
         .checked_mul(1_000_000_000)
         .and_then(|seconds| seconds.checked_add(nanos))
         .expect("CLOCK_MONOTONIC fits u64 nanoseconds")
+}
+
+/// Joins the split `wp_presentation_feedback.presented` timestamp, or `None` if it overflows.
+pub fn presented_ns(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> Option<u64> {
+    ((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo))
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::from(tv_nsec))
 }
 
 /// Writes and flushes one JSON event. Output errors stop the diagnostic process.
