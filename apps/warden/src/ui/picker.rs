@@ -5,13 +5,13 @@
 //! corner where the title bar would sit, a screen/window selector built from `thornyui` controls,
 //! and a footer with "Close" and "Select" buttons. The card's drop shadow falls in a transparent
 //! margin outside the window geometry.
-use super::widgets::frame;
 use crate::screencast::{PickerAnswer, SelectedSource, SourceCatalog};
+use floaters_ui::dialog::{MARGIN, card};
 use std::{cell::RefCell, rc::Rc};
 use thornyui_app::{
     App, AppContext, AppEvent, Axis, Element, Event, EventCx, Key, LayoutCx, PaintCx,
     PointerButton, Size, Status, Widget, WidgetExt as _, WindowId,
-    thornyui::{Bounds, FontWeight, Theme, ThemeOptions, Transparency, rgba, theme::ColorScheme},
+    thornyui::{Bounds, FontWeight, Theme},
     widgets::{
         Align, Insets, WindowControl, button, checkbox, container, drag_area, hstack,
         multiline_text, radio, scroll_view, spacer, text, vstack, window_button,
@@ -20,9 +20,8 @@ use thornyui_app::{
 
 /// Logical width of the picker card, which is the window geometry's width.
 pub const CARD_WIDTH: f32 = 480.0;
-/// Transparent margin around the card for its drop shadow, outside the window geometry.
-pub const MARGIN: f32 = 28.0;
-/// Total Wayland surface logical width.
+/// Total Wayland surface logical width: the card and the transparent margin for its shadow, which
+/// lies outside the window geometry.
 pub const PICKER_WIDTH: f32 = CARD_WIDTH + 2.0 * MARGIN;
 /// Element name whose measured height sets the Wayland surface height.
 pub const PICKER_CARD: &str = "screencast-picker-card";
@@ -34,7 +33,6 @@ pub const CLOSE_BUTTON: &str = "screencast-close";
 const PADDING: f32 = 24.0;
 const CLOSE_WIDTH: f32 = 46.0;
 const CLOSE_HEIGHT: f32 = 36.0;
-const FOOTER_SHADE: u32 = 0x0000_0033;
 const LIST_MAX_HEIGHT: f32 = 280.0;
 
 /// Which category tab is shown when both screens and windows are allowed.
@@ -111,8 +109,13 @@ pub struct PickerApp {
 }
 
 impl PickerApp {
-    /// Creates a new picker dialog populated with `catalog`.
-    pub fn new(config: PickerConfig, catalog: SourceCatalog, outbox: PickerOutbox) -> Self {
+    /// Creates a new picker dialog in `theme`, populated with `catalog`.
+    pub fn new(
+        config: PickerConfig,
+        catalog: SourceCatalog,
+        theme: Theme,
+        outbox: PickerOutbox,
+    ) -> Self {
         let tab = if config.allow_monitors {
             PickerTab::Screens
         } else {
@@ -124,11 +127,7 @@ impl PickerApp {
             catalog,
             tab,
             selected: Vec::new(),
-            theme: Theme::new(ThemeOptions {
-                scheme: ColorScheme::Dark,
-                transparency: Transparency::Opaque,
-                ..ThemeOptions::default()
-            }),
+            theme,
             outbox,
             answered: false,
         };
@@ -351,7 +350,6 @@ impl PickerApp {
         let select_btn = select_btn.name(SELECT_BUTTON);
         container(hstack([Element::from(spacer()), close_btn, select_btn]).spacing(8.0))
             .padding(Insets::symmetric(16.0, PADDING))
-            .background(rgba(FOOTER_SHADE))
             .into()
     }
 }
@@ -411,7 +409,7 @@ impl App for PickerApp {
                     .into(),
             );
         }
-        let card = frame(
+        let card = card(
             vstack([
                 self.header(),
                 container(vstack(body).spacing(12.0).align(Align::Stretch))
@@ -508,7 +506,10 @@ impl<M: Clone + 'static> Widget<M> for RowClick<M> {
 mod tests {
     use super::*;
     use crate::screencast::{OutputInfo, WindowInfo};
-    use thornyui_app::{AppHost, HostOptions, LayerSettings, thornyui::TextSystem};
+    use thornyui_app::{
+        AppHost, HostOptions, LayerSettings,
+        thornyui::{TextSystem, ThemeOptions},
+    };
 
     fn sample_catalog() -> SourceCatalog {
         SourceCatalog {
@@ -541,6 +542,7 @@ mod tests {
                     persist_requested: false,
                 },
                 sample_catalog(),
+                Theme::new(ThemeOptions::default()),
                 Rc::clone(&outbox),
             ),
             HostOptions::new(TextSystem::bundled_only()),
@@ -570,6 +572,7 @@ mod tests {
                     persist_requested: true,
                 },
                 sample_catalog(),
+                Theme::new(ThemeOptions::default()),
                 Rc::clone(&outbox),
             ),
             HostOptions::new(TextSystem::bundled_only()),
@@ -600,6 +603,7 @@ mod tests {
                     persist_requested: false,
                 },
                 sample_catalog(),
+                Theme::new(ThemeOptions::default()),
                 Rc::clone(&outbox),
             ),
             HostOptions::new(TextSystem::bundled_only()),

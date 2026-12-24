@@ -1,12 +1,12 @@
-//! The dialog's own widgets: the card frame, the kind mark and the account rows.
+//! The dialog's own widgets: the kind mark and the account rows.
 use thornyui_app::{
     Axis, Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, Size, Status, Widget,
     thornyui::{
-        Bounds, FontWeight, Glyph, Icon, Quad, Rgba, Shadow,
+        Bounds, FontWeight, Glyph, Icon, Quad, Rgba,
         controls::{Levels, button_surface, highlight},
         rgba,
         text::fit_text,
-        theme::{CONTROL_RADIUS, LINE_HEIGHT, WINDOW_RADIUS},
+        theme::{CONTROL_RADIUS, LINE_HEIGHT},
     },
 };
 
@@ -41,9 +41,6 @@ pub(crate) mod icons {
         Icon::new("alert", include_bytes!("../../assets/glyphs/alert.svg"));
 }
 
-/// How far the card's shadow fades out past its edges.
-const SHADOW_BLUR: f32 = 24.0;
-const SHADOW_COLOR: u32 = 0x0000_0066;
 /// The side of the header's kind mark.
 const MARK: f32 = 36.0;
 /// The side of the icon inside the kind mark.
@@ -120,65 +117,6 @@ fn centered(bounds: Bounds, width: f32, height: f32) -> Bounds {
         width,
         height,
     )
-}
-
-/// The dialog card: the menu fill with the fine outline and a soft shadow, clipping its child
-/// to the rounded corners so the footer's fill follows them.
-pub(crate) struct Frame<M> {
-    child: Vec<Element<M>>,
-}
-
-/// A card around `child`, sized as `child` is.
-pub(crate) fn frame<M>(child: impl Into<Element<M>>) -> Frame<M> {
-    Frame {
-        child: vec![child.into()],
-    }
-}
-
-impl<M: 'static> Widget<M> for Frame<M> {
-    fn children(&self) -> &[Element<M>] {
-        &self.child
-    }
-
-    fn children_mut(&mut self) -> &mut [Element<M>] {
-        &mut self.child
-    }
-
-    fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
-        self.child[0].measure(cx, available)
-    }
-
-    fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds) {
-        self.child[0].arrange(cx, bounds);
-    }
-
-    fn paint(&self, cx: &mut PaintCx<'_>) {
-        let bounds = cx.bounds();
-        let theme = cx.theme().clone();
-        let radius = thornyui_app::thornyui::geometry::coordinate(WINDOW_RADIUS);
-        let scene = cx.scene();
-        scene.shadow(Shadow {
-            bounds,
-            corner_radius: radius,
-            blur: SHADOW_BLUR,
-            color: rgba(SHADOW_COLOR),
-            hollow: true,
-        });
-        scene.quad(Quad::filled(bounds, theme.menu_fill).rounded(radius));
-        scene.push_rounded_clip(bounds, radius);
-        self.child[0].paint(cx);
-        let scene = cx.scene();
-        scene.pop_clip();
-        scene.quad(
-            Quad::filled(bounds, Rgba::TRANSPARENT)
-                .border(1.0, theme.outline)
-                .rounded(radius),
-        );
-    }
-
-    fn flex(&self, axis: Axis) -> f32 {
-        self.child[0].flex(axis)
-    }
 }
 
 /// The header's mark: `icon` in white on a rounded tile of `color`.
@@ -524,11 +462,5 @@ impl<M: Clone + 'static> Widget<M> for AccountRow<M> {
 impl<M: Clone + 'static> From<AccountRow<M>> for Element<M> {
     fn from(row: AccountRow<M>) -> Self {
         Self::new(row)
-    }
-}
-
-impl<M: 'static> From<Frame<M>> for Element<M> {
-    fn from(frame: Frame<M>) -> Self {
-        Self::new(frame)
     }
 }

@@ -28,8 +28,7 @@ mod widgets;
 use self::{
     dialog::{CARD, Dialog, Layout, Message, Outbox, WIDTH},
     picker::{
-        CARD_WIDTH, MARGIN, PICKER_CARD, PICKER_WIDTH, PickerApp, PickerConfig, PickerMessage,
-        PickerOutbox,
+        CARD_WIDTH, PICKER_CARD, PICKER_WIDTH, PickerApp, PickerConfig, PickerMessage, PickerOutbox,
     },
 };
 use crate::{
@@ -46,7 +45,11 @@ use anyhow::{Context as _, Result};
 use floaters_protocols::client::{
     floaters_prompt_manager_v1::FloatersPromptManagerV1, floaters_prompt_v1::FloatersPromptV1,
 };
-use floaters_ui::shm::{self, Buffers};
+use floaters_ui::{
+    appearance::Appearance,
+    dialog::MARGIN,
+    shm::{self, Buffers},
+};
 use smithay_client_toolkit::{
     compositor::CompositorState,
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
@@ -313,8 +316,10 @@ impl Runtime {
         });
         layer.commit();
         let outbox = Outbox::default();
+        // Secure mode blurs the desktop behind the prompt.
+        let theme = Appearance::load().glass(prompt.is_some());
         let mut host = AppHost::new(
-            Dialog::new(snapshot.clone(), Rc::clone(&outbox)),
+            Dialog::new(snapshot.clone(), theme, Rc::clone(&outbox)),
             HostOptions::new(TextSystem::new()),
         );
         host.start(LayerSettings::default());
@@ -425,7 +430,13 @@ impl Runtime {
         window.commit();
         let outbox = PickerOutbox::default();
         let mut host = AppHost::new(
-            PickerApp::new(config, catalog, Rc::clone(&outbox)),
+            PickerApp::new(
+                config,
+                catalog,
+                // Nothing blurs the desktop behind a window.
+                Appearance::load().glass(false),
+                Rc::clone(&outbox),
+            ),
             HostOptions::new(TextSystem::new()),
         );
         host.start(LayerSettings::default());

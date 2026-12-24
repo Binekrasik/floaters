@@ -1,4 +1,4 @@
-//! The dialog: one card layout shared by every step, in the `thornyui` dark theme.
+//! The dialog: one card layout shared by every step, in the acrylic of the shell's taskbar.
 //!
 //! From top to bottom: a header with the kind's mark, the kind and the requester, which moves
 //! the dialog when dragged; the step's title, body and fields; a collapsed details section; and
@@ -12,18 +12,17 @@
 //! it. Escape always cancels.
 use super::{
     password::password_field,
-    widgets::{RowRole, account_row, frame, icons, mark},
+    widgets::{RowRole, account_row, icons, mark},
 };
 use crate::{
     prompt::{Action, Choice, Fields, Identity, Kind, Step, hub::Snapshot},
     secret::SecretString,
 };
+use floaters_ui::dialog::{MARGIN, card};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use thornyui_app::{
     App, AppContext, AppEvent, Element, Key, TimerId, WidgetExt as _, WindowId,
-    thornyui::{
-        FontWeight, Icon, Rgba, Theme, ThemeOptions, Transparency, rgba, theme::ColorScheme,
-    },
+    thornyui::{FontWeight, Icon, Rgba, Theme, rgba},
     widgets::{
         Align, Insets, WindowControl, button, checkbox, container, disclosure, drag_area, hstack,
         icon, multiline_text, radio, spacer, text, text_input, vstack, window_button,
@@ -34,8 +33,6 @@ use thornyui_app::{
 pub const ARM_DELAY: Duration = Duration::from_millis(500);
 /// The card's logical width.
 const CARD_WIDTH: f32 = 440.0;
-/// The transparent space around the card for its shadow.
-const MARGIN: f32 = 28.0;
 /// The surface's logical width: the card and its shadow.
 pub const WIDTH: f32 = CARD_WIDTH + 2.0 * MARGIN;
 /// The name of the element whose height the surface takes.
@@ -47,8 +44,6 @@ const CLOSE_WIDTH: f32 = 46.0;
 const CLOSE_HEIGHT: f32 = 36.0;
 const SECRET_FIELD: &str = "secret";
 const OTHER_FIELD: &str = "other-user";
-/// The footer's shade over the card fill.
-const FOOTER_SHADE: u32 = 0x0000_0033;
 
 /// What the dialog hands back to the runtime.
 #[derive(Debug, Default)]
@@ -146,15 +141,11 @@ pub struct Dialog {
 }
 
 impl Dialog {
-    /// A dialog showing `snapshot`, handing what the user did to `outbox`.
-    pub fn new(snapshot: Snapshot, outbox: Outbox) -> Self {
+    /// A dialog showing `snapshot` in `theme`, handing what the user did to `outbox`.
+    pub fn new(snapshot: Snapshot, theme: Theme, outbox: Outbox) -> Self {
         let mut dialog = Self {
             snapshot,
-            theme: Theme::new(ThemeOptions {
-                scheme: ColorScheme::Dark,
-                transparency: Transparency::Opaque,
-                ..ThemeOptions::default()
-            }),
+            theme,
             activated: false,
             armed: false,
             arm_timer: None,
@@ -522,7 +513,6 @@ impl Dialog {
         }
         container(hstack(row).spacing(8.0))
             .padding(Insets::symmetric(16.0, PADDING))
-            .background(rgba(FOOTER_SHADE))
             .into()
     }
 
@@ -689,7 +679,7 @@ impl App for Dialog {
             );
         }
         body.extend(self.details());
-        let card = frame(
+        let card = card(
             vstack([
                 self.header(),
                 container(vstack(body).spacing(8.0).align(Align::Stretch))
