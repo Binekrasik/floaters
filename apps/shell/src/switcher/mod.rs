@@ -14,9 +14,10 @@ pub(crate) mod icons;
 use crate::{
     app::Shell,
     runtime::{PaintOutput, SessionNameUpdate, surface_protocols::NamedSession},
-    ui::{glass, layout},
+    ui::layout,
 };
 use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
+use floaters_ui::acrylic;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -35,7 +36,6 @@ use thornyui::{
 pub(crate) const NAMESPACE: &str = "floaters-switcher";
 
 const PANEL_RADIUS: f32 = 10.0;
-const PANEL_FILL: u32 = 0x2020_2040;
 const HOVER_FILL: u32 = 0xffff_ff26;
 const CARD_RADIUS: f32 = 6.0;
 /// Width of the outline around the selected card, drawn in the gap outside its bounds.
@@ -295,14 +295,11 @@ pub(crate) fn paint(
         let panel_bounds = rect_bounds(model.panel);
         drop_shadow(scene, panel_bounds, PANEL_SHADOW_RADIUS, PANEL_SHADOW_BLUR);
         // The overlay is dark in every scheme, over the compositor's own blurred backdrop, and
-        // matches the compositor's tiling indicator. The grain averages out to that fill.
-        scene.quad(
-            Quad::filled(panel_bounds, glass::under_grain(rgba(PANEL_FILL))).rounded(PANEL_RADIUS),
-        );
-        glass::grain(scene, panel_bounds, PANEL_RADIUS);
+        // matches the compositor's tiling indicator and workspace overview.
+        acrylic::overlay(scene, panel_bounds, PANEL_RADIUS);
         scene.quad(
             Quad::filled(panel_bounds, rgba(0))
-                .border(1.0, rgba(glass::DARK_EDGE))
+                .border(1.0, rgba(acrylic::DARK_EDGE))
                 .rounded(PANEL_RADIUS),
         );
         for card in &model.cards {
