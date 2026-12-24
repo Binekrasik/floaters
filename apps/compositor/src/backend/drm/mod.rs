@@ -119,7 +119,6 @@ pub(crate) struct NativeOutput {
     /// Whether the currently pending flip was submitted with `DRM_MODE_PAGE_FLIP_ASYNC`.
     pub(crate) tearing_flip: bool,
     pub(crate) cursor_plane_disabled: bool,
-    pub(crate) last_submission_id: u64,
     pub(crate) origin: (i32, i32),
     pub(crate) global: GlobalId,
     pub(crate) pending_buffers: Vec<smithay::backend::renderer::utils::Buffer>,

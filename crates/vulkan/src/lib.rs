@@ -260,14 +260,18 @@ impl Texture for VulkanFramebuffer<'_> {
     }
 }
 
-/// GPU timestamp duration and observed readiness for one submission.
+/// When the GPU ran one submission.
 #[derive(Debug, Clone, Copy)]
 pub struct SubmissionTiming {
     /// Monotonically increasing renderer-local submission identifier.
     pub id: u64,
     /// Execution time between GPU timestamps, absent on queues without timestamp support.
     pub execution: Option<std::time::Duration>,
-    /// CPU-observed submission-to-fence duration, including time before the next poll.
+    /// How long after the submission the GPU finished it, on the GPU clock; absent without
+    /// calibrated timestamps.
+    pub completion: Option<std::time::Duration>,
+    /// How long after the submission the CPU saw it finished. The event loop sleeps through
+    /// the completion of most frames, so this can be far longer than `completion`.
     pub readiness: std::time::Duration,
     /// The path that recorded the submission: [`Composition::Compute`] or [`Composition::Graphics`].
     pub composition: Composition,

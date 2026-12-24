@@ -249,7 +249,6 @@ impl NativeBackend {
                 cursor_only: false,
                 tearing_flip: false,
                 cursor_plane_disabled: false,
-                last_submission_id: 0,
                 origin: (x, 0),
                 global,
                 pending_buffers: Vec::new(),

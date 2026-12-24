@@ -169,10 +169,10 @@ impl HeadlessBackend {
                 backdrops: crate::scene::blur::Backdrops::default(),
                 prepared: None,
                 queued: None,
+                plane_cursor: None,
                 rendering_buffers: Vec::new(),
                 displayed_buffers: Vec::new(),
                 last_rendered: Duration::ZERO,
-                last_submission_id: 0,
                 last_capture_sync: None,
                 last_capture_eligible: false,
                 pixel_probe: None,
@@ -234,6 +234,7 @@ impl HeadlessBackend {
                     if let Some(execution) = timing.execution {
                         output.latency.record(Metric::GpuExecution, execution);
                         frame.gpu = Some(execution);
+                        frame.completion = timing.completion;
                     }
                     break;
                 }
@@ -432,11 +433,10 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
-    let _cpu_priority = crate::frame::scheduling::prioritize_event_loop();
+    let _cpu_priority = crate::runtime::cpu_priority::prioritize_event_loop();
 
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
-    let mut next_deadline: Option<Duration> = None;
     let mut input_paused = false;
     while state.running {
         state.drag_motion_only = false;
@@ -467,13 +467,11 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             && !state.input_pending
             && !state.capture.has_sessions()
             && !state.switcher.is_open()
-            && let Some(deadline) = next_deadline
+            && let Some(wait) = state.time_to_next_deadline()
+            && !wait.is_zero()
         {
-            let now = Duration::from_micros(state.clock.now().as_micros());
-            if now < deadline {
-                timeout = Some(deadline.saturating_sub(now));
-                continue;
-            }
+            timeout = Some(wait);
+            continue;
         }
         let dispatched_clients = if state.clients_readable || clients_pending {
             state.clients_readable = false;
@@ -505,16 +503,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 .context("flush headless frame events")?;
         }
         let now = Duration::from_micros(state.clock.now().as_micros());
-        let deadline = state
-            .headless
-            .as_ref()
-            .into_iter()
-            .flat_map(|backend| &backend.outputs)
-            .filter_map(|output| output.next_wakeup(now))
-            .chain(state.capture.next_deadline(now))
-            .chain(state.next_timing_deadline(now))
-            .min();
-        next_deadline = deadline;
+        let deadline = state.next_deadline(now);
         timeout = if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
             Some(Duration::ZERO)
         } else if state.is_window_operation_active()
@@ -562,11 +551,13 @@ impl State {
         }
         let mut did_work = false;
         for output in &mut backend.outputs {
+            output.schedule.set_variable_refresh(output.vrr);
             did_work |= output.advance_vblanks(now);
             if output.latency.enabled {
                 output.latency.report(now, &output.output.name());
             }
-            output.advance_prepared(self.pointer_sample, now);
+            output.advance_prepared((self.pointer_location, self.pointer_sample), now);
+            did_work |= output.update_cursor((self.pointer_location, self.pointer_sample), now);
         }
         if !self.deferred_acquires.is_empty() && (did_work || !self.has_pending_flip()) {
             self.service_deferred_acquires();
@@ -580,6 +571,9 @@ impl State {
             .iter()
             .any(|output| output.enabled && output.schedule.can_render(now));
         if !any_due {
+            for output in &mut backend.outputs {
+                output.watch_prepared(&self.handle, now)?;
+            }
             self.fifo.prune();
             return Ok(did_work);
         }
@@ -709,10 +703,16 @@ impl State {
                 Ok(false) => {}
             }
             let commit_now = Duration::from_micros(self.clock.now().as_micros());
-            output.advance_prepared(self.pointer_sample, commit_now);
+            output.advance_prepared((self.pointer_location, self.pointer_sample), commit_now);
         }
         self.finish_blocker_clears(fifo_signaled);
         self.fifo.prune();
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        if let Some(backend) = &mut self.headless {
+            for output in &mut backend.outputs {
+                output.watch_prepared(&self.handle, now)?;
+            }
+        }
         Ok(did_work)
     }
 }

@@ -153,8 +153,8 @@ impl Diagnostics {
             gpu_us = offset(timing.gpu),
             ready_us = offset(
                 timing
-                    .readiness
-                    .map(|ready| timing.rendered.saturating_add(ready))
+                    .gpu_wait()
+                    .map(|wait| timing.rendered.saturating_add(wait))
             ),
             commit_us = offset(timing.committed.map(|at| at.saturating_sub(timing.sampled))),
             commit_cpu_us = offset(timing.commit_cpu),
@@ -164,6 +164,8 @@ impl Diagnostics {
             fenced = timing.fenced,
             overlap = timing.overlap,
             scanout = timing.scanout.map(crate::scene::scanout::Scanout::name),
+            cursor_x = timing.cursor.map(|(x, _)| x),
+            cursor_y = timing.cursor.map(|(_, y)| y),
             cursor_moved = moved.is_some(),
             cursor_interval_us = offset(interval),
             "frame"
@@ -226,6 +228,8 @@ pub(crate) struct FrameTiming {
     pub(crate) scanout: Option<crate::scene::scanout::Scanout>,
     /// GPU timestamp execution time of the submission.
     pub(crate) gpu: Option<Duration>,
+    /// Submission to GPU completion on the GPU clock, once known.
+    pub(crate) completion: Option<Duration>,
     /// Logical cursor position the commit shows, when it shows a cursor.
     pub(crate) cursor: Option<(f64, f64)>,
     /// Whether the frame shows the display confirmation card.
@@ -259,11 +263,24 @@ impl FrameTiming {
             overlap: false,
             scanout: None,
             gpu: None,
+            completion: None,
             cursor: None,
             trial_card: false,
             locked: false,
             watched_sync: false,
         }
+    }
+    /// Submission to GPU completion, once the fence was seen signaled. A frame whose fence
+    /// nothing watched may have finished long before that, so the GPU's own clock comes first.
+    /// Counting the time until the event loop looked would make a latched frame's cost cover
+    /// its whole lead, and lengthen the next one's.
+    pub(crate) fn gpu_wait(&self) -> Option<Duration> {
+        let observed = self.readiness?;
+        Some(self.completion.unwrap_or(if self.watched_sync {
+            observed
+        } else {
+            self.gpu.unwrap_or(observed)
+        }))
     }
     /// Returns submission-to-observation time once, the first time the fence is seen signaled.
     pub(crate) fn ready(&mut self) -> Option<Duration> {

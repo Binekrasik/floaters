@@ -10,9 +10,9 @@ flowchart TD
     B --> C[Focus and window actions]
     C --> D[Client events and socket flush]
     C --> E[Cursor updates on intersecting outputs]
-    E --> F[Keep latest position during pending flip]
-    F --> L[Available KMS flip slot]
-    L --> G[Idle output: submit cursor immediately]
+    E --> F[Keep latest position until the commit point]
+    F --> L[Commit point 1.5 ms before the refresh]
+    L --> G[No finished desktop frame]
     G --> H[Cursor-only atomic commit]
     C --> I[Desktop damage, image change, or fallback]
     I --> J[Scene build and Vulkan composition]
@@ -33,9 +33,12 @@ flowchart TD
 ### Presentation scheduling and late latching
 
 - **One flip per CRTC.** Each native output owns at most one prepared desktop and one outstanding KMS flip. Two submission slots per output per queue prevent one stalled monitor from starving another.
-- **Late latching.** On continuously active outputs, a desktop frame starts shortly before the next refresh rather than right after the previous flip. The lead is the slowest of the last 16 frame costs (CPU render plus GPU completion) times 1.25 plus 1.5 ms, growing after missed refreshes.
+- **One commit point per refresh.** Every commit that shows the hardware cursor goes to KMS 1.5 ms before the next refresh (a quarter interval above 166 Hz), whether it carries a desktop frame or only the cursor. The pointer position is sampled at that moment, so each refresh shows a position of the same age and the motion stays even. A finished frame waits for that point, since going earlier would not show it sooner. Commits that miss their refresh move the point earlier, up to half an interval, and it eases back after 60 flips on time.
+- **The moving cursor doesn't wait for late frames.** When the desktop frame isn't finished at the commit point, the cursor goes alone and the frame follows at the next one. The event loop also serves due commits between outputs and before it reads client requests.
+- **Fenced KMS commits.** If the driver supports `IN_FENCE_FD`, an unfinished frame can go to KMS with its render fence, and the kernel flips on the first refresh after the GPU is done. That blocks further commits on the output until then, so while the cursor moves (within 100 ms of its last change) a frame goes this way only if the slowest of the last 16 frames would still finish 0.5 ms before the refresh. After one such frame is late, 16 in a row have to be on time before the cursor travels with an unfinished one again. With a hardware cursor at rest, desktops wait in userspace while 3 consecutive frames take longer than a refresh interval.
+- **Late latching.** On continuously active outputs, a desktop frame starts shortly before the next refresh rather than right after the previous flip. The lead is the slowest of the last 16 frame costs (CPU render, GPU completion and KMS commit) times 1.25 plus 1.5 ms, growing after frames that weren't finished in time. Once slow frames are past it shrinks by 1/256 of a refresh per frame, because a sudden change shows as a jump of a dragged window. GPU completion comes from timestamps on the GPU clock, so a frame that finished while the event loop slept isn't counted as slow.
 - **Overlapping preparation.** Three consecutive render waits longer than half a refresh interval allow one overlapping preparation while a flip is pending; fast completions restore shallow admission.
-- **Fenced KMS commits.** A prepared desktop enters KMS as soon as its GPU fence signals. If the driver supports `IN_FENCE_FD` and the fence is still unsignaled 1.5 ms before the target refresh (or a quarter interval above 166 Hz), Floaters submits with the fence so the kernel flips on the first refresh after GPU completion. While 3 consecutive frames take longer than a refresh interval, desktops wait in userspace so a pending flip does not block cursor-only commits.
+- **Variable refresh.** The display refreshes when a flip arrives, so commit points exist only up to the shortest refresh interval after the latest flip. Later commits go to KMS at once.
 - **Pacing and tearing.** Supports `fifo-v1`, `commit-timing-v1`, and `wp_tearing_control_v1` (async page flips when the client requests tearing and the driver accepts `DRM_MODE_PAGE_FLIP_ASYNC`, falling back to vsync otherwise). Idle outputs have no recurring repaint timer.
 
 ## Hardware cursor fast path
@@ -44,7 +47,9 @@ Named cursor themes decode at startup into persistent ARGB memory images with ca
 
 - `DrmCompositor::queue_cursor_position` (in the local Smithay patch) moves an already-assigned hardware cursor plane, or swaps in a cached cursor buffer when the shape changes and fits the plane, using a nonblocking atomic commit without rebuilding the desktop scene.
 - Cursor-only commits stay available while a desktop frame waits on its GPU fence in userspace.
-- On idle outputs, cursor motion submits immediately. For 2 refresh intervals after a desktop presentation, cursor-only commits wait until 2.75 ms before the next refresh (capped at half an interval) so client damage can claim the flip slot first.
+- An output that hasn't presented for a second has no known refresh phase, so its first cursor motion is submitted immediately.
+- Rotated outputs use the cursor plane too: the cursor image is rotated as it is copied into the plane's buffer. Scaled outputs draw the cursor with the scene.
+- The legacy cursor ioctl isn't used. On amdgpu it blocks while a pending flip includes the cursor plane, and with variable refresh it doesn't trigger a refresh.
 - A rejected cursor-plane commit disables hardware cursor assignment on that output and falls back to Vulkan composition in the same turn.
 
 ## Adaptive Vulkan composition and priority
@@ -54,7 +59,7 @@ Native and headless outputs open both a compute-only queue and a graphics queue:
 - **Adaptive lane selection (default).** Every 100 ms while frames are drawn, the inactive queue runs a 4096-invocation probe dispatch to estimate frame time on that lane. The estimate is compared with the mean GPU completion time of the frames since the previous probe; both are measured on the GPU clock. A probe favors the other queue when its estimate is under half the active one and at least 1 ms lower. Floaters switches lanes once recent probes clear that bar by 10 ms in total, which takes two probes (about 200 ms) when the active queue is starved and longer when less is at stake. Each switch doubles the total the next one needs, up to 640 ms, and the increase halves every 30 s, so a load under which neither queue is clearly better does not make composition alternate. Switches are logged as `adaptive composition switched lanes`. Pass `--composition compute` or `--composition graphics` to pin a lane.
 - **Tiled compute shader.** `compose.comp` bins clears and quads into 16x16 pixel tiles, starting each tile from its last opaque overwrite and reading the destination only under translucent sources.
 - **Memory and queue priority.** Compositor images request high memory priority via `VK_EXT_memory_priority`. Both native and nested backends request system-wide `HIGH` GPU priority via `VK_KHR_global_priority` / `VK_EXT_global_priority` (requiring `CAP_SYS_NICE` on RADV; see [README.md](../../README.md#on-a-local-virtual-terminal)).
-- **CPU priority.** After starting workers and the shell, the compositor event-loop thread requests `nice -10` (apps keep normal priority).
+- **CPU priority.** The compositor event-loop thread requests `nice -18`, or `-10` if that is refused, and a 0.1 ms time slice through `sched_setattr` (Linux 6.12 and later). The nice level counts only against threads of the same cgroup, while the short slice makes the kernel run the waking event loop ahead of busy applications in any cgroup. Threads and processes it starts keep the ordinary schedule.
 - **Direct scanout.** Eligible fullscreen client buffers scan out directly on the primary plane without composition. Per-surface DMA-BUF v4 feedback advertises scanout-preferred formats and modifiers.
 
 ## Diagnostics and trace flags
@@ -62,7 +67,7 @@ Native and headless outputs open both a compute-only queue and a graphics queue:
 | Flag | Output |
 | --- | --- |
 | `--latency-trace` | Logs median, p95, p99, and worst timings from a 256-sample rolling window every 5 seconds of activity, plus cursor-path and missed-refresh counters |
-| `--frame-trace` | Logs one line per completed native or headless flip (`kind`, `render_us`, `ready_us`, `commit_us`, `flip_us`, `target_us`, `gpu_us`, `missed`, `fenced`, `overlap`, `scanout`) |
+| `--frame-trace` | Logs one line per completed native or headless flip (`kind`, `render_us`, `ready_us`, `commit_us`, `flip_us`, `target_us`, `gpu_us`, `missed`, `fenced`, `overlap`, `scanout`, `cursor_x`, `cursor_y`). `ready_us` comes from the GPU clock |
 | `--perf-overlay` | Draws a 216x112 FPS, 100-frame bar graph, compositor cost, active queue, and GPU-busy overlay in the primary output's top-left corner (DRM and headless) |
 | `--pointer-accel flat\|adaptive` | Overrides native libinput acceleration profile (including on hotplug) |
 | `--pointer-speed -1..1` | Overrides native libinput pointer speed |
@@ -85,5 +90,7 @@ cargo build --release --locked --workspace --bins
 ./target/release/floaters --backend drm --max-refresh-rate --latency-trace --frame-trace \
   --pointer-accel flat --pointer-speed 0
 ```
+
+For cursor evenness without a display, [cursor_cadence.py](../testing/README.md#latency-and-benchmark-scripts) compares builds on a headless output with a simulated cursor plane.
 
 Separate idle desktop, window dragging, CPU load, GPU load, and mixed-refresh runs. See [testing](../testing/README.md) for unit and GPU regression tests covering scheduling, occlusion, and Vulkan composition.

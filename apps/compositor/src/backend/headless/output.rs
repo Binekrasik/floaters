@@ -4,7 +4,7 @@ use crate::{
     cli::HeadlessOutputSpec,
     frame::{
         latency::{Diagnostics, FrameTiming, Metric},
-        scheduling::Schedule,
+        scheduling::{PreparedState, Schedule},
     },
     scene::{Scene, partition_buffers, update_surface_outputs},
     state::State,
@@ -16,7 +16,11 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, Color32F, Offscreen, damage::OutputDamageTracker, sync::SyncPoint, utils::Buffer,
+            Bind, Color32F, Offscreen,
+            damage::OutputDamageTracker,
+            element::{Element, Kind},
+            sync::SyncPoint,
+            utils::Buffer,
         },
     },
     desktop::utils::{
@@ -33,6 +37,9 @@ use smithay::{
     wayland::presentation::Refresh,
 };
 use std::time::{Duration, Instant};
+
+/// How long a simulated variable refresh display holds a frame before refreshing by itself.
+const LONGEST_REFRESH: Duration = Duration::from_nanos(1_000_000_000 / 48);
 
 /// Fixed 3-buffer offscreen swapchain tracking buffer ages and ownership across
 /// displayed, queued, and prepared slots.
@@ -113,17 +120,17 @@ impl HeadlessSwapchain {
 }
 
 pub(super) struct HeadlessPrepared {
-    slot: usize,
     feedback: OutputPresentationFeedback,
     buffers: Vec<Buffer>,
     pub(super) timing: FrameTiming,
     ready_at: Option<Duration>,
     pub(super) pixel_rgb: Option<u32>,
+    /// Whether the simulated cursor plane shows the pointer over this frame.
+    hardware_cursor: bool,
 }
 
+/// The pending flip: a desktop frame, or only a new cursor position.
 pub(super) struct HeadlessQueued {
-    #[expect(dead_code, reason = "Retains slot index for diagnostics and symmetry")]
-    slot: usize,
     feedback: OutputPresentationFeedback,
     buffers: Vec<Buffer>,
     pub(super) timing: FrameTiming,
@@ -152,10 +159,11 @@ pub(crate) struct HeadlessOutput {
     pub(super) backdrops: crate::scene::blur::Backdrops,
     pub(super) prepared: Option<HeadlessPrepared>,
     pub(super) queued: Option<HeadlessQueued>,
+    /// Where the latest commit put the pointer on the simulated cursor plane.
+    pub(super) plane_cursor: Option<(f64, f64)>,
     pub(super) rendering_buffers: Vec<(SyncPoint, Vec<Buffer>)>,
     pub(super) displayed_buffers: Vec<Buffer>,
     pub(super) last_rendered: Duration,
-    pub(super) last_submission_id: u64,
     pub(super) last_capture_sync: Option<SyncPoint>,
     pub(super) last_capture_eligible: bool,
     pub(super) pixel_probe: Option<(u32, u32)>,
@@ -174,7 +182,7 @@ pub(crate) struct HeadlessOutput {
     pub(super) overscan: u8,
     /// Physical pixels per logical pixel.
     pub(super) scale: crate::config::schema::Scale,
-    /// Simulated variable refresh; frames keep their fixed pacing.
+    /// Simulated variable refresh: a flip shows as soon as the shortest refresh allows.
     pub(super) vrr: bool,
     /// Recorded colour profile; headless outputs have no gamma table.
     pub(super) color_profile: Option<String>,
@@ -228,21 +236,58 @@ impl HeadlessOutput {
     }
 
     fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
-        let _frame = self.prepared.as_ref()?;
-        if self.schedule.pending() {
-            return None;
-        }
-        Some(now)
+        let frame = self.prepared.as_ref()?;
+        self.schedule.prepared_commit_at(
+            PreparedState {
+                ready: frame.timing.sync.as_ref().is_none_or(SyncPoint::is_reached),
+                fencing: true,
+                hardware_cursor: frame.hardware_cursor,
+                allow_tearing: false,
+            },
+            now,
+        )
     }
 
-    pub(super) fn next_wakeup(&self, now: Duration) -> Option<Duration> {
+    /// When the pending flip shows, `None` while it still waits for the GPU.
+    fn flip_at(&self) -> Option<Duration> {
+        let queued = self.queued.as_ref()?;
+        if queued.timing.sync.is_some() {
+            return None;
+        }
+        let requested = queued
+            .timing
+            .committed
+            .into_iter()
+            .chain(queued.ready_at)
+            .max()?;
+        if self.vrr {
+            // The display scans out for one shortest refresh after every refresh, including
+            // those it makes by itself while no flip arrives.
+            let previous = self.next_vblank.saturating_sub(self.refresh_interval);
+            let held = requested.saturating_sub(previous).as_nanos() / LONGEST_REFRESH.as_nanos();
+            let held = LONGEST_REFRESH.saturating_mul(u32::try_from(held).unwrap_or(u32::MAX));
+            return Some(requested.max(self.next_vblank.saturating_add(held)));
+        }
+        let late = requested.saturating_sub(self.next_vblank).as_nanos();
+        let late = u32::try_from(late.div_ceil(self.refresh_interval.as_nanos())).ok()?;
+        Some(
+            self.next_vblank
+                .saturating_add(self.refresh_interval.saturating_mul(late)),
+        )
+    }
+
+    pub(crate) fn next_wakeup(&self, now: Duration) -> Option<Duration> {
         if !self.enabled {
             return None;
         }
         self.prepared_commit_at(now)
             .into_iter()
             .chain(self.schedule.deadline(now))
-            .chain(self.queued.is_some().then_some(self.next_vblank))
+            .chain(self.queued.as_ref().and_then(|queued| {
+                // An unwatched fence is looked at once per refresh.
+                self.flip_at()
+                    .or((!queued.timing.watched_sync).then_some(self.next_vblank))
+            }))
             .min()
     }
 
@@ -266,48 +311,65 @@ impl HeadlessOutput {
         self.rendering_buffers
             .retain(|(sync, _)| !sync.is_reached());
         let committed = self.queued.as_mut().and_then(|frame| {
-            let readiness = frame.timing.ready()?;
-            let (ready_at, wait) = if frame.timing.fenced && !frame.timing.watched_sync {
-                let gpu = frame.timing.gpu.unwrap_or_default();
-                let estimate = frame
-                    .timing
-                    .sampled
-                    .saturating_add(frame.timing.rendered)
-                    .saturating_add(gpu)
-                    .min(now);
-                (estimate, frame.timing.gpu.unwrap_or(readiness))
-            } else {
-                (now, readiness)
-            };
-            frame.ready_at = Some(ready_at);
-            Some((wait, readiness, frame.timing.fenced))
+            frame.timing.ready()?;
+            let wait = frame.timing.gpu_wait()?;
+            frame.ready_at = Some(
+                (frame.timing.sampled + frame.timing.rendered)
+                    .saturating_add(wait)
+                    .min(now),
+            );
+            Some((wait, frame.timing.fenced))
         });
-        if let Some((wait, readiness, fenced)) = committed {
+        if let Some((wait, fenced)) = committed {
             if fenced {
                 self.observe_render_wait(wait);
             }
-            self.latency.record(Metric::FenceReady, readiness);
+            self.latency.record(Metric::FenceReady, wait);
         }
         let prepared = self.prepared.as_mut().and_then(|frame| {
-            let readiness = frame.timing.ready()?;
+            frame.timing.ready()?;
             frame.ready_at = Some(now);
-            Some(readiness)
+            frame.timing.gpu_wait()
         });
-        if let Some(readiness) = prepared {
-            self.observe_render_wait(readiness);
-            self.latency.record(Metric::FenceReady, readiness);
+        if let Some(wait) = prepared {
+            self.observe_render_wait(wait);
+            self.latency.record(Metric::FenceReady, wait);
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "vblank advancement, timing reporting and feedback presentation share one transaction"
-    )]
-    pub(super) fn advance_vblanks(&mut self, now: Duration) -> bool {
-        if now < self.next_vblank {
-            return false;
+    /// Wakes the event loop when the GPU finishes the prepared frame, if nothing else would.
+    pub(super) fn watch_prepared(
+        &mut self,
+        handle: &LoopHandle<'static, State>,
+        now: Duration,
+    ) -> Result<()> {
+        if self.schedule.pending() || self.prepared_commit_at(now).is_some() {
+            return Ok(());
         }
-        if self.queued.is_none() {
+        if let Some(frame) = &mut self.prepared
+            && !frame.timing.watched_sync
+            && let Some(sync) = &frame.timing.sync
+        {
+            crate::runtime::watch_sync(handle, sync)?;
+            frame.timing.watched_sync = true;
+        }
+        Ok(())
+    }
+
+    /// Shows the pending flip once its refresh passed. Returns whether it showed one.
+    pub(super) fn advance_vblanks(&mut self, now: Duration) -> bool {
+        let flip = self.flip_at().filter(|at| *at <= now);
+        if let Some(vblank_at) = flip {
+            let passed = vblank_at.saturating_sub(self.next_vblank).as_nanos()
+                / self.refresh_interval.as_nanos();
+            self.vblank_seq = self
+                .vblank_seq
+                .saturating_add(u64::try_from(passed).unwrap_or(u64::MAX))
+                .saturating_add(1);
+            self.next_vblank = vblank_at.saturating_add(self.refresh_interval);
+            self.present(vblank_at, now);
+        }
+        if !self.vrr && now >= self.next_vblank {
             // Keep exact refresh phase without iterating through long idle intervals.
             let elapsed = now.saturating_sub(self.next_vblank);
             let steps = u32::try_from(elapsed.as_nanos() / self.refresh_interval.as_nanos())
@@ -317,111 +379,128 @@ impl HeadlessOutput {
                 .next_vblank
                 .saturating_add(self.refresh_interval.saturating_mul(steps));
             self.vblank_seq = self.vblank_seq.saturating_add(u64::from(steps));
-            return false;
         }
-        let mut presented = false;
-        while now >= self.next_vblank {
-            let vblank_at = self.next_vblank;
-            self.next_vblank = self.next_vblank.saturating_add(self.refresh_interval);
-            self.vblank_seq = self.vblank_seq.saturating_add(1);
-            let can_present = self.queued.as_ref().is_some_and(|queued| {
-                let committed_in_time = queued
-                    .timing
-                    .committed
-                    .is_some_and(|committed| committed <= vblank_at);
-                let fence_ready = queued.timing.sync.is_none()
-                    && queued.ready_at.is_none_or(|ready| ready <= vblank_at);
-                committed_in_time && fence_ready
-            });
-            if !can_present {
-                continue;
-            }
-            let Some(mut queued) = self.queued.take() else {
-                continue;
-            };
+        flip.is_some()
+    }
+
+    /// Reports the pending flip as shown at `vblank_at`.
+    fn present(&mut self, vblank_at: Duration, now: Duration) {
+        let Some(mut queued) = self.queued.take() else {
+            return;
+        };
+        let cursor_only = queued.timing.cursor_only;
+        if !cursor_only {
             let _slot = self.swapchain.present_queued();
             self.displayed_buffers = queued.buffers;
-            self.latency.record(
-                Metric::Presentation,
-                vblank_at.saturating_sub(queued.timing.sampled),
-            );
-            let missed = queued
+        }
+        self.latency.record(
+            Metric::Presentation,
+            vblank_at.saturating_sub(queued.timing.sampled),
+        );
+        let missed = !cursor_only
+            && queued
                 .timing
                 .target
                 .is_some_and(|target| vblank_at > target.saturating_add(Duration::from_millis(1)));
-            if missed {
-                self.latency.missed();
-            }
-            self.latency
-                .frame(&self.output.name(), &queued.timing, vblank_at, missed);
-            if let Some(rgb) = queued.pixel_rgb {
-                let ready_ns = queued
-                    .ready_at
-                    .map_or(0, |at| u64::try_from(at.as_nanos()).unwrap_or(u64::MAX));
-                let presented_ns = u64::try_from(vblank_at.as_nanos()).unwrap_or(u64::MAX);
-                let wakeup_jitter_us =
-                    u64::try_from(now.saturating_sub(vblank_at).as_micros()).unwrap_or(u64::MAX);
-                tracing::info!(
-                    output = %self.output.name(),
-                    submission_id = queued.timing.submission_id,
-                    pixel_rgb = format_args!("{rgb:06x}"),
-                    gpu_ready_ns = ready_ns,
-                    presented_ns,
-                    wakeup_jitter_us,
-                    "headless_pixel"
-                );
-            }
-            self.shows_lock = queued.timing.locked;
-            if queued.timing.trial_card {
-                self.card_frames = self.card_frames.saturating_add(1);
-            }
-            let time = Time::<Monotonic>::from(vblank_at);
-            queued.feedback.presented(
-                time,
-                Refresh::fixed(self.refresh_interval),
-                self.vblank_seq,
-                wp_presentation_feedback::Kind::Vsync,
+        if missed {
+            self.latency.missed();
+        }
+        self.latency
+            .frame(&self.output.name(), &queued.timing, vblank_at, missed);
+        if let Some(rgb) = queued.pixel_rgb {
+            let ready_ns = queued
+                .ready_at
+                .map_or(0, |at| u64::try_from(at.as_nanos()).unwrap_or(u64::MAX));
+            let presented_ns = u64::try_from(vblank_at.as_nanos()).unwrap_or(u64::MAX);
+            let wakeup_jitter_us =
+                u64::try_from(now.saturating_sub(vblank_at).as_micros()).unwrap_or(u64::MAX);
+            tracing::info!(
+                output = %self.output.name(),
+                submission_id = queued.timing.submission_id,
+                pixel_rgb = format_args!("{rgb:06x}"),
+                gpu_ready_ns = ready_ns,
+                presented_ns,
+                wakeup_jitter_us,
+                "headless_pixel"
             );
-            let wait = if queued.timing.fenced && !queued.timing.watched_sync {
-                queued
-                    .timing
-                    .gpu
-                    .or(queued.timing.readiness)
-                    .unwrap_or_default()
-            } else {
-                queued.timing.readiness.unwrap_or_default()
-            };
+        }
+        if !cursor_only {
+            self.shows_lock = queued.timing.locked;
+        }
+        if queued.timing.trial_card {
+            self.card_frames = self.card_frames.saturating_add(1);
+        }
+        let time = Time::<Monotonic>::from(vblank_at);
+        queued.feedback.presented(
+            time,
+            Refresh::fixed(self.refresh_interval),
+            self.vblank_seq,
+            wp_presentation_feedback::Kind::Vsync,
+        );
+        if !cursor_only {
             self.schedule.observe_frame_cost(
                 queued
                     .timing
                     .rendered
-                    .saturating_add(wait)
+                    .saturating_add(queued.timing.gpu_wait().unwrap_or_default())
                     .saturating_add(queued.timing.commit_cpu.unwrap_or_default()),
             );
-            if let Some(frame) = self
-                .schedule
-                .completed(Some(vblank_at), Some(self.refresh_interval))
-            {
-                self.perf.presented(vblank_at, frame, &queued.timing);
-            }
-            presented = true;
-            break;
         }
-        // Catch up any remaining past vblanks if nothing is queued anymore.
-        if self.queued.is_none() && now >= self.next_vblank {
-            let elapsed = now.saturating_sub(self.next_vblank);
-            let steps = u32::try_from(elapsed.as_nanos() / self.refresh_interval.as_nanos())
-                .unwrap_or(u32::MAX)
-                .saturating_add(1);
-            self.next_vblank = self
-                .next_vblank
-                .saturating_add(self.refresh_interval.saturating_mul(steps));
-            self.vblank_seq = self.vblank_seq.saturating_add(u64::from(steps));
+        if let Some(frame) = self
+            .schedule
+            .completed(Some(vblank_at), Some(self.refresh_interval))
+        {
+            self.perf.presented(vblank_at, frame, &queued.timing);
         }
-        presented
     }
 
-    pub(super) fn advance_prepared(&mut self, pointer_sample: Option<Duration>, now: Duration) {
+    /// Commits a cursor-only flip when the schedule asks for one. Returns whether it did.
+    pub(super) fn update_cursor(
+        &mut self,
+        pointer: (Point<f64, Logical>, Option<Duration>),
+        now: Duration,
+    ) -> bool {
+        if !self.schedule.cursor_due(now) {
+            return false;
+        }
+        let shown = self.shown_cursor(pointer.0);
+        if shown.is_none() {
+            // Hiding the plane takes a desktop frame, as on native outputs.
+            self.schedule.set_cursor_plane(false);
+            self.schedule.request();
+            return false;
+        }
+        if shown == self.plane_cursor {
+            self.schedule.cursor_updated();
+            return false;
+        }
+        if let Some(sample) = pointer.1 {
+            self.latency
+                .record(Metric::PointerAge, now.saturating_sub(sample));
+        }
+        let mut timing = FrameTiming::new(now, self.schedule.target(now), Instant::now(), None, 0);
+        timing.cursor_only = true;
+        timing.committed = Some(now);
+        timing.cursor = shown;
+        self.plane_cursor = shown;
+        self.queued = Some(HeadlessQueued {
+            feedback: OutputPresentationFeedback::new(&self.output),
+            buffers: Vec::new(),
+            timing,
+            ready_at: None,
+            pixel_rgb: None,
+        });
+        self.latency.cursor(true);
+        self.schedule.cursor_submitted();
+        self.schedule.flip_started(now, false);
+        true
+    }
+
+    pub(super) fn advance_prepared(
+        &mut self,
+        pointer: (Point<f64, Logical>, Option<Duration>),
+        now: Duration,
+    ) {
         if self
             .prepared_commit_at(now)
             .is_none_or(|commit_at| commit_at > now)
@@ -431,7 +510,7 @@ impl HeadlessOutput {
         let Some(frame) = self.prepared.take() else {
             return;
         };
-        if let Some(sample) = pointer_sample {
+        if let Some(sample) = pointer.1 {
             self.latency
                 .record(Metric::PointerAge, now.saturating_sub(sample));
         }
@@ -441,22 +520,25 @@ impl HeadlessOutput {
             .as_ref()
             .is_some_and(|sync| !sync.is_reached());
         let commit_started = Instant::now();
-        let slot = self.swapchain.queue_prepared().unwrap_or(frame.slot);
+        self.swapchain.queue_prepared();
         let mut timing = frame.timing;
+        if frame.hardware_cursor {
+            timing.cursor = self.shown_cursor(pointer.0);
+            self.plane_cursor = timing.cursor;
+        }
         timing.committed = Some(now);
         timing.commit_cpu = Some(commit_started.elapsed());
         timing.fenced = fenced;
         self.queued = Some(HeadlessQueued {
-            slot,
             feedback: frame.feedback,
             buffers: frame.buffers,
             timing,
             ready_at: frame.ready_at,
             pixel_rgb: frame.pixel_rgb,
         });
-        self.schedule.set_cursor_plane(false);
+        self.schedule.set_cursor_plane(frame.hardware_cursor);
         self.schedule.submitted();
-        self.schedule.flip_started(now);
+        self.schedule.flip_started(now, fenced);
     }
 
     pub(crate) fn cancel_prepared(&mut self) {
@@ -498,8 +580,18 @@ impl HeadlessOutput {
             && !locked;
         self.backdrops
             .begin(self.effects.suspended(), Instant::now());
-        let (elements, surfaces, guards) =
+        let has_drag_icon = scene.drag_icon.is_some();
+        let (mut elements, surfaces, guards) =
             scene.elements(renderer, self.id, self.placement(), &mut self.backdrops)?;
+        let hardware_cursor = self.spec.cursor_plane
+            && !has_drag_icon
+            && self.scale == crate::config::schema::Scale::ONE
+            && elements
+                .first()
+                .is_some_and(|element| element.kind() == Kind::Cursor);
+        if hardware_cursor {
+            elements.remove(0);
+        }
         let scene_cpu = render_started.elapsed();
         self.latency.record(Metric::SceneCpu, scene_cpu);
         let submission_before = renderer.submission_id();
@@ -557,8 +649,7 @@ impl HeadlessOutput {
             let needs_sync_wakeup = !renderer.has_submission_capacity()
                 || capture_active
                 || self.pixel_probe.is_some()
-                || self.latency.enabled
-                || self.latency.frames;
+                || self.vrr;
             if needs_sync_wakeup {
                 crate::runtime::watch_sync(handle, sync)?;
                 watched_sync = true;
@@ -571,7 +662,12 @@ impl HeadlessOutput {
             self.observe_render_wait(Duration::ZERO);
         }
         if empty {
+            let moved = hardware_cursor && shown_cursor != self.plane_cursor;
             self.schedule.empty(now);
+            self.schedule.set_cursor_plane(hardware_cursor);
+            if moved {
+                self.schedule.request_cursor_damage();
+            }
             feedback.discarded();
         } else {
             self.swapchain.mark_prepared(slot);
@@ -608,14 +704,13 @@ impl HeadlessOutput {
             timing.trial_card = trial_card;
             timing.locked = locked;
             timing.watched_sync = watched_sync;
-            self.last_submission_id = timing.submission_id;
             self.prepared = Some(HeadlessPrepared {
-                slot,
                 feedback,
                 buffers: scanout_guards,
                 timing,
                 ready_at: None,
                 pixel_rgb: None,
+                hardware_cursor,
             });
         }
         let now_time = clock.now();

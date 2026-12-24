@@ -4,7 +4,10 @@ use super::{
     elements::{cursor_elements, partition_buffers},
     scanout, update_surface_outputs,
 };
-use crate::{backend::drm::NativeOutput, outputs::layout::ScenePlacement, state::State};
+use crate::{
+    backend::drm::NativeOutput, frame::scheduling::PreparedState, outputs::layout::ScenePlacement,
+    state::State,
+};
 use anyhow::{Context, Result};
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
@@ -81,6 +84,8 @@ impl State {
             if self.input_pending {
                 self.poll_input()?;
             }
+            // Rendering the previous output may have taken until this or another one's commit.
+            did_work |= self.commit_due()?;
             let now = Duration::from_micros(self.clock.now().as_micros());
             let (output_id, allow_tearing) = {
                 let Some(backend) = &self.backend else {
@@ -102,6 +107,14 @@ impl State {
                     continue;
                 };
                 output.schedule.set_tearing(allow_tearing);
+                output
+                    .schedule
+                    .set_variable_refresh(output.scanout.vrr_enabled());
+                output.retire_buffers_and_timing();
+                if self.drag_icon.is_some() && output.schedule.cursor_dirty() {
+                    output.schedule.set_cursor_plane(false);
+                    output.schedule.request();
+                }
                 if !output.vrr && !allow_tearing && output.schedule.desktop_due(now) {
                     output.schedule.target(now)
                 } else {
@@ -120,41 +133,8 @@ impl State {
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
-            output.retire_buffers_and_timing(now);
-            if self.drag_icon.is_some() && output.schedule.cursor_dirty() {
-                output.schedule.set_cursor_plane(false);
-                output.schedule.request();
-            }
             if output.latency.enabled {
                 output.latency.report(now, &output.output.name());
-            }
-            output.advance_prepared(
-                &mut backend.renderer,
-                &self.cursor,
-                &mut self.cursor_theme,
-                (self.pointer_location, self.pointer_sample),
-                self.drag_icon.is_some(),
-                now,
-                &mut fifo_signaled,
-            )?;
-            if !output.schedule.can_render(now) {
-                continue;
-            }
-            if output.schedule.cursor_due(now)
-                && self.drag_icon.is_none()
-                && (!output.schedule.desktop_due(now) || output.prepared.is_some())
-                && output.update_cursor(
-                    &mut backend.renderer,
-                    &self.cursor,
-                    &mut self.cursor_theme,
-                    self.pointer_location,
-                    self.pointer_sample,
-                    now,
-                    &mut fifo_signaled,
-                )?
-            {
-                did_work = true;
-                continue;
             }
             if !output.schedule.desktop_due(now) {
                 continue;
@@ -237,21 +217,62 @@ impl State {
                 if matches!(rendered, Ok(true)) {
                     self.capture.mark_output_dirty(output_id);
                 }
-                let commit_now = Duration::from_micros(self.clock.now().as_micros());
-                output.advance_prepared(
-                    &mut backend.renderer,
-                    &self.cursor,
-                    &mut self.cursor_theme,
-                    (self.pointer_location, self.pointer_sample),
-                    self.drag_icon.is_some(),
-                    commit_now,
-                    &mut fifo_signaled,
-                )?;
+            }
+        }
+        did_work |= self.commit_due()?;
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        if let Some(backend) = &mut self.backend {
+            for output in &mut backend.outputs {
+                output.watch_prepared(&self.handle, now)?;
             }
         }
         self.finish_blocker_clears(fifo_signaled);
         self.fifo.prune();
         Ok(did_work)
+    }
+    /// Commits the prepared frames and cursor positions that are due, with the latest pointer
+    /// position. Returns whether any were. Cheap when none is, so the event loop calls it before
+    /// any work that could take longer than the commits' lead.
+    pub(crate) fn commit_due(&mut self) -> Result<bool> {
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        let due = self.backend.as_ref().is_some_and(|backend| {
+            backend.active && backend.outputs.iter().any(|output| output.commit_due(now))
+        });
+        if !due {
+            return Ok(false);
+        }
+        self.poll_input()?;
+        let Some(backend) = &mut self.backend else {
+            return Ok(false);
+        };
+        backend.retire_submissions()?;
+        let mut fifo_signaled = Vec::new();
+        for output in &mut backend.outputs {
+            let now = Duration::from_micros(self.clock.now().as_micros());
+            output.retire_buffers_and_timing();
+            output.advance_prepared(
+                &mut backend.renderer,
+                &self.cursor,
+                &mut self.cursor_theme,
+                (self.pointer_location, self.pointer_sample),
+                self.drag_icon.is_some(),
+                now,
+                &mut fifo_signaled,
+            )?;
+            if self.drag_icon.is_none() && output.schedule.cursor_due(now) {
+                output.update_cursor(
+                    &mut backend.renderer,
+                    &self.cursor,
+                    &mut self.cursor_theme,
+                    self.pointer_location,
+                    self.pointer_sample,
+                    now,
+                    &mut fifo_signaled,
+                )?;
+            }
+        }
+        self.finish_blocker_clears(fifo_signaled);
+        Ok(true)
     }
     pub(crate) fn vblank(&mut self, crtc: crtc::Handle, metadata: Option<DrmEventMetadata>) {
         self.non_drag_event = true;
@@ -367,15 +388,10 @@ fn present_vblank_feedback(
     if !output.cursor_only
         && let Some(timing) = &timing
     {
-        let wait = if timing.fenced && !timing.watched_sync {
-            timing.gpu.or(timing.readiness).unwrap_or_default()
-        } else {
-            timing.readiness.unwrap_or_default()
-        };
         output.schedule.observe_frame_cost(
             timing
                 .rendered
-                .saturating_add(wait)
+                .saturating_add(timing.gpu_wait().unwrap_or_default())
                 .saturating_add(timing.commit_cpu.unwrap_or_default()),
         );
     }
@@ -405,15 +421,10 @@ impl crate::backend::drm::NativeBackend {
             }
         }
         for timing in self.renderer.take_timings() {
-            if let Some(output) = self
-                .outputs
-                .iter_mut()
-                .find(|output| output.last_submission_id == timing.id)
-                && let Some(execution) = timing.execution
-            {
-                output
-                    .latency
-                    .record(crate::frame::latency::Metric::GpuExecution, execution);
+            let Some(execution) = timing.execution else {
+                continue;
+            };
+            for output in &mut self.outputs {
                 let frame = output
                     .prepared
                     .as_mut()
@@ -423,6 +434,11 @@ impl crate::backend::drm::NativeBackend {
                     .find(|frame| frame.submission_id == timing.id);
                 if let Some(frame) = frame {
                     frame.gpu = Some(execution);
+                    frame.completion = timing.completion;
+                    output
+                        .latency
+                        .record(crate::frame::latency::Metric::GpuExecution, execution);
+                    break;
                 }
             }
         }
@@ -432,36 +448,24 @@ impl crate::backend::drm::NativeBackend {
 }
 
 impl NativeOutput {
-    /// When to queue the prepared frame, `None` while a flip is pending or no frame is
-    /// prepared. A finished frame goes at once unless it carries the hardware cursor: going
-    /// early would not show it sooner, so it waits for
-    /// [`crate::frame::scheduling::Schedule::commit_at`] and samples the cursor at the same phase as
-    /// cursor-only flips. An unfinished frame goes with its render fence at that same point
-    /// when KMS accepts fences. Until then it waits in userspace, where its hardware cursor can
-    /// still be refreshed; after it, a userspace wakeup and commit could miss the refresh the
-    /// GPU itself would make. While frames take longer than a refresh,
-    /// [`crate::frame::scheduling::Schedule::hold_fenced_commit`] keeps them in userspace until they
-    /// are ready.
+    /// When to queue the prepared frame, `None` while a flip is pending, the frame has to wait
+    /// for the GPU or none is prepared; see
+    /// [`crate::frame::scheduling::Schedule::prepared_commit_at`].
     pub(crate) fn prepared_commit_at(&self, now: Duration) -> Option<Duration> {
         let frame = self.prepared.as_ref()?;
-        if self.schedule.pending() {
-            return None;
-        }
-        let ready = frame
-            .timing
-            .sync
-            .as_ref()
-            .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached);
-        if !frame.hardware_cursor || frame.allow_tearing {
-            if ready || (self.scanout.supports_fencing() && !self.schedule.hold_fenced_commit()) {
-                return Some(now);
-            }
-            return None;
-        }
-        if !ready && (!self.scanout.supports_fencing() || self.schedule.hold_fenced_commit()) {
-            return None;
-        }
-        Some(self.schedule.commit_at(frame.timing.target, now))
+        self.schedule.prepared_commit_at(
+            PreparedState {
+                ready: frame
+                    .timing
+                    .sync
+                    .as_ref()
+                    .is_none_or(smithay::backend::renderer::sync::SyncPoint::is_reached),
+                fencing: self.scanout.supports_fencing(),
+                hardware_cursor: frame.hardware_cursor,
+                allow_tearing: frame.allow_tearing,
+            },
+            now,
+        )
     }
 
     /// Feeds one frame's render wait to the overlap policy and to effect suspension.
@@ -492,42 +496,56 @@ impl NativeOutput {
     }
     /// Records the committed frame's readiness once its fence is first seen signaled.
     fn observe_committed_readiness(&mut self) {
-        let committed = self.timing.as_mut().and_then(|timing| {
-            let readiness = timing.ready()?;
-            let wait = if timing.fenced && !timing.watched_sync {
-                timing.gpu.unwrap_or(readiness)
-            } else {
-                readiness
-            };
-            Some((wait, readiness, timing.fenced))
-        });
-        if let Some((wait, readiness, fenced)) = committed {
-            if fenced {
-                self.observe_render_wait(wait);
-            }
-            self.latency
-                .record(crate::frame::latency::Metric::FenceReady, readiness);
+        let Some(timing) = &mut self.timing else {
+            return;
+        };
+        if timing.ready().is_none() {
+            return;
         }
+        let fenced = timing.fenced;
+        let wait = timing.gpu_wait().unwrap_or_default();
+        if fenced {
+            self.observe_render_wait(wait);
+        }
+        self.latency
+            .record(crate::frame::latency::Metric::FenceReady, wait);
     }
-    fn retire_buffers_and_timing(&mut self, now: Duration) {
+    fn retire_buffers_and_timing(&mut self) {
         self.rendering_buffers
             .retain(|(sync, _)| !sync.is_reached());
         self.observe_committed_readiness();
-        let prepared = self
-            .prepared
-            .as_mut()
-            .and_then(|frame| frame.timing.ready());
-        if let Some(readiness) = prepared {
-            if self
-                .prepared_commit_at(now)
-                .is_some_and(|commit_at| commit_at > now)
-            {
-                self.schedule.held();
-            }
-            self.observe_render_wait(readiness);
+        let prepared = self.prepared.as_mut().and_then(|frame| {
+            frame.timing.ready()?;
+            frame.timing.gpu_wait()
+        });
+        if let Some(wait) = prepared {
+            self.observe_render_wait(wait);
             self.latency
-                .record(crate::frame::latency::Metric::FenceReady, readiness);
+                .record(crate::frame::latency::Metric::FenceReady, wait);
         }
+    }
+    /// Whether the prepared frame or a new cursor position should go to KMS by `now`.
+    fn commit_due(&self, now: Duration) -> bool {
+        self.schedule.cursor_due(now) || self.prepared_commit_at(now).is_some_and(|at| at <= now)
+    }
+    /// Wakes the event loop when the GPU finishes the prepared frame, if nothing else would:
+    /// it has no commit time until then.
+    fn watch_prepared(
+        &mut self,
+        handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
+        now: Duration,
+    ) -> Result<()> {
+        if self.schedule.pending() || self.prepared_commit_at(now).is_some() {
+            return Ok(());
+        }
+        if let Some(frame) = &mut self.prepared
+            && !frame.timing.watched_sync
+            && let Some(sync) = &frame.timing.sync
+        {
+            crate::runtime::watch_sync(handle, sync)?;
+            frame.timing.watched_sync = true;
+        }
+        Ok(())
     }
 
     #[expect(
@@ -648,7 +666,7 @@ impl NativeOutput {
         self.cursor_only = false;
         self.schedule.set_cursor_plane(frame.hardware_cursor);
         self.schedule.submitted();
-        self.schedule.flip_started(now);
+        self.schedule.flip_started(now, fenced);
         Ok(())
     }
 
@@ -683,11 +701,9 @@ impl NativeOutput {
             pointer_location,
             ScenePlacement::unscaled(self.placement().origin),
         )?;
-        // Rotated and scaled outputs draw the cursor with the scene rather than on the cursor
-        // plane.
+        // Scaled outputs draw the cursor with the scene rather than on the cursor plane.
         let update = if elements.len() == 1
             && !self.cursor_plane_disabled
-            && self.transform == crate::config::schema::Transform::Normal
             && self.scale == crate::config::schema::Scale::ONE
         {
             match self.scanout.queue_cursor_position(
@@ -713,7 +729,7 @@ impl NativeOutput {
         match update {
             CursorUpdate::Queued => {
                 self.schedule.cursor_submitted();
-                self.schedule.flip_started(now);
+                self.schedule.flip_started(now, false);
                 self.cursor_only = true;
                 let mut timing = crate::frame::latency::FrameTiming::new(
                     now,
@@ -908,10 +924,7 @@ impl NativeOutput {
             let needs_sync_wakeup = !renderer.has_submission_capacity()
                 || capture_active
                 || allow_tearing
-                || !self.scanout.supports_fencing()
-                || self.schedule.hold_fenced_commit()
-                || self.latency.enabled
-                || self.latency.frames;
+                || !self.scanout.supports_fencing();
             if needs_sync_wakeup {
                 crate::runtime::watch_sync(handle, sync)?;
                 watched_sync = true;
@@ -969,7 +982,6 @@ impl NativeOutput {
             timing.trial_card = trial_card;
             timing.locked = locked;
             timing.watched_sync = watched_sync;
-            self.last_submission_id = timing.submission_id;
             self.prepared = Some(crate::backend::drm::PreparedDesktop {
                 feedback,
                 buffers: scanout_guards,
@@ -1014,12 +1026,13 @@ pub(super) fn output_frame_flags(
     if cursor_plane_disabled || has_drag_icon {
         flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
     }
-    // Rotated outputs composite everything; plane rotation support varies by driver.
+    // Rotated outputs composite windows, as plane rotation support varies by driver. The cursor
+    // plane shows an image that is already rotated.
     if transform != crate::config::schema::Transform::Normal {
         flags.remove(
-            FrameFlags::ALLOW_SCANOUT
-                | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
-                | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+                | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+                | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT,
         );
     }
     flags

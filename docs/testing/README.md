@@ -92,3 +92,8 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 - `python3 -I tests/bench/test_latency.py` and `python3 -I tests/bench/test_baseline_165hz.py`: Unit tests for latency accounting and benchmark parsing.
 - `tests/bench/latency.py`: Synthetic input-to-response latency pipeline (see [latency.md](latency.md)).
 - `tests/bench/baseline_165hz.py`: Dual 1080p 165 Hz headless cadence and latency benchmark (see [baseline-165hz.md](baseline-165hz.md)).
+- `tests/bench/cursor_cadence.py`: How evenly a 165 Hz headless output shows a steadily moving pointer while idle, dragging, and under GPU or CPU load, with fixed and variable refresh. `held%` counts refreshes that kept an old cursor position, and `age_spread` is how much the age of the shown positions varies; about 0.9 ms is the floor with a 1000 Hz pointer. Repeat `--floaters PATH` to compare builds. Start it in the session slice, as a real compositor runs there, or the CPU scenarios measure something else:
+
+  ```sh
+  systemd-run --user --scope --quiet --collect --slice=session.slice python3 -I tests/bench/cursor_cadence.py
+  ```

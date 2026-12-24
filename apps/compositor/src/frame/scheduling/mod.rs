@@ -14,58 +14,26 @@ pub(crate) fn admission_order(
     candidates.into_iter().map(|(index, _, _)| index).collect()
 }
 
-/// Restores the calling thread's nice level when its event loop exits.
-pub(crate) struct CpuPriority {
-    previous: i32,
-    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-/// Call after creating workers and the shell, so application children keep their ordinary CPU priority.
-pub(crate) fn prioritize_event_loop() -> Option<CpuPriority> {
-    use smithay::reexports::rustix::process::{getpriority_process, setpriority_process};
-
-    let previous = match getpriority_process(None) {
-        Ok(previous) => previous,
-        Err(error) => {
-            tracing::warn!(?error, "read compositor CPU priority");
-            return None;
-        }
-    };
-    let target = previous.min(-10);
-    if let Err(error) = setpriority_process(None, target) {
-        tracing::warn!(
-            ?error,
-            nice = previous,
-            "compositor CPU priority unchanged; raising it requires RLIMIT_NICE or CAP_SYS_NICE"
-        );
-        return None;
-    }
-    tracing::info!(nice = target, "compositor event-loop CPU scheduling");
-    Some(CpuPriority {
-        previous,
-        _thread: std::marker::PhantomData,
-    })
-}
-
-impl Drop for CpuPriority {
-    fn drop(&mut self) {
-        if let Err(error) =
-            smithay::reexports::rustix::process::setpriority_process(None, self.previous)
-        {
-            tracing::warn!(?error, "restore compositor CPU priority");
-        }
-    }
+fn monotonic_now() -> Duration {
+    smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into()
 }
 
 #[derive(Clone, Copy, Debug)]
 struct DesktopFrame {
+    started: Duration,
     /// First scene damage included in this frame; absent when only the overlay asked for it.
     damaged_at: Option<Duration>,
     /// Target refresh when the frame started without a pending flip.
     aim: Option<Duration>,
-    /// Whether the schedule rather than readiness timed this frame: late latching delayed
-    /// its start, or it finished rendering early and waited for [`Schedule::commit_at`].
+    /// Whether late latching delayed its start. Never set for damage that came after the
+    /// latch point.
     latched: bool,
+    /// The first refresh whose commit point found it still rendering.
+    unfinished_for: Option<Duration>,
+    /// Set just before the frame is presented; see [`Schedule::observe_frame_cost`].
+    cost: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,18 +42,59 @@ struct Prepared {
     frame: DesktopFrame,
 }
 
+/// What decides when a prepared desktop frame goes to KMS.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the frame and its output"
+)]
+pub(crate) struct PreparedState {
+    /// Whether the GPU finished it.
+    pub(crate) ready: bool,
+    /// Whether KMS accepts a commit with an unsignaled render fence.
+    pub(crate) fencing: bool,
+    pub(crate) hardware_cursor: bool,
+    pub(crate) allow_tearing: bool,
+}
+
 enum Presentation {
     Desktop(DesktopFrame),
+    /// Only a new cursor position or image.
     Cursor,
+}
+
+/// Extra lead after misses, which shrinks again after sustained runs of flips on time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Penalty {
+    extra: Duration,
+    /// Flips on time since the last miss or decay step.
+    hits: u32,
+}
+impl Penalty {
+    fn miss(&mut self, step: Duration, limit: Duration) {
+        self.hits = 0;
+        self.extra = self.extra.saturating_add(step).min(limit);
+    }
+    fn hit(&mut self) {
+        if self.extra.is_zero() {
+            return;
+        }
+        self.hits += 1;
+        if self.hits >= PENALTY_DECAY_HITS {
+            self.hits = 0;
+            let step = (self.extra / 4).max(PENALTY_DECAY_MIN);
+            self.extra = self.extra.saturating_sub(step);
+        }
+    }
 }
 
 /// Consecutive render waits that must all reach half the refresh interval before a
 /// preparation may overlap a pending flip, so one slow frame does not enable overlap.
 const SLOW_WAITS: usize = 3;
-/// Recent frame costs (CPU render, submission-to-fence readiness and KMS commit CPU) the
-/// latch lead covers.
+/// Recent frame costs (CPU render, submission to GPU completion and KMS commit CPU) the latch
+/// lead covers.
 const LATCH_COSTS: usize = 16;
-/// Time the latch lead keeps beyond the slowest recent frame cost, for the commit and
+/// Least time the latch lead keeps beyond the slowest recent frame cost, for the commit and
 /// wakeup jitter.
 const LATCH_MARGIN: Duration = Duration::from_micros(1500);
 /// How long before its target refresh a commit goes to KMS when the schedule picks the
@@ -94,14 +103,27 @@ const LATCH_MARGIN: Duration = Duration::from_micros(1500);
 /// cursor position at the same phase, so its motion stays even whichever kind of commit
 /// shows it.
 const COMMIT_LEAD: Duration = Duration::from_micros(1500);
+/// How long before its refresh a frame must finish on the GPU for a fenced commit to make it.
+const FENCE_MARGIN: Duration = Duration::from_micros(500);
+/// How many frames in a row that were unfinished at their commit point must finish in time for
+/// the moving cursor to go with such a frame again after one was late.
+const FENCE_TRUST: u32 = 16;
+/// How much the latch lead gives up per frame once slow frames are past, as a fraction of the
+/// refresh. A sudden change would show as a jump of the windows that move with the pointer.
+const LEAD_DECAY: u32 = 256;
+/// How long after its last change the hardware cursor counts as moving. A moving cursor never
+/// waits for a desktop frame that is late.
+const CURSOR_MOTION: Duration = Duration::from_millis(100);
 /// How long the latest presentation predicts later refreshes. Display and CPU clocks drift
 /// apart by tens of parts per million, so the extrapolated phase stays well within the
 /// commit lead for this long; an older one could put a commit point after the real refresh.
 const PHASE_HORIZON: Duration = Duration::from_secs(1);
-/// Consecutive on-time desktop frames required before `latch_penalty` decays one step.
-const LATCH_DECAY_HITS: u32 = 60;
-/// Minimum step by which `latch_penalty` decays once [`LATCH_DECAY_HITS`] frames land on time.
-const LATCH_DECAY_MIN: Duration = Duration::from_micros(100);
+/// How much later than aimed for a flip may show before it counts as a miss.
+const MISS_TOLERANCE: Duration = Duration::from_millis(1);
+/// Consecutive on-time flips required before a [`Penalty`] decays one step.
+const PENALTY_DECAY_HITS: u32 = 60;
+/// Minimum step by which a [`Penalty`] decays.
+const PENALTY_DECAY_MIN: Duration = Duration::from_micros(100);
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -112,6 +134,8 @@ pub(crate) struct Schedule {
     pending: Option<Presentation>,
     rendering: Option<Prepared>,
     pending_since: Option<Duration>,
+    /// The refresh the pending flip was committed for, unless it had to wait for the GPU.
+    commit_aim: Option<Duration>,
     /// Most recent render waits, newest first.
     render_waits: [Duration; SLOW_WAITS],
     /// Most recent frame costs, in a ring starting anywhere.
@@ -119,16 +143,24 @@ pub(crate) struct Schedule {
     next_cost: usize,
     /// Frame costs recorded so far, up to [`LATCH_COSTS`].
     cost_samples: usize,
-    /// Extra lead after frames that missed the refresh they were latched for; decays after
-    /// sustained runs of on-time frames.
-    latch_penalty: Duration,
-    /// Consecutive on-time desktop frames since the last miss or penalty decay step.
-    latch_hits: u32,
+    /// The frame cost the latch lead covers: at least the slowest recent one.
+    covered_cost: Duration,
+    /// Latest frames in a row that were unfinished at their commit point but finished in time
+    /// for its refresh, up to [`FENCE_TRUST`].
+    fence_successes: u32,
+    /// Extra latch lead after frames that weren't finished for the refresh they were latched for.
+    latch_penalty: Penalty,
+    /// Extra commit lead after commits that missed the next refresh with nothing left to render.
+    commit_penalty: Penalty,
     /// When damage first arrived since the latest desktop frame started. Requests of the
     /// performance overlay set nothing.
     damaged_at: Option<Duration>,
     cursor_dirty: bool,
+    /// When the cursor last changed.
+    cursor_moved: Option<Duration>,
     hardware_cursor: bool,
+    /// Whether the display refreshes when a flip arrives rather than at fixed times.
+    variable_refresh: bool,
     presentation: Option<Duration>,
     desktop_presentation: Option<Duration>,
     interval: Duration,
@@ -143,15 +175,20 @@ impl Default for Schedule {
             pending: None,
             rendering: None,
             pending_since: None,
+            commit_aim: None,
             render_waits: [Duration::ZERO; SLOW_WAITS],
             costs: [Duration::ZERO; LATCH_COSTS],
             next_cost: 0,
             cost_samples: 0,
-            latch_penalty: Duration::ZERO,
-            latch_hits: 0,
+            covered_cost: Duration::ZERO,
+            fence_successes: FENCE_TRUST,
+            latch_penalty: Penalty::default(),
+            commit_penalty: Penalty::default(),
             damaged_at: None,
             cursor_dirty: false,
+            cursor_moved: None,
             hardware_cursor: false,
+            variable_refresh: false,
             presentation: None,
             desktop_presentation: None,
             interval: Duration::from_nanos(16_666_667),
@@ -163,9 +200,13 @@ impl Default for Schedule {
 }
 impl Schedule {
     /// The next refresh after `now`, extrapolated from the latest presentation. Absent
-    /// without one or once it is [`PHASE_HORIZON`] old.
+    /// without one or once it is [`PHASE_HORIZON`] old. A variable refresh display shows a flip
+    /// at once after its shortest refresh, so no refresh is scheduled past that.
     pub(crate) fn target(&self, now: Duration) -> Option<Duration> {
         let previous = self.presentation?;
+        if self.variable_refresh {
+            return Some(previous.saturating_add(self.interval)).filter(|earliest| now < *earliest);
+        }
         let elapsed = now.saturating_sub(previous);
         if elapsed >= PHASE_HORIZON {
             return None;
@@ -180,8 +221,7 @@ impl Schedule {
     }
     pub(crate) fn request(&mut self) {
         if self.damaged_at.is_none() {
-            let now = smithay::utils::Clock::<smithay::utils::Monotonic>::new().now();
-            self.damaged_at = Some(Duration::from(now));
+            self.damaged_at = Some(monotonic_now());
         }
         self.scheduler.damage();
     }
@@ -197,6 +237,7 @@ impl Schedule {
     }
     pub(crate) fn request_cursor(&mut self) {
         self.cursor_dirty = true;
+        self.cursor_moved = Some(monotonic_now());
         if !self.hardware_cursor {
             self.request();
         }
@@ -207,6 +248,9 @@ impl Schedule {
     }
     pub(crate) fn set_cursor_plane(&mut self, assigned: bool) {
         self.hardware_cursor = assigned;
+    }
+    pub(crate) fn set_variable_refresh(&mut self, variable: bool) {
+        self.variable_refresh = variable;
     }
     /// Enables immediate (unlatched) rendering while a fullscreen tearing client drives this output.
     pub(crate) fn set_tearing(&mut self, tearing: bool) {
@@ -262,14 +306,17 @@ impl Schedule {
             Some(self.latch_deadline(now).unwrap_or(now).max(now))
         }
     }
-    /// How long before a refresh a latched frame starts rendering: the slowest recent
-    /// frame cost with a quarter on top, [`LATCH_MARGIN`] and any miss penalty.
+    fn slowest_cost(&self) -> Duration {
+        self.costs.iter().max().copied().unwrap_or_default()
+    }
+    /// How long before a refresh a latched frame starts rendering: the covered frame cost with
+    /// a quarter on top, the commit lead or [`LATCH_MARGIN`] if that is
+    /// longer, and any miss penalty.
     pub(crate) fn latch_lead(&self) -> Duration {
-        let slowest = self.costs.iter().max().copied().unwrap_or_default();
-        slowest
-            .saturating_add(slowest / 4)
-            .saturating_add(LATCH_MARGIN)
-            .saturating_add(self.latch_penalty)
+        self.covered_cost
+            .saturating_add(self.covered_cost / 4)
+            .saturating_add(self.commit_lead().max(LATCH_MARGIN))
+            .saturating_add(self.latch_penalty.extra)
     }
     /// While the output presents every refresh, a desktop frame starts [`Self::latch_lead`]
     /// before the next refresh instead of right after the previous one, so it samples input
@@ -294,20 +341,73 @@ impl Schedule {
     pub(crate) fn commit_lead(&self) -> Duration {
         COMMIT_LEAD
             .min(self.interval / 4)
-            .saturating_add(self.latch_penalty)
+            .saturating_add(self.commit_penalty.extra)
             .min(self.interval / 2)
     }
-    /// When a commit for `target` goes to KMS: [`Self::commit_lead`] before it, or at `now`
-    /// without a target. A time before `now` means at once.
-    pub(crate) fn commit_at(&self, target: Option<Duration>, now: Duration) -> Duration {
-        target.map_or(now, |target| target.saturating_sub(self.commit_lead()))
+    /// When a commit that shows the cursor goes to KMS: [`Self::commit_lead`] before the next
+    /// refresh, or at `now` when none is scheduled. A time before `now` means at once.
+    ///
+    /// Always the next refresh, also for a frame that missed the one it was rendered for:
+    /// committing that right after a refresh would show it no sooner, with a cursor position
+    /// most of a refresh older than its neighbours'.
+    pub(crate) fn commit_at(&self, now: Duration) -> Duration {
+        self.target(now)
+            .map_or(now, |refresh| refresh.saturating_sub(self.commit_lead()))
     }
-    /// Marks the prepared desktop frame as waiting for [`Self::commit_at`] after its rendering
-    /// finished, so missing its refresh counts like a latched miss.
-    pub(crate) fn held(&mut self) {
-        if let Some(prepared) = &mut self.rendering {
-            prepared.frame.latched = true;
+    /// When the prepared frame goes to KMS, `None` while a flip is pending or the frame has to
+    /// wait for the GPU first. A frame with the hardware cursor waits for
+    /// [`Self::commit_at`], also once it is finished: going early would not show it sooner, and
+    /// until then a cursor-only flip can still go instead.
+    ///
+    /// An unfinished frame goes with its render fence, so the kernel flips on the first refresh
+    /// after the GPU is done. The flip stays pending until then and holds back the cursor, so
+    /// while that moves, a frame goes this way only if it should finish in time and the latest
+    /// such frames did.
+    pub(crate) fn prepared_commit_at(
+        &self,
+        frame: PreparedState,
+        now: Duration,
+    ) -> Option<Duration> {
+        if self.pending() {
+            return None;
         }
+        let shows_cursor = frame.hardware_cursor && !frame.allow_tearing;
+        if !frame.ready {
+            let fenced = frame.fencing
+                && if shows_cursor && self.cursor_moving(now) {
+                    self.fence_successes >= FENCE_TRUST
+                        && self.rendering.as_ref().is_some_and(|prepared| {
+                            self.finishes_in_time(prepared.frame.started, now)
+                        })
+                } else {
+                    !self.hold_fenced_commit()
+                };
+            if !fenced {
+                return None;
+            }
+        }
+        Some(if shows_cursor {
+            self.commit_at(now)
+        } else {
+            now
+        })
+    }
+    fn cursor_moving(&self, now: Duration) -> bool {
+        self.cursor_dirty
+            || self
+                .cursor_moved
+                .is_some_and(|moved| now.saturating_sub(moved) < CURSOR_MOTION)
+    }
+    /// Whether a desktop frame started at `started` can still carry the cursor to the refresh
+    /// that a commit at `now` reaches, if it takes as long as the slowest recent one. Without a
+    /// scheduled refresh it may take half of one.
+    fn finishes_in_time(&self, started: Duration, now: Duration) -> bool {
+        let latest = self
+            .target(now)
+            .map_or(started.saturating_add(self.interval / 2), |refresh| {
+                refresh.saturating_sub(FENCE_MARGIN)
+            });
+        started.saturating_add(self.slowest_cost()).max(now) <= latest
     }
     /// Wakeup time for a `wp_commit_timer_v1` target on this fixed-refresh output.
     ///
@@ -334,33 +434,35 @@ impl Schedule {
         };
         refresh.saturating_sub(lead)
     }
-    /// Records one desktop frame's CPU render, submission-to-fence readiness and KMS commit time.
+    /// Records the CPU render, submission to GPU completion and KMS commit time of the pending
+    /// desktop frame, just before [`Self::completed`].
     pub(crate) fn observe_frame_cost(&mut self, cost: Duration) {
+        if let Some(Presentation::Desktop(frame)) = &mut self.pending {
+            frame.cost = Some(cost);
+        }
         if let Some(slot) = self.costs.get_mut(self.next_cost) {
             *slot = cost;
         }
         self.next_cost = (self.next_cost + 1) % LATCH_COSTS;
         self.cost_samples = (self.cost_samples + 1).min(LATCH_COSTS);
+        self.covered_cost = self
+            .covered_cost
+            .saturating_sub(self.interval / LEAD_DECAY)
+            .max(self.slowest_cost());
     }
     fn cursor_deadline(&self, now: Duration) -> Option<Duration> {
         if !self.hardware_cursor || !self.cursor_dirty || self.pending() {
             return None;
         }
-        // A desktop frame already waiting to latch or rendering for this refresh carries the
-        // cursor with it; only multi-refresh stalls or capacity limits admit cursor-only flips.
-        if !self.capacity_blocked {
-            if let Some(prepared) = &self.rendering {
-                if !self.hold_fenced_commit() && prepared.frame.aim.is_none_or(|aim| now < aim) {
-                    return None;
-                }
-            } else if self.scheduler.needs_frame() {
-                return None;
-            }
+        // A desktop frame that starts in time carries the cursor. A prepared one shares this
+        // commit point, and the cursor goes alone if that frame isn't finished by then.
+        if self
+            .desktop_deadline(now)
+            .is_some_and(|start| self.finishes_in_time(start.max(self.retry), now))
+        {
+            return None;
         }
-        // The same phase whether or not the desktop has been presenting: switching between
-        // committing right after a refresh and shortly before the next one would show one
-        // refresh with most of a refresh less or more cursor motion than its neighbours.
-        Some(self.commit_at(self.target(now), now))
+        Some(self.commit_at(now))
     }
     fn requested_deadline(&self, now: Duration) -> Option<Duration> {
         self.desktop_deadline(now)
@@ -385,9 +487,12 @@ impl Schedule {
             Some(Prepared {
                 token,
                 frame: DesktopFrame {
+                    started: Duration::ZERO,
                     damaged_at: self.damaged_at.take(),
                     aim: None,
                     latched: false,
+                    unfinished_for: None,
+                    cost: None,
                 },
             })
         });
@@ -402,15 +507,21 @@ impl Schedule {
     pub(crate) fn render_started(&mut self, now: Duration) {
         assert!(self.rendering.is_none(), "one prepared desktop per output");
         let damaged_at = self.damaged_at.take();
-        let latched = !self.pending() && self.latch_deadline(now).is_some();
+        let latched = !self.pending()
+            && self
+                .latch_deadline(now)
+                .is_some_and(|latch| damaged_at.is_none_or(|damaged| damaged <= latch));
         let aim = (!self.pending()).then(|| self.target(now)).flatten();
         if let Some(token) = self.scheduler.begin_frame() {
             self.rendering = Some(Prepared {
                 token,
                 frame: DesktopFrame {
+                    started: now,
                     damaged_at,
                     aim,
                     latched,
+                    unfinished_for: None,
+                    cost: None,
                 },
             });
         }
@@ -419,8 +530,20 @@ impl Schedule {
         self.render_waits.rotate_right(1);
         self.render_waits[0] = wait;
     }
-    pub(crate) fn flip_started(&mut self, now: Duration) {
+    /// Records the KMS commit at `now` of the pending flip, which is `fenced` while the GPU
+    /// still renders it.
+    pub(crate) fn flip_started(&mut self, now: Duration, fenced: bool) {
+        let refresh = self.target(now);
         self.pending_since = Some(now);
+        self.commit_aim = refresh.filter(|_| !fenced);
+        let unfinished = match &mut self.pending {
+            Some(Presentation::Desktop(frame)) if fenced => Some(frame),
+            Some(Presentation::Cursor) => self.rendering.as_mut().map(|next| &mut next.frame),
+            _ => None,
+        };
+        if let Some(frame) = unfinished {
+            frame.unfinished_for = frame.unfinished_for.or(refresh);
+        }
     }
     pub(crate) fn cancel_render(&mut self) {
         if let Some(prepared) = self.rendering.take() {
@@ -454,6 +577,7 @@ impl Schedule {
         refresh: Option<Duration>,
     ) -> Option<(Duration, bool)> {
         self.pending_since = None;
+        let commit_aim = self.commit_aim.take();
         let desktop = match self.pending.take() {
             Some(Presentation::Desktop(frame)) => Some(frame),
             Some(Presentation::Cursor) | None => None,
@@ -480,22 +604,29 @@ impl Schedule {
                         )
                     });
                 if let Some(aim) = frame.aim {
-                    if presentation > aim.saturating_add(Duration::from_millis(1)) {
-                        self.latch_hits = 0;
-                        if frame.latched {
-                            self.latch_penalty = self
-                                .latch_penalty
-                                .saturating_add(self.interval / 4)
-                                .min(self.interval);
-                        }
-                    } else if !self.latch_penalty.is_zero() {
-                        self.latch_hits = self.latch_hits.saturating_add(1);
-                        if self.latch_hits >= LATCH_DECAY_HITS {
-                            self.latch_hits = 0;
-                            let step = (self.latch_penalty / 4).max(LATCH_DECAY_MIN);
-                            self.latch_penalty = self.latch_penalty.saturating_sub(step);
-                        }
+                    if presentation <= aim.saturating_add(MISS_TOLERANCE) {
+                        self.latch_penalty.hit();
+                    } else if frame.latched && commit_aim.is_none_or(|committed| committed > aim) {
+                        self.latch_penalty.miss(self.interval / 4, self.interval);
                     }
+                }
+                if let (Some(refresh), Some(cost)) = (frame.unfinished_for, frame.cost) {
+                    let finished = frame.started.saturating_add(cost);
+                    let fenced_late = commit_aim.is_none()
+                        && presentation > refresh.saturating_add(MISS_TOLERANCE);
+                    if finished.saturating_add(FENCE_MARGIN) > refresh || fenced_late {
+                        self.fence_successes = 0;
+                    } else {
+                        self.fence_successes = (self.fence_successes + 1).min(FENCE_TRUST);
+                    }
+                }
+            }
+            if let Some(aim) = commit_aim {
+                if presentation <= aim.saturating_add(MISS_TOLERANCE) {
+                    self.commit_penalty.hit();
+                } else {
+                    self.commit_penalty
+                        .miss(self.interval / 8, self.interval / 2);
                 }
             }
         }
@@ -505,9 +636,12 @@ impl Schedule {
         frame_time
     }
     pub(crate) fn reset(&mut self) {
-        self.latch_penalty = Duration::ZERO;
-        self.latch_hits = 0;
+        self.latch_penalty = Penalty::default();
+        self.commit_penalty = Penalty::default();
+        self.commit_aim = None;
         self.cost_samples = 0;
+        self.covered_cost = Duration::ZERO;
+        self.fence_successes = FENCE_TRUST;
         self.hardware_cursor = false;
         self.cursor_dirty = true;
         self.pending = None;
@@ -522,7 +656,6 @@ impl Schedule {
     }
     pub(crate) fn resume(&mut self) {
         // An outstanding KMS flip still owns its completion event across session activation.
-        self.latch_hits = 0;
         self.render_waits = [Duration::ZERO; SLOW_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;

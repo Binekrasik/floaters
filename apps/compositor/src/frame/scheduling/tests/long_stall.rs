@@ -16,7 +16,7 @@ fn cursor_flips_progress_during_a_multi_refresh_render_without_completing_it() {
         assert!(now < clock + schedule.interval());
         assert!(schedule.cursor_due(now));
         schedule.cursor_submitted();
-        schedule.flip_started(now);
+        schedule.flip_started(now, false);
         assert!(!schedule.cursor_due(now));
         clock = now + Duration::from_millis(1);
         schedule.completed(Some(clock), None);
@@ -36,7 +36,7 @@ fn overdue_flip_admits_one_latest_snapshot_and_retains_damage_under_backpressure
     let now = Duration::from_secs(1);
     schedule.request();
     schedule.submitted();
-    schedule.flip_started(now);
+    schedule.flip_started(now, false);
     schedule.request_damage();
     assert!(!schedule.desktop_due(now));
     let overdue = now + schedule.interval * 3;
@@ -51,7 +51,7 @@ fn overdue_flip_admits_one_latest_snapshot_and_retains_damage_under_backpressure
     assert!(schedule.rendering.is_some());
     assert!(!schedule.desktop_due(overdue));
     schedule.submitted();
-    schedule.flip_started(overdue);
+    schedule.flip_started(overdue, false);
     schedule.completed(Some(overdue + schedule.interval), None);
     assert!(schedule.desktop_due(overdue + schedule.interval));
     schedule.submitted();
@@ -66,7 +66,7 @@ fn sustained_render_waits_enable_overlap_and_quick_recovery_restores_shallow_adm
     let slow = schedule.interval / 2;
     schedule.request();
     schedule.submitted();
-    schedule.flip_started(now);
+    schedule.flip_started(now, false);
     schedule.request_damage();
     assert!(!schedule.desktop_due(now));
     for _ in 1..SLOW_WAITS {
@@ -83,7 +83,7 @@ fn sustained_render_waits_enable_overlap_and_quick_recovery_restores_shallow_adm
     schedule.observe_render_wait(Duration::from_micros(100));
     schedule.completed(Some(now), None);
     schedule.submitted();
-    schedule.flip_started(now);
+    schedule.flip_started(now, false);
     schedule.request_damage();
     assert!(!schedule.desktop_due(now));
     schedule.observe_render_wait(slow);
@@ -98,7 +98,7 @@ fn empty_overlap_does_not_release_an_earlier_flip() {
     let mut schedule = Schedule::default();
     schedule.request();
     schedule.submitted();
-    schedule.flip_started(Duration::ZERO);
+    schedule.flip_started(Duration::ZERO, false);
     schedule.request();
     schedule.empty(Duration::from_secs(1));
     assert!(schedule.pending());
@@ -112,7 +112,7 @@ fn cancel_and_resume_preserve_pending_flip_and_retry_latest_damage() {
         let mut schedule = Schedule::default();
         schedule.request();
         schedule.submitted();
-        schedule.flip_started(Duration::ZERO);
+        schedule.flip_started(Duration::ZERO, false);
         schedule.request();
         schedule.render_started(Duration::ZERO);
         schedule.cancel_render();

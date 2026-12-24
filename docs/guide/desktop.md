@@ -8,7 +8,7 @@ Floaters has three backends:
 
 - **Native DRM (`--backend drm`, default).** Runs on a local virtual terminal using libseat, libinput, DRM/KMS, GBM, and Vulkan. Requires an active local seat and `XDG_RUNTIME_DIR`.
 - **Nested Wayland (`--backend wayland` or `--wayland`).** Presents a Vulkan Wayland swapchain inside another compositor. Requires `VK_EXT_surface_maintenance1` and `VK_EXT_swapchain_maintenance1`. Presentation timing depends on the parent compositor.
-- **Headless (`--backend headless`).** Simulates up to 16 outputs on a DRM render node without KMS. Configure outputs with repeatable `--headless-output WxH@HZ[,WxH@HZ...][;vrr][;hdr][;edid=MAKE:MODEL[:SERIAL]]`.
+- **Headless (`--backend headless`).** Simulates up to 16 outputs on a DRM render node without KMS. Configure outputs with repeatable `--headless-output WxH@HZ[,WxH@HZ...][;vrr][;hdr][;cursor-plane][;edid=MAKE:MODEL[:SERIAL]]`. `cursor-plane` moves the pointer on a simulated hardware plane instead of drawing it with the scene.
 
 Useful launch options:
 

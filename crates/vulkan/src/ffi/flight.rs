@@ -332,17 +332,13 @@ impl Flight {
         self.semaphore_used += 1;
         Ok(semaphore)
     }
-    /// The timing of a completed submission, and how long after its submission the GPU
-    /// finished it. The latter is what the adaptive selector compares with its probes: the
-    /// GPU clock times it, because the event loop sleeps through the completion of frames
-    /// that KMS waits for by fence and often sees them only after the flip. Without
-    /// calibrated timestamps it falls back to the observed readiness.
-    pub(super) fn timing(&self) -> Result<Option<(SubmissionTiming, std::time::Duration)>, Error> {
+    /// The timing of a completed submission.
+    pub(super) fn timing(&self) -> Result<Option<SubmissionTiming>, Error> {
         let Some((id, submitted)) = self.submission else {
             return Ok(None);
         };
         let readiness = submitted.elapsed();
-        let mut completion = readiness;
+        let mut completion = None;
         let execution = if self.query == vk::QueryPool::null() {
             None
         } else {
@@ -357,7 +353,12 @@ impl Flight {
                 )
             }?;
             if let Some(reference) = self.reference {
-                completion = adaptive::elapsed(&self.device, self.lane, reference, ticks[1]);
+                completion = Some(adaptive::elapsed(
+                    &self.device,
+                    self.lane,
+                    reference,
+                    ticks[1],
+                ));
             }
             Some(adaptive::elapsed(
                 &self.device,
@@ -369,10 +370,11 @@ impl Flight {
         let timing = SubmissionTiming {
             id,
             execution,
+            completion,
             readiness,
             composition: self.composition,
         };
-        Ok(Some((timing, completion)))
+        Ok(Some(timing))
     }
     pub(super) fn pixel_sample(&self) -> Result<Option<(u64, u32)>, Error> {
         let (Some((id, _)), Some((buffer, format))) = (self.submission, &self.pixel_probe) else {

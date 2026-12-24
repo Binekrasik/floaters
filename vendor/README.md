@@ -12,7 +12,7 @@ Keep the vendored sources, `.patch` files, and tests in sync whenever updating t
 
 ## Smithay 0.7.0
 
-- **Hardware cursor fast path.** Adds `DrmCompositor::queue_cursor_position` (with `CursorUpdate`), `refresh_prepared_cursor`, `clear_prepared_cursor`, and `discard_prepared_frame`. Moves or swaps cached cursor-plane buffers (32-entry LRU per compositor) via nonblocking atomic commits without rebuilding the desktop scene, even while a desktop frame is prepared. Clears unused mapped cursor padding.
+- **Hardware cursor fast path.** Adds `DrmCompositor::queue_cursor_position` (with `CursorUpdate`), `refresh_prepared_cursor`, `clear_prepared_cursor`, and `discard_prepared_frame`. Moves or swaps cached cursor-plane buffers (32-entry LRU per compositor) via nonblocking atomic commits without rebuilding the desktop scene, even while a desktop frame is prepared. Clears unused mapped cursor padding. Copies the cursor image rotated on rotated outputs, which upstream leaves without a cursor plane.
 - **Async page flips (tearing).** Adds `DrmCompositor::queue_frame_with_tearing` backed by `DrmSurface::page_flip_with_tearing`, falling back to vsync when the driver rejects `DRM_MODE_PAGE_FLIP_ASYNC`.
 - **Bounded libinput dispatch.** Adds `LibinputInputBackend::dispatch_new_events`, delivering at most 256 events per batch without blocking.
 - **Xwayland and XWM.** Reports an error if Xwayland's display pipe closes before startup completes; flushes XWM clipboard offers immediately; exposes EWMH ping support, root-window ping replies, and client disconnect; holds weak event-loop handles in XWM callbacks so shutdown releases seat/device sources; converts a new X11 window's geometry with the exact fractional client scale instead of one truncated to a whole number.

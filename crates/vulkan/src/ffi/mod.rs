@@ -321,10 +321,11 @@ impl Engine {
             if self.flights[i].complete()? {
                 let mut finished = self.flights.swap_remove(i);
                 if !finished.background
-                    && let Some((timing, completion)) = finished.timing()?
+                    && let Some(timing) = finished.timing()?
                 {
+                    let finish = timing.completion.unwrap_or(timing.readiness);
                     self.selector
-                        .observe_frame(finished.lane, completion, finished.work);
+                        .observe_frame(finished.lane, finish, finished.work);
                     if self.timings.len() == 64 {
                         self.timings.pop_front();
                     }

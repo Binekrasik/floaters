@@ -1,7 +1,61 @@
 --- a/src/backend/drm/compositor/cursor_copy.rs
 +++ b/src/backend/drm/compositor/cursor_copy.rs
-@@ -0,0 +1,80 @@
-+//! Checked ARGB row copies clear the complete cursor-plane allocation, including padding.
+@@ -0,0 +1,157 @@
++//! Checked ARGB copies clear the complete cursor-plane allocation, including padding.
++
++/// Where the pixels of an image land in a buffer that shows it rotated or flipped.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct PixelMap {
++    /// The buffer column and row of the image's top left pixel.
++    pub(crate) origin: (i32, i32),
++    /// The step in the buffer from each pixel to its right neighbour in the image.
++    pub(crate) right: (i32, i32),
++    /// The step in the buffer from each pixel to the one below it in the image.
++    pub(crate) down: (i32, i32),
++}
++
++/// Copies an image of `size` pixels to where `map` places them. Returns false, with `dst` in
++/// an unspecified state, when a pixel lies outside either buffer.
++pub(crate) fn copy_mapped_cursor_pixels(
++    src: &[u8],
++    src_stride: i32,
++    size: (i32, i32),
++    dst: &mut [u8],
++    dst_stride: u32,
++    map: PixelMap,
++) -> bool {
++    let (Ok(src_stride), Ok(dst_stride)) = (usize::try_from(src_stride), usize::try_from(dst_stride)) else {
++        return false;
++    };
++    let offset = |x: i32, y: i32, stride: usize| {
++        let row = usize::try_from(x).ok()?.checked_mul(4).filter(|start| start + 4 <= stride)?;
++        usize::try_from(y).ok()?.checked_mul(stride)?.checked_add(row)
++    };
++    dst.fill(0);
++    for y in 0..size.1 {
++        for x in 0..size.0 {
++            let place = |origin: i32, right: i32, down: i32| {
++                origin.checked_add(x.checked_mul(right)?)?.checked_add(y.checked_mul(down)?)
++            };
++            let from = offset(x, y, src_stride);
++            let to = place(map.origin.0, map.right.0, map.down.0)
++                .zip(place(map.origin.1, map.right.1, map.down.1))
++                .and_then(|(x, y)| offset(x, y, dst_stride));
++            let (Some(from), Some(to)) = (from, to) else {
++                return false;
++            };
++            let (Some(from), Some(to)) = (
++                src.get(from..).and_then(|rest| rest.get(..4)),
++                dst.get_mut(to..).and_then(|rest| rest.get_mut(..4)),
++            ) else {
++                return false;
++            };
++            to.copy_from_slice(from);
++        }
++    }
++    size.0 > 0 && size.1 > 0
++}
++
 +pub(crate) fn copy_cursor_pixels(
 +    src: &[u8],
 +    src_stride: i32,
@@ -60,7 +114,30 @@
 +
 +#[cfg(test)]
 +mod cursor_copy_tests {
-+    use super::copy_cursor_pixels;
++    use super::{copy_cursor_pixels, copy_mapped_cursor_pixels, PixelMap};
++    #[test]
++    fn mapped_pixels_are_bounded() {
++        // Two by one pixels with a padded row, turned to stand in the second column.
++        let src = [1, 1, 1, 1, 2, 2, 2, 2, 99, 99, 99, 99];
++        let quarter = PixelMap { origin: (1, 1), right: (0, -1), down: (1, 0) };
++        let mut dst = [255; 20];
++        assert!(copy_mapped_cursor_pixels(&src, 12, (2, 1), &mut dst, 10, quarter));
++        assert_eq!(dst, [0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0]);
++        for (stride, size, map) in [
++            (12, (4, 1), quarter),
++            (12, (2, 2), quarter),
++            (12, (2, 1), PixelMap { origin: (2, 1), ..quarter }),
++            (12, (2, 1), PixelMap { origin: (1, 0), ..quarter }),
++            (12, (2, 1), PixelMap { right: (i32::MAX, 0), ..quarter }),
++            (-1, (2, 1), quarter),
++            (12, (0, 0), quarter),
++        ] {
++            assert!(
++                !copy_mapped_cursor_pixels(&src, stride, size, &mut dst, 10, map),
++                "{stride} {size:?} {map:?}"
++            );
++        }
++    }
 +    #[test]
 +    fn padded_source_rows_and_destination_padding_are_bounded() {
 +        let src = [1, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8, 99, 99, 99, 99];
@@ -88,7 +165,7 @@
  
  mod elements;
 +mod cursor_copy;
-+use cursor_copy::copy_cursor_pixels;
++use cursor_copy::{copy_cursor_pixels, copy_mapped_cursor_pixels, PixelMap};
 +
  mod frame_result;
  
@@ -293,7 +370,7 @@
              surface,
              damage_tracker,
              output_mode_source,
-@@ -2413,6 +2562,180 @@
+@@ -2413,6 +2562,179 @@
          Ok(frame_reference)
      }
  
@@ -342,8 +419,7 @@
 +        let config = state.config.as_ref()?;
 +        let element_size = transform.transform_size(element_geometry.size);
 +        let plane_size = config.properties.dst.size;
-+        let location = transform.transform_point_in(element.location(scale), &geometry.size)
-+            - transform.transform_point_in(Point::default(), &plane_size);
++        let location = cursor_plane_location(element.location(scale), geometry.size, plane_size, transform);
 +        let moved = config.properties.dst.loc != location;
 +        let z_index = previous.z_index;
 +        if previous.id == *element.id()
@@ -474,7 +550,7 @@
      /// Queues the current frame for scan-out.
      ///
      /// If `render_frame` has not been called prior to this function or returned no damage
-@@ -2431,6 +2754,16 @@
+@@ -2431,6 +2753,16 @@
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
@@ -491,7 +567,7 @@
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2456,11 +2789,13 @@
+@@ -2456,11 +2788,13 @@
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
@@ -507,7 +583,7 @@
      }
  
      /// Commits the current frame for scan-out.
-@@ -2527,24 +2862,36 @@
+@@ -2527,24 +2861,36 @@
      }
  
      #[profiling::function]
@@ -553,7 +629,7 @@
      }
  
      fn handle_flip(
-@@ -2752,6 +3099,12 @@
+@@ -2752,6 +3098,12 @@
          &self.surface
      }
  
@@ -566,7 +642,23 @@
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -3201,156 +3554,137 @@
+@@ -3116,9 +3468,12 @@
+ 
+         // this calculates the location of the cursor plane taking the simulated transform
+         // into consideration
+-        let cursor_plane_location = output_transform
+-            .transform_point_in(element.location(scale), &output_geometry.size)
+-            - output_transform.transform_point_in(Point::default(), &cursor_plane_size);
++        let cursor_plane_location = cursor_plane_location(
++            element.location(scale),
++            output_geometry.size,
++            cursor_plane_size,
++            output_transform,
++        );
+ 
+         let previous_state = self
+             .pending_frame
+@@ -3201,156 +3556,137 @@
              plane_info.handle
          );
  
@@ -841,7 +933,7 @@
          };
  
          let src = Rectangle::from_size(cursor_buffer_size).to_f64();
-@@ -3362,12 +3696,9 @@
+@@ -3362,12 +3698,9 @@
                  dst,
                  alpha: 1.0,
                  transform: Transform::Normal,
@@ -856,7 +948,23 @@
              damage_clips: None,
              plane_claim,
              sync: None,
-@@ -4207,24 +4538,12 @@
+@@ -4193,13 +4526,13 @@
+     };
+ 
+     let element_src = element.src();
+-    let element_scale = element_src.size / element_size.to_f64();
++    let image_size = output_transform.invert().transform_size(element_size);
++    let element_scale = element_src.size / image_size.to_f64();
+ 
+     // We only copy if no crop, scale or transform is active
+     if element_src.loc != Point::default()
+         || element_scale != Scale::from(1f64)
+         || element.transform() != Transform::Normal
+-        || output_transform != Transform::Normal
+     {
+         return false;
+     }
+@@ -4207,24 +4540,13 @@
      let bo_format = bo.format().code;
      let bo_stride = bo.stride();
  
@@ -882,11 +990,69 @@
 +        let Ok(width) = u32::try_from(cursor_size.w) else { return false; };
 +        let Ok(height) = u32::try_from(cursor_size.h) else { return false; };
 +        bo.map_mut(0, 0, width, height, |mbo| {
-+            copy_cursor_pixels(src, src_stride, src_height, mbo.buffer_mut(), bo_stride, element_size.w)
++            let image = CursorPixels { pixels: src, stride: src_stride, size: (image_size.w, src_height).into() };
++            copy_cursor_image(image, mbo.buffer_mut(), bo_stride, cursor_size, output_transform)
 +        }).unwrap_or(false)
      };
  
      match underlying_storage {
+@@ -4262,6 +4584,56 @@
+     }
+ }
+ 
++/// The pixels of an ARGB cursor image, whose rows start `stride` bytes apart.
++#[derive(Clone, Copy, Debug)]
++pub struct CursorPixels<'a> {
++    /// Premultiplied pixels, four bytes each.
++    pub pixels: &'a [u8],
++    /// Bytes from one row to the next.
++    pub stride: i32,
++    /// Columns and rows.
++    pub size: Size<i32, Physical>,
++}
++
++/// Copies a cursor image to a plane buffer of `plane_size` pixels as an output rendered with
++/// `transform` shows it, and clears the rest. Returns false when the image does not fit.
++pub fn copy_cursor_image(
++    image: CursorPixels<'_>,
++    dst: &mut [u8],
++    dst_stride: u32,
++    plane_size: Size<i32, Physical>,
++    transform: Transform,
++) -> bool {
++    let CursorPixels { pixels, stride, size } = image;
++    if transform == Transform::Normal {
++        return copy_cursor_pixels(pixels, stride, size.h, dst, dst_stride, size.w);
++    }
++    let area = transform.invert().transform_size(plane_size);
++    let place = |x, y| {
++        let pixel = Rectangle::new((x, y).into(), (1, 1).into());
++        transform.transform_rect_in(pixel, &area).loc
++    };
++    let (origin, right, down) = (place(0, 0), place(1, 0), place(0, 1));
++    let map = PixelMap {
++        origin: (origin.x, origin.y),
++        right: (right.x - origin.x, right.y - origin.y),
++        down: (down.x - origin.x, down.y - origin.y),
++    };
++    copy_mapped_cursor_pixels(pixels, stride, (size.w, size.h), dst, dst_stride, map)
++}
++
++/// The position on the mode of a cursor plane that shows a cursor at `location` on an output of
++/// `output_size` pixels rendered with `transform`.
++pub fn cursor_plane_location(
++    location: Point<i32, Physical>,
++    output_size: Size<i32, Physical>,
++    plane_size: Size<i32, Physical>,
++    transform: Transform,
++) -> Point<i32, Physical> {
++    let area = transform.invert().transform_size(plane_size);
++    transform.transform_point_in(location, &output_size) - transform.transform_point_in(Point::default(), &area)
++}
++
+ struct CachedDrmFramebuffer<B: Framebuffer>(Arc<DrmFramebuffer<B>>);
+ 
+ impl<B: Framebuffer> PartialEq for CachedDrmFramebuffer<B> {
 --- a/src/backend/drm/surface/atomic.rs
 +++ b/src/backend/drm/surface/atomic.rs
 @@ -5,6 +5,7 @@

@@ -180,7 +180,7 @@ fn cursor_resampling_after_a_long_render_uses_latest_output_coordinates() -> Res
         let now = schedule.deadline(clock).expect("cursor deadline");
         assert!(schedule.cursor_due(now));
         schedule.cursor_submitted();
-        schedule.flip_started(now);
+        schedule.flip_started(now, false);
         clock = now + Duration::from_millis(1);
         schedule.completed(Some(clock), None);
         assert!(!schedule.desktop_due(clock));
@@ -416,9 +416,106 @@ fn drag_icon_disables_cursor_plane_scanout_while_normal_frames_keep_it() {
     assert!(!plane_disabled.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
 
     let rotated = output_frame_flags(false, false, OutputTransform::Rotate90);
-    assert!(!rotated.intersects(
-        FrameFlags::ALLOW_SCANOUT
-            | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
-            | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
-    ));
+    assert_eq!(rotated, FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+}
+
+/// A rotated output shows its cursor plane unrotated, so the plane's image and position must
+/// together look like the cursor the GPU would draw.
+#[test]
+#[ignore = "requires a Vulkan device with exportable synchronization"]
+fn cursor_plane_matches_the_composited_cursor_on_rotated_outputs() {
+    use smithay::backend::{
+        drm::compositor::{CursorPixels, copy_cursor_image, cursor_plane_location},
+        renderer::damage::OutputDamageTracker,
+    };
+    const MODE: (i32, i32) = (48, 32);
+    const PLANE: (i32, i32) = (16, 16);
+    const CURSOR: (i32, i32) = (5, 7);
+    let mut renderer = VulkanRenderer::new_offscreen().unwrap();
+    let pixels: Vec<u8> = (0..CURSOR.0 * CURSOR.1)
+        .flat_map(|index| {
+            let index = u8::try_from(index).unwrap();
+            [index * 7, 255 - index * 5, index + 40, 255]
+        })
+        .collect();
+    let texture = TextureBuffer::from_memory(
+        &mut renderer,
+        &pixels,
+        Fourcc::Argb8888,
+        CURSOR,
+        false,
+        1,
+        Transform::Normal,
+        None,
+    )
+    .unwrap();
+    for transform in [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+    ] {
+        // Also where the image, though not the whole plane, is on the output.
+        for location in [(9, 4), (0, 0), (20, 22)] {
+            let element: SceneElement = TextureRenderElement::from_texture_buffer(
+                (f64::from(location.0), f64::from(location.1)),
+                &texture,
+                None,
+                None,
+                None,
+                Kind::Cursor,
+            )
+            .into();
+            let mut target: OffscreenBuffer = renderer
+                .create_buffer(Fourcc::Argb8888, MODE.into())
+                .unwrap();
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            OutputDamageTracker::new(MODE, 1.0, transform)
+                .render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    0,
+                    &[element],
+                    [0.0, 0.0, 0.0, 0.0],
+                )
+                .unwrap();
+            drop(framebuffer);
+            let composited = renderer.readback(&target).unwrap();
+
+            let render = transform.invert();
+            let mut plane = vec![0xff; usize::try_from(PLANE.0 * PLANE.1 * 4).unwrap()];
+            let image = CursorPixels {
+                pixels: &pixels,
+                stride: CURSOR.0 * 4,
+                size: CURSOR.into(),
+            };
+            let stride = u32::try_from(PLANE.0 * 4).unwrap();
+            assert!(copy_cursor_image(
+                image,
+                &mut plane,
+                stride,
+                PLANE.into(),
+                render
+            ));
+            let output = render.transform_size(MODE.into());
+            let origin = cursor_plane_location(location.into(), output, PLANE.into(), render);
+            let texel = |buffer: &[u8], width: i32, x: i32, y: i32| -> [u8; 4] {
+                let offset = usize::try_from((y * width + x) * 4).unwrap();
+                buffer[offset..offset + 4].try_into().unwrap()
+            };
+            for (x, y) in (0..MODE.1).flat_map(|y| (0..MODE.0).map(move |x| (x, y))) {
+                let (column, row) = (x - origin.x, y - origin.y);
+                let shown = if (0..PLANE.0).contains(&column) && (0..PLANE.1).contains(&row) {
+                    texel(&plane, PLANE.0, column, row)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(
+                    shown,
+                    texel(&composited, MODE.0, x, y),
+                    "{transform:?}, cursor at {location:?}, pixel ({x}, {y})"
+                );
+            }
+        }
+    }
 }

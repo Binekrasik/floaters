@@ -1,5 +1,6 @@
 //! Single-threaded native event loop. Idle outputs sleep until input, clients or DRM wake it.
 pub(crate) mod activation;
+pub(crate) mod cpu_priority;
 pub(crate) mod fd_limit;
 pub(crate) mod lifecycle;
 
@@ -178,7 +179,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register Wayland dispatch readiness")?;
-    let _cpu_priority = crate::frame::scheduling::prioritize_event_loop();
+    let _cpu_priority = cpu_priority::prioritize_event_loop();
     run_native_loop(&mut event_loop, &mut display, &mut state)
 }
 
@@ -203,10 +204,6 @@ fn start_session(state: &mut State, options: &Options, socket: &std::ffi::OsStr)
     )?)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Native event loop manages dispatch, drag coalescing, render, flush and timeout in one cycle"
-)]
 fn run_native_loop(
     event_loop: &mut EventLoop<'_, State>,
     display: &mut Display<State>,
@@ -214,7 +211,6 @@ fn run_native_loop(
 ) -> Result<()> {
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
-    let mut next_deadline: Option<Duration> = None;
     let mut input_paused = false;
     while state.running {
         state.drag_motion_only = false;
@@ -241,14 +237,16 @@ fn run_native_loop(
             && !state.input_pending
             && !state.capture.has_sessions()
             && !state.switcher.is_open()
-            && let Some(deadline) = next_deadline
+            // Asked again after every motion, which may have damaged an output that had no
+            // deadline before.
+            && let Some(wait) = state.time_to_next_deadline()
+            && !wait.is_zero()
         {
-            let now = std::time::Duration::from_micros(state.clock.now().as_micros());
-            if now < deadline {
-                timeout = Some(deadline.saturating_sub(now));
-                continue;
-            }
+            timeout = Some(wait);
+            continue;
         }
+        // Client requests can take longer than the commits' lead.
+        let committed = state.commit_due()?;
         let dispatched_clients = if state.clients_readable || clients_pending {
             state.clients_readable = false;
             clients_pending = dispatch_clients(display, state)?;
@@ -277,26 +275,11 @@ fn run_native_loop(
         if state.switcher.is_open() {
             state.follow_switcher_chrome();
         }
-        if rendered || captured || !dispatched_clients {
+        if rendered || captured || committed || !dispatched_clients {
             display.flush_clients().context("flush frame events")?;
         }
         let now = std::time::Duration::from_micros(state.clock.now().as_micros());
-        let deadline = state
-            .backend
-            .as_ref()
-            .filter(|backend| backend.active)
-            .into_iter()
-            .flat_map(|backend| &backend.outputs)
-            .flat_map(|output| {
-                output
-                    .prepared_commit_at(now)
-                    .into_iter()
-                    .chain(output.schedule.deadline(now))
-            })
-            .chain(state.capture.next_deadline(now))
-            .chain(state.next_timing_deadline(now))
-            .min();
-        next_deadline = deadline;
+        let deadline = state.next_deadline(now);
         timeout = if clients_pending || state.input_pending || state.capture.has_ready_work(now) {
             Some(Duration::ZERO)
         } else if state.is_window_operation_active()
@@ -342,6 +325,36 @@ pub(crate) fn dispatch_clients(display: &mut Display<State>, state: &mut State) 
 }
 
 impl State {
+    /// When the event loop next has to present, capture or release something.
+    pub(crate) fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        let native = self
+            .backend
+            .iter()
+            .filter(|backend| backend.active)
+            .flat_map(|backend| &backend.outputs)
+            .flat_map(|output| {
+                output
+                    .prepared_commit_at(now)
+                    .into_iter()
+                    .chain(output.schedule.deadline(now))
+            });
+        let headless = self
+            .headless
+            .iter()
+            .flat_map(|backend| &backend.outputs)
+            .filter_map(|output| output.next_wakeup(now));
+        native
+            .chain(headless)
+            .chain(self.capture.next_deadline(now))
+            .chain(self.next_timing_deadline(now))
+            .min()
+    }
+    /// The time left until [`Self::next_deadline`], zero once it passed.
+    pub(crate) fn time_to_next_deadline(&self) -> Option<Duration> {
+        let now = Duration::from_micros(self.clock.now().as_micros());
+        self.next_deadline(now)
+            .map(|deadline| deadline.saturating_sub(now))
+    }
     pub(crate) fn poll_input(&mut self) -> Result<()> {
         use smithay::backend::input::{Event as _, InputEvent, PointerMotionEvent as _};
         let Some(mut input) = self.native_input.take() else {

@@ -381,7 +381,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     state.test_input = options.test_input;
     state.latency.enabled = options.latency_trace;
     application.state = Some(state);
-    let _cpu_priority = crate::frame::scheduling::prioritize_event_loop();
+    let _cpu_priority = crate::runtime::cpu_priority::prioritize_event_loop();
     loop {
         if let PumpStatus::Exit(_) =
             host_loop.pump_app_events(Some(Duration::ZERO), &mut application)
@@ -533,8 +533,10 @@ impl State {
                 self.latency
                     .record(crate::frame::latency::Metric::GpuExecution, execution);
             }
-            self.latency
-                .record(crate::frame::latency::Metric::FenceReady, timing.readiness);
+            self.latency.record(
+                crate::frame::latency::Metric::FenceReady,
+                timing.completion.unwrap_or(timing.readiness),
+            );
         }
         nested.pending.retain(|(sync, _)| !sync.is_reached());
         let now = Duration::from_micros(self.clock.now().as_micros());

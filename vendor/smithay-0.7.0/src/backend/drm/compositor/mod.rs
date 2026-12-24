@@ -183,7 +183,7 @@ use super::{
 
 mod elements;
 mod cursor_copy;
-use cursor_copy::copy_cursor_pixels;
+use cursor_copy::{copy_cursor_pixels, copy_mapped_cursor_pixels, PixelMap};
 
 mod frame_result;
 
@@ -2607,8 +2607,7 @@ where
         let config = state.config.as_ref()?;
         let element_size = transform.transform_size(element_geometry.size);
         let plane_size = config.properties.dst.size;
-        let location = transform.transform_point_in(element.location(scale), &geometry.size)
-            - transform.transform_point_in(Point::default(), &plane_size);
+        let location = cursor_plane_location(element.location(scale), geometry.size, plane_size, transform);
         let moved = config.properties.dst.loc != location;
         let z_index = previous.z_index;
         if previous.id == *element.id()
@@ -3469,9 +3468,12 @@ where
 
         // this calculates the location of the cursor plane taking the simulated transform
         // into consideration
-        let cursor_plane_location = output_transform
-            .transform_point_in(element.location(scale), &output_geometry.size)
-            - output_transform.transform_point_in(Point::default(), &cursor_plane_size);
+        let cursor_plane_location = cursor_plane_location(
+            element.location(scale),
+            output_geometry.size,
+            cursor_plane_size,
+            output_transform,
+        );
 
         let previous_state = self
             .pending_frame
@@ -4524,13 +4526,13 @@ where
     };
 
     let element_src = element.src();
-    let element_scale = element_src.size / element_size.to_f64();
+    let image_size = output_transform.invert().transform_size(element_size);
+    let element_scale = element_src.size / image_size.to_f64();
 
     // We only copy if no crop, scale or transform is active
     if element_src.loc != Point::default()
         || element_scale != Scale::from(1f64)
         || element.transform() != Transform::Normal
-        || output_transform != Transform::Normal
     {
         return false;
     }
@@ -4542,7 +4544,8 @@ where
         let Ok(width) = u32::try_from(cursor_size.w) else { return false; };
         let Ok(height) = u32::try_from(cursor_size.h) else { return false; };
         bo.map_mut(0, 0, width, height, |mbo| {
-            copy_cursor_pixels(src, src_stride, src_height, mbo.buffer_mut(), bo_stride, element_size.w)
+            let image = CursorPixels { pixels: src, stride: src_stride, size: (image_size.w, src_height).into() };
+            copy_cursor_image(image, mbo.buffer_mut(), bo_stride, cursor_size, output_transform)
         }).unwrap_or(false)
     };
 
@@ -4579,6 +4582,56 @@ where
             copy_to_bo(memory, memory.stride(), memory.size().h)
         }
     }
+}
+
+/// The pixels of an ARGB cursor image, whose rows start `stride` bytes apart.
+#[derive(Clone, Copy, Debug)]
+pub struct CursorPixels<'a> {
+    /// Premultiplied pixels, four bytes each.
+    pub pixels: &'a [u8],
+    /// Bytes from one row to the next.
+    pub stride: i32,
+    /// Columns and rows.
+    pub size: Size<i32, Physical>,
+}
+
+/// Copies a cursor image to a plane buffer of `plane_size` pixels as an output rendered with
+/// `transform` shows it, and clears the rest. Returns false when the image does not fit.
+pub fn copy_cursor_image(
+    image: CursorPixels<'_>,
+    dst: &mut [u8],
+    dst_stride: u32,
+    plane_size: Size<i32, Physical>,
+    transform: Transform,
+) -> bool {
+    let CursorPixels { pixels, stride, size } = image;
+    if transform == Transform::Normal {
+        return copy_cursor_pixels(pixels, stride, size.h, dst, dst_stride, size.w);
+    }
+    let area = transform.invert().transform_size(plane_size);
+    let place = |x, y| {
+        let pixel = Rectangle::new((x, y).into(), (1, 1).into());
+        transform.transform_rect_in(pixel, &area).loc
+    };
+    let (origin, right, down) = (place(0, 0), place(1, 0), place(0, 1));
+    let map = PixelMap {
+        origin: (origin.x, origin.y),
+        right: (right.x - origin.x, right.y - origin.y),
+        down: (down.x - origin.x, down.y - origin.y),
+    };
+    copy_mapped_cursor_pixels(pixels, stride, (size.w, size.h), dst, dst_stride, map)
+}
+
+/// The position on the mode of a cursor plane that shows a cursor at `location` on an output of
+/// `output_size` pixels rendered with `transform`.
+pub fn cursor_plane_location(
+    location: Point<i32, Physical>,
+    output_size: Size<i32, Physical>,
+    plane_size: Size<i32, Physical>,
+    transform: Transform,
+) -> Point<i32, Physical> {
+    let area = transform.invert().transform_size(plane_size);
+    transform.transform_point_in(location, &output_size) - transform.transform_point_in(Point::default(), &area)
 }
 
 struct CachedDrmFramebuffer<B: Framebuffer>(Arc<DrmFramebuffer<B>>);
