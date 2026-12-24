@@ -92,8 +92,9 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 
 ## Latency and benchmark scripts
 
-- `python3 -I tests/bench/test_latency.py` and `python3 -I tests/bench/test_baseline_165hz.py`: Unit tests for latency accounting and benchmark parsing.
+- `python3 -I tests/bench/test_latency.py`, `python3 -I tests/bench/test_fullscreen_latency.py` and `python3 -I tests/bench/test_baseline_165hz.py`: Unit tests for latency accounting and benchmark parsing.
 - `tests/bench/latency.py`: Synthetic input-to-response latency pipeline (see [latency.md](latency.md)).
+- `tests/bench/fullscreen_latency.py`: Input to page flip of a fullscreen client on native DRM, scanned out directly and composited (see [latency.md](latency.md#fullscreen-client-on-native-drm) and [baseline-fullscreen.md](baseline-fullscreen.md)).
 - `tests/bench/baseline_165hz.py`: Dual 1080p 165 Hz headless cadence and latency benchmark (see [baseline-165hz.md](baseline-165hz.md)).
 - `tests/bench/cursor_cadence.py`: How evenly a 165 Hz headless output shows a steadily moving pointer while idle, dragging, and under GPU or CPU load, with fixed and variable refresh. `held%` counts refreshes that kept an old cursor position, and `age_spread` is how much the age of the shown positions varies; about 0.9 ms is the floor with a 1000 Hz pointer. Under the `heavy` GPU load the cursor gives up some refreshes to late windows by design. Repeat `--floaters PATH` to compare builds. Start it in the session slice, as a real compositor runs there, or the CPU scenarios measure something else:
 

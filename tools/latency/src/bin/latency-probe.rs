@@ -1,6 +1,6 @@
 //! A fixed-size SHM client that changes color on pointer movement and requests presentation feedback.
 use anyhow::{Context, Result, ensure};
-use floaters_latency::{COLORS, emit, monotonic_ns, shared_file};
+use floaters_latency::{COLORS, emit, monotonic_ns, presented_ns, shared_file};
 use serde_json::json;
 use std::{io::Write, os::fd::AsFd};
 use wayland_client::{
@@ -285,11 +285,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Response> for Pr
                 seq_lo,
                 flags,
             } => {
-                let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
-                let Some(timestamp) = seconds
-                    .checked_mul(1_000_000_000)
-                    .and_then(|seconds| seconds.checked_add(u64::from(tv_nsec)))
-                else {
+                let Some(timestamp) = presented_ns(tv_sec_hi, tv_sec_lo, tv_nsec) else {
                     state.failure = Some(anyhow::anyhow!("presentation timestamp overflows"));
                     return;
                 };

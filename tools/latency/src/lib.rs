@@ -22,6 +22,13 @@ pub fn monotonic_ns() -> u64 {
         .expect("CLOCK_MONOTONIC fits u64 nanoseconds")
 }
 
+/// Joins the split `wp_presentation_feedback.presented` timestamp, or `None` if it overflows.
+pub fn presented_ns(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> Option<u64> {
+    ((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo))
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::from(tv_nsec))
+}
+
 /// Writes and flushes one JSON event. Output errors stop the diagnostic process.
 ///
 /// # Errors

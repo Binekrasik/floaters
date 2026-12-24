@@ -1,4 +1,7 @@
 //! Bounded compute and graphics workloads alongside a visible animated Vulkan window.
+//!
+//! The window paces the workloads, so they stall once another window covers it. With
+//! `--no-window` they run on their own, for measurements under a fullscreen client.
 use floaters_vulkan::{Composition, OffscreenBuffer, VulkanRenderer};
 use smithay::{
     backend::{
@@ -120,19 +123,52 @@ impl Load {
             let _completion = frame.finish()?;
             self.frames += 1;
         }
-        if self.reported.elapsed() >= Duration::from_millis(100) {
-            for workload in &self.workloads {
-                println!(
-                    "load_progress queue={:?} submitted={} completed={} window_frames={}",
-                    workload.renderer.composition(),
-                    workload.submitted,
-                    workload.completed,
-                    self.frames
-                );
-            }
-            self.reported = Instant::now();
-        }
+        report(&self.workloads, self.frames, &mut self.reported);
         Ok(())
+    }
+}
+
+/// Opens one workload per queue of `mode`, all on `device`.
+fn workloads(mode: &str, size: i32, device: &str) -> Result<Vec<Workload>> {
+    let queues: &[_] = match mode {
+        "graphics" => &[Composition::Graphics],
+        "compute" => &[Composition::Compute],
+        "both" => &[Composition::Graphics, Composition::Compute],
+        _ => return Err("invalid load mode".into()),
+    };
+    queues
+        .iter()
+        .map(|queue| Workload::new(*queue, size, device))
+        .collect()
+}
+
+/// Prints each workload's progress, at most every 100 ms.
+fn report(workloads: &[Workload], window_frames: u64, reported: &mut Instant) {
+    if reported.elapsed() < Duration::from_millis(100) {
+        return;
+    }
+    for workload in workloads {
+        println!(
+            "load_progress queue={:?} submitted={} completed={} window_frames={window_frames}",
+            workload.renderer.composition(),
+            workload.submitted,
+            workload.completed,
+        );
+    }
+    *reported = Instant::now();
+}
+
+/// Keeps the workloads of `mode` busy until the process is stopped.
+fn run_without_window(mode: &str, layers: u32, size: i32) -> Result<()> {
+    let device = VulkanRenderer::new_offscreen()?.device_name().to_owned();
+    let mut workloads = workloads(mode, size, &device)?;
+    let mut reported = Instant::now();
+    loop {
+        for workload in &mut workloads {
+            workload.tick(layers, size)?;
+        }
+        report(&workloads, 0, &mut reported);
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -147,16 +183,7 @@ impl ApplicationHandler for Load {
                 )?,
             );
             let renderer = VulkanRenderer::new_window(Rc::clone(&window))?;
-            let queues = match self.mode.as_str() {
-                "graphics" => vec![Composition::Graphics],
-                "compute" => vec![Composition::Compute],
-                "both" => vec![Composition::Graphics, Composition::Compute],
-                _ => return Err("invalid load mode".into()),
-            };
-            for queue in queues {
-                self.workloads
-                    .push(Workload::new(queue, self.size, renderer.device_name())?);
-            }
+            self.workloads = workloads(&self.mode, self.size, renderer.device_name())?;
             self.renderer = Some(renderer);
             self.window = Some(window);
             Ok(())
@@ -191,7 +218,11 @@ impl ApplicationHandler for Load {
 }
 
 fn main() -> Result<()> {
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments: Vec<_> = std::env::args().skip(1).collect();
+    let windowless = arguments
+        .pop_if(|argument| argument == "--no-window")
+        .is_some();
+    let mut arguments = arguments.into_iter();
     let mode = arguments.next().unwrap_or_else(|| "graphics".into());
     let layers = arguments
         .next()
@@ -205,8 +236,12 @@ fn main() -> Result<()> {
         || arguments.next().is_some()
     {
         return Err(
-            "usage: latency-load [graphics|compute|both] [LAYERS 1..1024] [SIZE 64..8192]".into(),
+            "usage: latency-load [graphics|compute|both] [LAYERS 1..1024] [SIZE 64..8192] [--no-window]"
+                .into(),
         );
+    }
+    if windowless {
+        return run_without_window(&mode, layers, size);
     }
     let mut application = Load {
         window: None,

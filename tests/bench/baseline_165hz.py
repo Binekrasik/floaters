@@ -89,6 +89,7 @@ def parse_frame_line(line):
     return {
         "output": fields["output"],
         "kind": fields.get("kind", "desktop"),
+        "scanout": fields.get("scanout"),
         "sample_at_us": sample_at_us,
         "flip_at_us": sample_at_us + flip_us,
         "render_us": opt_int("render_us"),
