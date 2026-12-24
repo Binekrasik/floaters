@@ -241,10 +241,10 @@ color_bias = {bias!r}
             assert not status["layers"], "a switcher-only shell maps no panels"
             for output in status["outputs"]:
                 assert output["work_area"] == output["geometry"], "a switcher-only shell reserves no space"
-        session.request(dict(type="workspace", index=1))
         session.launch("other-workspace", [sys.executable, str(client), "switcher-other", "Other workspace"])
         session.wait_for(lambda: len(session.snapshot()["windows"]) == 1, "other workspace client")
-        session.request(dict(type="workspace", index=0))
+        session.request(dict(type="workspace", index=1))
+        assert session.snapshot()["workspace"] != session.snapshot()["windows"][0]["workspace"]
         session.launch("vulkan", [str(binaries / "test-window")])
         native_title = "Native preview with a title that is too long for the switcher card"
         session.launch("native", [sys.executable, str(client), "switcher-native", native_title])

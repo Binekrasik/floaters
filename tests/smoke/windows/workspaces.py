@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Check workspaces, three-finger swipes and the overview on headless Floaters.
+
+Asserts that Super+Shift+Left/Right create and switch workspaces and that empty ones disappear;
+that a swipe moves the desktop with the fingers, holds still with them, turns back with them and
+goes where they were heading when they lift; the same for the overview; that three fingers on a
+touchscreen do what they do on a touchpad and take their touches back from the client beneath; and
+that the overview's cards, workspace strip and add button work with pointer, wheel and keys.
+Positions are measured in captures. `--scale` runs the first output scaled.
+
+It never touches the running desktop.
+"""
+from pathlib import Path
+import sys
+import time
+
+from PIL import Image, ImageChops
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import arguments, logs
+from harness.headless import Compositor, Settings, rule
+from harness.keys import BTN_LEFT, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHT, KEY_TAB
+
+sys.dont_write_bytecode = True
+RED, GREEN, BLUE = (200, 40, 40), (40, 160, 80), (40, 80, 200)
+# Touchpad units that move by one workspace, that open the overview, and that decide the axis.
+WORKSPACE, OVERVIEW, SLOP = 400.0, 300.0, 8.0
+
+WINDOW = '''
+import sys
+import gi
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gtk
+colour = [int(part) / 255 for part in sys.argv[1].split(",")]
+window = Gtk.Window(title=sys.argv[1])
+window.set_default_size(500, 400)
+area = Gtk.DrawingArea()
+area.add_events(Gdk.EventMask.TOUCH_MASK)
+def draw(_, context):
+    context.set_source_rgb(*colour)
+    context.paint()
+area.connect("draw", draw)
+area.connect("touch-event", lambda _, event: print("touch", event.type.value_nick, flush=True))
+window.add(area)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+Gtk.main()
+'''
+
+
+def bounds(image, colour):
+    """The box around the pixels of `colour`, or None when there are none."""
+    difference = ImageChops.difference(image, Image.new("RGB", image.size, colour)).split()
+    furthest = ImageChops.lighter(ImageChops.lighter(difference[0], difference[1]), difference[2])
+    return furthest.point(lambda value: 255 if value < 6 else 0).getbbox()
+
+
+class Test:
+    def __init__(self, binaries, artifacts, scale):
+        self.artifacts = artifacts
+        self.compositor = Compositor(binaries, artifacts, ("--shell",), outputs=("1920x1080@60", "1280x1024@60"))
+        self.scale = scale
+        self.width = 1920 / scale
+        self.height = 1080 / scale
+
+    def state(self):
+        snapshot = self.compositor.snapshot()
+        return snapshot["workspaces"].index(snapshot["workspace"]), len(snapshot["workspaces"]), snapshot["overview"]
+
+    def expect(self, current, count, overview=False, what="the workspaces"):
+        try:
+            self.compositor.wait_for(lambda: self.state() == (current, count, overview), what, 5)
+        except TimeoutError:
+            raise AssertionError(f"{what}: {self.state()} instead of {(current, count, overview)}") from None
+        self.compositor.wait_for(lambda: not self.compositor.snapshot()["animating"], f"{what} to settle", 5)
+
+    def keys(self, *codes):
+        for pressed, order in ((True, codes), (False, codes[::-1])):
+            for code in order:
+                self.compositor.test_input({"type": "key", "code": code, "pressed": pressed})
+
+    def step(self, key):
+        self.keys(KEY_LEFTMETA, KEY_LEFTSHIFT, key)
+
+    def toggle_overview(self):
+        self.keys(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_TAB)
+
+    def window(self, colour):
+        before = {window["id"] for window in self.windows()}
+        name = ",".join(map(str, colour))
+        self.compositor.launch(["python3", "-c", WINDOW, name])
+        self.compositor.wait_for(lambda: {window["id"] for window in self.windows()} - before, f"the window {name}")
+        self.compositor.wait_for(lambda: not self.compositor.snapshot()["animating"], "the window to open")
+
+    def windows(self):
+        return self.compositor.snapshot()["windows"]
+
+    def close_focused(self):
+        response = self.compositor.request({"type": "action", "action": "close", "window": None})
+        assert response["error"] is None, response
+
+    def see(self, name, colour):
+        return bounds(self.compositor.capture("Headless-1", f"{name}.png"), colour)
+
+    def begin(self):
+        self.compositor.test_input({"type": "swipe_begin", "fingers": 3})
+
+    def move(self, dx=0.0, dy=0.0, steps=5):
+        for _ in range(steps):
+            self.compositor.test_input({"type": "swipe_update", "dx": dx / steps, "dy": dy / steps})
+            time.sleep(0.008)
+
+    def frame(self):
+        """Long enough for the last movement to reach the screen."""
+        time.sleep(0.05)
+
+    def lift(self, cancelled=False):
+        self.compositor.test_input({"type": "swipe_end", "cancelled": cancelled})
+
+    def rest(self):
+        """Longer than the fingers' speed counts, so only their position does."""
+        time.sleep(0.1)
+
+    def test_keys(self):
+        self.expect(0, 1, what="one workspace at the start")
+        self.window(RED)
+        self.step(KEY_RIGHT)
+        self.expect(1, 2, what="a new workspace on the right")
+        assert self.see("empty", RED) is None
+        self.step(KEY_RIGHT)
+        time.sleep(0.2)
+        self.expect(1, 2, what="no second empty workspace")
+        self.step(KEY_LEFT)
+        self.expect(0, 1, what="the empty workspace to disappear when left")
+        self.step(KEY_LEFT)
+        self.expect(0, 2, what="a new workspace on the left")
+        self.window(GREEN)
+        self.close_focused()
+        self.expect(0, 1, what="the workspace to disappear with its last window")
+        assert self.see("back", RED) is not None
+        print("keys and empty workspaces: ok")
+
+    def test_swipe(self):
+        self.step(KEY_RIGHT)
+        self.window(GREEN)
+        self.expect(1, 2, what="two workspaces")
+        home = self.see("green", GREEN)
+
+        def offset(name):
+            """How far the green window is from its place, in workspaces."""
+            seen = self.see(name, GREEN)
+            return (seen[0] - home[0]) / 1920
+        self.begin()
+        self.move(dx=SLOP)
+        self.move(dx=WORKSPACE / 4)
+        self.rest()
+        quarter = offset("quarter")
+        assert abs(quarter - 0.25) < 0.03, quarter
+        time.sleep(0.4)
+        assert offset("held") == quarter, "the desktop moved while the fingers rested"
+        assert self.compositor.snapshot()["workspace"] is not None and self.state()[0] == 1
+        self.move(dx=WORKSPACE / 8)
+        self.frame()
+        further = offset("further")
+        assert abs(further - quarter - 0.125) < 0.02, (quarter, further)
+        both = self.see("both", RED)
+        assert both is not None, "the neighbour isn't beside the current workspace"
+        # Reaches past the right edge of its output by now, where the other output begins.
+        assert self.see("both", GREEN)[2] == 1920
+        beside = self.compositor.capture("Headless-2", "beside.png")
+        assert bounds(beside, GREEN) is None, "the sliding window spills onto the other output"
+        self.move(dx=-WORKSPACE * 3 / 8)
+        self.rest()
+        assert abs(offset("returned")) < 0.03, "the desktop didn't turn back with the fingers"
+        self.lift()
+        self.expect(1, 2, what="the same workspace after turning back")
+
+        self.begin()
+        self.move(dx=WORKSPACE * 0.4)
+        self.rest()
+        self.lift()
+        self.expect(1, 2, what="less than half to spring back")
+        assert self.see("sprung", GREEN) == home
+
+        self.begin()
+        self.move(dx=WORKSPACE * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(0, 2, what="more than half to switch")
+        self.begin()
+        self.move(dx=-WORKSPACE * 0.25, steps=4)
+        self.lift()
+        self.expect(1, 2, what="a flick to switch")
+
+        # Caught while it settles, the view stays where the fingers caught it.
+        self.step(KEY_LEFT)
+        time.sleep(0.05)
+        self.begin()
+        self.rest()
+        caught = self.see("caught", GREEN)
+        time.sleep(0.4)
+        assert self.see("caught-later", GREEN) == caught, "the caught view kept moving"
+        self.lift(cancelled=True)
+        self.expect(0, 2, what="the caught view to settle")
+
+        self.begin()
+        self.move(dx=WORKSPACE * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(0, 3, what="a swipe past the left end to create a workspace")
+        self.begin()
+        self.move(dx=WORKSPACE * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(0, 3, what="no second empty workspace from a swipe")
+        self.begin()
+        self.move(dx=-WORKSPACE * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(0, 2, what="the empty workspace to disappear when swiped away")
+        print("touchpad swipes: ok")
+
+    def test_overview_swipe(self):
+        def top(name):
+            """The top of the red window. Its miniature in the strip is always lower."""
+            return self.see(name, RED)[1]
+        home = top("red")
+        self.begin()
+        self.move(dy=-SLOP)
+        self.move(dy=-OVERVIEW / 2)
+        self.rest()
+        half = top("overview-half")
+        time.sleep(0.4)
+        assert top("overview-held") == half != home, (half, home)
+        self.move(dy=OVERVIEW / 4)
+        self.frame()
+        quarter = top("overview-quarter")
+        self.move(dy=OVERVIEW / 4)
+        self.rest()
+        back = top("overview-back")
+        assert abs(back - home) <= 3, (back, home)
+        assert min(half, back) < quarter < max(half, back), (half, quarter, back)
+        self.lift()
+        self.expect(0, 2, what="the overview to stay closed")
+        self.begin()
+        self.move(dy=-OVERVIEW * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(0, 2, True, "the overview to open")
+        self.begin()
+        self.move(dx=-WORKSPACE * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(1, 2, True, "a swipe between workspaces in the overview")
+        self.begin()
+        self.move(dy=OVERVIEW * 0.7)
+        self.rest()
+        self.lift()
+        self.expect(1, 2, what="the overview to close")
+        print("overview swipes: ok")
+
+    def fingers(self, kind, dx=0.0, dy=0.0):
+        for slot in range(3):
+            event = {"type": kind, "slot": slot}
+            if kind != "touch_up":
+                event.update(x=self.width / 2 - 60 + slot * 60 + dx, y=self.height / 2 + dy)
+            self.compositor.test_input(event)
+        self.compositor.test_input({"type": "touch_frame"})
+
+    def swipe_touchscreen(self, dx=0.0, dy=0.0, check=None):
+        self.fingers("touch_down")
+        for step in range(1, 11):
+            self.fingers("touch_motion", dx * step / 10, dy * step / 10)
+            time.sleep(0.008)
+        self.rest()
+        if check:
+            check()
+        self.fingers("touch_up")
+
+    def test_touchscreen(self):
+        home = self.see("touch-home", GREEN)
+
+        def under_fingers():
+            moved = (self.see("touch-held", GREEN)[0] - home[0]) / self.scale
+            # Less than the fingers by what they moved before the axis was clear.
+            assert 0 <= 0.2 * self.width - moved <= 24, f"the desktop moved {moved} under the fingers"
+        self.swipe_touchscreen(dx=0.2 * self.width, check=under_fingers)
+        self.expect(1, 2, what="a short touchscreen swipe to spring back")
+        touches = (self.artifacts / "python3.log").read_text().split()
+        assert 0 < touches.count("touch-begin") == touches.count("touch-cancel"), touches
+        self.swipe_touchscreen(dx=0.6 * self.width)
+        self.expect(0, 2, what="a touchscreen swipe to switch")
+        self.swipe_touchscreen(dy=-0.3 * self.height)
+        self.expect(0, 2, True, "a touchscreen swipe up to open the overview")
+        self.swipe_touchscreen(dy=0.3 * self.height)
+        self.expect(0, 2, what="a touchscreen swipe down to close it")
+        print("touchscreen swipes: ok")
+
+    def strip(self):
+        """The strip's miniature height and the centre line of its miniatures."""
+        height = min(max(self.height * 0.13, 56), 160)
+        return height, self.height - 7 - 24 - height / 2
+
+    def add_button(self, count):
+        height, y = self.strip()
+        miniature = height * self.width / self.height
+        total = count * (miniature + 16) + height
+        return self.width / 2 + total / 2 - height / 2, y
+
+    def test_overview(self):
+        self.toggle_overview()
+        self.expect(0, 2, True, "Super+Shift+Tab to open the overview")
+        red = self.see("overview", RED)
+        assert red is not None and self.see("overview", GREEN) is not None, "the strip shows no miniatures"
+        centre = ((red[0] + red[2]) / 2 / self.scale, (red[1] + red[3]) / 3 / self.scale)
+        self.compositor.click(*centre)
+        self.expect(0, 2, what="a click on a card to close the overview")
+        self.toggle_overview()
+        self.expect(0, 2, True)
+        self.compositor.click(*self.add_button(2))
+        self.expect(2, 3, what="the add button to create a workspace")
+        self.window(BLUE)
+        self.toggle_overview()
+        self.expect(2, 3, True)
+        # The first miniature is as far from the middle as the add button is, on the other side.
+        _, y = self.strip()
+        height = self.strip()[0]
+        self.compositor.click(self.width / 2 - 3 * (height * self.width / self.height + 16) / 2, y)
+        self.expect(0, 3, what="a click on a miniature to switch")
+        self.toggle_overview()
+        self.expect(0, 3, True)
+        self.step(KEY_RIGHT)
+        self.expect(1, 3, True, "keys to switch inside the overview")
+        self.keys(KEY_ENTER)
+        self.expect(1, 3, what="Enter to close the overview")
+        self.toggle_overview()
+        self.expect(1, 3, True)
+        self.keys(KEY_ESC)
+        self.expect(1, 3, what="Escape to close the overview")
+        print("overview: ok")
+
+    def test_strip_scrolls(self):
+        self.step(KEY_RIGHT)
+        self.expect(2, 3)
+        count = 3
+        while self.add_button(count)[0] < self.width + self.strip()[0]:
+            self.step(KEY_RIGHT)
+            count += 1
+            self.expect(count - 1, count)
+            self.window(BLUE)
+        for _ in range(count - 1):
+            self.step(KEY_LEFT)
+        self.expect(0, count, what="the first of many workspaces")
+        self.toggle_overview()
+        self.expect(0, count, True)
+        _, y = self.strip()
+        self.compositor.test_input({"type": "motion", "x": self.width / 2, "y": y})
+        before = self.compositor.capture("Headless-1", "strip.png")
+        for _ in range(60):
+            self.compositor.test_input({"type": "wheel", "v120": 120})
+        self.expect(0, count, True, "scrolling to stay in the overview")
+        self.compositor.wait_for(
+            lambda: self.compositor.capture("Headless-1", "strip-scrolled.png").tobytes() != before.tobytes(),
+            "the strip to scroll")
+        time.sleep(0.4)
+        self.compositor.click(self.width - self.strip()[0] / 2 - 20, y)
+        self.expect(count, count + 1, what="the add button at the end of the strip")
+        for remaining in range(count, 1, -1):
+            self.step(KEY_LEFT)
+            self.expect(remaining - 1, remaining)
+            self.close_focused()
+        self.expect(0, 1, what="every emptied workspace to disappear")
+        print("strip scrolling: ok")
+
+    def run(self):
+        compositor = self.compositor
+        compositor.wait_for(lambda: len(compositor.shell_layers()) == 4, "the shell", 20)
+        if self.scale != 1:
+            identities = [output["identity"] for output in compositor.outputs()["outputs"]]
+            Settings(compositor).confirm(
+                [dict(rule(identities[0]), scale=self.scale), rule(identities[1], position=(round(self.width), 0))])
+        compositor.test_input({"type": "motion", "x": self.width / 2, "y": self.height / 2})
+        self.test_keys()
+        self.test_swipe()
+        self.test_overview_swipe()
+        self.test_touchscreen()
+        self.test_overview()
+        self.test_strip_scrolls()
+
+
+def main():
+    parser = arguments.parser(__doc__)
+    parser.add_argument("--scale", type=float, default=1.0, help="scale of the first output, such as 1.5")
+    args = parser.parse_args()
+    artifacts = arguments.artifacts(args, "floaters-workspaces-")
+    test = Test(arguments.binaries(args), artifacts, args.scale)
+    try:
+        test.run()
+    finally:
+        test.compositor.close()
+    logs.check(artifacts)
+    print(f"PASS workspaces. Artifacts: {artifacts}")
+
+
+if __name__ == "__main__":
+    main()
