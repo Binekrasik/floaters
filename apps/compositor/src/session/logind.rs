@@ -1,22 +1,24 @@
-//! Locking and unlocking through logind.
+//! Locking and unlocking through logind, and the laptop lid as it reports it.
 //!
 //! `loginctl lock-session` and `unlock-session`, and their `-sessions` forms, make logind emit
 //! `Lock` and `Unlock` on the session's object on the system bus. A thread listens for them on
 //! the session the compositor runs in and forwards them to the event loop, where `Unlock` is one
 //! of the two ways out of a locked session (see [`crate::session::lock`]). In the other direction it
-//! keeps the session's `LockedHint` current.
+//! keeps the session's `LockedHint` current. logind also tells whether the lid is closed, which
+//! turns the laptop's own screen off (see [`crate::outputs::lid`]).
 //!
 //! logind decides who may ask for either. What this module has to rule out is a signal that
 //! logind didn't send: the system bus lets any local user address a signal straight at this
 //! connection, past its match rules. So a signal only counts when its sender, which the bus
 //! stamps on every message, is the unique name that owns `org.freedesktop.login1`, and its path
-//! and interface are those of this session. Without a system bus, logind or a session, the
+//! and interface are those of this session, or of logind's manager for the lid. Without a system bus, logind or a session, the
 //! thread retries and the two signals do nothing; the session never unlocks for that reason.
 use crate::state::State;
 use anyhow::{Context as _, Result};
 use futures_lite::FutureExt as _;
 use smithay::reexports::calloop::{LoopHandle, channel};
 use std::{
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,7 +29,7 @@ use zbus::{
     Connection, MatchRule, MessageStream,
     export::ordered_stream::{self, OrderedStreamExt as _},
     message,
-    zvariant::OwnedObjectPath,
+    zvariant::{OwnedObjectPath, Value},
 };
 
 const LOGIN1: &str = "org.freedesktop.login1";
@@ -51,6 +53,8 @@ enum Event {
     Connected(String),
     Lock,
     Unlock,
+    /// The lid is closed, or open.
+    Lid(bool),
 }
 
 /// The connection to logind. Dropping it ends the listener thread.
@@ -101,6 +105,7 @@ pub(crate) fn start(handle: &LoopHandle<'static, State>) -> Result<Logind> {
                     state.lock_and_start_locker();
                 }
                 Event::Unlock => state.unlock_from_logind(),
+                Event::Lid(closed) => state.set_lid_closed(closed),
             }
         })
         .map_err(|error| error.error)
@@ -208,12 +213,32 @@ async fn listen(
     ))
     .await
     .context("follow logind's bus name")?;
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .sender(LOGIN1)?
+        .interface(PROPERTIES)?
+        .path(MANAGER_PATH)?
+        .add_arg(MANAGER)?
+        .build();
+    let properties = timed(MessageStream::for_match_rule(
+        rule,
+        &connection,
+        Some(QUEUE),
+    ))
+    .await
+    .context("follow logind's properties")?;
     // In the order the bus sent them, so a signal is judged by who owned the name at that time.
-    let mut signals = ordered_stream::join(owners, signals);
+    let mut signals = ordered_stream::join(owners, ordered_stream::join(signals, properties));
     // Read after subscribing to its changes, so no change is missed.
     let mut owner = owner(&connection).await?;
     let _ = events.send(Event::Connected(session));
     *connected = true;
+    match lid_closed(&connection).await {
+        Ok(closed) => {
+            let _ = events.send(Event::Lid(closed));
+        }
+        Err(error) => tracing::warn!("logind doesn't report the laptop lid: {error:#}"),
+    }
     set_hint(&connection, &path, locked).await;
     loop {
         // Nothing here waits for a reply: zbus stops reading the bus while a queue of signals is
@@ -239,6 +264,7 @@ async fn listen(
                         set_hint(&connection, &path, locked).await;
                     }
                 } else if let Some(event) = session_event(&message, owner.as_deref(), path.as_str())
+                    .or_else(|| lid_event(&message, owner.as_deref()))
                     && events.send(event).is_err()
                 {
                     return Ok(());
@@ -259,12 +285,7 @@ fn session_event(message: &zbus::Message, owner: Option<&str>, path: &str) -> Op
         "Unlock" => Event::Unlock,
         _ => return None,
     };
-    let genuine = owner.is_some()
-        && header.message_type() == message::Type::Signal
-        && header.sender().map(zbus::names::UniqueName::as_str) == owner
-        && header.interface().is_some_and(|name| name == SESSION)
-        && header.path().is_some_and(|sent| sent.as_str() == path);
-    if !genuine {
+    if !is_from(&header, owner, path, SESSION) {
         // Once is enough to notice; the sender decides how often this happens.
         static REPORTED: AtomicBool = AtomicBool::new(false);
         if !REPORTED.swap(true, Ordering::Relaxed) {
@@ -276,6 +297,45 @@ fn session_event(message: &zbus::Message, owner: Option<&str>, path: &str) -> Op
         return None;
     }
     Some(event)
+}
+
+/// The lid's new state in `message`, when `owner` sent it as a change of logind's properties.
+fn lid_event(message: &zbus::Message, owner: Option<&str>) -> Option<Event> {
+    let header = message.header();
+    if header.member()? != "PropertiesChanged" || !is_from(&header, owner, MANAGER_PATH, PROPERTIES)
+    {
+        return None;
+    }
+    let body = message.body();
+    let (interface, changed, _): (&str, HashMap<&str, Value<'_>>, Vec<&str>) =
+        body.deserialize().ok()?;
+    match changed.get("LidClosed") {
+        Some(Value::Bool(closed)) if interface == MANAGER => Some(Event::Lid(*closed)),
+        _ => None,
+    }
+}
+
+/// Whether `header` is of a signal that the connection `owner` sent for `interface` at `path`.
+fn is_from(header: &message::Header<'_>, owner: Option<&str>, path: &str, interface: &str) -> bool {
+    owner.is_some()
+        && header.message_type() == message::Type::Signal
+        && header.sender().map(zbus::names::UniqueName::as_str) == owner
+        && header.interface().is_some_and(|name| name == interface)
+        && header.path().is_some_and(|sent| sent.as_str() == path)
+}
+
+/// Whether logind sees the lid closed. A machine without a lid counts as open.
+async fn lid_closed(connection: &Connection) -> Result<bool> {
+    let reply = timed(connection.call_method(
+        Some(LOGIN1),
+        MANAGER_PATH,
+        Some(PROPERTIES),
+        "Get",
+        &(MANAGER, "LidClosed"),
+    ))
+    .await?;
+    let closed: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+    Ok(bool::try_from(closed)?)
 }
 
 /// The unique name that owns logind's bus name.
@@ -385,6 +445,38 @@ mod tests {
         assert!(event(&signal(":1.4", other, SESSION, "Unlock"), Some(":1.4")).is_none());
         assert!(event(&signal(":1.4", PATH, MANAGER, "Unlock"), Some(":1.4")).is_none());
         assert!(event(&signal(":1.4", PATH, SESSION, "PauseDevice"), Some(":1.4")).is_none());
+    }
+
+    #[test]
+    fn only_loginds_own_lid_changes_count() {
+        let change = |sender: &str, interface: &str, property: &str, value: Value<'_>| {
+            let changed = HashMap::from([(property, value)]);
+            zbus::Message::signal(MANAGER_PATH, PROPERTIES, "PropertiesChanged")
+                .and_then(|builder| builder.sender(sender))
+                .and_then(|builder| builder.build(&(interface, changed, Vec::<&str>::new())))
+                .expect("valid signal")
+        };
+        let closed = change(":1.4", MANAGER, "LidClosed", Value::Bool(true));
+        assert!(matches!(
+            lid_event(&closed, Some(":1.4")),
+            Some(Event::Lid(true))
+        ));
+        let opened = change(":1.4", MANAGER, "LidClosed", Value::Bool(false));
+        assert!(matches!(
+            lid_event(&opened, Some(":1.4")),
+            Some(Event::Lid(false))
+        ));
+        assert!(lid_event(&closed, Some(":1.5")).is_none(), "another sender");
+        assert!(lid_event(&closed, None).is_none(), "logind isn't running");
+        for other in [
+            change(":1.4", SESSION, "LidClosed", Value::Bool(true)),
+            change(":1.4", MANAGER, "Docked", Value::Bool(true)),
+            change(":1.4", MANAGER, "LidClosed", Value::U32(1)),
+        ] {
+            assert!(lid_event(&other, Some(":1.4")).is_none());
+        }
+        let malformed = signal(":1.4", MANAGER_PATH, PROPERTIES, "PropertiesChanged");
+        assert!(lid_event(&malformed, Some(":1.4")).is_none());
     }
 
     #[test]

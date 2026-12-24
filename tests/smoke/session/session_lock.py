@@ -15,88 +15,21 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import arguments, logs
-from harness.bus import start_private_bus
 from harness.headless import Compositor, Settings, rule
 from harness.keys import KEY_A, KEY_DELETE, KEY_ENTER, KEY_F4, KEY_L, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA
+from harness.logind import Logind
 
 sys.dont_write_bytecode = True
 OUTPUTS = {"Headless-1": (1920, 1080), "Headless-2": (1280, 1024)}
-
-LOGIND = r'''
-import sys
-import gi
-gi.require_version("Gio", "2.0")
-from gi.repository import Gio, GLib
-
-XML = """<node><interface name="org.freedesktop.login1.Manager">
-<method name="GetSessionByPID"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
-</interface><interface name="org.freedesktop.login1.Session">
-<method name="SetLockedHint"><arg type="b" direction="in"/></method>
-<property name="Id" type="s" access="read"/>
-<signal name="Lock"/><signal name="Unlock"/>
-</interface></node>"""
-NAME = "org.freedesktop.login1"
-MANAGER = "/org/freedesktop/login1"
-SESSION = "/org/freedesktop/login1/session/_37"
-compositor = None
-
-def say(text):
-    print(text, flush=True)
-
-def call(connection, sender, path, interface, method, parameters, invocation):
-    global compositor
-    if method == "GetSessionByPID":
-        compositor = sender
-        invocation.return_value(GLib.Variant("(o)", (SESSION,)))
-    else:
-        say(f"hint {parameters[0]}")
-        invocation.return_value(None)
-
-def connect():
-    return Gio.DBusConnection.new_for_address_sync(
-        sys.argv[1], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-        | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-
-bus, stranger = connect(), connect()
-interfaces = Gio.DBusNodeInfo.new_for_xml(XML).interfaces
-bus.register_object(MANAGER, interfaces[0], call, None, None)
-bus.register_object(SESSION, interfaces[1], call, lambda *_: GLib.Variant("s", "7"), None)
-Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.NONE, None, None)
-
-def command(channel, condition):
-    line = sys.stdin.readline().strip()
-    if not line:
-        loop.quit()
-        return False
-    if line == "forge":
-        # Broadcast, and addressed straight at the compositor past its match rules.
-        # Many more than the compositor queues, so a flood can't stall it.
-        for target in (None, compositor) * 1500:
-            stranger.emit_signal(target, SESSION, NAME + ".Session", "Unlock", None)
-        stranger.flush_sync()
-    elif line == "other":
-        bus.emit_signal(None, SESSION + "8", NAME + ".Session", "Unlock", None)
-    else:
-        bus.emit_signal(None, SESSION, NAME + ".Session", line, None)
-    say("ok " + line)
-    return True
-
-GLib.io_add_watch(GLib.IOChannel.unix_new(sys.stdin.fileno()), GLib.IO_IN, command)
-say("ready")
-loop = GLib.MainLoop()
-loop.run()
-'''
 
 PROBE = '''
 import gi
@@ -154,28 +87,16 @@ class Test:
         self.config = artifacts / "home" / "config" / "floaters" / "config.toml"
         self.config.parent.mkdir(parents=True, exist_ok=True)
         self.set_locker(self.locker)
-        self.bus_runtime = Path(tempfile.mkdtemp(prefix="fl-", dir=f"/run/user/{os.getuid()}"))
-        env = dict(os.environ)
-        (artifacts / "system").mkdir(exist_ok=True)
-        self.bus = start_private_bus(artifacts / "system", self.bus_runtime, env)
-        address = env["DBUS_SESSION_BUS_ADDRESS"]
-        self.logind_log = artifacts / "logind.log"
-        self.logind = subprocess.Popen(
-            ["/usr/bin/python3", "-I", "-c", LOGIND, address], stdin=subprocess.PIPE,
-            stdout=self.logind_log.open("w"), stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        self.compositor = None
-        self.wait(lambda: "ready" in self.logind_log.read_text(), "the fake logind")
-        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
-        self.compositor = Compositor(binaries, artifacts, ("--logind",))
+        self.logind = Logind(artifacts)
+        try:
+            self.compositor = Compositor(binaries, artifacts, ("--logind",), env=self.logind.env)
+        except BaseException:
+            self.logind.close()
+            raise
         self.log = artifacts / "floaters.log"
 
     def wait(self, check, what, timeout=10):
-        if self.compositor:
-            return self.compositor.wait_for(check, what, timeout)
-        deadline = time.monotonic() + timeout
-        while not check():
-            assert time.monotonic() < deadline, what
-            time.sleep(0.02)
+        return self.compositor.wait_for(check, what, timeout)
 
     def set_locker(self, command):
         # Renamed over, as editors do, so the watcher never reads half a file.
@@ -190,15 +111,6 @@ class Test:
             state = self.compositor.request({"type": "config.get"}, version=2)["result"]
             return json.dumps(command) in json.dumps(state)
         self.wait(active, "the new lock command")
-
-    def tell_logind(self, command):
-        before = self.logind_log.read_text().count(f"ok {command}")
-        self.logind.stdin.write(command + "\n")
-        self.logind.stdin.flush()
-        self.wait(lambda: self.logind_log.read_text().count(f"ok {command}") > before, f"logind to send {command}")
-
-    def hint(self):
-        return [line for line in self.logind_log.read_text().splitlines() if line.startswith("hint")][-1:]
 
     def client_lines(self):
         return self.client_log.read_text().splitlines()
@@ -249,7 +161,7 @@ class Test:
 
     def wait_for_desktop(self, name):
         self.wait(lambda: magenta(self.compositor.capture("Headless-1", f"{name}.png")) > 0.1, f"{name}: the desktop")
-        self.wait(lambda: self.hint() == ["hint False"], f"{name}: LockedHint to clear")
+        self.wait(lambda: self.logind.hint() == ["hint False"], f"{name}: LockedHint to clear")
         before = self.probe_keys()
         self.keys(KEY_A)
         self.wait(lambda: self.probe_keys() > before, f"{name}: keyboard focus to return")
@@ -258,7 +170,7 @@ class Test:
         before = self.count("locked")
         self.keys(KEY_LEFTMETA, KEY_L)
         self.wait_for_lock_screen(before, name)
-        self.wait(lambda: self.hint() == ["hint True"], f"{name}: LockedHint")
+        self.wait(lambda: self.logind.hint() == ["hint True"], f"{name}: LockedHint")
 
     def screencopy(self, *arguments):
         env = dict(self.compositor.env, WAYLAND_DISPLAY="wl-smoke")
@@ -346,7 +258,7 @@ class Test:
 
         # logind locks; a killed lock screen never shows the desktop and is started again.
         before = self.count("locked")
-        self.tell_logind("Lock")
+        self.logind.tell("Lock")
         self.wait_for_lock_screen(before, "logind-lock")
         for kill in (signal.SIGKILL, signal.SIGABRT):
             before = self.count("locked")
@@ -356,13 +268,13 @@ class Test:
                     assert magenta(image) == 0, f"the desktop shows on {output} after the lock screen died"
             self.refuse_foreign_client()
             self.wait_for_lock_screen(before, "restarted")
-        self.tell_logind("forge")
-        self.tell_logind("other")
+        self.logind.tell("forge")
+        self.logind.tell("other")
         self.refuse_foreign_client()
         self.wait(lambda: "logind didn't send" in self.log.read_text(), "the forged signal to be refused")
         time.sleep(0.5)
         self.assert_locked("forged")
-        self.tell_logind("Unlock")
+        self.logind.tell("Unlock")
         self.wait_for_desktop("logind-unlock")
         print("logind, killed lock screens and forged signals: ok")
 
@@ -378,7 +290,7 @@ class Test:
                   and green(image) > 0.999, "the lock surface at the new mode")
         # Enter belongs to the lock screen, not to the display confirmation beneath.
         self.keys(KEY_ENTER)
-        self.wait(lambda: self.hint() == ["hint False"], "unlock with a display trial open")
+        self.wait(lambda: self.logind.hint() == ["hint False"], "unlock with a display trial open")
         assert settings.status(request)["state"] == "trial", settings.status(request)
         self.wait(lambda: not settings.status(request)["awaiting_presentation"], "the confirmation card")
         compositor.key(KEY_ENTER)
@@ -397,7 +309,7 @@ class Test:
                   "a lock surface on the added output")
         self.assert_locked("output-added")
         self.keys(KEY_ENTER)
-        self.wait(lambda: self.hint() == ["hint False"], "unlock with the output back")
+        self.wait(lambda: self.logind.hint() == ["hint False"], "unlock with the output back")
         if settings.status(request)["state"] == "trial":
             self.wait(lambda: not settings.status(request)["awaiting_presentation"], "the confirmation card")
             compositor.key(KEY_ENTER)
@@ -410,7 +322,7 @@ class Test:
                               ("idle", ["sleep", "60"])):
             self.change_locker(command)
             self.keys(KEY_LEFTMETA, KEY_L)
-            self.wait(lambda: self.hint() == ["hint True"], f"{name}: LockedHint")
+            self.wait(lambda: self.logind.hint() == ["hint True"], f"{name}: LockedHint")
             # The hint is set at once; a capture may still return the frame presented before.
             self.wait(lambda: self.all_shots(name, lambda image: magenta(image) == 0), f"{name}: the locked frame", 3)
             self.assert_locked(name)
@@ -419,13 +331,13 @@ class Test:
             self.wait(lambda: self.all_shots(f"{name}-notice", lambda image: len(image.getcolors(1 << 24)) > 8),
                       f"{name}: the notice", 8)
             self.assert_locked(f"{name}-notice")
-            self.tell_logind("Unlock")
+            self.logind.tell("Unlock")
             self.wait_for_desktop(f"{name}-unlocked")
         print("broken lock screens: ok")
 
         # A lock screen fixed while locked takes over.
         self.keys(KEY_LEFTMETA, KEY_L)
-        self.wait(lambda: self.hint() == ["hint True"], "LockedHint")
+        self.wait(lambda: self.logind.hint() == ["hint True"], "LockedHint")
         before = self.count("locked")
         self.change_locker(self.locker)
         self.wait_for_lock_screen(before, "fixed")
@@ -473,7 +385,7 @@ class Test:
         self.assert_locked("hyprlock-restarted")
         assert len(started()) == before + 2, "hyprlock kept crashing"
         pid = started()[-1]
-        self.tell_logind("Unlock")
+        self.logind.tell("Unlock")
         self.wait_for_desktop("hyprlock-unlocked")
         self.wait(lambda: not Path(f"/proc/{pid}").exists(), "hyprlock to exit", 15)
 
@@ -485,25 +397,21 @@ class Test:
             env = dict(self.compositor.env, WAYLAND_DISPLAY="wl-smoke")
             with (self.artifacts / f"hyprlock-{name}.log").open("w") as log:
                 process = subprocess.Popen(["hyprlock"], env=env, stdout=log, stderr=log)
-            self.wait(lambda: self.hint() == ["hint True"], f"hyprlock ({name}) to lock", 20)
+            self.wait(lambda: self.logind.hint() == ["hint True"], f"hyprlock ({name}) to lock", 20)
             # hyprlock fades from the picture to the same picture, so it shows all along.
             self.wait(lambda: magenta(self.compositor.capture("Headless-1", f"hyprlock-{name}.png")) > 0.1,
                       f"hyprlock's screenshot background ({name})")
             time.sleep(1)
             assert magenta(self.compositor.capture("Headless-1", f"hyprlock-{name}.png")) > 0.1, name
             assert process.poll() is None, f"hyprlock ({name}) exited with {process.returncode}"
-            self.tell_logind("Unlock")
+            self.logind.tell("Unlock")
             self.wait_for_desktop(f"hyprlock-{name}-unlocked")
             process.wait(timeout=15)
         print("hyprlock: ok")
 
     def close(self):
-        if self.compositor:
-            self.compositor.close()
-        for process in (self.logind, self.bus):
-            process.kill()
-            process.wait()
-        shutil.rmtree(self.bus_runtime, ignore_errors=True)
+        self.compositor.close()
+        self.logind.close()
 
 
 def main():

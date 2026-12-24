@@ -18,8 +18,16 @@ impl State {
         }
     }
 
-    /// Connected outputs of the active backend.
+    /// Connected outputs of the active backend, with the settings they are configured to show.
+    /// Only a closed lid makes them show anything else; see [`super::lid`].
     pub(crate) fn describe_outputs(&self) -> Topology {
+        let mut topology = self.describe_shown_outputs();
+        self.lid.describe_configured(&mut topology);
+        topology
+    }
+
+    /// Connected outputs of the active backend, with the settings they show.
+    fn describe_shown_outputs(&self) -> Topology {
         let outputs = if let Some(backend) = &self.backend {
             backend.describe()
         } else if let Some(headless) = &self.headless {
@@ -32,17 +40,25 @@ impl State {
         Topology::new(outputs)
     }
 
-    /// Applies `plan` through the backend, then moves windows, layers and the pointer to match.
+    /// Whether another session has the display device, so outputs can't change.
+    pub(super) fn outputs_paused(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| !backend.active)
+    }
+
+    /// Applies `plan` through the backend, except for what a closed lid turns off, then moves
+    /// windows, layers and the pointer to match.
     ///
     /// # Errors
     /// The backend's diagnostic; outputs are unchanged when it fails.
     pub(crate) fn apply_output_plan(&mut self, plan: &Plan) -> Result<(), Diagnostic> {
         let started = Instant::now();
         let before = self.describe_outputs();
+        let shown = self.lid.shown(plan);
         let backend = self.output_backend().ok_or_else(|| {
             crate::config::schema::error("unsupported", "outputs", "No output backend is running")
         })?;
-        backend.apply(plan)?;
+        backend.apply(&shown)?;
+        self.lid.applied(plan, &shown);
         let lost = super::lost_connectors(&before, &self.describe_outputs());
         if !lost.is_empty() {
             // Rules for undescribed connectors are ignored, so these can't be configured until
@@ -108,7 +124,8 @@ impl State {
         let Some(config) = &self.config else {
             return;
         };
-        if config.outputs_busy() {
+        // Taking the display device back reconciles again.
+        if config.outputs_busy() || self.outputs_paused() {
             return;
         }
         let topology = topology.unwrap_or_else(|| self.describe_outputs());
@@ -129,30 +146,33 @@ impl State {
             }
         };
         self.output_diagnostic = None;
-        if plan == current {
+        let wanted = self.lid.shown(&plan);
+        let shown = Plan::current(&self.describe_shown_outputs(), wanted.primary.as_deref());
+        if plan == current && wanted == shown {
             self.unreached_plan = None;
             return;
         }
         // Reconciliation runs several times a second, so a plan the display doesn't take is only
         // applied again once the plan or the outputs change.
-        let attempt = (plan, current);
+        let attempt = (wanted, shown);
         if self.unreached_plan.as_ref() == Some(&attempt) {
             return;
         }
-        let (plan, _) = attempt;
+        let (wanted, _) = attempt;
         match self.apply_output_plan(&plan) {
             Ok(()) => {
-                let reached = Plan::current(&self.describe_outputs(), plan.primary.as_deref());
+                let reached =
+                    Plan::current(&self.describe_shown_outputs(), wanted.primary.as_deref());
                 if let Some(config) = &mut self.config {
                     config.set_primary(plan.primary.clone());
                 }
-                if reached != plan {
+                if reached != wanted {
                     tracing::warn!(
-                        ?plan,
+                        ?wanted,
                         ?reached,
                         "outputs don't show the plan applied to them"
                     );
-                    self.unreached_plan = Some((plan, reached));
+                    self.unreached_plan = Some((wanted, reached));
                 }
             }
             Err(diagnostic) => {

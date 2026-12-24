@@ -13,6 +13,7 @@ mod apply;
 pub(crate) mod color;
 pub(crate) mod edid;
 pub(crate) mod layout;
+pub(crate) mod lid;
 pub(crate) mod modes;
 #[cfg(test)]
 mod tests;

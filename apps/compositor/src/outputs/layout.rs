@@ -258,7 +258,7 @@ pub(crate) const fn smithay_transform(transform: Transform) -> smithay::utils::T
     }
 }
 
-fn area(rect: Rect) -> Area {
+pub(super) fn area(rect: Rect) -> Area {
     Area::new(rect.x(), rect.y(), rect.width(), rect.height())
 }
 

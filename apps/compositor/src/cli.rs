@@ -23,6 +23,8 @@ pub(crate) struct HeadlessOutputSpec {
     pub(crate) hdr: bool,
     /// The output shows the pointer on a simulated cursor plane instead of drawing it.
     pub(crate) cursor_plane: bool,
+    /// Connector name, such as `eDP-1` for a laptop's own screen, instead of `Headless-N`.
+    pub(crate) connector: Option<String>,
     /// Make, model and serial of the simulated EDID.
     pub(crate) edid: Option<(String, String, Option<String>)>,
 }
@@ -33,6 +35,7 @@ impl HeadlessOutputSpec {
             vrr: false,
             hdr: false,
             cursor_plane: false,
+            connector: None,
             edid: None,
         }
     }
@@ -77,7 +80,7 @@ pub(crate) struct Options {
     pub(crate) test_prompt: bool,
     /// Start floaters-warden in headless mode.
     pub(crate) warden: bool,
-    /// Follow logind's lock signals in headless mode.
+    /// Follow logind's lock signals and the lid in headless mode.
     pub(crate) logind: bool,
 }
 impl Options {
@@ -116,7 +119,7 @@ impl Options {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr, ;cursor-plane or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n--warden           Start floaters-warden in headless mode\n--logind           Follow logind's Lock and Unlock signals in headless mode\n\nCtrl+Alt+Delete or Ctrl+Alt+Escape asks to exit; five presses within two seconds exit at once. Super+L locks the session. Ctrl+Alt+Shift+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr, ;cursor-plane, ;connector=NAME or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n--warden           Start floaters-warden in headless mode\n--logind           Follow logind's Lock and Unlock signals and the laptop lid in headless mode\n\nCtrl+Alt+Delete or Ctrl+Alt+Escape asks to exit; five presses within two seconds exit at once. Super+L locks the session. Ctrl+Alt+Shift+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
@@ -254,7 +257,7 @@ impl Options {
     }
 }
 
-const HEADLESS_OUTPUT_USAGE: &str = "--headless-output takes WxH@HZ[,WxH@HZ...][;vrr][;hdr][;cursor-plane][;edid=MAKE:MODEL[:SERIAL]]";
+const HEADLESS_OUTPUT_USAGE: &str = "--headless-output takes WxH@HZ[,WxH@HZ...][;vrr][;hdr][;cursor-plane][;connector=NAME][;edid=MAKE:MODEL[:SERIAL]]";
 
 fn parse_headless_mode(raw: &str) -> Result<(u32, u32, u32)> {
     let usage = || anyhow::anyhow!("{HEADLESS_OUTPUT_USAGE}, got {raw:?}");
@@ -279,6 +282,14 @@ fn parse_edid_name(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
+fn parse_connector_name(name: &str) -> Result<String> {
+    let valid = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    if name.is_empty() || name.len() > 32 || !name.bytes().all(valid) {
+        bail!("--headless-output connector names need 1 to 32 letters, digits or dashes");
+    }
+    Ok(name.to_owned())
+}
+
 fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
     let raw = value.ok_or_else(|| anyhow::anyhow!("{HEADLESS_OUTPUT_USAGE}"))?;
     let mut parts = raw.split(';');
@@ -296,6 +307,7 @@ fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
         vrr: false,
         hdr: false,
         cursor_plane: false,
+        connector: None,
         edid: None,
     };
     for flag in parts {
@@ -303,6 +315,12 @@ fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
             "vrr" => spec.vrr = true,
             "hdr" => spec.hdr = true,
             "cursor-plane" => spec.cursor_plane = true,
+            _ if flag.starts_with("connector=") => {
+                spec.connector = flag
+                    .strip_prefix("connector=")
+                    .map(parse_connector_name)
+                    .transpose()?;
+            }
             _ => {
                 let identity = flag
                     .strip_prefix("edid=")
@@ -403,12 +421,13 @@ mod tests {
     #[test]
     fn headless_outputs_take_mode_lists_and_simulated_edid_flags() {
         let spec = parse_headless_output(Some(
-            "2560x1440@165,1920x1080@60;vrr;hdr;cursor-plane;edid=MSI:G2712:SN-1",
+            "2560x1440@165,1920x1080@60;vrr;hdr;cursor-plane;connector=eDP-1;edid=MSI:G2712:SN-1",
         ))
         .unwrap();
         assert_eq!(spec.modes, [(2560, 1440, 165), (1920, 1080, 60)]);
         assert_eq!(spec.preferred(), (2560, 1440, 165));
         assert!(spec.vrr && spec.hdr && spec.cursor_plane);
+        assert_eq!(spec.connector.as_deref(), Some("eDP-1"));
         assert_eq!(
             spec.edid,
             Some(("MSI".into(), "G2712".into(), Some("SN-1".into())))

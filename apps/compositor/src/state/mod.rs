@@ -248,6 +248,8 @@ pub(crate) struct State {
     pub(crate) warden: Option<crate::session::warden::Warden>,
     /// The last reason the configured output layout couldn't be shown, logged once.
     pub(crate) output_diagnostic: Option<String>,
+    /// The laptop lid and what it turned off.
+    pub(crate) lid: crate::outputs::lid::Lid,
     /// The last output plan that applied without error but didn't take effect, and the plan the
     /// outputs showed instead.
     pub(crate) unreached_plan: Option<(crate::outputs::Plan, crate::outputs::Plan)>,
@@ -425,6 +427,7 @@ impl State {
             logind: None,
             warden: None,
             output_diagnostic: None,
+            lid: crate::outputs::lid::Lid::default(),
             unreached_plan: None,
             confirm: None,
         };

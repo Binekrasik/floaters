@@ -95,7 +95,10 @@ impl HeadlessBackend {
         let count = specs.len().max(1);
         for (index, spec) in specs.iter().enumerate() {
             let (width, height, refresh_hz) = spec.preferred();
-            let name = format!("Headless-{}", index + 1);
+            let name = spec
+                .connector
+                .clone()
+                .unwrap_or_else(|| format!("Headless-{}", index + 1));
             let (make, model) = spec.edid.as_ref().map_or_else(
                 || {
                     (

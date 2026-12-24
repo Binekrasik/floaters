@@ -7,8 +7,9 @@ use smithay::{
         input::{
             AbsolutePositionEvent, Axis, AxisSource, Event, GestureBeginEvent, GestureEndEvent,
             InputEvent, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
-            ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
-            TabletToolTipEvent, TabletToolTipState, TouchEvent,
+            ProximityState, Switch, SwitchState, SwitchToggleEvent, TabletToolButtonEvent,
+            TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
+            TouchEvent,
         },
         libinput::LibinputInputBackend,
     },
@@ -129,6 +130,12 @@ impl State {
             }
             InputEvent::GestureSwipeEnd { event } => {
                 self.swipe_end(GestureEndEvent::cancelled(&event), event.time_msec());
+            }
+            InputEvent::SwitchToggle { event } => {
+                if SwitchToggleEvent::switch(&event) == Some(Switch::Lid) {
+                    let state = SwitchToggleEvent::state(&event);
+                    self.set_lid_closed(state == SwitchState::On);
+                }
             }
             InputEvent::TouchDown { event } => {
                 self.record_input_dispatch(event.time());
