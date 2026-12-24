@@ -482,6 +482,9 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             timeout = Some(wait);
             continue;
         }
+        if state.non_drag_event {
+            display.flush_clients().context("flush input events")?;
+        }
         let dispatched_clients = if state.clients_readable || clients_pending {
             state.clients_readable = false;
             clients_pending = crate::runtime::dispatch_clients(&mut display, &mut state)?;
@@ -586,7 +589,7 @@ impl State {
             self.fifo.prune();
             return Ok(did_work);
         }
-        self.sync_surface_outputs();
+        self.sync_decoration_scales();
         let Some(backend) = &self.headless else {
             return Ok(did_work);
         };
@@ -637,7 +640,14 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
-            let hover = *caption_hover.get_or_insert_with(|| self.refresh_hover());
+            // A client buffer alone on the output leaves no caption to highlight, so looking up what
+            // is under the pointer waits until the frame is on its way.
+            let hover_waits = caption_hover.is_none() && output.direct.is_some();
+            let hover = if hover_waits {
+                None
+            } else {
+                *caption_hover.get_or_insert_with(|| self.refresh_hover())
+            };
             let Some(backend) = &mut self.headless else {
                 break;
             };
@@ -698,22 +708,34 @@ impl State {
                 &self.clock,
                 &self.handle,
                 capture_active,
-                has_fifo,
-                &mut fifo_signaled,
             );
-            match rendered {
+            let scene = match rendered {
+                Ok(scene) => scene,
                 Err(error) => {
                     output.cancel_prepared();
                     return Err(error);
                 }
-                // A drawn frame is the ground truth for changed output contents; drags and
-                // animations repaint without reporting damage to captures.
-                Ok(true) => self.capture.mark_output_dirty(output_id),
-                Ok(false) => {}
-            }
+            };
             let commit_now = Duration::from_micros(self.clock.now().as_micros());
             output.advance_prepared((self.pointer_location, self.pointer_sample), commit_now);
+            // A drawn frame is the ground truth for changed output contents; drags and
+            // animations repaint without reporting damage to captures.
+            if scene.drawn {
+                self.capture.mark_output_dirty(output_id);
+            }
+            crate::scene::answer_frames(
+                &scene.surfaces,
+                &output.output,
+                self.clock.now(),
+                has_fifo,
+                &mut fifo_signaled,
+            );
+            let still_direct = output.direct.is_some();
+            if hover_waits && self.refresh_hover().is_some() && !still_direct {
+                self.request_output_redraw(output_id);
+            }
         }
+        self.sync_surface_outputs();
         self.finish_blocker_clears(fifo_signaled);
         self.fifo.prune();
         let now = Duration::from_micros(self.clock.now().as_micros());

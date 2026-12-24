@@ -35,7 +35,10 @@ use smithay::{
         },
         utils::Buffer,
     },
-    desktop::utils::{update_surface_primary_scanout_output, with_surfaces_surface_tree},
+    desktop::utils::{
+        send_frames_surface_tree, surface_primary_scanout_output,
+        update_surface_primary_scanout_output, with_surfaces_surface_tree,
+    },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
 };
 
@@ -71,6 +74,32 @@ pub(crate) struct SurfaceBuffer {
     pub(crate) surface: WlSurface,
     pub(crate) buffer: Buffer,
 }
+/// What rendering one output's scene produced.
+pub(crate) struct RenderedScene {
+    /// Whether anything changed, so that a frame is prepared.
+    pub(crate) drawn: bool,
+    /// Roots of the surface trees in the scene, for [`answer_frames`].
+    pub(crate) surfaces: Vec<WlSurface>,
+}
+
+/// Lets clients draw their next frame once the one on `output` took their content: answers the
+/// frame callbacks of `surfaces` and, with `has_fifo`, clears their FIFO barriers. Nothing that
+/// is being shown depends on this, so it comes after a frame that is due went to the display.
+pub(crate) fn answer_frames(
+    surfaces: &[WlSurface],
+    output: &smithay::output::Output,
+    now: smithay::utils::Time<smithay::utils::Monotonic>,
+    has_fifo: bool,
+    fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
+) {
+    for surface in surfaces {
+        send_frames_surface_tree(surface, output, now, None, surface_primary_scanout_output);
+        if has_fifo {
+            crate::protocols::fifo::clear_surface_tree(surface, Some(output), fifo_signaled);
+        }
+    }
+}
+
 /// Picks each surface's primary output from where it was presented. A surface shown on several
 /// outputs keeps the one where most of it is visible, which then sends its frame callbacks.
 pub(crate) fn update_surface_outputs(

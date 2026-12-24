@@ -543,6 +543,7 @@ impl State {
         if !nested.dirty || nested.pending.len() >= 2 || now < nested.callback_deadline {
             return Ok(());
         }
+        self.sync_decoration_scales();
         self.sync_surface_outputs();
         let Some(nested) = &mut self.nested else {
             return Ok(());

@@ -1,6 +1,6 @@
-# Fullscreen input latency baseline on native DRM
+# Fullscreen input latency baseline
 
-Captured on 2026-12-24 with `tests/bench/fullscreen_latency.py`: the time from an injected mouse movement to the page flip that shows a fullscreen client's answer, with direct scanout and composited. [latency.md](latency.md#fullscreen-client-on-native-drm) describes the method.
+Captured on 2026-12-24 with `tests/bench/fullscreen_latency.py`: the time from an injected mouse movement to the page flip that shows a fullscreen client's answer, with direct scanout and composited. [latency.md](latency.md#fullscreen-client-on-native-drm) describes the method. [Simulated 165 Hz output](#simulated-165-hz-output) covers the software part alone.
 
 ## Test hardware and environment
 
@@ -58,3 +58,34 @@ Composition took 0.77 ms of GPU time idle and 3.28 ms loaded (medians). Direct s
 - Times start at the uinput write and end at the flip's hardware timestamp. USB polling, panel scanout and pixel response come on top.
 - One run on one machine. The power profile wasn't recorded.
 - Don't compare these with [baseline-165hz.md](baseline-165hz.md), which simulates two 165 Hz outputs and always composites.
+
+## Simulated 165 Hz output
+
+Captured on 2026-12-24 with `--rehearse --path direct`. These times contain **no KMS or display time**.
+
+- **Machine:** AMD Ryzen 7 5800XT, Radeon RX 5500 XT (RADV NAVI14, Mesa 26.3.2), Linux 7.5.0-rc0
+- **Outputs:** headless, 1920x1080 at 165 Hz with variable refresh and a simulated primary plane, plus 1920x1080 at 72 Hz
+- **Desktop:** the shell and six idle windows, `dist` profile, 0.21.11-dev and its parent `eb359a8`
+- **Runs:** 5 per build, alternating, 200 movements per phase. All 4000 samples took the direct path.
+
+End to end (ms):
+
+| Build | GPU | Median | p95 | p99 | Medians of the single runs |
+| --- | --- | ---: | ---: | ---: | --- |
+| `eb359a8` | idle | 0.144 | 0.188 | 0.256 | 0.140 to 0.153 |
+| **0.21.11-dev** | idle | **0.100** | 0.150 | 0.204 | 0.096 to 0.107 |
+| `eb359a8` | loaded | 0.141 | 0.174 | 0.260 | 0.129 to 0.147 |
+| **0.21.11-dev** | loaded | **0.096** | 0.122 | 0.179 | 0.093 to 0.099 |
+
+Median of each stage, idle (ms):
+
+| Stage | `eb359a8` | 0.21.11-dev |
+| --- | ---: | ---: |
+| Input to client | 0.051 | 0.050 |
+| Commit to scene | 0.072 | 0.037 |
+| Scene to rendered | 0.012 | 0.009 |
+| Rendered to KMS | 0.007 | 0.003 |
+
+- Only the medians are below 0.11 ms. While other programs kept the CPU busy, single runs of a nearly identical build had medians of 0.110 to 0.165 ms.
+- On this machine's real 165 Hz display with variable refresh, a native run of an earlier `dist` build had a median of 0.43 ms: 0.22 ms from input to KMS, and 0.20 ms from KMS to the flip. The second part is the kernel and the display, so Floaters can't shorten it. 0.21.11-dev has no native measurement.
+- What remains is mostly the three wake-ups between Floaters and the client.

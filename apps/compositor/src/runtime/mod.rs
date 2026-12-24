@@ -245,6 +245,10 @@ fn run_native_loop(
             timeout = Some(wait);
             continue;
         }
+        // A client that answers input can start before the compositor's own work.
+        if state.non_drag_event {
+            display.flush_clients().context("flush input events")?;
+        }
         // Client requests can take longer than the commits' lead.
         let committed = state.commit_due()?;
         let dispatched_clients = if state.clients_readable || clients_pending {

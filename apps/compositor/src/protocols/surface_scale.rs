@@ -8,7 +8,7 @@
 //! the output under the pointer. Xwayland surfaces are told scale 1: Xwayland draws in X11
 //! coordinates, which [`crate::xwayland`] already scales.
 //!
-//! A commit updates its own tree, which covers new subsurfaces and popups. Once per frame,
+//! A commit updates its own tree, which covers new subsurfaces and popups. After each frame,
 //! [`State::sync_surface_outputs`] compares every window, layer, cursor and drag icon with what
 //! it last received and walks only trees whose outputs or scale changed, so a window dragged to
 //! another output or an output whose scale changed is told without waiting for a commit.
@@ -59,7 +59,10 @@ pub(crate) fn init(display: &smithay::reexports::wayland_server::DisplayHandle) 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
         // A client asks for the object once it has a surface; tell it the scale at once.
-        self.sync_committed_surface(&surface);
+        let root = root_of(&surface);
+        if let Some(target) = self.surface_target(&root) {
+            self.tell_tree(&root, target);
+        }
     }
 }
 smithay::delegate_fractional_scale!(State);
@@ -113,28 +116,37 @@ impl State {
         } else if let Some(output) = self.session_lock.output_of(root) {
             (vec![output], output)
         } else if let Some(window) = self.window_of_root(root) {
-            let shown = self.entered_outputs(window);
-            if self.is_x11_surface(root) {
-                // Xwayland draws at the X11 scale, which the client scale already accounts for.
-                return Some(Target {
-                    shown: shown.into_iter().map(|id| (id, Scale::ONE)).collect(),
-                    scale: Scale::ONE,
-                });
-            }
-            (shown, window.output())
+            return Some(self.window_target(window, self.is_x11_surface(root)));
         } else if self.is_pointer_surface(root) {
             let output = self.pointer_output()?;
             (vec![output], output)
         } else {
             return None;
         };
-        Some(Target {
+        Some(self.target_on(shown, own))
+    }
+
+    /// A tree that belongs to output `own` and shows on `shown`.
+    fn target_on(&self, shown: Vec<OutputId>, own: OutputId) -> Target {
+        Target {
             shown: shown
                 .into_iter()
                 .map(|id| (id, self.output_scale(id)))
                 .collect(),
             scale: self.output_scale(own),
-        })
+        }
+    }
+
+    fn window_target(&self, window: &floaters_core::Window, x11: bool) -> Target {
+        let shown = self.entered_outputs(window);
+        if x11 {
+            // Xwayland draws at the X11 scale, which the client scale already accounts for.
+            return Target {
+                shown: shown.into_iter().map(|id| (id, Scale::ONE)).collect(),
+                scale: Scale::ONE,
+            };
+        }
+        self.target_on(shown, window.output())
     }
 
     /// The window that owns `root`, a toplevel or popup surface.
@@ -158,58 +170,88 @@ impl State {
                 .is_some_and(|icon| &icon.surface == root)
     }
 
-    /// Tells the tree of a committed `surface` its outputs and scale.
-    pub(crate) fn sync_committed_surface(&mut self, surface: &WlSurface) {
-        let root = root_of(surface);
-        let Some(target) = self.surface_target(&root) else {
+    /// Tells the tree of a committed `surface` its outputs and scale, unless it is a root whose
+    /// tree was told already. New subsurfaces commit themselves, so their commit tells them.
+    /// `root` is the root of the tree and `window` the window it is the content of, if any.
+    pub(crate) fn sync_committed_surface(
+        &mut self,
+        surface: &WlSurface,
+        root: &WlSurface,
+        window: Option<floaters_core::WindowId>,
+    ) {
+        let target = match window.and_then(|id| Some((self.policy.window(id)?, &self.windows[&id])))
+        {
+            Some((window, managed)) => Some(self.window_target(window, managed.is_x11())),
+            None => self.surface_target(root),
+        };
+        let Some(target) = target else {
             return;
         };
+        if root == surface && self.surface_outputs.sent.get(&root.id()) == Some(&target) {
+            return;
+        }
+        self.tell_tree(root, target);
+    }
+
+    fn tell_tree(&mut self, root: &WlSurface, target: Target) {
         let outputs = self.layer_outputs();
         let previous = self.surface_outputs.sent.get(&root.id());
-        send(&root, previous, &target, &outputs);
+        send(root, previous, &target, &outputs);
         self.surface_outputs.sent.insert(root.id(), target);
+    }
+
+    /// Makes window decorations draw at the scale of the output their window belongs to.
+    pub(crate) fn sync_decoration_scales(&mut self) {
+        let mut windows = std::mem::take(&mut self.windows);
+        for (id, managed) in &mut windows {
+            if let Some(window) = self.policy.window(*id) {
+                managed
+                    .decoration
+                    .set_scale(self.output_scale(window.output()));
+            }
+        }
+        self.windows = windows;
     }
 
     /// Tells every window, layer, cursor and drag icon whose outputs or scale changed since
     /// they were last told; see the module documentation.
     pub(crate) fn sync_surface_outputs(&mut self) {
-        let mut roots: Vec<WlSurface> = self
-            .windows
-            .values()
-            .map(|window| window.surface.wl_surface().clone())
-            .chain(
-                self.layers
-                    .iter()
-                    .map(|layer| layer.surface.wl_surface().clone()),
-            )
-            .chain(
-                self.session_lock
-                    .surfaces()
-                    .map(|(_, surface)| surface.clone()),
-            )
+        // Windows and layers are most of the roots, and need no search for who owns the surface.
+        let mut targets = Vec::with_capacity(self.windows.len() + self.layers.len());
+        for managed in self.windows.values() {
+            let Some(window) = self.policy.window(managed.id) else {
+                continue;
+            };
+            targets.push((
+                managed.surface.wl_surface().clone(),
+                self.window_target(window, managed.is_x11()),
+            ));
+        }
+        for layer in &self.layers {
+            targets.push((
+                layer.surface.wl_surface().clone(),
+                self.target_on(vec![layer.output], layer.output),
+            ));
+        }
+        let mut others: Vec<WlSurface> = self
+            .session_lock
+            .surfaces()
+            .map(|(_, surface)| surface.clone())
             .collect();
         if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &self.cursor {
-            roots.push(cursor.clone());
+            others.push(cursor.clone());
         }
         if let Some(icon) = &self.drag_icon {
-            roots.push(icon.surface.clone());
+            others.push(icon.surface.clone());
         }
-        let scales: Vec<(floaters_core::WindowId, Scale)> = self
-            .windows
-            .keys()
-            .filter_map(|id| Some((*id, self.output_scale(self.policy.window(*id)?.output()))))
-            .collect();
-        for (id, scale) in scales {
-            if let Some(window) = self.windows.get_mut(&id) {
-                window.decoration.set_scale(scale);
+        for root in others {
+            if let Some(target) = self.surface_target(&root) {
+                targets.push((root, target));
             }
         }
         let mut outputs = None;
-        let mut live = Vec::with_capacity(roots.len());
-        for root in roots {
-            let Some(target) = self.surface_target(&root) else {
-                continue;
-            };
+        let mut live = Vec::with_capacity(targets.len());
+        for (root, target) in targets {
             live.push(root.id());
             let previous = self.surface_outputs.sent.get(&root.id());
             if previous == Some(&target) {

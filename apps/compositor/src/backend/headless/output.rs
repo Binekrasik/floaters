@@ -6,7 +6,10 @@ use crate::{
         latency::{Diagnostics, FrameTiming, Metric},
         scheduling::{PreparedState, Schedule},
     },
-    scene::{Scene, SceneElement, partition_buffers, scanout::Scanout, update_surface_outputs},
+    scene::{
+        RenderedScene, Scene, SceneElement, partition_buffers, scanout::Scanout,
+        update_surface_outputs,
+    },
     state::State,
 };
 use anyhow::{Context, Result};
@@ -27,9 +30,8 @@ use smithay::{
         },
     },
     desktop::utils::{
-        OutputPresentationFeedback, send_frames_surface_tree,
-        surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
-        take_presentation_feedback_surface_tree,
+        OutputPresentationFeedback, surface_presentation_feedback_flags_from_states,
+        surface_primary_scanout_output, take_presentation_feedback_surface_tree,
     },
     output::Output,
     reexports::{
@@ -675,11 +677,12 @@ impl HeadlessOutput {
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &LoopHandle<'static, State>,
         capture_active: bool,
-        has_fifo: bool,
-        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
-    ) -> Result<bool> {
+    ) -> Result<RenderedScene> {
         let Some((slot, initial_age)) = self.swapchain.acquire_free() else {
-            return Ok(false);
+            return Ok(RenderedScene {
+                drawn: false,
+                surfaces: Vec::new(),
+            });
         };
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let locked = scene.lock.is_some();
@@ -814,27 +817,13 @@ impl HeadlessOutput {
                 hardware_cursor,
             });
         }
-        let now_time = clock.now();
-        for surface in surfaces {
-            send_frames_surface_tree(
-                &surface,
-                &self.output,
-                now_time,
-                None,
-                surface_primary_scanout_output,
-            );
-            if has_fifo {
-                crate::protocols::fifo::clear_surface_tree(
-                    &surface,
-                    Some(&self.output),
-                    fifo_signaled,
-                );
-            }
-        }
         let schedule = &mut self.schedule;
         self.backdrops
             .schedule(handle, || schedule.request_damage());
-        Ok(!empty)
+        Ok(RenderedScene {
+            drawn: !empty,
+            surfaces,
+        })
     }
 }
 

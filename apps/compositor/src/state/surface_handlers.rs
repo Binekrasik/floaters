@@ -279,10 +279,15 @@ impl CompositorHandler for State {
                 .is_some()
         });
         on_commit_buffer_handler::<Self>(surface);
-        self.sync_committed_surface(surface);
+        let mut root = surface.clone();
+        while let Some(parent) = compositor::get_parent(&root) {
+            root = parent;
+        }
+        let window = self.window_id(&root);
+        self.sync_committed_surface(surface, &root, window);
         self.fifo
             .on_commit(surface, Duration::from(self.clock.now()));
-        if self.commit_lock_surface(surface) || self.commit_layer(surface) {
+        if window.is_none() && (self.commit_lock_surface(surface) || self.commit_layer(surface)) {
             return;
         }
         if !self.tracked_popups.is_empty() {
@@ -309,9 +314,8 @@ impl CompositorHandler for State {
             self.update_constraints(id);
             self.sync_committed_geometry(id, requested_ack);
         }
-        let mut root = surface.clone();
-        while let Some(parent) = compositor::get_parent(&root) {
-            root = parent;
+        if let Some(managed) = window.and_then(|id| self.windows.get_mut(&id)) {
+            managed.settled_behind = false;
         }
         let drag_commit = self
             .drag_icon
@@ -344,7 +348,11 @@ impl CompositorHandler for State {
                 }
             }
         } else if !self.stylus_cursor_committed(&root) {
-            let outputs = self.committed_outputs(surface);
+            // The commit may have mapped or unmapped the window.
+            let shown = window
+                .and_then(|id| self.policy.window(id))
+                .map(|window| self.window_outputs(window));
+            let outputs = shown.unwrap_or_else(|| self.committed_outputs(surface));
             if outputs.is_empty() {
                 return;
             }

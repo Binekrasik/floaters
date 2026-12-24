@@ -1,5 +1,6 @@
 //! Rendering scenes and presenting them on DRM outputs.
 use super::{
+    RenderedScene,
     compose::Scene,
     elements::{cursor_elements, partition_buffers},
     scanout, update_surface_outputs,
@@ -65,7 +66,7 @@ impl State {
             self.fifo.prune();
             return Ok(false);
         }
-        self.sync_surface_outputs();
+        self.sync_decoration_scales();
         let Some(backend) = &self.backend else {
             return Ok(false);
         };
@@ -143,7 +144,15 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
-            let hover = *caption_hover.get_or_insert_with(|| self.refresh_hover());
+            // A client buffer alone on the output leaves no caption to highlight, so looking up what
+            // is under the pointer waits until the frame is on its way.
+            let hover_waits =
+                caption_hover.is_none() && output.scanout_status == scanout::Scanout::Direct;
+            let hover = if hover_waits {
+                None
+            } else {
+                *caption_hover.get_or_insert_with(|| self.refresh_hover())
+            };
             let Some(backend) = &mut self.backend else {
                 break;
             };
@@ -205,21 +214,36 @@ impl State {
                 &self.handle,
                 allow_tearing,
                 capture_active,
+            );
+            let scene = match rendered {
+                Ok(scene) => scene,
+                Err(error) => {
+                    output.cancel_prepared();
+                    output.retry_session_frame(error, now)?;
+                    continue;
+                }
+            };
+            let shown_on = output.output.clone();
+            let still_direct = output.scanout_status == scanout::Scanout::Direct;
+            did_work |= self.commit_due()?;
+            // A drawn frame is the ground truth for changed output contents; drags and
+            // animations repaint without reporting damage to captures.
+            if scene.drawn {
+                self.capture.mark_output_dirty(output_id);
+            }
+            super::answer_frames(
+                &scene.surfaces,
+                &shown_on,
+                self.clock.now(),
                 has_fifo,
                 &mut fifo_signaled,
             );
-            if let Err(error) = rendered {
-                output.cancel_prepared();
-                output.retry_session_frame(error, now)?;
-            } else {
-                // A drawn frame is the ground truth for changed output contents; drags and
-                // animations repaint without reporting damage to captures.
-                if matches!(rendered, Ok(true)) {
-                    self.capture.mark_output_dirty(output_id);
-                }
+            if hover_waits && self.refresh_hover().is_some() && !still_direct {
+                self.request_output_redraw(output_id);
             }
         }
         did_work |= self.commit_due()?;
+        self.sync_surface_outputs();
         let now = Duration::from_micros(self.clock.now().as_micros());
         if let Some(backend) = &mut self.backend {
             for output in &mut backend.outputs {
@@ -808,9 +832,7 @@ impl NativeOutput {
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
         allow_tearing: bool,
         capture_active: bool,
-        has_fifo: bool,
-        fifo_signaled: &mut Vec<smithay::reexports::wayland_server::Client>,
-    ) -> Result<bool> {
+    ) -> Result<RenderedScene> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
         let locked = scene.lock.is_some();
         let trial_card = scene.confirm.is_some() && !locked;
@@ -998,27 +1020,13 @@ impl NativeOutput {
                 allow_tearing,
             });
         }
-        let now = clock.now();
-        for surface in surfaces {
-            send_frames_surface_tree(
-                &surface,
-                &self.output,
-                now,
-                None,
-                surface_primary_scanout_output,
-            );
-            if has_fifo {
-                crate::protocols::fifo::clear_surface_tree(
-                    &surface,
-                    Some(&self.output),
-                    fifo_signaled,
-                );
-            }
-        }
         let schedule = &mut self.schedule;
         self.backdrops
             .schedule(handle, || schedule.request_damage());
-        Ok(!empty)
+        Ok(RenderedScene {
+            drawn: !empty,
+            surfaces,
+        })
     }
 }
 

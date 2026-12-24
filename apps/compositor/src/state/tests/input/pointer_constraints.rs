@@ -84,6 +84,7 @@ fn pointer_client(
             last_frame_size: None,
             decoration: Decoration::new(),
             snapshot: crate::animation::Snapshot::default(),
+            settled_behind: false,
             probe: crate::window::responsiveness::Probe::default(),
             foreign_toplevel: None,
         },

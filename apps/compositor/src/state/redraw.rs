@@ -151,12 +151,27 @@ impl State {
         let Some(window) = self.window_id(&root).and_then(|id| self.policy.window(id)) else {
             return Vec::new();
         };
+        self.window_outputs(window)
+    }
+    /// The outputs that show `window` where it is drawn now, animations included.
+    pub(super) fn window_outputs(
+        &self,
+        window: &floaters_core::Window,
+    ) -> Vec<floaters_core::OutputId> {
         let visual = self
             .animations
             .rect(window.id(), window.geometry(), Instant::now());
         self.policy
             .outputs()
-            .filter(|output| crate::scene::shows_on(&self.policy, window.output(), visual, *output))
+            .filter(|output| {
+                crate::scene::shows_on(
+                    &self.policy,
+                    window.output(),
+                    window.placement(),
+                    visual,
+                    *output,
+                )
+            })
             .collect()
     }
     /// The outputs a client is told its window is on: the window's own and any that its final

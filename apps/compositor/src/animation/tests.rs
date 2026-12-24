@@ -873,6 +873,7 @@ fn departing_window_keeps_its_place_below_overlapping_live_windows() {
     animations.departing.push(Departing {
         workspace: WorkspaceId(0),
         id: below,
+        placement: floaters_core::Placement::Floating,
         snapshot: Snapshot::default(),
         transition: Transition {
             settings: crate::config::schema::Animations::default(),

@@ -63,8 +63,16 @@ pub(crate) struct ManagedWindow {
     pub(crate) last_frame_size: Option<Size<i32, Logical>>,
     pub(crate) decoration: Decoration,
     pub(crate) snapshot: crate::animation::Snapshot,
+    /// Whether the window learned that an opaque fullscreen window covers it, and committed
+    /// nothing since, so that frames of the one above can skip it.
+    pub(crate) settled_behind: bool,
     pub(crate) probe: crate::window::responsiveness::Probe,
     pub(crate) foreign_toplevel: Option<ForeignToplevelHandle>,
+}
+impl ManagedWindow {
+    pub(crate) fn is_x11(&self) -> bool {
+        matches!(self.surface, WindowSurface::X11 { .. })
+    }
 }
 #[derive(PartialEq)]
 struct PolicyScene {
@@ -86,6 +94,7 @@ impl PolicyScene {
                         && crate::scene::shows_on(
                             policy,
                             window.output(),
+                            window.placement(),
                             window.geometry().into(),
                             output,
                         )

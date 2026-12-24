@@ -106,6 +106,20 @@ fn pixel(pixels: &[u8], x: i32, y: i32) -> &[u8] {
 }
 
 #[test]
+fn only_an_opaque_element_over_the_whole_output_hides_what_is_behind_it() {
+    use smithay::backend::renderer::element::{Kind, solid::SolidColorBuffer};
+    let opaque = SolidColorBuffer::new((100, 50), [0.2, 0.2, 0.2, 1.0]);
+    let translucent = SolidColorBuffer::new((100, 50), [0.1, 0.1, 0.1, 0.5]);
+    let output = rect(0, 0, 100, 50);
+    let hides = |buffer, location| {
+        compose::hides_everything_in(&solid(buffer, location, Kind::Unspecified), output)
+    };
+    assert!(hides(&opaque, (0, 0)));
+    assert!(!hides(&translucent, (0, 0)));
+    assert!(!hides(&opaque, (1, 0)));
+}
+
+#[test]
 #[ignore = "requires a Vulkan device with exportable synchronization"]
 fn windows_filling_their_output_have_no_border() {
     let mut renderer = VulkanRenderer::new_offscreen().unwrap();

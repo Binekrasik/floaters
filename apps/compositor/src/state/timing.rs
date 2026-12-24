@@ -57,6 +57,12 @@ pub(super) fn implicit_fences(dmabuf: &Dmabuf) -> anyhow::Result<Vec<OwnedFd>> {
     let mut seen = Vec::new();
     let mut fences = Vec::new();
     for plane in dmabuf.handles() {
+        // Usually the client's rendering is done, which polling tells without a new descriptor.
+        let mut idle = [PollFd::new(&plane, PollFlags::IN)];
+        rustix::event::poll(&mut idle, Some(&Timespec::default()))?;
+        if idle[0].revents().contains(PollFlags::IN) {
+            continue;
+        }
         let buffer = rustix::fs::fstat(plane)?.st_ino;
         if seen.contains(&buffer) {
             continue;

@@ -133,6 +133,7 @@ fn a_titlebar_subsurface_can_move_its_toplevel_only_with_the_active_press_serial
             last_frame_size: None,
             decoration: Decoration::new(),
             snapshot: crate::animation::Snapshot::default(),
+            settled_behind: false,
             probe: crate::window::responsiveness::Probe::default(),
             foreign_toplevel: None,
         },

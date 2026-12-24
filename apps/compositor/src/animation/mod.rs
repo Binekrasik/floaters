@@ -21,6 +21,7 @@ use crate::{
 };
 use floaters_core::{OutputId, Placement, Rect, WindowId, WindowManager, WorkspaceId};
 use smithay::{
+    backend::renderer::utils::RendererSurfaceStateUserData,
     reexports::calloop::timer::{TimeoutAction, Timer},
     utils::{Logical, Point},
 };
@@ -36,6 +37,22 @@ pub(crate) struct Snapshot {
     pub(crate) rect: Option<Rect>,
 }
 impl Snapshot {
+    /// Whether it shows a window at `rect` and holds no buffer that its surface has replaced.
+    pub(crate) fn is_current(&self, rect: Rect) -> bool {
+        self.rect == Some(rect)
+            && self.buffers.iter().all(|guard| {
+                smithay::wayland::compositor::with_states(&guard.surface, |states| {
+                    states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .is_some_and(|state| {
+                            state.lock().is_ok_and(|state| {
+                                state.buffer().is_some_and(|shown| *shown == *guard.buffer)
+                            })
+                        })
+                })
+            })
+    }
     fn freeze(&self) {
         for guard in &self.buffers {
             smithay::wayland::compositor::with_states(
@@ -91,6 +108,7 @@ impl Tracked {
 struct Departing {
     workspace: WorkspaceId,
     id: WindowId,
+    placement: Placement,
     snapshot: Snapshot,
     transition: Transition,
     output: OutputId,
@@ -220,6 +238,7 @@ impl Animations {
                     self.departing.push(Departing {
                         workspace: old.workspace,
                         id,
+                        placement: old.placement,
                         snapshot: std::mem::take(snapshot),
                         output: old.output,
                         transition: Transition {
@@ -391,6 +410,7 @@ impl Animations {
             self.departing.push(Departing {
                 workspace: old.workspace,
                 id,
+                placement: old.placement,
                 snapshot,
                 output: old.output,
                 transition: Transition {
@@ -537,7 +557,7 @@ impl Animations {
                 continue;
             };
             let visual = old.transition.sample(now);
-            if !crate::scene::shows_on(policy, old.output, visual, output) {
+            if !crate::scene::shows_on(policy, old.output, old.placement, visual, output) {
                 continue;
             }
             elements.extend(old.snapshot.elements.iter().map(|element| {

@@ -14,6 +14,10 @@ pub(crate) enum BackendKind {
 /// A simulated output: its modes, the first of which it prefers and starts with, and what its
 /// simulated EDID advertises.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent features of a simulated display"
+)]
 pub(crate) struct HeadlessOutputSpec {
     /// Width, height and refresh rate in Hz of each mode, at most [`MAX_HEADLESS_MODES`].
     pub(crate) modes: Vec<(u32, u32, u32)>,
