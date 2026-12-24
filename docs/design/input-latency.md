@@ -59,7 +59,7 @@ Native and headless outputs open both a compute-only queue and a graphics queue:
 - **Tiled compute shader.** `compose.comp` bins clears and quads into 16x16 pixel tiles, starting each tile from its last opaque overwrite and reading the destination only under translucent sources.
 - **Memory and queue priority.** Compositor images request high memory priority via `VK_EXT_memory_priority`. Both native and nested backends request system-wide `HIGH` GPU priority via `VK_KHR_global_priority` / `VK_EXT_global_priority` (requiring `CAP_SYS_NICE` on RADV; see [README.md](../../README.md#on-a-local-virtual-terminal)).
 - **CPU priority.** The compositor event-loop thread requests `nice -18`, or `-10` if that is refused, and a 0.1 ms time slice through `sched_setattr` (Linux 6.12 and later). The nice level counts only against threads of the same cgroup, while the short slice makes the kernel run the waking event loop ahead of busy applications in any cgroup. Threads and processes it starts keep the ordinary schedule.
-- **Direct scanout.** Eligible fullscreen client buffers scan out directly on the primary plane without composition. Per-surface DMA-BUF v4 feedback advertises scanout-preferred formats and modifiers.
+- **Direct scanout.** Eligible fullscreen client buffers scan out directly on the primary plane without composition. Per-surface DMA-BUF v4 feedback advertises scanout-preferred formats and modifiers. Smithay considers only buffers marked with the render node its framebuffer exporter was given, so the native backend marks each client DMA-BUF it imports. Without a match every buffer is composited and logged as `not_attempted`.
 
 ## Diagnostics and trace flags
 

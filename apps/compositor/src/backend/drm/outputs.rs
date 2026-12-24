@@ -17,7 +17,7 @@ use smithay::{
             Fourcc,
             gbm::{GbmAllocator, GbmBufferFlags},
         },
-        drm::{compositor::DrmCompositor, exporter::gbm::GbmFramebufferExporter},
+        drm::compositor::DrmCompositor,
         renderer::Bind,
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -199,7 +199,7 @@ impl NativeBackend {
             output.set_preferred(wl_mode);
             let scanout = DrmCompositor::new(&output, surface, None,
                 GbmAllocator::new(self.gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
-                GbmFramebufferExporter::new(self.gbm.clone(), None),
+                super::framebuffer_exporter(&self.gbm, self.render_node),
                 [Fourcc::Argb8888, Fourcc::Abgr8888], <VulkanRenderer as Bind<smithay::backend::allocator::dmabuf::Dmabuf>>::supported_formats(&self.renderer).context("renderer exposes no DMA-BUF render targets")?.iter().copied(), self.device.cursor_size(), Some(self.gbm.clone())).context("create Vulkan-compatible KMS swapchain")?;
             let dmabuf_feedback =
                 OutputFeedback::new(&self.renderer, self.device.device_id(), &scanout)

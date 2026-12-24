@@ -18,6 +18,9 @@ These tests require a host Vulkan render node or the `Xwayland` executable, with
 # Offscreen Vulkan pixel, composition, blur, and scanout modifier tests
 cargo test -p floaters-vulkan --locked -- --ignored --test-threads=1
 
+# Client buffers become KMS framebuffers, which direct scanout depends on
+cargo test --locked -p floaters-compositor imported_client_buffers -- --ignored
+
 # Xwayland shutdown ownership regression tests
 cargo test --locked -p floaters-compositor xwm_shutdown -- --ignored
 

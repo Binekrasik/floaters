@@ -376,7 +376,7 @@ impl DmabufHandler for State {
         if self
             .backend
             .as_mut()
-            .is_some_and(|backend| backend.renderer.import_dmabuf(&dmabuf, None).is_ok())
+            .is_some_and(|backend| backend.import_client_buffer(&dmabuf))
             || self
                 .headless
                 .as_mut()
