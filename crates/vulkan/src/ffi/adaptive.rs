@@ -3,24 +3,28 @@
 //! The active lane's estimate is how long after submission the GPU finished its frames on
 //! average since the previous probe, or the age of its oldest pending submission when that
 //! is longer. While frames are drawn, the other lane is probed every [`PROBE_INTERVAL`] with
-//! a dispatch of [`PROBE_INVOCATIONS`] invocations. Its queue wait plus its execution time
-//! per invocation, scaled to the work of recent frames, predicts a frame on that lane.
-//! Execution time is what reveals compute-unit starvation: on RX 5500 XT under combined
-//! graphics and compute load from other processes, one workgroup still completes in 0.04 ms
-//! while each workgroup of a large dispatch waits about 5 µs for a wave slot, so a 1080p
-//! dispatch takes 42 ms.
+//! a dispatch of one invocation per pixel of recent frames, up to [`MAX_PROBE_GROUPS`]
+//! workgroups. Its queue wait plus its execution time predicts a frame on that lane. The
+//! dispatch has the size of a frame because a small one can't be scaled up: on a busy GPU it
+//! may wait 16 ms for its first wave slot, once per dispatch, or 5 µs for each workgroup.
 //!
 //! Both sides are timed on the GPU clock. The event loop sees completions late, often only
 //! at the next flip, which would charge the active lane for time the loop slept.
 //!
-//! A probe favors the other lane when its estimate is below half the active one and at least
-//! [`MARGIN`] lower. One such probe proves little, because predictions are off by a factor of
-//! two to three under load. Each probe therefore adds the seconds by which it clears that
-//! bar to a balance, or takes away the seconds by which it misses, and a switch needs a
-//! balance of [`SWITCH_COST`]: two probes when the active lane is starved, a lasting
-//! advantage when little is at stake. Every switch doubles the cost of the next one, which
-//! halves again every [`COST_HALF_LIFE`], so loads that make each lane look better while the
-//! other is in use settle on one.
+//! Graphics is preferred while its frames take less than [`KEEPS_UP`] refreshes. Frames are
+//! prepared while the previous one waits for its flip, so up to there every refresh gets
+//! one, and compute shows fewer of a client's frames even where its probes look faster: they
+//! don't wait for the client's own rendering as a frame does. Past that, compute is worth
+//! using when its estimate beats graphics by [`ADVANTAGE`]. Composition returns once graphics
+//! is predicted to keep up again or beats compute by the same factor.
+//!
+//! One probe proves little, because predictions are off by up to a factor of two under load.
+//! Each probe therefore adds the seconds by which it clears that bar to a balance, or takes
+//! away the seconds by which it misses, and a switch needs a balance of [`SWITCH_COST`]: two
+//! probes when the active lane is starved, a lasting advantage when little is at stake.
+//! Every switch doubles the cost of the next one, which halves again every
+//! [`COST_HALF_LIFE`], so loads that make each lane look better while the other is in use
+//! settle on one.
 use super::{WAIT_NS, device::Device};
 use crate::Error;
 use ash::vk;
@@ -31,16 +35,22 @@ use std::{
 
 /// How often the inactive lane is probed while frames are drawn.
 pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(100);
-/// Workgroups in one probe dispatch, each of 256 invocations as in `probe.comp`.
-const PROBE_GROUPS: u32 = 16;
-/// Invocations in one probe dispatch.
-pub(super) const PROBE_INVOCATIONS: f64 = 4096.0;
-/// Minimum estimate difference, in seconds, for a probe to favor the other lane.
+/// Invocations in one workgroup of `probe.comp`.
+const GROUP_INVOCATIONS: u32 = 256;
+/// Most workgroups in one probe dispatch, enough for a 1080p frame.
+const MAX_PROBE_GROUPS: u32 = 8192;
+/// Refreshes a frame may take on the graphics lane before compute is worth using.
+const KEEPS_UP: f64 = 2.0;
+/// Factor by which a lane's estimate must beat the active one.
+const ADVANTAGE: f64 = 1.25;
+/// Minimum estimate difference, in seconds, to return to graphics for its speed.
 const MARGIN: f64 = 0.001;
+/// Refresh interval, in seconds, until [`Selector::set_refresh`].
+const DEFAULT_REFRESH: f64 = 1.0 / 60.0;
 /// Balance, in seconds, that a switch needs when none happened lately.
 const SWITCH_COST: f64 = 0.01;
 /// Highest balance, in seconds, that repeated switches raise the cost to.
-const MAX_SWITCH_COST: f64 = 0.64;
+const MAX_SWITCH_COST: f64 = 1.6;
 /// Time in which a raised switch cost halves.
 const COST_HALF_LIFE: Duration = Duration::from_secs(30);
 /// Weight of a new frame in the smoothed work per frame.
@@ -81,6 +91,18 @@ pub(super) fn elapsed(device: &Device, lane: usize, from: u64, to: u64) -> Durat
     Duration::try_from_secs_f64(seconds).unwrap_or_default()
 }
 
+/// Workgroups that cover `work` pixels, within the probe's range.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to the probe's workgroup range"
+)]
+fn probe_groups(work: f64) -> u32 {
+    (work / f64::from(GROUP_INVOCATIONS))
+        .ceil()
+        .clamp(1.0, f64::from(MAX_PROBE_GROUPS)) as u32
+}
+
 /// Lane estimates and the switching decision; holds no Vulkan handles.
 #[derive(Debug)]
 pub(super) struct Selector {
@@ -94,6 +116,10 @@ pub(super) struct Selector {
     recent: (f64, u32),
     /// Pixels drawn per frame, smoothed.
     work: f64,
+    /// The graphics lane, preferred while it keeps up.
+    graphics: usize,
+    /// The shortest refresh interval among the outputs, in seconds.
+    refresh: f64,
     /// Seconds by which recent probes of the other lane cleared the bar for a switch, less
     /// those by which they missed it; never negative.
     balance: f64,
@@ -102,11 +128,14 @@ pub(super) struct Selector {
 }
 
 impl Selector {
-    /// Starts on `initial` of `lanes` lanes; only two lanes switch.
-    pub(super) fn new(lanes: usize, initial: usize) -> Self {
+    /// Starts on the `graphics` lane of `lanes` lanes; only two lanes switch.
+    pub(super) fn new(lanes: usize, graphics: usize) -> Self {
+        let graphics = graphics.min(lanes.saturating_sub(1));
         Self {
             lanes,
-            active: initial.min(lanes.saturating_sub(1)),
+            active: graphics,
+            graphics,
+            refresh: DEFAULT_REFRESH,
             forced: None,
             estimates: [None; 2],
             recent: (0.0, 0),
@@ -114,6 +143,10 @@ impl Selector {
             balance: 0.0,
             switched: None,
         }
+    }
+    /// Sets the shortest refresh interval among the outputs frames are drawn for.
+    pub(super) fn set_refresh(&mut self, interval: Duration) {
+        self.refresh = interval.as_secs_f64();
     }
     /// The lane the next frame uses.
     pub(super) fn active(&self) -> usize {
@@ -153,8 +186,7 @@ impl Selector {
         if self.probe_lane() != Some(lane) {
             return None;
         }
-        let predicted =
-            wait.as_secs_f64() + execution.as_secs_f64() / PROBE_INVOCATIONS * self.work;
+        let predicted = (wait + execution).as_secs_f64();
         let candidate = blend(self.estimates[lane], predicted, PROBE_WEIGHT);
         self.estimates[lane] = Some(candidate);
         let (seconds, frames) = std::mem::take(&mut self.recent);
@@ -163,7 +195,7 @@ impl Selector {
         // Without a frame since the previous probe there is nothing new to compare.
         let active = finished.into_iter().chain(pending).reduce(f64::max)?;
         self.estimates[self.active] = Some(active);
-        let excess = active - (candidate * 2.0).max(candidate + MARGIN);
+        let excess = self.excess(active, candidate);
         let cost = self.switch_cost(now);
         // One probe pays at most half the cost, so a lone outlier never switches lanes.
         self.balance = (self.balance + excess.min(cost / 2.0)).max(0.0);
@@ -175,12 +207,26 @@ impl Selector {
         self.switched = Some((now, (cost * 2.0).min(MAX_SWITCH_COST)));
         Some(lane)
     }
+    /// Seconds by which a frame estimate of `candidate` for the inactive lane clears the bar
+    /// for a switch, given `active` for the lane in use; negative when it misses.
+    fn excess(&self, active: f64, candidate: f64) -> f64 {
+        let limit = self.refresh * KEEPS_UP;
+        if self.active == self.graphics {
+            return active - (candidate * ADVANTAGE).max(limit);
+        }
+        let faster = active - (candidate * ADVANTAGE).max(candidate + MARGIN);
+        faster.max(limit - candidate)
+    }
     /// The balance a switch needs at `now`.
     fn switch_cost(&self, now: Instant) -> f64 {
         self.switched.map_or(SWITCH_COST, |(switched, raised)| {
             let age = now.saturating_duration_since(switched).as_secs_f64();
             (raised * (-age / COST_HALF_LIFE.as_secs_f64()).exp2()).max(SWITCH_COST)
         })
+    }
+    /// Pixels a recent frame drew.
+    pub(super) fn work(&self) -> f64 {
+        self.work
     }
     /// The latest estimates in seconds, for diagnostics.
     pub(super) fn estimates(&self) -> [Option<f64>; 2] {
@@ -275,11 +321,6 @@ impl Drop for ProbePipeline {
 /// One lane's reusable probe submission.
 pub(super) struct Probe {
     device: Rc<Device>,
-    /// Keeps the pipeline the recorded command buffer binds alive until the probe drops.
-    #[expect(
-        dead_code,
-        reason = "retained for the recorded command buffer, never read"
-    )]
     pipeline: Rc<ProbePipeline>,
     lane: usize,
     pool: vk::CommandPool,
@@ -289,6 +330,7 @@ pub(super) struct Probe {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     descriptors: vk::DescriptorPool,
+    set: vk::DescriptorSet,
     /// Submission time and, with calibrated timestamps, the device clock just before it.
     pending: Option<(Instant, Option<u64>)>,
     /// When the latest probe was submitted.
@@ -296,7 +338,7 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    /// Records the probe once for repeated submission on `lane`, which must have timestamps.
+    /// Creates the probe of `lane`, which must have timestamps.
     #[expect(
         clippy::too_many_lines,
         reason = "RAII ownership of the probe's buffer, descriptors and command stays in one constructor"
@@ -317,11 +359,12 @@ impl Probe {
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
             descriptors: vk::DescriptorPool::null(),
+            set: vk::DescriptorSet::null(),
             pending: None,
             last: None,
         };
         let family = device.lanes[lane].family;
-        let size = u64::from(PROBE_GROUPS) * 256 * 4;
+        let size = u64::from(MAX_PROBE_GROUPS * GROUP_INVOCATIONS) * 4;
         // SAFETY: The buffer is exclusively used by this lane's probe.
         probe.buffer = unsafe {
             device.raw.create_buffer(
@@ -365,7 +408,7 @@ impl Probe {
         }?;
         let layouts = [pipeline.descriptor];
         // SAFETY: Pool and layout are live.
-        let set = unsafe {
+        probe.set = unsafe {
             device.raw.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(probe.descriptors)
@@ -379,7 +422,7 @@ impl Probe {
             .buffer(probe.buffer)
             .range(size)];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(probe.set)
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&info)];
@@ -388,7 +431,9 @@ impl Probe {
         // SAFETY: The pool is created for this lane's queue family.
         probe.pool = unsafe {
             device.raw.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(family),
                 None,
             )
         }?;
@@ -418,62 +463,66 @@ impl Probe {
                 None,
             )
         }?;
-        // SAFETY: The new command buffer is in its initial state.
+        Ok(probe)
+    }
+
+    /// Records a dispatch of `groups` workgroups; no submission may be pending.
+    fn record(&self, groups: u32) -> Result<(), Error> {
+        // SAFETY: The previous submission completed; beginning resets the command buffer.
         unsafe {
-            device
+            self.device
                 .raw
-                .begin_command_buffer(probe.command, &vk::CommandBufferBeginInfo::default())
+                .begin_command_buffer(self.command, &vk::CommandBufferBeginInfo::default())
         }?;
         // SAFETY: Recording outside a render pass; each submission completes before the next.
         unsafe {
-            device
+            self.device
                 .raw
-                .cmd_reset_query_pool(probe.command, probe.query, 0, 2);
+                .cmd_reset_query_pool(self.command, self.query, 0, 2);
         };
         // SAFETY: Slot zero was reset above.
         unsafe {
-            device.raw.cmd_write_timestamp(
-                probe.command,
+            self.device.raw.cmd_write_timestamp(
+                self.command,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
-                probe.query,
+                self.query,
                 0,
             );
         };
         // SAFETY: The pipeline was created on this device.
         unsafe {
-            device.raw.cmd_bind_pipeline(
-                probe.command,
+            self.device.raw.cmd_bind_pipeline(
+                self.command,
                 vk::PipelineBindPoint::COMPUTE,
-                pipeline.pipeline,
+                self.pipeline.pipeline,
             );
         };
         // SAFETY: The set matches the pipeline layout.
         unsafe {
-            device.raw.cmd_bind_descriptor_sets(
-                probe.command,
+            self.device.raw.cmd_bind_descriptor_sets(
+                self.command,
                 vk::PipelineBindPoint::COMPUTE,
-                pipeline.layout,
+                self.pipeline.layout,
                 0,
-                &[set],
+                &[self.set],
                 &[],
             );
         };
         // SAFETY: Every invocation writes inside the bound buffer.
-        unsafe { device.raw.cmd_dispatch(probe.command, PROBE_GROUPS, 1, 1) };
+        unsafe { self.device.raw.cmd_dispatch(self.command, groups, 1, 1) };
         // SAFETY: Slot one was reset above and follows the dispatch.
         unsafe {
-            device.raw.cmd_write_timestamp(
-                probe.command,
+            self.device.raw.cmd_write_timestamp(
+                self.command,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                probe.query,
+                self.query,
                 1,
             );
         };
         // SAFETY: Recording is complete.
-        unsafe { device.raw.end_command_buffer(probe.command) }?;
-        Ok(probe)
+        unsafe { self.device.raw.end_command_buffer(self.command) }?;
+        Ok(())
     }
-
     /// The lane this probe measures.
     pub(super) fn lane(&self) -> usize {
         self.lane
@@ -482,11 +531,12 @@ impl Probe {
     pub(super) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
-    /// Submits the probe unless one is still pending.
-    pub(super) fn submit(&mut self) -> Result<(), Error> {
+    /// Submits a dispatch the size of a frame of `work` pixels unless one is still pending.
+    pub(super) fn submit(&mut self, work: f64) -> Result<(), Error> {
         if self.pending.is_some() {
             return Ok(());
         }
+        self.record(probe_groups(work))?;
         let reference = device_clock(&self.device);
         let commands = [self.command];
         let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
@@ -572,6 +622,7 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const REFRESH: Duration = MS.saturating_mul(6);
 
     /// Two lanes whose frames and probes take fixed times, driven at the probe interval.
     struct Load {
@@ -586,7 +637,11 @@ mod tests {
     impl Load {
         fn new(active: usize, frames: [Duration; 2], probes: [Duration; 2]) -> Self {
             Self {
-                selector: Selector::new(2, active),
+                selector: Selector {
+                    active,
+                    refresh: REFRESH.as_secs_f64(),
+                    ..Selector::new(2, 1)
+                },
                 now: Instant::now(),
                 frames,
                 probes,
@@ -636,57 +691,69 @@ mod tests {
     }
 
     #[test]
-    fn similar_lanes_and_small_gains_keep_the_active_lane() {
-        let minute = Duration::from_secs(60);
-        let (slow, fast) = (Duration::from_micros(900), Duration::from_micros(50));
-        let mut load = Load::new(1, [fast, slow], [fast, slow]);
-        assert_eq!(load.switches(minute), 0, "gain below the margin");
-        let mut load = Load::new(1, [MS * 3, MS * 5], [MS * 3, MS * 5]);
-        assert_eq!(load.switches(minute), 0, "not twice as fast");
-    }
-
-    #[test]
-    fn a_small_gain_switches_once_it_lasts() {
-        let (slow, fast) = (MS * 4, MS);
-        let mut load = Load::new(1, [fast, slow], [fast, slow]);
-        assert_eq!(load.switches(MS * 400), 0);
-        assert_eq!(load.switches(MS * 200), 1);
+    fn graphics_is_kept_while_it_keeps_up() {
+        // Compute looks much faster, but graphics finishes within two refreshes.
+        let mut load = Load::new(1, [MS * 10, MS * 11], [MS * 3, MS * 9]);
         assert_eq!(load.switches(Duration::from_secs(60)), 0);
     }
 
     #[test]
+    fn graphics_is_kept_when_compute_is_about_as_slow() {
+        let mut load = Load::new(1, [MS * 28, MS * 26], [MS * 24, MS * 26]);
+        assert_eq!(load.switches(Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn slow_graphics_frames_move_to_faster_compute_and_stay() {
+        let mut load = Load::new(1, [MS * 18, MS * 26], [MS * 16, MS * 31]);
+        assert_eq!(load.switches(Duration::from_secs(1)), 1);
+        assert_eq!(load.selector.active(), 0);
+        assert_eq!(load.switches(Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn composition_returns_to_graphics_once_it_would_keep_up() {
+        let mut load = Load::new(0, [MS * 10, MS * 10], [MS * 3, MS * 9]);
+        assert_eq!(load.switches(Duration::from_secs(1)), 1);
+        assert_eq!(load.selector.active(), 1);
+        assert_eq!(load.switches(Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn slower_displays_tolerate_slower_graphics_frames() {
+        let mut load = Load::new(1, [MS * 10, MS * 26], [MS * 10, MS * 26]);
+        load.selector.set_refresh(Duration::from_micros(16_667));
+        assert_eq!(load.switches(Duration::from_secs(60)), 0);
+        load.selector.set_refresh(REFRESH);
+        assert_eq!(load.switches(Duration::from_secs(1)), 1);
+    }
+
+    #[test]
     fn lanes_that_only_look_better_unused_settle() {
-        // Probes of either lane promise 1 ms, but frames on both take 6 ms.
-        let mut load = Load::new(1, [MS * 6; 2], [MS; 2]);
+        // Probes of either lane promise 1 ms, but frames on both take 20 ms.
+        let mut load = Load::new(1, [MS * 20; 2], [MS; 2]);
         let first = load.switches(Duration::from_secs(10));
         assert!((1..=6).contains(&first), "{first} switches in 10 s");
         let minute = load.switches(Duration::from_secs(60));
         assert!(minute <= 6, "{minute} switches per minute");
         // The raised cost still lets a starved lane go within a second.
         let active = load.selector.active();
-        load.frames[active] = MS * 120;
+        load.frames[active] = MS * 180;
         load.frames[1 - active] = MS;
         assert_eq!(load.switches(Duration::from_secs(1)), 1);
         // It fades, so a later load is answered as quickly as the first one.
         load.now += COST_HALF_LIFE * 10;
         let active = load.selector.active();
         load.frames[active] = MS * 60;
-        assert_eq!(load.step(), None);
-        assert_eq!(load.step(), Some(1 - active));
+        assert_eq!(load.switches(PROBE_INTERVAL * 2), 1);
     }
 
     #[test]
-    fn probe_execution_scales_with_frame_work_to_reveal_starved_compute() {
-        let mut selector = Selector::new(2, 1);
-        for _ in 0..16 {
-            selector.observe_frame(1, MS * 7, DEFAULT_WORK);
-        }
-        // 0.25 ms for 4096 invocations predicts over 100 ms for a 1080p frame.
-        let (wait, execution) = (Duration::from_micros(40), Duration::from_micros(250));
-        let switched = selector.observe_probe(Instant::now(), 0, wait, execution, None);
-        assert_eq!(switched, None);
-        let estimate = selector.estimates()[0].expect("probed");
-        assert!(estimate > 0.1, "{estimate}");
+    fn probes_have_the_size_of_recent_frames() {
+        assert_eq!(probe_groups(0.0), 1);
+        assert_eq!(probe_groups(1280.0 * 900.0), 4500);
+        assert_eq!(probe_groups(DEFAULT_WORK), 8100);
+        assert_eq!(probe_groups(3840.0 * 2160.0), MAX_PROBE_GROUPS);
     }
 
     #[test]

@@ -225,7 +225,7 @@ impl Engine {
         };
         // Adaptive devices start on the graphics lane, which costs less GPU time when the
         // graphics queue is not saturated.
-        let initial = device.lane_of(Composition::Graphics).unwrap_or(0);
+        let graphics = device.lane_of(Composition::Graphics).unwrap_or(0);
         Ok(Self {
             flights: Vec::new(),
             capture_flights: Vec::new(),
@@ -235,7 +235,7 @@ impl Engine {
             capture_created: 0,
             slots: 2,
             background_next_draw: false,
-            selector: adaptive::Selector::new(if probes.is_empty() { 1 } else { lanes }, initial),
+            selector: adaptive::Selector::new(if probes.is_empty() { 1 } else { lanes }, graphics),
             probes,
             dma_cache: Vec::new(),
             submit_scratch: SubmitScratch::default(),
@@ -298,6 +298,9 @@ impl Engine {
         } else {
             Err(Error::WrongDevice)
         }
+    }
+    pub(super) fn set_refresh_interval(&mut self, interval: std::time::Duration) {
+        self.selector.set_refresh(interval);
     }
     /// Retires completed submissions and lets an adaptive device switch lanes, so a later
     /// [`Self::has_capacity`] answers for the lane the next frame uses.
@@ -412,7 +415,7 @@ impl Engine {
         {
             return Ok(());
         }
-        probe.submit()
+        probe.submit(self.selector.work())
     }
     pub(super) fn has_capacity(&self) -> bool {
         self.available_slots() > 0

@@ -412,6 +412,14 @@ fn present_vblank_feedback(
 
 impl crate::backend::drm::NativeBackend {
     fn retire_submissions(&mut self) -> Result<()> {
+        if let Some(interval) = self
+            .outputs
+            .iter()
+            .map(|output| output.schedule.interval())
+            .min()
+        {
+            self.renderer.set_refresh_interval(interval);
+        }
         if !self.renderer.is_idle() {
             self.renderer.reap().context("retire Vulkan submissions")?;
         }
