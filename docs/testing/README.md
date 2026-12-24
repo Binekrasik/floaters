@@ -49,6 +49,7 @@ Scripts share the `tests/smoke/harness` package, and add `tests/smoke` to the im
 | `harness.headless` | `Compositor`: Floaters on its headless backend with simulated outputs. `Settings` and `rule` change those outputs |
 | `harness.ipc` | Requests and configuration subscriptions over the private IPC socket |
 | `harness.bus` | A private D-Bus session bus |
+| `harness.logind` | A fake logind on a bus of its own, with a session to lock and a lid |
 | `harness.logs` | The check for Vulkan validation errors and panics, and Xwayland's display |
 | `harness.keys`, `harness.shell`, `harness.pixels`, `harness.process` | Input codes, taskbar geometry, capture comparison, stopping process groups |
 
@@ -57,10 +58,12 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | Script | What it verifies | Key dependencies |
 | --- | --- | --- |
 | `tests/smoke/windows/visual.py` | End-to-end window controls, snapping, fullscreen, workspaces, Alt+Tab, resize, shell launch/recovery, Vulkan validation | `cage`, `grim`, `zenity` |
+| `tests/smoke/windows/workspaces.py` | Workspace shortcuts, creation and removal; three-finger swipes on a touchpad and a touchscreen, measured in captures while held, turned back, let go and caught; the overview's cards, strip and add button; `--scale` scales the first output | Vulkan render node, Pillow, GTK 3 |
 | `tests/smoke/shell/alt_tab.py` | Switcher acrylic chrome, live blur reload, Wayland/X11/minimized previews, shell crash fallback, switcher-only mode | `cage`, `grim`, Xwayland, Pillow, GTK 3 |
 | `tests/smoke/shell/layer_blur.py` | Live `[layer_blur]` reload, shell transparency, and tint math with Vulkan validation | `cage`, `grim`, Pillow |
 | `tests/smoke/outputs/configuration.py` | Live config IPC, slider previews, owner loss, rename-over edits, managed saves, `--supervisor` recovery | `cage`, `grim` |
 | `tests/smoke/outputs/output_config.py` | Headless multi-output `config.outputs`, layout validation, confirmation trials, rotation, overscan, VRR, ICC profiles, capture | Vulkan render node, Pillow |
+| `tests/smoke/outputs/lid.py` | A simulated laptop's screen following its lid: docked, alone, closed before startup, with settings saved or a trial running meanwhile, and forged signals | Vulkan render node, `dbus-broker-launch`, GI |
 | `tests/smoke/outputs/output_scale.py` | Headless fractional scaling: refused fractional-pixel scales, scaled layout and capture size, `wp_fractional_scale_v1` / `wl_surface.enter` traffic, a client buffer drawn 1:1, an X11 client's outputs, DPI, 1:1 drawing and pointer input, and the shell on a scaled output; `--scale` picks the scale (default 1.5) | Vulkan render node, Xwayland, `xprop`, Pillow, GTK 3 |
 | `tests/smoke/shell/battery.py` | Taskbar battery indicator at regular and compact heights against a fake UPower and power profile service on a private system bus: placement, charge and profile changes, removal | Vulkan render node, `dbus-broker-launch`, GI, Pillow |
 | `tests/smoke/shell/sound.py` | Volume and microphone indicators, volume keys, volume slider, sound panel, server restart, against a private PipeWire with null devices | Vulkan render node, `dbus-broker-launch`, `pipewire`, `wireplumber`, `pipewire-pulse`, `pactl`, Pillow |

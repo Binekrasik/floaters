@@ -44,7 +44,7 @@ border_inactive = [0.2, 0.2, 0.2, 1.0]
 All animation and decoration color fields reload live:
 
 - **Colors** (`[decorations]`): Four floats in `[0.0, 1.0]`. `title_*` fill the title bar and need opaque alpha `1.0`; `border_*` color the outline drawn over the window's outermost pixels and may be translucent. The defaults are ThornyUI's dark title bar and a solid `#333333` outline. Maximized and fullscreen windows have no outline.
-- **Animations** (`[animations]`): `duration_scale` is in `[0.0, 2.0]` (`0.0` disables transitions; effective duration caps at 600 ms). `curve` takes four cubic-bezier control points in `[0.0, 1.0]`. Changing animation settings finishes running transitions immediately.
+- **Animations** (`[animations]`): `duration_scale` is in `[0.0, 2.0]` (`0.0` disables transitions; effective duration caps at 600 ms). It also scales workspace switches and the overview. `curve` takes four cubic-bezier control points in `[0.0, 1.0]`. Changing animation settings finishes running transitions immediately.
 
 ## Layer blur
 
@@ -92,6 +92,7 @@ hdr = false
 - `vrr`: Enables CRTC `VRR_ENABLED` on VRR-capable connectors (frame scheduling keeps fixed-refresh deadlines so VRR waits for late frames). Temporarily disabled during modesets and re-enabled 1 second after the first frame.
 - `color_profile`: Absolute path to an ICC profile (up to 4 MiB). Loads its `vcgt` gamma calibration curves into the CRTC legacy gamma table; omitting it loads a linear ramp. `config.outputs` lists up to 64 profiles found in `$XDG_DATA_HOME/icc`, `/usr/local/share/color/icc`, and `/usr/share/color/icc`.
 - **Layout validity.** At least 1 and at most 16 enabled outputs, no overlaps, and every enabled output must share at least 64 logical pixels of edge with another (`invalid_layout` otherwise). `primary` must be enabled and at `[0, 0]` (`invalid_primary` otherwise).
+- **Laptop lid.** A closed lid turns built-in screens off without changing these settings, even when none stays on; see [desktop.md](desktop.md#closing-a-laptops-lid).
 
 ### Live vs. confirmed display trials
 

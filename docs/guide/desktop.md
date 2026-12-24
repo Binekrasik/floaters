@@ -41,6 +41,24 @@ Useful launch options:
 - Dragging a window to an output edge or corner shows a frosted tiling indicator beneath the window (10 px rounded corners, 200 ms morph/retract, using `[layer_blur]` settings). Snapped windows report all four edges as tiled so CSD clients drop rounded corners.
 - Interactive move/resize cancels on session pause, nested focus loss, or window unmap, releasing buttons, popups, and drag-and-drop transfers.
 
+### Workspaces and the overview
+
+Workspaces form a row that all outputs switch together. There is one at first, and no limit.
+
+- `Super+Shift+Left` and `Super+Shift+Right` go to the neighbouring workspace. Past either end they create one, unless the workspace at that end is still empty.
+- A workspace disappears when its last window closes. If it is the current one, its left neighbour takes its place after a quarter of a second, or the right one if there is none; an application that replaces its window within that time stays where it is. A new workspace stays empty for as long as you are on it.
+- `Super+Shift+Tab` opens the overview. Every output shows its windows of the current workspace as cards, like the ones of [Alt+Tab](#alttab-switcher), above a strip with all workspaces and a **+** button that creates one and switches to it.
+
+In the overview, clicking a card switches to its window, its close button closes it, and clicking a workspace goes there. The strip scrolls with the wheel, two fingers on a touchpad, or by dragging it on a touchscreen. The arrow keys and `Tab` move between cards, `Enter` picks one, `Delete` closes it, the workspace shortcuts keep working, and `Escape` or a click beside the cards closes the overview.
+
+Three fingers on a touchpad or a touchscreen do the same: sideways between workspaces, up to open the overview and down to close it. The desktop follows the fingers, so it stops, turns back and can be caught again as they do. Lifting them lets it go to where it was heading: a quick flick is enough, and a slow swipe has to pass the middle. On a touchscreen the desktop stays right under the fingers, and an application that already got their touches has them cancelled.
+
+### Closing a laptop's lid
+
+Closing the lid turns the built-in screen off (any `eDP`, `LVDS` or `DSI` output) and moves its windows to the other outputs. Opening it brings the screen back with its settings. This doesn't change the configuration: display settings still list the screen as enabled while the lid is closed. An unconfirmed display trial reverts, as when a monitor is unplugged.
+
+logind reports the lid, and libinput does too. Whether the laptop also goes to sleep is up to logind, which by default suspends it unless another monitor is connected; see `HandleLidSwitch` in `logind.conf(5)`.
+
 ### Window animations
 
 Default transitions use `cubic-bezier(0.143, 0.737, 0.397, 1)` on a monotonic clock:

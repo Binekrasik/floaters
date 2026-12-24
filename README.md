@@ -7,7 +7,7 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 - **Backends.** Native DRM/KMS + GBM + Vulkan on a local VT, nested Wayland WSI inside another compositor, and headless Vulkan for testing.
 - **Vulkan composition.** Adaptive compute and graphics composition, explicit synchronization (`linux-drm-syncobj-v1`), `fifo-v1`, `commit-timing-v1`, `wp_tearing_control_v1`, `wp_viewporter`, hardware cursor fast path, VRR, and per-output ICC gamma calibration.
 - **Fractional scaling.** Per-output scales in 1/120 steps from 1 to 3 that divide the mode into whole logical pixels, `wp_fractional_scale_v1` with `wl_surface` output enter/leave and preferred buffer scale, so clients draw 1:1 at 1.25, 1.5 or 4/3. Xwayland works in physical pixels at the largest output scale with `Xft.dpi` to match, so X11 windows draw 1:1 too; X11 apps that ignore the DPI draw at 1x and look smaller but sharp.
-- **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, tiles that resize together and swap by dragging, workspaces, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
+- **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, tiles that resize together and swap by dragging, workspaces that come and go with their windows, three-finger swipes, a workspace overview, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
 - **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), volume, microphone and battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
 - **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L` or `loginctl lock-session`. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/guide/desktop.md#session-lock).
@@ -80,7 +80,9 @@ sudo ./packaging/portal/install.sh
 | Scroll on the taskbar's speaker or microphone icon | Change that device's volume by 2% (`--shell`) |
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |
 | `Super+Left` / `Right` / `Up` / `Down` | Snap, maximize, restore, or minimize |
-| `Ctrl+Super+Left` / `Right` | Switch workspace |
+| `Super+Shift+Left` / `Right`, or `Ctrl+Super+Left` / `Right` | Switch workspace, or create one past the last |
+| `Super+Shift+Tab` | Open or close the [workspace overview](docs/guide/desktop.md#workspaces-and-the-overview) |
+| Three fingers sideways / up / down on a touchpad or touchscreen | Move between workspaces / open the overview / close it |
 | `Super+L` | Lock the session |
 | `Super+D` | Show the desktop, or bring its windows back if none was opened or restored since |
 | `Super+Shift+S` | Take a screenshot (clipboard and `~/Pictures/Screenshots`) |
@@ -125,6 +127,6 @@ Programs live in `apps/`, the libraries they share in `crates/`, and developer t
 
 ## Current gaps
 
-- **Window management.** Snap Assist, Task View, Aero Shake, rounded shadow masks, and primary-selection / cross-protocol X11 drag-and-drop. With outputs at different scales, X11 windows on the lower-scale ones are downscaled, since X11 has a single scale.
+- **Window management.** Snap Assist, moving windows between workspaces, Aero Shake, rounded shadow masks, and primary-selection / cross-protocol X11 drag-and-drop. With outputs at different scales, X11 windows on the lower-scale ones are downscaled, since X11 has a single scale.
 - **Planned Wayland protocols.** `zwp_text_input_manager_v3`, `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`, `wp_color_manager_v1`, `xdg_toplevel_tag_manager_v1`, and `wp_content_type_manager_v1`. The experimental `xx_fractional_scale_v2` isn't offered: it moves every coordinate of a surface into its own scaled space (input regions, window geometry, configures, pointer events), which Smithay's surface handling doesn't support, and no toolkit implements it yet.
 - **Hardware validation.** Physical input-to-photon measurements, multi-display hotplug and suspend/resume acceptance across more GPUs, and long-run Vulkan resource stress testing.

@@ -16,9 +16,23 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Restore from maximized | 250 ms | Stay opaque; return to floating bounds along the shared curve |
 | Snap / fullscreen | 200 ms | Shared curve for geometry, 83 ms fade if opacity changes |
 | Tile swap, or a dragged tile returning | 200 ms | Shared curve for geometry |
+| Workspace switch | 300 ms | Slide the workspaces sideways along the shared curve; set by `WORKSPACE_SWITCH_DURATION` in [`animation/workspaces.rs`](../../apps/compositor/src/animation/workspaces.rs) |
+| Overview open / close | 300 ms | Move windows between their places and their cards; the strip rises from the bottom edge |
+| Overview cards rearranging | 200 ms | Shared curve for card geometry |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |
 
 Wayland popups, X11 menus, tooltips, notifications, shell layers, and recovery prompts do not use window animations. Animation timers stop when no transitions are active.
+
+## Gestures
+
+A three-finger swipe doesn't start an animation. The workspace slide and the overview each have one position, and both drawing and hit testing read it. While fingers hold it they set it directly, one touch event at a time, and no timer runs. When they lift, the same position glides to its target along the shared curve in the duration above. Touching again takes hold of it wherever it is.
+
+- **Axis.** The first 8 touchpad units or 12 logical pixels decide between sideways and vertical. The position starts moving from there, so nothing jumps.
+- **Distance.** A workspace is 400 of libinput's unaccelerated units on a touchpad and the output's width on a touchscreen. The overview is 300 units, or 35% of the output's height.
+- **Release.** The position is projected 150 ms ahead at the fingers' speed over the last 100 ms. The slide goes to the nearest workspace of that, at most one away, and the overview to the nearer of open and closed.
+- **Ends.** A swipe past the last workspace shows the one it would create. Where none can be created, the view resists instead.
+
+With animations disabled, everything still follows the fingers and then jumps to its target.
 
 ## Maximize, restore, and resize content handling
 
