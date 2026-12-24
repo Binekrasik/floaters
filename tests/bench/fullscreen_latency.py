@@ -18,6 +18,9 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from baseline_165hz import parse_frame_line, parse_kv_line
+from harness.headless import Settings, rule
+from harness.ipc import request as ipc_request
+from harness.keys import KEY_ENTER
 from latency import REPOSITORY, Session, VirtualMouse, distribution, match_endpoint, match_response, workload_counts
 
 PROBE_TITLE = "Floaters fullscreen latency probe"
@@ -42,7 +45,7 @@ def took_path(path, flags):
 
 
 def finish_sample(row, response, endpoint, rehearsal=False):
-    """Classifies one answered movement. A rehearsal has no KMS, so only its timestamps count."""
+    """Classifies one answered movement. A rehearsal has no hardware timestamps."""
     row = row | {"response": response, "endpoint": endpoint}
     if endpoint["event"] == "discarded":
         return row | {"status": "discarded"}
@@ -52,8 +55,8 @@ def finish_sample(row, response, endpoint, rehearsal=False):
         hardware = HW_CLOCK | HW_COMPLETION
         if endpoint["flags"] & hardware != hardware:
             return row | {"status": "no_hardware_timestamp"}
-        if not took_path(row["path"], endpoint["flags"]):
-            return row | {"status": "wrong_path"}
+    if not took_path(row["path"], endpoint["flags"]):
+        return row | {"status": "wrong_path"}
     return row | {"status": "ok",
                   "end_to_end_ms": (endpoint["presented_ns"] - row["injected_ns"]) / 1e6,
                   "input_to_client_ms": (response["received_ns"] - row["injected_ns"]) / 1e6,
@@ -61,7 +64,7 @@ def finish_sample(row, response, endpoint, rehearsal=False):
                   "commit_to_flip_ms": (endpoint["presented_ns"] - response["commit_requested_ns"]) / 1e6}
 
 
-def join_frame(row, frames, rehearsal=False):
+def join_frame(row, frames):
     """Adds the compositor's stages from the traced frame whose flip the feedback reported.
 
     Both sides carry the same page-flip timestamp; the trace truncates it to microseconds.
@@ -73,10 +76,12 @@ def join_frame(row, frames, rehearsal=False):
     if frame is None or frame["commit_us"] is None or frame["render_us"] is None:
         return row
     row = row | {"frame": frame}
-    if not rehearsal and (frame["scanout"] == "direct") != (row["path"] == "direct"):
+    if (frame["scanout"] == "direct") != (row["path"] == "direct"):
         # The buffer can also sit on an overlay plane above a composited primary plane.
         return row | {"status": "wrong_path"}
-    return row | {"commit_to_scene_ms": frame["sample_at_us"] / 1e3 - row["response"]["commit_requested_ns"] / 1e6,
+    commit_at_ms = (frame["sample_at_us"] + frame["commit_us"]) / 1e3
+    return row | {"input_to_kms_ms": commit_at_ms - row["injected_ns"] / 1e6,
+                  "commit_to_scene_ms": frame["sample_at_us"] / 1e3 - row["response"]["commit_requested_ns"] / 1e6,
                   "scene_to_rendered_ms": frame["render_us"] / 1e3,
                   "rendered_to_kms_ms": (frame["commit_us"] - frame["render_us"]) / 1e3,
                   "kms_to_flip_ms": (frame["flip_us"] - frame["commit_us"]) / 1e3}
@@ -105,7 +110,7 @@ def summarize(rows):
         summary[phase] = dict(attempted=len(samples), successful=len(good),
                               statuses=dict(Counter(row["status"] for row in samples)),
                               traced=sum("frame" in row for row in good))
-        for key in ("end_to_end_ms", "commit_to_flip_ms", *STAGES):
+        for key in ("end_to_end_ms", "input_to_kms_ms", "commit_to_flip_ms", *STAGES):
             summary[phase][key] = distribution([row[key] for row in good if key in row])
         summary[phase]["gpu_ms"] = distribution([row["frame"]["gpu_us"] / 1e3 for row in good
                                                  if row.get("frame", {}).get("gpu_us") is not None])
@@ -114,14 +119,16 @@ def summarize(rows):
 
 def render_table(summary):
     def cell(value):
-        return "-" if value is None else f"{value:.2f}"
+        return "-" if value is None else f"{value:.3f}"
 
-    lines = [f"{'end to end (ms)':<20}{'ok':>10}" + "".join(f"{name:>9}" for name in ("median", "p95", "p99", "worst"))]
-    for phase, result in summary.items():
-        spread = result["end_to_end_ms"]
-        lines.append(f"{phase:<20}{result['successful']:>6}/{result['attempted']:<3}"
-                     + "".join(f"{cell(spread[name]):>9}" for name in ("median", "p95", "p99", "worst")))
-    lines += ["", f"{'median stage (ms)':<20}" + "".join(f"{phase:>21}" for phase in summary)]
+    lines = []
+    for title, key in (("end to end (ms)", "end_to_end_ms"), ("input -> KMS (ms)", "input_to_kms_ms")):
+        lines.append(f"{title:<20}{'ok':>10}" + "".join(f"{name:>9}" for name in ("median", "p95", "p99", "worst")))
+        for phase, result in summary.items():
+            lines.append(f"{phase:<20}{result['successful']:>6}/{result['attempted']:<3}"
+                         + "".join(f"{cell(result[key][name]):>9}" for name in ("median", "p95", "p99", "worst")))
+        lines.append("")
+    lines += [f"{'median stage (ms)':<20}" + "".join(f"{phase:>21}" for phase in summary)]
     for key, label in STAGES.items():
         lines.append(f"{label:<20}" + "".join(f"{cell(result[key]['median']):>21}" for result in summary.values()))
     return "\n".join(lines)
@@ -167,6 +174,60 @@ class CompositorLog:
                               check=False).stdout.decode(errors="replace")
 
 
+class RehearsalOutput:
+    """What the harness's `Settings` needs to change the output of a rehearsal's compositor."""
+
+    def __init__(self, session, ipc):
+        self.session = session
+        self.socket = ipc
+
+    def request(self, command, version=1):
+        return ipc_request(self.socket, command, version)
+
+    def wait_for(self, check, what, timeout=10):
+        return self.session.wait(check, what, timeout)
+
+    def key(self, code):
+        for pressed in (True, False):
+            self.session.request(dict(type="test_input", event=dict(type="key", code=code, pressed=pressed)))
+
+    def enable_vrr(self):
+        identity = self.request({"type": "config.outputs"}, version=2)["result"]["outputs"][0]["identity"]
+        rules = [rule(identity, vrr=True)]
+        settings = Settings(self)
+
+        def trial():
+            # Startup work may still own the configuration.
+            request = settings.apply(rules)
+            return request if settings.wait(request, {"trial", "rejected"})["state"] == "trial" else None
+
+        try:
+            request = self.wait_for(trial, "variable refresh trial")
+            self.wait_for(lambda: not settings.status(request)["awaiting_presentation"], "card presented")
+            self.key(KEY_ENTER)
+            if settings.wait(request, {"committed", "reverted"})["state"] != "committed":
+                raise RuntimeError("the simulated output refused variable refresh")
+        finally:
+            settings.close()
+
+
+class InputSocket:
+    """The headless compositor's test input, one connection for the whole run like a mouse's device node."""
+
+    def __init__(self, path):
+        self.connection = socket.socket(socket.AF_UNIX)
+        self.connection.connect(str(path))
+
+    def move(self, x, y):
+        message = json.dumps(dict(type="motion", x=x, y=y)).encode() + b"\n"
+        started_ns = time.monotonic_ns()
+        self.connection.sendall(message)
+        return started_ns, time.monotonic_ns()
+
+    def close(self):
+        self.connection.close()
+
+
 class Runner:
     def __init__(self, session, binaries, args, metadata):
         self.session = session
@@ -175,6 +236,7 @@ class Runner:
         self.metadata = metadata
         self.rng = random.Random(args.seed)
         self.mouse = None
+        self.input = None
         self.log = None
         self.output = None
         self.position = None
@@ -186,10 +248,22 @@ class Runner:
         log_path = self.args.compositor_log
         if self.args.rehearse:
             log_path = session.artifacts / "compositor.log"
-            session.launch("compositor", [str(self.binaries / "floaters"), "--backend", "headless",
-                           "--headless-output", self.args.rehearse, "--socket", session.display, "--test-input",
-                           "--no-xwayland", "--safe-mode", "--frame-trace"])
+            home = session.runtime / "home"
+            input_socket = session.runtime / "input"
+            floaters = self.args.floaters or self.binaries / "floaters"
+            session.launch("compositor", [str(floaters), "--backend", "headless",
+                           "--headless-output", f"{self.args.rehearse};vrr;direct-scanout",
+                           "--headless-output", "1920x1080@72;cursor-plane", "--shell", "--socket", session.display, "--test-input", "--input-socket", str(input_socket),
+                           "--config", str(home / "config.toml"), "--no-xwayland", "--frame-trace"],
+                           {"XDG_CONFIG_HOME": str(home / "config"), "XDG_STATE_HOME": str(home / "state")})
         session.wait(ipc.exists, f"no Floaters IPC socket at {ipc}")
+        if self.args.rehearse:
+            if not self.args.fixed_refresh:
+                RehearsalOutput(session, ipc).enable_vrr()
+            self.input = InputSocket(session.wait(lambda: input_socket.exists() and input_socket, "input socket"))
+            for index in range(self.args.windows):
+                session.launch(f"window-{index}", [str(self.binaries / "latency-probe")])
+            session.wait(lambda: len(session.snapshot()["windows"]) == self.args.windows, "the idle windows")
         process = compositor_process(ipc)
         self.metadata["compositor"] = process
         self.log = CompositorLog(log_path, process["pid"])
@@ -211,8 +285,7 @@ class Runner:
             # The kernel drops a mouse report that changes nothing; the test input would deliver it.
             now = time.monotonic_ns()
             return now, now
-        return self.session.request(dict(type="test_input", event=dict(type="motion", x=position[0], y=position[1])),
-                                    injected=True)
+        return self.input.move(*position)
 
     def sample(self, probe, token, path, phase, index):
         session = self.session
@@ -304,8 +377,7 @@ class Runner:
         window["end_ns"] = time.monotonic_ns()
         session.stop(name)
         good = sum(row["status"] == "ok" for row in self.rows if row["phase"] == phase)
-        accepted = "answered" if self.args.rehearse else "on the expected path"
-        print(f"{phase}: {good}/{self.args.samples} samples {accepted}", flush=True)
+        print(f"{phase}: {good}/{self.args.samples} samples on the expected path", flush=True)
 
     def start_load(self):
         """Starts the load without a window: a covered one stops getting frames and stalls the load."""
@@ -338,8 +410,9 @@ class Runner:
                     raise RuntimeError(f"the {self.args.load} load made no progress under the {path} probe")
 
     def close(self):
-        if self.mouse:
-            self.mouse.close()
+        for device in (self.mouse, self.input):
+            if device:
+                device.close()
 
 
 def parse_arguments():
@@ -353,20 +426,27 @@ def parse_arguments():
     parser.add_argument("--layers", type=int, default=32)
     parser.add_argument("--size", type=int, default=4096)
     parser.add_argument("--samples", type=int, default=200, help="Measured movements per phase")
-    parser.add_argument("--dwell", type=float, default=.02,
-                        help="Shortest idle time between movements, seconds; up to two refreshes are added")
+    parser.add_argument("--dwell", type=float,
+                        help="Shortest idle time between movements, seconds; up to two refreshes are added. "
+                             "Defaults to .02, or in a rehearsal to .0065, which at 165 Hz keeps movements within "
+                             "the time a variable refresh display waits for a frame")
     parser.add_argument("--warmup", type=float, default=2)
     parser.add_argument("--timeout", type=float, default=3, help="Bound on each response, seconds")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--compositor-log", type=Path,
                         help="File the compositor's stderr goes to; defaults to its process's user journal")
     parser.add_argument("--rehearse", nargs="?", const="1920x1080@165", metavar="WxH@HZ",
-                        help="Check the pipeline on a private headless compositor. Both paths composite there, "
-                             "so the numbers are not a baseline")
+                        help="Measure on a private headless compositor whose output simulates variable refresh and "
+                             "a primary plane. This covers Floaters and the client, but no KMS or display time")
+    parser.add_argument("--fixed-refresh", action="store_true", help="Rehearse without variable refresh")
+    parser.add_argument("--windows", type=int, default=6, help="Idle windows behind the rehearsed client")
+    parser.add_argument("--floaters", type=Path, help="Compositor binary to rehearse with, to compare builds")
     parser.add_argument("--artifacts", type=Path, help="New directory; defaults to .notes/fullscreen-latency/<timestamp>")
     parser.add_argument("--debug", action="store_true", help="Use debug binaries; unsuitable for performance comparisons")
     parser.add_argument("--validation", action="store_true", help="Enable Vulkan validation in the processes started here")
     args = parser.parse_args()
+    if args.dwell is None:
+        args.dwell = .0065 if args.rehearse else .02
     if not 1 <= args.samples <= 10000 or not 1 <= args.layers <= 1024 or not 64 <= args.size <= 8192:
         parser.error("samples must be 1..10000, layers 1..1024 and size 64..8192")
     if any(not math.isfinite(value) for value in (args.dwell, args.warmup, args.timeout)) or not (
@@ -389,7 +469,7 @@ def main():
     parser, args = parse_arguments()
     binaries = REPOSITORY / "target" / ("debug" if args.debug else "release")
     required = ["latency-fullscreen", *(["latency-load"] if args.load != "none" else []),
-                *(["floaters"] if args.rehearse else [])]
+                *(["floaters", "floaters-shell", "latency-probe"] if args.rehearse else [])]
     if any(not (binaries / name).is_file() for name in required):
         parser.error("build first: cargo build --release --locked --workspace --bins")
     artifacts = (args.artifacts or REPOSITORY / ".notes" / "fullscreen-latency" /
@@ -424,7 +504,7 @@ def main():
         finally:
             session.close()
     frames, _ = parse_compositor_log(log_text, runner.output["name"]) if runner.output else ({}, None)
-    rows = [join_frame(row, frames, bool(args.rehearse)) for row in runner.rows]
+    rows = [join_frame(row, frames) for row in runner.rows]
     logs = "\n".join(path.read_text(errors="replace") for path in artifacts.glob("*.log"))
     metadata["diagnostic_errors"] = re.findall(r"[^\n]*(?:Validation Error|VUID-|panicked at)[^\n]*", logs)
     if metadata["diagnostic_errors"]:
@@ -444,7 +524,7 @@ def main():
             print("No compositor stages: start Floaters with --frame-trace, and pass --compositor-log "
                   "if its stderr is not in the user journal.")
     if args.rehearse:
-        print("Rehearsal on a headless compositor; these numbers are not a baseline.")
+        print("Simulated output: these numbers leave out KMS and the display.")
     print(f"{metadata['status']}: {artifacts}", flush=True)
     if error:
         print(error, file=sys.stderr)

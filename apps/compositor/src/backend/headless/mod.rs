@@ -170,6 +170,7 @@ impl HeadlessBackend {
                 prepared: None,
                 queued: None,
                 plane_cursor: None,
+                direct: None,
                 rendering_buffers: Vec::new(),
                 displayed_buffers: Vec::new(),
                 last_rendered: Duration::ZERO,
@@ -743,6 +744,9 @@ impl HeadlessBackend {
             .iter()
             .find(|output| output.output.name() == output_name && output.enabled)
             .context("unknown or disabled output")?;
+        if output.direct.is_some() {
+            anyhow::bail!("the output shows a client buffer directly and has no composited frame");
+        }
         let slot = output
             .swapchain
             .displayed

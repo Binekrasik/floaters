@@ -261,7 +261,7 @@ fn drain_input_client(
     pending: &mut Vec<u8>,
     state: &mut State,
 ) -> PostAction {
-    let mut scratch = [0u8; 16384];
+    let mut scratch = [0u8; 1024];
     let mut eof = false;
     loop {
         match stream.read(&mut scratch) {

@@ -79,7 +79,21 @@ It covers the first output with solid colors for about a minute at 60 Hz. Keep t
 - **Requirements.** An unrotated first output, write access to `/dev/uinput`, and nothing drawn over the window (`--perf-overlay`, for example).
 - **Measurement limits.** The run starts at the uinput write and ends at the flip's hardware timestamp. It excludes USB polling, panel scanout and pixel response. With variable refresh the flip isn't tied to a fixed interval, so don't compare such runs with fixed-refresh ones.
 
-`metadata.json` records which compositor binary was measured, as it may not be the one in this checkout. `--rehearse [WxH@HZ]` checks the pipeline on a private headless compositor. Both paths composite there, so its numbers aren't a baseline.
+`metadata.json` records which compositor binary was measured, as it may not be the one in this checkout.
+
+### On a simulated output
+
+`--rehearse [WxH@HZ]` runs the same measurement on a private headless compositor, without touching the active session, a VT or KMS. The default is 1920x1080 at 165 Hz with variable refresh and a simulated primary plane. The shell, a second 72 Hz output and six idle windows run next to the client, because they add work to every frame of a real desktop.
+
+```sh
+cargo build --release --locked --workspace --bins
+python3 -I tests/bench/fullscreen_latency.py --rehearse --path direct
+```
+
+- **What it covers.** Input dispatch, the client's answer and Floaters up to the point where it would call KMS. A simulated flip on a variable refresh output that is ready for one takes no time, so real hardware adds the atomic commit and the display on top.
+- **Input to KMS.** The table lists this time separately. It leaves out the wait for the display, so it can be compared between native and simulated runs.
+- **Comparing builds.** `--floaters PATH` measures another binary, such as a `dist` build; `floaters-shell` has to be next to it. Alternate between the builds over several runs: other programs on the machine move the medians by more than most changes do.
+- **Options.** `--fixed-refresh` turns variable refresh off, and `--windows N` sets the number of idle windows. The shortest pause between movements (`--dwell`) is 6.5 ms here and 20 ms on native DRM.
 
 [baseline-fullscreen.md](baseline-fullscreen.md) has the recorded results.
 

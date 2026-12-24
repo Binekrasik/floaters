@@ -37,8 +37,10 @@ class FullscreenAccounting(unittest.TestCase):
         self.assertEqual(self.finish("composited", zero_copy)["status"], "wrong_path")
 
     def test_software_timestamps_count_only_in_a_rehearsal(self):
-        self.assertEqual(self.finish("direct", bench.VSYNC)["status"], "no_hardware_timestamp")
-        self.assertEqual(self.finish("direct", bench.VSYNC, rehearsal=True)["status"], "ok")
+        software = bench.VSYNC | bench.ZERO_COPY
+        self.assertEqual(self.finish("direct", software)["status"], "no_hardware_timestamp")
+        self.assertEqual(self.finish("direct", software, rehearsal=True)["status"], "ok")
+        self.assertEqual(self.finish("direct", bench.VSYNC, rehearsal=True)["status"], "wrong_path")
 
     def test_rejected_samples_carry_no_latency(self):
         discarded = bench.finish_sample(self.row, self.response, self.response | {"event": "discarded"})
@@ -54,6 +56,7 @@ class FullscreenAccounting(unittest.TestCase):
         row = bench.join_frame(self.finish("direct", HARDWARE | bench.ZERO_COPY), frames)
         self.assertEqual(row["status"], "ok")
         self.assertAlmostEqual(sum(row[stage] for stage in bench.STAGES), row["end_to_end_ms"], delta=.002)
+        self.assertAlmostEqual(row["input_to_kms_ms"] + row["kms_to_flip_ms"], row["end_to_end_ms"], delta=.002)
         self.assertEqual(bench.summarize([row])["direct/idle"]["traced"], 1)
 
     def test_a_traced_overlay_plane_is_not_direct_scanout(self):
@@ -81,8 +84,8 @@ class FullscreenAccounting(unittest.TestCase):
 class PointerPlacement(unittest.TestCase):
     def setUp(self):
         self.requests = []
-        session = SimpleNamespace(request=lambda message, injected: self.requests.append(message["event"]["x"]) or (1, 2))
-        self.runner = bench.Runner(session, None, SimpleNamespace(seed=1), {})
+        self.runner = bench.Runner(SimpleNamespace(), None, SimpleNamespace(seed=1), {})
+        self.runner.input = SimpleNamespace(move=lambda x, y: self.requests.append(x) or (1, 2))
         self.runner.output = dict(geometry=[0, 0, 1600, 1000])
 
     def test_a_rehearsal_drops_unchanged_positions_like_the_kernel(self):
