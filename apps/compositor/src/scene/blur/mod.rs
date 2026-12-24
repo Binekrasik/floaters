@@ -36,8 +36,8 @@
 //! a capture of its blurred region instead of filtering every frame. The first frame captures
 //! at once, and so does a frame whose region or settings changed. When elements behind the
 //! backdrop change, it captures again at most every [`REFRESH`] and blends the new capture in
-//! over [`FADE`]. When live blur returns, the last capture fades out over it. The workspace
-//! overview's backdrop works like that all the time.
+//! over [`FADE`]. When live blur returns, the last capture fades out over it. The cards of
+//! the workspace overview work like that all the time.
 mod cache;
 mod elements;
 

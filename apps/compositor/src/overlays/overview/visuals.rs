@@ -1,11 +1,12 @@
 //! The overview's render elements.
 //!
 //! Windows on their cards aren't drawn here: the scene draws them as always, at the place
-//! [`Overview::place`] gives. This adds what is behind them: the workspace strip, the cards'
-//! headers and highlights, and the material over the desktop. A strip that stays up while the
+//! [`Overview::place`] gives. This adds what is behind them: the workspace strip, and
+//! the cards with their headers. Both blur the desktop behind them. A strip that stays up while the
 //! overview closes goes in front of the windows instead.
 use super::{
-    HEADER_HEIGHT, Hit, Overview,
+    HEADER_HEIGHT, Hit, Landing, Overview,
+    hand::Pose,
     layout::{LABEL_HEIGHT, Slot, between},
     material::{Area, Material},
 };
@@ -61,7 +62,7 @@ pub(crate) struct View<'a> {
     pub(crate) slide: &'a WorkspaceSlide,
     pub(crate) output: OutputId,
     pub(crate) placement: ScenePlacement,
-    /// How the desktop behind the material blurs, or `None` with blur turned off.
+    /// How the desktop behind cards and strips blurs, or `None` with blur turned off.
     pub(crate) blur: Option<BlurSettings>,
     pub(crate) now: Instant,
 }
@@ -85,7 +86,7 @@ type Layered = (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Part {
     Header(WindowId),
-    Highlight(WindowId),
+    Card(WindowId),
     Label(WorkspaceId),
     /// The outline around the current workspace's miniature.
     Current,
@@ -103,9 +104,10 @@ enum Picture {
         /// Whether the close button shows, and whether it is pointed at.
         close: Option<bool>,
     },
-    Highlight {
-        /// The color of the outline around the selected card.
-        outline: Option<Rgba>,
+    /// A card's outline, and its fill while it is pointed at.
+    Card {
+        /// The color of the outline of the selected card.
+        selected: Option<Rgba>,
         pointed: bool,
     },
     Label {
@@ -114,9 +116,13 @@ enum Picture {
     Current {
         outline: Rgba,
     },
-    Pointed,
+    Pointed {
+        /// The color of the outline while a window can be dropped there.
+        drop: Option<Rgba>,
+    },
     Button {
         pointed: bool,
+        drop: Option<Rgba>,
     },
 }
 
@@ -211,17 +217,18 @@ fn paint(picture: &Picture, (width, height): (u32, u32), painter: &mut Painter, 
                 painter.glyph(scene, Glyph::Close, cell, theme.text_primary);
             }
         }
-        Picture::Highlight { outline, pointed } => {
+        Picture::Card { selected, pointed } => {
             let fill = if *pointed {
-                theme.selected
-            } else {
                 theme.hover
+            } else {
+                Rgba::TRANSPARENT
             };
-            let mut quad = Quad::filled(all, fill).rounded(CARD_RADIUS);
-            if let Some(color) = outline {
-                quad = quad.border(OUTLINE, *color);
-            }
-            scene.quad(quad);
+            let (width, color) = selected.map_or((1.0, rgba(DARK_EDGE)), |color| (OUTLINE, color));
+            scene.quad(
+                Quad::filled(all, fill)
+                    .rounded(CARD_RADIUS)
+                    .border(width, color),
+            );
         }
         Picture::Label { number } => painter.line(
             scene,
@@ -236,16 +243,25 @@ fn paint(picture: &Picture, (width, height): (u32, u32), painter: &mut Painter, 
                 .rounded(MINIATURE_RADIUS + OUTLINE)
                 .border(OUTLINE, *outline),
         ),
-        Picture::Pointed => scene.quad(Quad::filled(all, theme.selected).rounded(MINIATURE_RADIUS)),
-        Picture::Button { pointed } => {
+        Picture::Pointed { drop } => scene.quad(target(all, theme.selected, *drop)),
+        Picture::Button { pointed, drop } => {
             let fill = if *pointed {
                 theme.selected
             } else {
                 theme.hover
             };
-            scene.quad(Quad::filled(all, fill).rounded(MINIATURE_RADIUS));
+            scene.quad(target(all, fill, *drop));
             painter.glyph(scene, Glyph::Plus, all, theme.text_primary);
         }
+    }
+}
+
+/// The highlight of a miniature or the button, outlined in `drop`.
+fn target(all: Bounds, fill: Rgba, drop: Option<Rgba>) -> Quad {
+    let quad = Quad::filled(all, fill).rounded(MINIATURE_RADIUS);
+    match drop {
+        Some(color) => quad.border(OUTLINE, color),
+        None => quad,
     }
 }
 
@@ -262,25 +278,58 @@ impl OutputVisuals {
         backdrops: &mut Backdrops,
         area: Area,
         region: Rectangle<i32, Physical>,
+        radius: f32,
         opacity: f32,
         elements: &mut Vec<SceneElement>,
     ) {
         if let Some(material) =
             Material::at_scale(&mut self.material, renderer, view.placement.scale)
         {
-            material.cover(renderer, area, region, opacity, elements);
+            material.cover(
+                renderer,
+                view.placement,
+                area,
+                region,
+                radius,
+                opacity,
+                elements,
+            );
         }
         let key = match area {
-            Area::Backdrop => BackdropKey::Overview,
+            Area::Card(id) => BackdropKey::OverviewCard(id),
             Area::Strip => BackdropKey::OverviewStrip,
         };
         if let Some(settings) = view.blur {
             elements.extend(
                 backdrops
-                    .element(key, region, 0.0, settings, opacity)
+                    .element(key, region, radius, settings, opacity)
                     .map(SceneElement::from),
             );
         }
+    }
+
+    /// Covers `area` with the strip's own background, edged along the top.
+    fn push_panel(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        view: &View<'_>,
+        backdrops: &mut Backdrops,
+        area: Rectangle<i32, Physical>,
+        elements: &mut Vec<SceneElement>,
+    ) {
+        self.strip_edge
+            .update((area.size.w, 1), premultiplied(rgba(DARK_EDGE)));
+        elements.push(solid(&self.strip_edge, (area.loc.x, area.loc.y)));
+        self.push_material(
+            renderer,
+            view,
+            backdrops,
+            Area::Strip,
+            area,
+            0.0,
+            1.0,
+            elements,
+        );
     }
 
     /// `picture` stretched over `rect` at `opacity`, drawn again only when it, its scale or
@@ -404,6 +453,17 @@ fn scaled_into(card: VisualRect, from: Rect, rect: Rect) -> VisualRect {
     }
 }
 
+/// A card as one frame shows it.
+struct ShownCard {
+    window: WindowId,
+    slot: Slot,
+    /// The slot it glides to, whose size its pictures are drawn for.
+    settled: Slot,
+    /// From its slot to where a press, a hand and the sliding workspaces put it.
+    pose: Pose,
+    opacity: f64,
+}
+
 impl Overview {
     /// What the overview draws in front of the windows and panels of `view`, which is only a
     /// strip that stays while the rest closes.
@@ -439,23 +499,7 @@ impl Overview {
                 if !overview.strip_is_held(view.now) {
                     overview.push_strip(renderer, visuals, view, backdrops, &mut layered);
                 }
-                let elements = &mut layered.0;
-                overview.push_headers(renderer, visuals, view, progress, elements);
-                overview.push_highlights(renderer, visuals, view, progress, elements);
-                if let Some(bounds) = view.policy.output_bounds(view.output) {
-                    let all = view.local(bounds.into());
-                    #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
-                    let opacity = progress as f32;
-                    visuals.push_material(
-                        renderer,
-                        view,
-                        backdrops,
-                        Area::Backdrop,
-                        all,
-                        opacity,
-                        elements,
-                    );
-                }
+                overview.push_cards(renderer, visuals, view, backdrops, &mut layered.0);
             }
             let OutputVisuals {
                 pictures, drawn, ..
@@ -472,39 +516,8 @@ impl Overview {
         self.visuals.outputs.insert(output, visuals);
     }
 
-    fn push_highlights(
-        &self,
-        renderer: &mut VulkanRenderer,
-        visuals: &mut OutputVisuals,
-        view: &View<'_>,
-        progress: f64,
-        elements: &mut Vec<SceneElement>,
-    ) {
-        let pointed = self.hover.and_then(Hit::window);
-        for (id, slot, _) in self.visible_cards(view) {
-            let selected = self.selected == Some(id);
-            if !selected && pointed != Some(id) {
-                continue;
-            }
-            let picture = Picture::Highlight {
-                outline: selected.then_some(self.accent.color),
-                pointed: pointed == Some(id),
-            };
-            elements.extend(visuals.picture(
-                renderer,
-                view,
-                Part::Highlight(id),
-                picture,
-                slot.frame,
-                (slot.frame.w, slot.frame.h),
-                progress,
-            ));
-        }
-    }
-
-    /// The cards of `view`'s output whose workspace is in view, moved along with it, and the
-    /// width their final slot has.
-    fn visible_cards(&self, view: &View<'_>) -> Vec<(WindowId, Slot, f64)> {
+    /// The cards of `view`'s output whose workspace is in view.
+    fn shown_cards(&self, view: &View<'_>) -> Vec<ShownCard> {
         let width = view
             .policy
             .output_bounds(view.output)
@@ -517,23 +530,35 @@ impl Overview {
                     return None;
                 }
                 let shift = view.slide.displacement(card.workspace, view.now)? * width;
-                let mut slot = card.slot(view.now);
-                slot.frame.x += shift;
-                slot.preview.x += shift;
-                Some((*id, slot, card.slot.header().w))
+                let slot = card.slot(view.now);
+                let lift = self
+                    .hand
+                    .filter(|hand| hand.window == *id)
+                    .map_or(0.0, |hand| hand.lift(view.now));
+                Some(ShownCard {
+                    window: *id,
+                    slot,
+                    settled: card.slot,
+                    pose: self.pose(*id, slot.frame, view.now).shifted(shift),
+                    opacity: self.progress(view.now) * (1.0 - lift),
+                })
             })
+            .filter(|card| card.opacity > 0.0)
             .collect()
     }
 
-    fn push_headers(
+    /// Every card, front to back: its header, its outline and its material. Cards don't overlap,
+    /// so the order among them doesn't matter.
+    fn push_cards(
         &self,
         renderer: &mut VulkanRenderer,
         visuals: &mut OutputVisuals,
         view: &View<'_>,
-        progress: f64,
+        backdrops: &mut Backdrops,
         elements: &mut Vec<SceneElement>,
     ) {
-        for (id, slot, width) in self.visible_cards(view) {
+        for card in self.shown_cards(view) {
+            let id = card.window;
             let Some(managed) = view.windows.get(&id) else {
                 continue;
             };
@@ -542,25 +567,50 @@ impl Overview {
                 Some(Hit::Window(pointed)) if pointed == id => Some(false),
                 _ => None,
             };
-            let picture = Picture::Header {
+            let header = Picture::Header {
                 title: managed.surface.metadata().0,
                 icon: crate::scene::title_bar_icon(managed).map(Icon),
                 close,
             };
-            // Drawn at its final width, so gliding cards don't draw their text every frame.
-            let header = VisualRect {
-                w: width,
-                ..slot.header()
-            };
+            // Drawn at their final size, so moving cards don't draw their text every frame.
             elements.extend(visuals.picture(
                 renderer,
                 view,
                 Part::Header(id),
-                picture,
                 header,
-                (width, HEADER_HEIGHT),
-                progress,
+                card.pose.apply(card.slot.header()),
+                (card.settled.header().w, HEADER_HEIGHT),
+                card.opacity,
             ));
+            let outline = Picture::Card {
+                selected: (self.selected == Some(id)).then_some(self.accent.color),
+                pointed: close.is_some(),
+            };
+            let frame = card.pose.apply(card.slot.frame);
+            elements.extend(visuals.picture(
+                renderer,
+                view,
+                Part::Card(id),
+                outline,
+                frame,
+                (card.settled.frame.w, card.settled.frame.h),
+                card.opacity,
+            ));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "opacities and corner radii are f32"
+            )]
+            let (radius, opacity) = (CARD_RADIUS * card.pose.scale() as f32, card.opacity as f32);
+            visuals.push_material(
+                renderer,
+                view,
+                backdrops,
+                Area::Card(id),
+                view.local(frame),
+                radius,
+                opacity,
+                elements,
+            );
         }
     }
 
@@ -583,19 +633,29 @@ impl Overview {
         let area = strip.strip.area(progress);
         let output = VisualRect::from(bounds);
         let shows = |card: VisualRect| card.x < output.x + output.w && card.x + card.w > output.x;
+        let pushed = |hit, rect| self.pushed(hit, rect, now);
         let cards: Vec<_> = strip
             .miniatures
             .iter()
-            .map(|(id, place)| (*id, strip.miniature(place, progress, now)))
+            .map(|(id, place)| {
+                let miniature = strip.miniature(place, progress, now);
+                let push = pushed(Hit::Workspace(*id), miniature);
+                (*id, push.apply(miniature))
+            })
             .collect();
         let button = strip.button(progress, now);
+        let button = pushed(Hit::NewWorkspace, button).apply(button);
+        let (miniature_width, miniature_height) = strip.strip.miniature;
+        let drop = self.is_carrying().then_some(self.accent.color);
 
         layered
             .0
             .extend(self.current_outline(renderer, visuals, view, &cards, button));
         if shows(button) {
+            let pointed = self.hover == Some(Hit::NewWorkspace);
             let picture = Picture::Button {
-                pointed: self.hover == Some(Hit::NewWorkspace),
+                pointed,
+                drop: drop.filter(|_| pointed),
             };
             layered.0.extend(visuals.picture(
                 renderer,
@@ -603,7 +663,7 @@ impl Overview {
                 Part::Button,
                 picture,
                 button,
-                (button.w, button.h),
+                (strip.strip.button_width(), miniature_height),
                 1.0,
             ));
         }
@@ -614,7 +674,7 @@ impl Overview {
             }
             let label = VisualRect {
                 y: card.y + card.h,
-                h: LABEL_HEIGHT,
+                h: LABEL_HEIGHT * card.w / miniature_width,
                 ..*card
             };
             let picture = Picture::Label { number: index + 1 };
@@ -624,7 +684,7 @@ impl Overview {
                 Part::Label(*workspace),
                 picture,
                 label,
-                (label.w, label.h),
+                (miniature_width, LABEL_HEIGHT),
                 1.0,
             ));
             if self.hover == Some(Hit::Workspace(*workspace)) {
@@ -632,9 +692,9 @@ impl Overview {
                     renderer,
                     view,
                     Part::Pointed,
-                    Picture::Pointed,
+                    Picture::Pointed { drop },
                     *card,
-                    (card.w, card.h),
+                    (miniature_width, miniature_height),
                     1.0,
                 ));
             }
@@ -645,30 +705,17 @@ impl Overview {
                 *workspace,
                 *card,
                 bounds,
+                self.landing
+                    .as_ref()
+                    .filter(|landing| landing.output == view.output),
                 &mut next_ids,
                 layered,
             );
         }
         visuals.miniature_ids = next_ids;
-        let output = view.local(output);
-        let Some(area) = view.local(area).intersection(output) else {
-            return;
-        };
-        visuals
-            .strip_edge
-            .update((area.size.w, 1), premultiplied(rgba(DARK_EDGE)));
-        layered
-            .0
-            .push(solid(&visuals.strip_edge, (area.loc.x, area.loc.y)));
-        visuals.push_material(
-            renderer,
-            view,
-            backdrops,
-            Area::Strip,
-            area,
-            1.0,
-            &mut layered.0,
-        );
+        if let Some(area) = view.local(area).intersection(view.local(output)) {
+            visuals.push_panel(renderer, view, backdrops, area, &mut layered.0);
+        }
     }
 
     /// The outline around the miniature of the current workspace in `cards`. It follows the view over
@@ -747,7 +794,7 @@ fn solid(buffer: &SolidColorBuffer, at: (i32, i32)) -> SceneElement {
 }
 
 /// Appends the miniature of `workspace` as it shows on the output at `bounds`, front to back:
-/// its windows, the wallpaper and a plain fill.
+/// its windows, of which `landing` is still on its way, the wallpaper and a plain fill.
 #[expect(
     clippy::too_many_arguments,
     reason = "one miniature's content and place, and the lists it is added to"
@@ -759,6 +806,7 @@ fn push_workspace(
     workspace: WorkspaceId,
     card: VisualRect,
     bounds: Rect,
+    landing: Option<&Landing>,
     next_ids: &mut HashMap<(Owner, Id), Id>,
     (elements, surfaces, guards): &mut Layered,
 ) {
@@ -785,12 +833,18 @@ fn push_workspace(
         guards.extend(snapshot.buffers.iter().cloned());
         let shown: Vec<_> = snapshot.elements.iter().map(Rc::clone).collect();
         surfaces.push(managed.surface.wl_surface().clone());
+        let place = scaled_into(card, bounds, source);
+        let place = landing
+            .filter(|landing| landing.window == window.id())
+            .map_or(place, |landing| {
+                between(landing.from, place, landing.landed.sample(view.now))
+            });
         visuals.push_miniature(
             view,
             Owner::Window(window.id()),
             shown.iter(),
             source,
-            scaled_into(card, bounds, source),
+            place,
             clip,
             next_ids,
             elements,

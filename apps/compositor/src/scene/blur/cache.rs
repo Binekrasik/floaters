@@ -17,18 +17,18 @@ pub(crate) enum BackdropKey {
     TilingPreview,
     /// The Alt+Tab switcher's translucent panel.
     Switcher,
-    /// The whole output behind the workspace overview.
-    Overview,
+    /// A window's card in the workspace overview.
+    OverviewCard(floaters_core::WindowId),
     /// The overview's workspace strip.
     OverviewStrip,
     /// The desktop snapshot behind a secure prompt, blurred once when secure mode starts.
     SecureSnapshot,
 }
 impl BackdropKey {
-    /// Whether the backdrop shows captures even while live blur is on. The overview's is as large
-    /// as the output, its background hardly changes, and it has to keep up with a swipe.
+    /// Whether the backdrop shows captures even while live blur is on. The overview's cards cover
+    /// much of the output, only the wallpaper is behind them, and they have to keep up with a swipe.
     pub(super) fn is_captured(&self) -> bool {
-        matches!(self, Self::Overview)
+        matches!(self, Self::OverviewCard(_))
     }
 }
 

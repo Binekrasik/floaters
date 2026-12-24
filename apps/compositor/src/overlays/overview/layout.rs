@@ -212,7 +212,7 @@ impl Strip {
             ..self.card(x, progress)
         }
     }
-    fn button_width(&self) -> f64 {
+    pub(super) fn button_width(&self) -> f64 {
         self.miniature.1.min(self.miniature.0)
     }
     /// Left edges of `workspaces` miniatures and then the button, relative to the output's,

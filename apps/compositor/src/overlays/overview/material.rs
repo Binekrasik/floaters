@@ -2,7 +2,15 @@
 //!
 //! Drawing a picture as large as the output would delay the overview's first frame. One period of
 //! the grain fills a square texture instead, and the texture repeats over the area.
-use crate::{config::schema::Scale, scene::SceneElement, window::title_bar};
+use crate::{
+    animation::MotionElement,
+    config::schema::Scale,
+    outputs::layout::ScenePlacement,
+    overlays::switcher::thumbnail::{RoundedClip, RoundedPreview},
+    scene::SceneElement,
+    window::title_bar,
+};
+use floaters_core::{Rect, WindowId};
 use floaters_ui::acrylic;
 use floaters_vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::{
@@ -18,7 +26,7 @@ use smithay::{
     },
     utils::{Physical, Rectangle, Transform},
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 use thornyui::{Bounds, geometry::coordinate};
 
 /// The largest texture side in physical pixels.
@@ -29,7 +37,7 @@ const SIDE_STEP: u16 = 120;
 /// What a tile belongs to. Its element keeps one ID while it stays in the same place of that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Area {
-    Backdrop,
+    Card(WindowId),
     Strip,
 }
 
@@ -101,17 +109,28 @@ impl Material {
         material.as_mut()
     }
 
-    /// Covers `region`, in logical pixels of the output, at `opacity`.
+    /// Covers `region`, in logical pixels of the output that `placement` maps to its physical
+    /// ones, at `opacity` and with corners of `radius`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one area's place and look, and the list it is added to"
+    )]
     pub(super) fn cover(
         &mut self,
         renderer: &VulkanRenderer,
+        placement: ScenePlacement,
         area: Area,
         region: Rectangle<i32, Physical>,
+        radius: f32,
         opacity: f32,
         elements: &mut Vec<SceneElement>,
     ) {
         let side = i32::from(self.side);
         let factor = self.scale.factor();
+        let clip = RoundedClip {
+            region: placement.rect(region),
+            radius: placement.length(radius),
+        };
         let starts = |length: i32| (0u16..).zip((0..length).step_by(usize::from(self.side)));
         for (row, y) in starts(region.size.h) {
             for (column, x) in starts(region.size.w) {
@@ -125,19 +144,33 @@ impl Material {
                         None,
                     )
                 });
-                elements.push(
-                    TextureRenderElement::from_texture_buffer(
-                        (f64::from(region.loc.x + x), f64::from(region.loc.y + y)),
-                        tile,
-                        Some(opacity),
-                        Some(Rectangle::from_size(
-                            (f64::from(w) * factor, f64::from(h) * factor).into(),
-                        )),
-                        Some((w, h).into()),
-                        Kind::Unspecified,
+                let (x, y) = (region.loc.x + x, region.loc.y + y);
+                let element: SceneElement = TextureRenderElement::from_texture_buffer(
+                    (f64::from(x), f64::from(y)),
+                    tile,
+                    Some(opacity),
+                    Some(Rectangle::from_size(
+                        (f64::from(w) * factor, f64::from(h) * factor).into(),
+                    )),
+                    Some((w, h).into()),
+                    Kind::Unspecified,
+                )
+                .into();
+                if radius <= 0.0 {
+                    elements.push(element);
+                    continue;
+                }
+                let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
+                    continue;
+                };
+                if let Ok(place) = Rect::new(x, y, width, height)
+                    && let Some(rounded) = RoundedPreview::new(
+                        MotionElement::new(Rc::new(element), place, place.into(), (0, 0)),
+                        region,
                     )
-                    .into(),
-                );
+                {
+                    elements.push(rounded.clipped_to(clip).into());
+                }
             }
         }
     }

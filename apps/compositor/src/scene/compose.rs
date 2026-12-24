@@ -676,7 +676,13 @@ impl Scene<'_> {
             output_id,
             now,
         );
-        for id in self.animations.stack().rev() {
+        let carried = self.overview.in_hand();
+        let others = self
+            .animations
+            .stack()
+            .rev()
+            .filter(|id| Some(*id) != carried);
+        for id in carried.into_iter().chain(others) {
             self.animations
                 .departing(&stage, id, origin, elements, guards);
             let Some(window) = self.policy.window(id) else {

@@ -6,7 +6,8 @@ that a swipe moves the desktop with the fingers, holds still with them, turns ba
 goes where they were heading when they lift; the same for the overview; that three fingers on a
 touchscreen do what they do on a touchpad and take their touches back from the client beneath; and
 that the overview's cards, workspace strip and add button work with pointer, wheel and keys; that
-its windows cover everything else in it, its outlines follow the accent in shell.toml, and its
+its windows cover everything else in it, cards sink under a press
+and can be carried to workspaces by pointer and finger, its outlines follow the accent in shell.toml, and its
 strip stays in front of the windows for a moment after a switch.
 Positions are measured in captures. `--scale` runs the first output scaled.
 
@@ -381,6 +382,85 @@ class Test:
         assert response["error"] is None, response
         self.compositor.wait_for(lambda: not self.compositor.snapshot()["animating"], "the window to resize")
 
+    def miniature(self, index, count):
+        """The centre of a workspace's miniature in a strip that doesn't scroll."""
+        height, y = self.strip()
+        step = height * self.width / self.height + 16
+        return self.width / 2 - (count * step + height) / 2 + index * step + (step - 16) / 2, y
+
+    def workspace_of(self, colour):
+        """The place of the window's workspace."""
+        snapshot = self.compositor.snapshot()
+        name = ",".join(map(str, colour))
+        workspace = next(window["workspace"] for window in snapshot["windows"] if window["title"] == name)
+        return snapshot["workspaces"].index(workspace)
+
+    def card_window(self, name, colour):
+        """The window of `colour` on its card, without the miniatures below."""
+        image = self.compositor.capture("Headless-1", f"{name}.png")
+        return bounds(image.crop((0, 0, image.width, round(self.height * 0.8 * self.scale))), colour)
+
+    def test_cards(self):
+        """Starts and ends on the second of three workspaces with one window each."""
+        self.toggle_overview()
+        self.compositor.wait_for(lambda: self.outline("cards", ACCENTS[-1]), "the overview")
+        time.sleep(0.4)
+        rest = self.card_window("cards-rest", GREEN)
+        grip = ((rest[0] + rest[2]) / 2 / self.scale, (rest[1] + rest[3]) / 2 / self.scale)
+        send = self.compositor.test_input
+
+        def button(pressed):
+            send({"type": "button", "code": BTN_LEFT, "pressed": pressed})
+
+        def carry(to, steps=8):
+            for step in range(1, steps + 1):
+                send({"type": "motion", "x": grip[0] + (to[0] - grip[0]) * step / steps,
+                      "y": grip[1] + (to[1] - grip[1]) * step / steps})
+                time.sleep(0.01)
+        send({"type": "motion", "x": grip[0], "y": grip[1]})
+        button(True)
+        time.sleep(0.3)
+        pushed = self.card_window("cards-pushed", GREEN)
+        shrunk = (pushed[2] - pushed[0]) / (rest[2] - rest[0])
+        assert abs(shrunk - 0.96) < 0.01, f"the pressed card is {shrunk} of its size"
+        carry((self.width * 0.8, self.height * 0.3))
+        time.sleep(0.3)
+        held = self.card_window("cards-held", GREEN)
+        middle = ((held[0] + held[2]) / 2 / self.scale, (held[1] + held[3]) / 2 / self.scale)
+        assert abs(middle[0] - self.width * 0.8) < 3 and abs(middle[1] - self.height * 0.3) < 3, middle
+        assert held[2] - held[0] < (rest[2] - rest[0]) / 2, "the carried window didn't shrink"
+        button(False)
+        self.compositor.wait_for(lambda: self.card_window("cards-back", GREEN) == rest, "the card to fly back", 3)
+        self.expect(1, 3, True, "a drop beside the strip to change nothing")
+
+        button_at = self.add_button(3)
+        send({"type": "motion", "x": grip[0], "y": grip[1]})
+        button(True)
+        carry(self.miniature(0, 3))
+        button(False)
+        # Its own workspace lost its last window, so the view goes on to the neighbour it joined.
+        self.expect(0, 2, True, "a window carried to another workspace")
+        assert self.workspace_of(GREEN) == self.workspace_of(RED) == 0
+        time.sleep(0.4)
+        rest = self.card_window("cards-joined", GREEN)
+        assert self.card_window("cards-joined", RED) is not None, "both windows have cards"
+        grip = ((rest[0] + rest[2]) / 2 / self.scale, (rest[1] + rest[3]) / 2 / self.scale)
+        fingers = [(grip[0] + (self.add_button(2)[0] - grip[0]) * step / 8,
+                    grip[1] + (button_at[1] - grip[1]) * step / 8) for step in range(9)]
+        send({"type": "touch_down", "slot": 0, "x": fingers[0][0], "y": fingers[0][1]})
+        for x, y in fingers[1:]:
+            send({"type": "touch_motion", "slot": 0, "x": x, "y": y})
+            time.sleep(0.01)
+        send({"type": "touch_up", "slot": 0})
+        send({"type": "touch_frame"})
+        self.expect(0, 3, True, "a window carried to the add button by a finger")
+        assert self.workspace_of(GREEN) == 2
+        self.keys(KEY_ESC)
+        self.expect(0, 3)
+        self.step(KEY_RIGHT)
+        self.expect(1, 3)
+        print("pushing and carrying cards: ok")
+
     def test_strip_lingers(self):
         accent = ACCENTS[-1]
         self.step(KEY_RIGHT)
@@ -451,6 +531,7 @@ class Test:
         self.test_overview()
         self.test_overview_look()
         self.test_strip_lingers()
+        self.test_cards()
         self.test_strip_scrolls()
 
 

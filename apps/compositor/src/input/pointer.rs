@@ -247,7 +247,7 @@ impl State {
         if self.screenshot.is_some() {
             return Some(CursorIcon::Crosshair);
         }
-        if self.secure.is_moving() {
+        if self.secure.is_moving() || self.overview.is_carrying() {
             return Some(CursorIcon::Grabbing);
         }
         self.interaction.as_ref().map(|interaction| {

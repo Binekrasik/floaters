@@ -7,7 +7,7 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 - **Backends.** Native DRM/KMS + GBM + Vulkan on a local VT, nested Wayland WSI inside another compositor, and headless Vulkan for testing.
 - **Vulkan composition.** Adaptive compute and graphics composition, explicit synchronization (`linux-drm-syncobj-v1`), `fifo-v1`, `commit-timing-v1`, `wp_tearing_control_v1`, `wp_viewporter`, hardware cursor fast path, VRR, and per-output ICC gamma calibration.
 - **Fractional scaling.** Per-output scales in 1/120 steps from 1 to 3 that divide the mode into whole logical pixels, `wp_fractional_scale_v1` with `wl_surface` output enter/leave and preferred buffer scale, so clients draw 1:1 at 1.25, 1.5 or 4/3. Xwayland works in physical pixels at the largest output scale with `Xft.dpi` to match, so X11 windows draw 1:1 too; X11 apps that ignore the DPI draw at 1x and look smaller but sharp.
-- **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, tiles that resize together and swap by dragging, workspaces that come and go with their windows, three-finger swipes, a workspace overview, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
+- **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, tiles that resize together and swap by dragging, workspaces that come and go with their windows, three-finger swipes, a workspace overview to drag windows between them, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
 - **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), volume, microphone and battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
 - **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L` or `loginctl lock-session`. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/guide/desktop.md#session-lock).
@@ -105,7 +105,7 @@ Programs live in `apps/`, the libraries they share in `crates/`, and developer t
 | `crates/ipc` | `floaters-ipc` | Versioned JSON IPC protocol, its client, and output arrangement rules |
 | `crates/protocols` | `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |
 | `crates/desktop` | `floaters-desktop` | XDG directories, desktop entries, and application icons |
-| `crates/ui` | `floaters-ui` | Key translation, CPU-drawn frames, the shell appearance settings other windows follow, and the acrylic grain |
+| `crates/ui` | `floaters-ui` | Key translation, CPU-drawn frames, the shell appearance settings other windows follow, and the acrylic grain and card pushes of the overlays |
 | `tools/latency` | `floaters-latency` | Latency probe, capture and load generators |
 | `tools/test-clients` | `floaters-test-clients` | Wayland clients the smoke tests run |
 
