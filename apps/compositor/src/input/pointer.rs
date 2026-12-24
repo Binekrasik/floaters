@@ -71,6 +71,44 @@ impl State {
         self.update_cursor();
     }
 
+    /// Aims the resting pointer at the scene about to be drawn, and returns the caption button
+    /// under it.
+    ///
+    /// A window that opens, closes or moves changes the surface under the pointer without any
+    /// motion event. Clients hear of it only when the surface changes.
+    pub(crate) fn refresh_hover(&mut self) -> Option<(WindowId, Action)> {
+        let target = self.pointer_target();
+        if self.pointer_follows_scene()
+            && let Some(pointer) = self.seat.get_pointer()
+        {
+            let under = match &target {
+                Some(SurfaceTarget::Surface { focus, .. }) => Some(&focus.0),
+                Some(SurfaceTarget::Decoration(..)) | None => None,
+            };
+            if pointer.current_focus().as_ref() != under {
+                self.motion(self.pointer_location, self.clock.now().as_millis());
+            }
+        }
+        caption_hover_from(target.as_ref())
+    }
+
+    /// Whether scene changes may move pointer focus. A grab, constraint or drag holds on to its
+    /// target, and a stylus out of range or an unfocused nested window has no pointer to aim.
+    fn pointer_follows_scene(&self) -> bool {
+        self.pointer_constraint.is_none()
+            && !self.is_window_operation_active()
+            && !self.secure.is_moving()
+            && !self.stylus.is_away()
+            && !self
+                .seat
+                .get_pointer()
+                .is_some_and(|pointer| pointer.is_grabbed())
+            && self
+                .nested
+                .as_ref()
+                .is_none_or(|nested| nested.window.has_focus())
+    }
+
     /// Drops ungrabbed pointer focus when a non-pointer drag (such as touch) takes over, so
     /// resting hover does not deliver motion while a window or prompt moves.
     pub(crate) fn clear_pointer_focus_if_ungrabbed(&mut self) {

@@ -636,7 +636,7 @@ impl State {
                 output.schedule.wait_for_capacity();
                 continue;
             }
-            let hover = *caption_hover.get_or_insert_with(|| self.caption_hover());
+            let hover = *caption_hover.get_or_insert_with(|| self.refresh_hover());
             let Some(backend) = &mut self.headless else {
                 break;
             };

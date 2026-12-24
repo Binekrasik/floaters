@@ -523,7 +523,7 @@ impl State {
         reason = "Scene assembly, damage retry and frame feedback share one nested frame"
     )]
     fn render_nested(&mut self) -> Result<()> {
-        let caption_hover = self.caption_hover();
+        let caption_hover = self.refresh_hover();
         let Some(nested) = &mut self.nested else {
             return Ok(());
         };
