@@ -88,6 +88,12 @@ pub(crate) fn paint(
     PAINTER.with_borrow_mut(|painter| painter.paint(width, height, scale, build))
 }
 
+/// Runs `use_text` with the typeface and shaping caches of title bars, for laying out what
+/// [`paint`] draws later. `use_text` must not call back into this module.
+pub(crate) fn with_text<R>(use_text: impl FnOnce(&mut TextSystem) -> R) -> R {
+    PAINTER.with_borrow_mut(|painter| use_text(painter.text()))
+}
+
 /// The window icon for `spec` at `physical` pixels, or `None` while it loads. A spec lists
 /// candidates separated by [`floaters_desktop::icons::CANDIDATE_SEP`].
 pub(crate) fn icon(spec: &str, physical: u32) -> Option<Arc<Image>> {
@@ -195,6 +201,11 @@ impl Painter {
         None
     }
 
+    /// The typeface and shaping caches.
+    pub(crate) fn text(&mut self) -> &mut TextSystem {
+        self.text.get_or_insert_with(TextSystem::new)
+    }
+
     /// The colors to draw with.
     pub(crate) fn theme(&self) -> &Theme {
         &self.theme
@@ -220,7 +231,7 @@ impl Painter {
         if room.width <= 0.0 || line.is_empty() {
             return;
         }
-        let text = self.text.get_or_insert_with(TextSystem::new);
+        let text = self.text();
         let style = TextStyle {
             line_height: LINE_HEIGHT,
             ..TextStyle::single_line(size, FontWeight::SEMIBOLD)

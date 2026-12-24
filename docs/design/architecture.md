@@ -23,7 +23,7 @@ For current status and usage, see [README.md](../../README.md) and [desktop.md](
 | `floaters-warden` | Separate-process secure prompt daemon (`floaters-warden`, `floaters-askpass`, `pinentry-floaters`) handling polkit, keyring, askpass/pinentry, and `xdg-desktop-portal` Access/ScreenCast. |
 | `floaters-display` | Standalone `floaters-display-settings` graphical monitor arrangement and mode utility. |
 | `floaters-desktop` | XDG directories, desktop entries, and application icon lookup and decoding. |
-| `floaters-ui` | What the shell, warden, and display settings share between `thornyui` and Wayland: key translation, CPU-drawn frames, and the shell's appearance settings. The compositor takes the accent, the acrylic and the card pushes of its overview from it. |
+| `floaters-ui` | What the shell, warden, and display settings share between `thornyui` and Wayland: key translation, CPU-drawn frames, and the shell's appearance settings. The compositor takes the look of its dialogs and overview from it: the accent, the acrylic, the dialog card and the card pushes. |
 | `floatersctl` | Command-line IPC client. |
 | `floaters-latency` | Latency probe, capture and load generators. |
 | `floaters-test-clients` | Wayland clients the smoke tests run. |

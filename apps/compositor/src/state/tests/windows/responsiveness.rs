@@ -1,8 +1,6 @@
 //! Raw client probes exercise timeout, recovery, focus and key bookkeeping without a GPU.
 use crate::state::tests::*;
-use smithay::{
-    backend::input::ButtonState, reexports::wayland_server::Resource, utils::SERIAL_COUNTER,
-};
+use smithay::{reexports::wayland_server::Resource, utils::SERIAL_COUNTER};
 
 fn ping_serial(bytes: &[u8]) -> anyhow::Result<u32> {
     let mut events = bytes;
@@ -35,9 +33,8 @@ fn hung_client_prompt_waits_recovers_and_dismisses_without_forwarding_clicks() -
     let prompt = state.recovery_prompt.as_ref().expect("hung client prompt");
     assert_eq!(
         prompt.kind,
-        crate::window::responsiveness::PromptKind::Unresponsive(id)
+        crate::overlays::prompt::PromptKind::Unresponsive(id)
     );
-    let (x, y) = (prompt.rect.x() + 200, prompt.rect.y() + 120);
     assert!(
         state
             .seat
@@ -46,9 +43,7 @@ fn hung_client_prompt_waits_recovers_and_dismisses_without_forwarding_clicks() -
             .current_focus()
             .is_none()
     );
-    state.pointer_location = (f64::from(x), f64::from(y)).into();
-    state.button(0x110, ButtonState::Pressed, 2);
-    state.button(0x110, ButtonState::Released, 3);
+    click_prompt(&mut state, "Wait");
     assert!(state.recovery_prompt.is_none(), "Wait dismisses the prompt");
     assert!(
         state.pointer_buttons.is_empty(),
@@ -92,10 +87,7 @@ fn hung_client_force_quit_disconnects_only_the_selected_client() -> anyhow::Resu
     healthy_wire.write_all(&words(&[8, (12 << 16) | 3, healthy_serial]))?;
     display.dispatch_clients(&mut state)?;
     state.check_responsiveness(now + Duration::from_secs(6));
-    let rect = state.recovery_prompt.as_ref().expect("prompt").rect;
-    state.pointer_location = (f64::from(rect.x() + 350), f64::from(rect.y() + 120)).into();
-    state.button(0x110, ButtonState::Pressed, 2);
-    state.button(0x110, ButtonState::Released, 3);
+    click_prompt(&mut state, "Force quit");
     // The runtime's bounded dispatch also reaps disconnected clients when no requests are ready.
     crate::runtime::dispatch_clients(&mut display, &mut state)?;
     assert!(!hung.is_alive());
@@ -129,9 +121,11 @@ fn recovery_reconciles_held_keys_and_recenters_after_output_changes() -> anyhow:
         .policy
         .add_output(floaters_core::OutputId(1), Rect::new(500, 200, 600, 400)?)?;
     state.refresh_recovery_prompt(now + Duration::from_secs(6));
+    let rect = state.recovery_prompt.as_ref().expect("prompt").rect;
+    assert_eq!((rect.x(), rect.width()), (580, 440));
     assert_eq!(
-        state.recovery_prompt.as_ref().expect("prompt").rect,
-        Rect::new(580, 322, 440, 156)?
+        i64::from(rect.y() - 200),
+        i64::from((400 - rect.height()) / 2)
     );
     display.flush_clients()?;
     drain(&mut wire)?;
@@ -211,7 +205,7 @@ fn all_toplevels_of_a_hung_wayland_shell_client_offer_recovery() -> anyhow::Resu
                 .as_ref()
                 .expect("focused sibling prompt")
                 .kind,
-            crate::window::responsiveness::PromptKind::Unresponsive(id)
+            crate::overlays::prompt::PromptKind::Unresponsive(id)
         );
     }
     Ok(())

@@ -2,6 +2,7 @@
 pub(crate) mod actions;
 pub(crate) mod batch;
 mod devices;
+mod dialogs;
 mod geometry;
 mod interaction;
 mod keyboard;

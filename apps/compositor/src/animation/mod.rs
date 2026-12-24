@@ -609,12 +609,13 @@ impl State {
         }
         self.run_animations(now);
     }
-    /// Advances every animation of windows, workspaces and the overview. Returns whether any
+    /// Advances every animation of windows, workspaces, the overview and dialogs. Returns whether any
     /// still runs.
     pub(crate) fn tick_animations(&mut self, now: Instant) -> bool {
         let desktop = self.animations.tick(now);
         let overview = self.tick_overview(now);
-        desktop || overview
+        let dialogs = self.tick_dialogs(now);
+        desktop || overview || dialogs
     }
     /// Keeps frames coming until every animation has ended.
     pub(crate) fn run_animations(&mut self, now: Instant) {

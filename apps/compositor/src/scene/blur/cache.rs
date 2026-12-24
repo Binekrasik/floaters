@@ -23,12 +23,19 @@ pub(crate) enum BackdropKey {
     OverviewStrip,
     /// The desktop snapshot behind a secure prompt, blurred once when secure mode starts.
     SecureSnapshot,
+    /// The card of a compositor prompt.
+    Prompt,
+    /// The display confirmation card.
+    ConfirmCard,
+    /// The whole output behind the logging out screen.
+    LogoutScreen,
 }
 impl BackdropKey {
     /// Whether the backdrop shows captures even while live blur is on. The overview's cards cover
     /// much of the output, only the wallpaper is behind them, and they have to keep up with a swipe.
+    /// The logging out screen covers all of it for as long as apps take to close.
     pub(super) fn is_captured(&self) -> bool {
-        matches!(self, Self::OverviewCard(_))
+        matches!(self, Self::OverviewCard(_) | Self::LogoutScreen)
     }
 }
 

@@ -22,7 +22,7 @@ Useful launch options:
 
 ### Session managers and kmscon
 
-- **uwsm.** Run `uwsm start -- floaters --backend drm --shell`. Floaters exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=Floaters`, and `XDG_SESSION_TYPE=wayland` to the systemd and D-Bus activation environment. When running inside `wayland-wm@*.service`, exiting with `Ctrl+Alt+Delete` invokes `uwsm stop` so session units shut down cleanly.
+- **uwsm.** Run `uwsm start -- floaters --backend drm --shell`. Floaters exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=Floaters`, and `XDG_SESSION_TYPE=wayland` to the systemd and D-Bus activation environment. When running inside `wayland-wm@*.service`, [logging out](#logging-out) invokes `uwsm stop` so session units shut down cleanly.
 - **kmscon.** Floaters detects kmscon among its parent processes, asks it to release the display before opening DRM, and hands it back on exit. Under `tmux` on kmscon, launch via `kmscon-launch-gui floaters ...`.
 
 ## Window management
@@ -84,6 +84,15 @@ Interrupted transitions continue from their current visual state, and hit testin
 
 - Floaters probes Wayland shell clients and EWMH-ping-capable X11 windows. If a probe goes unanswered for 5 seconds, focusing that app opens a recovery prompt with **Wait** (dismisses for 15 seconds; `Enter`/`Escape` also choose Wait) and **Force quit** (disconnects the client). A pong dismisses the prompt immediately.
 - At startup, Floaters raises its soft `RLIMIT_NOFILE` to the hard limit and restores the original limit for child processes. If open file descriptors come within 32 of the limit, a warning prompt appears once until usage drops below 90% and climbs back.
+
+### Logging out
+
+`Ctrl+Alt+Delete` or `Ctrl+Alt+Escape` asks whether to log out. **Log out** (`Enter`) asks every window to close, and the **Logging out** screen covers all outputs and lists the apps that are still open, with those that stopped answering marked. The session ends by itself once the last window has closed.
+
+- **Cancel** (`Escape`) gives the desktop back with the apps that are still open. An app that asks whether to save shows its question there; answer it and log out again.
+- **Exit anyway** kills the apps that are still open and exits at once, without waiting for them or for uwsm. Unsaved work is lost, so `Enter` doesn't choose it, and it ignores clicks for the first half second.
+
+Clients without windows, such as background services, aren't listed or waited for. Pressing the shortcut five times within 2 seconds, `floatersctl exit` and `SIGTERM` skip the screen.
 
 ### Screenshots
 

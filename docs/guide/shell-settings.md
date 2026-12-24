@@ -64,7 +64,7 @@ compact_taskbar = false
 | `appearance.reduced_motion` | Boolean | Removes popup transitions and snaps taskbar icon animations. |
 | `appearance.large_targets` | Boolean | Taller controls and rows for touch input. |
 | `appearance.text_percent` | `100`..`200` | Text scale. Above ~120%, the clock shows time only (date moves to tooltip and accessible name). |
-| `appearance.accent` | `#rrggbb` | Accent color for active indicators and selection highlights, in the workspace overview too. |
+| `appearance.accent` | `#rrggbb` | Accent color for active indicators and selection highlights, in the workspace overview and in dialogs too. |
 | `appearance.language` | `auto` or locale tag (`cs`, `ar_EG`) | UI language and reading direction. Bundled: English, Czech, German, French, Arabic (RTL), Hebrew (RTL). `auto` follows `LC_MESSAGES`. |
 | `clock.format` | `locale`, `twelve`, `twenty_four` | Hour cycle. `locale` follows `LC_TIME` (or the selected language's locale). |
 | `clock.seconds` | Boolean | Show seconds and redraw every second. |
@@ -76,6 +76,7 @@ compact_taskbar = false
 
 ## Notes
 
+- **Dialogs.** The compositor's prompts, the display confirmation card, `floaters-warden`'s dialogs and its screen sharing picker follow every `appearance` key but `language`.
 - **Limits.** Files are capped at 256 KiB. Unknown keys reject the document.
 - **Tray keys.** Uses the icon's `StatusNotifierItem` `Id`. Chromium/Electron icons (`chrome_status_icon_*`) and icons without an `Id` use their title instead.
 - **Blur fallback.** `translucent` and `strong` materials fall back to opaque fills whenever blur is disabled or excluded on an output, and restore automatically once blur is available again.

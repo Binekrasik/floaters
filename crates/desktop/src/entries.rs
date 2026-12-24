@@ -3,7 +3,7 @@
 //! Entries come from any package or the user, so every walk and read is bounded and an unreadable
 //! file is skipped. All functions here block on file I/O.
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
 use thornyui::images::read_bounded;
@@ -127,6 +127,42 @@ pub fn find(data_dirs: &[PathBuf], app_id: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// What the entries in `data_dirs` call the applications in `app_ids`, by app ID or X11 class.
+/// `app_ids` are lowercase, and those without an entry are left out. Blocks on reading every entry.
+pub fn names(data_dirs: &[PathBuf], app_ids: &BTreeSet<String>) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for entry in scan(data_dirs).entries {
+        if let Some(text) = read(&entry.path) {
+            add_name(&mut names, app_ids, &entry.id, &Fields::parse(&text));
+        }
+    }
+    names
+}
+
+fn add_name(
+    names: &mut HashMap<String, String>,
+    app_ids: &BTreeSet<String>,
+    id: &str,
+    fields: &Fields<'_>,
+) {
+    if fields.is_true("Hidden") {
+        return;
+    }
+    let Some(name) = fields.get("Name") else {
+        return;
+    };
+    let id = id.to_lowercase();
+    if app_ids.contains(&id) {
+        // The app's own entry knows better than another entry that names it as a class.
+        names.insert(id, name.to_owned());
+    }
+    if let Some(class) = fields.get("StartupWMClass").map(str::to_lowercase)
+        && app_ids.contains(&class)
+    {
+        names.entry(class).or_insert_with(|| name.to_owned());
+    }
+}
+
 /// The text of the entry at `path`, or `None` when it is unreadable, not UTF-8 or above 64 KiB.
 pub fn read(path: &Path) -> Option<String> {
     String::from_utf8(read_bounded(path, MAX_FILE)?).ok()
@@ -148,6 +184,29 @@ mod tests {
         assert_eq!(fields.get("Exec"), None);
         assert!(fields.is_true("Hidden"));
         assert!(!fields.is_true("NoDisplay"));
+    }
+
+    #[test]
+    fn applications_are_named_by_their_entry_before_a_class() {
+        let wanted = BTreeSet::from(["org.example.editor".to_owned(), "viewer".to_owned()]);
+        let mut names = HashMap::new();
+        for (id, text) in [
+            ("other", "Name=Other\nStartupWMClass=Viewer"),
+            ("wrapper", "Name=Wrapper\nStartupWMClass=org.example.Editor"),
+            ("org.example.Editor", "Name=Editor"),
+            ("viewer", "Name=Masked\nHidden=true"),
+            ("unwanted", "Name=Unwanted"),
+        ] {
+            let text = format!("[Desktop Entry]\n{text}");
+            add_name(&mut names, &wanted, id, &Fields::parse(&text));
+        }
+        assert_eq!(
+            names,
+            HashMap::from([
+                ("org.example.editor".to_owned(), "Editor".to_owned()),
+                ("viewer".to_owned(), "Other".to_owned()),
+            ])
+        );
     }
 
     #[test]

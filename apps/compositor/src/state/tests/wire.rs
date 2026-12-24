@@ -286,3 +286,28 @@ pub(super) fn request_client_move(
     display.dispatch_clients(state)?;
     Ok(())
 }
+
+/// The middle of the prompt's button labelled `label`, in global logical coordinates.
+pub(super) fn prompt_button(
+    state: &State,
+    label: &str,
+) -> smithay::utils::Point<f64, smithay::utils::Logical> {
+    let prompt = state.recovery_prompt.as_ref().expect("a prompt shows");
+    let button = prompt
+        .dialog
+        .find(label)
+        .expect("the prompt has the button");
+    (
+        f64::from(prompt.rect.x()) + f64::from(button.x + button.width / 2.0),
+        f64::from(prompt.rect.y()) + f64::from(button.y + button.height / 2.0),
+    )
+        .into()
+}
+
+/// Clicks the prompt's button labelled `label`.
+pub(super) fn click_prompt(state: &mut State, label: &str) {
+    use smithay::backend::input::ButtonState;
+    state.pointer_location = prompt_button(state, label);
+    state.button(0x110, ButtonState::Pressed, 2);
+    state.button(0x110, ButtonState::Released, 3);
+}

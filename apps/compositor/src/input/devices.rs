@@ -81,6 +81,12 @@ impl State {
             InputEvent::PointerAxis { event } => {
                 self.reveal_pointer();
                 self.super_tap = None;
+                if self.dialog_scroll(
+                    event.amount(Axis::Horizontal).unwrap_or(0.0),
+                    event.amount(Axis::Vertical).unwrap_or(0.0),
+                ) {
+                    return;
+                }
                 if !self.is_locked()
                     && (self.recovery_prompt.is_some()
                         || self.screenshot.is_some()

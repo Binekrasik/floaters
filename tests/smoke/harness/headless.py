@@ -15,8 +15,7 @@ from .keys import KEY_ENTER, KEY_LEFTMETA
 DISPLAY = "wl-smoke"
 OUTPUTS = ("1920x1080@60,1280x720@60;edid=MSI:G2712:SN-1", "1280x1024@75;vrr")
 # The confirmation card of an output change, in logical pixels in the middle of each output.
-CARD_SIZE = (480, 152)
-CARD_BACKGROUND = (24, 29, 35)
+CARD_SIZE = (480, 160)
 
 
 class Compositor:

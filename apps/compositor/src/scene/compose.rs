@@ -56,10 +56,9 @@ pub(crate) struct Scene<'a> {
     pub(crate) animations: &'a crate::animation::Animations,
     pub(crate) switcher: &'a mut crate::overlays::switcher::WindowSwitcher,
     pub(crate) overview: &'a mut crate::overlays::overview::Overview,
-    pub(crate) recovery_prompt: Option<&'a mut crate::window::responsiveness::Prompt>,
+    pub(crate) recovery_prompt: Option<&'a mut crate::overlays::prompt::Prompt>,
     /// The display confirmation card, drawn above everything on every output.
     pub(crate) confirm: Option<&'a mut crate::overlays::confirm::Card>,
-    pub(crate) title_font: Option<&'a ab_glyph::FontArc>,
     pub(crate) caption_hover: Option<(floaters_core::WindowId, crate::input::actions::Action)>,
     pub(crate) layers: &'a [crate::protocols::layers::Layer],
     pub(crate) layer_blur: &'a crate::config::schema::LayerBlur,
@@ -383,27 +382,37 @@ impl Scene<'_> {
         if pointer {
             elements.extend(scene.overlay.take());
         }
+        let size = scene
+            .output_local(output_id)
+            .map(|output| (output.size.w, output.size.h));
         let mut prompt = scene
             .recovery_prompt
             .as_mut()
-            .filter(|prompt| prompt.output == output_id)
-            .and_then(|prompt| {
-                Some((
-                    prompt.kind,
-                    prompt.element(renderer, scene.title_font, origin)?,
-                ))
+            .zip(size)
+            .map(|(prompt, size)| {
+                let elements = prompt.elements(
+                    renderer,
+                    output_id,
+                    size,
+                    placement,
+                    scene.layer_blur,
+                    backdrops,
+                );
+                (prompt.kind, elements)
             });
-        // The exit prompt answers before the display confirmation card, so it shows above it.
+        // Prompts about leaving the session answer before the display confirmation card, so they
+        // show above it.
         elements.extend(
             prompt
-                .take_if(|(kind, _)| *kind == crate::window::responsiveness::PromptKind::Exit)
-                .map(|(_, element)| element),
+                .take_if(|(kind, _)| kind.leaves_session())
+                .into_iter()
+                .flat_map(|(_, elements)| elements),
         );
         if let Some(card) = scene.confirm.as_mut()
             && let Some(area) = scene.policy.output_bounds(output_id)
-            && let Some(element) = card.element(renderer, scene.title_font, area, origin)
         {
-            elements.push(element);
+            let blur = scene.layer_blur.settings();
+            elements.extend(card.elements(renderer, area, placement, blur, backdrops));
         }
         if pointer
             && let Some(icon) = scene.drag_icon
@@ -440,7 +449,7 @@ impl Scene<'_> {
             &mut surfaces,
             &mut guards,
         );
-        elements.extend(prompt.map(|(_, element)| element));
+        elements.extend(prompt.into_iter().flat_map(|(_, elements)| elements));
         scene.layer_elements(
             renderer,
             output_id,
@@ -604,7 +613,7 @@ impl Scene<'_> {
             retain_buffers(surface, &mut guards);
             surfaces.push(surface.clone());
         } else if let Some(size) = size {
-            elements.extend(lock.notice(renderer, self.title_font, size));
+            elements.extend(lock.notice(renderer, size, placement, backdrops));
         }
         if let Some(size) = size {
             elements.push(lock.backdrop(output_id, size));

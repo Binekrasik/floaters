@@ -40,6 +40,7 @@ futures-lite.workspace = true
 libdisplay-info = { version = "0.3", features = ["v0_3"] }
 lcms2 = "6.3"
 thornyui.workspace = true
+thornyui-widgets.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]

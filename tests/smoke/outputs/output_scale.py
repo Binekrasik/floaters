@@ -18,7 +18,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import arguments, logs
-from harness.headless import CARD_BACKGROUND, Compositor, Settings, rule
+from harness.headless import Compositor, Settings, rule
 
 # The first of test-window's four rectangles.
 CLIENT_BLUE = (0, 115, 217)
@@ -252,11 +252,12 @@ def run_shell(binaries, artifacts, scale):
         def settled():
             (artifacts / "Headless-1.png").unlink(missing_ok=True)
             image = compositor.try_capture("Headless-1")
-            # The card is 480x152 logical pixels in the middle of the output.
-            card = image and image.convert("RGB").getpixel(
-                (round((width / 2 - 200) * scale), round((height / 2 - 30) * scale))
-            )
-            return image if image and card != CARD_BACKGROUND else None
+            if not image:
+                return None
+            # The card covers the middle of the output with grain; the wallpaper is one colour.
+            left, top = round((width / 2 - 200) * scale), round((height / 2 + 20) * scale)
+            middle = image.convert("RGB").crop((left, top, left + 100, top + 40))
+            return image if all(low == high for low, high in middle.getextrema()) else None
 
         image = compositor.wait_for(settled, "scaled shell capture without the card")
         assert image.size == (1920, 1080), image.size

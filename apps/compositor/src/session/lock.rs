@@ -23,15 +23,18 @@
 //! without a holder, only the lock screen the compositor started itself may become it, over its
 //! private connection with [`Role::Locker`]. Any other client gets `finished`, so an application
 //! can't take the lock over in order to unlock it. [`crate::session::locker`] starts that lock screen.
-use crate::state::{ClientState, Role, State};
+use crate::{
+    overlays::dialog::{Dialog, arrangement},
+    state::{ClientState, Role, State},
+};
 use floaters_core::{OutputId, Rect};
+use floaters_ui::appearance::Appearance;
 use smithay::{
     backend::renderer::{
         buffer_dimensions,
         element::{
             Kind,
             solid::{SolidColorBuffer, SolidColorRenderElement},
-            texture::{TextureBuffer, TextureRenderElement},
         },
         utils::RendererSurfaceStateUserData,
     },
@@ -69,8 +72,8 @@ const LOCK_SURFACE_ROLE: &str = "ext_session_lock_surface_v1";
 /// What a locked output shows where no lock surface draws, in premultiplied RGBA. Opaque, so
 /// nothing of the desktop shows through a translucent lock surface.
 const BACKDROP: [f32; 4] = [0.035, 0.04, 0.055, 1.0];
-/// Size in logical pixels of the card shown while no lock screen runs.
-pub(crate) const NOTICE: (u32, u32) = (640, 124);
+/// Width in logical pixels of the card shown while no lock screen runs.
+const NOTICE_WIDTH: u32 = 480;
 
 /// The session lock. Unlocked by default.
 #[derive(Default)]
@@ -102,11 +105,28 @@ struct LockSurface {
 
 /// The card that explains a locked session without a lock screen.
 #[derive(Default)]
-pub(crate) struct Notice {
-    visible: bool,
+struct Notice {
     /// The logind session to name in the unlock instructions.
     session: Option<String>,
-    texture: Option<TextureBuffer<floaters_vulkan::VulkanTexture>>,
+    /// Set while the card shows.
+    dialog: Option<Dialog<()>>,
+}
+
+impl Notice {
+    fn new(session: Option<String>, appearance: Appearance) -> Self {
+        let unlock = format!(
+            "The lock screen isn't running. Floaters keeps trying to start it.\n\nTo unlock, log in \
+             on another terminal and run:\nloginctl unlock-session {}",
+            session.as_deref().unwrap_or("ID")
+        );
+        let view = Box::new(move |theme: &thornyui::Theme| {
+            arrangement(theme, "This session is locked", &unlock, None, Vec::new())
+        });
+        Self {
+            session,
+            dialog: Some(Dialog::new(appearance, NOTICE_WIDTH, view)),
+        }
+    }
 }
 
 /// User data of a lock object.
@@ -188,6 +208,19 @@ impl SessionLock {
     }
 }
 
+impl SessionLock {
+    /// Redraws the notice in `appearance`, if it shows.
+    pub(crate) fn set_notice_appearance(&mut self, appearance: Appearance) {
+        if let Some(dialog) = self
+            .locked
+            .as_mut()
+            .and_then(|locked| locked.notice.dialog.as_mut())
+        {
+            dialog.set_appearance(appearance);
+        }
+    }
+}
+
 /// The scene's view of a locked session.
 pub(crate) struct LockScene<'a> {
     surfaces: Vec<(OutputId, WlSurface)>,
@@ -217,49 +250,27 @@ impl LockScene<'_> {
         SolidColorRenderElement::from_buffer(buffer, (0, 0), 1.0, 1.0, Kind::Unspecified).into()
     }
 
-    /// The card that explains why an output of `size` logical pixels is empty, while it shows.
+    /// The card that explains why the output `placement` belongs to, of `size` logical pixels, is
+    /// empty, while it shows.
     pub(crate) fn notice(
         &mut self,
         renderer: &mut floaters_vulkan::VulkanRenderer,
-        font: Option<&ab_glyph::FontArc>,
         size: (i32, i32),
-    ) -> Option<crate::scene::SceneElement> {
-        if !self.notice.visible {
-            return None;
-        }
-        let (width, height) = (i32::try_from(NOTICE.0).ok()?, i32::try_from(NOTICE.1).ok()?);
-        if self.notice.texture.is_none() {
-            let pixels =
-                crate::overlays::text::lock_notice_pixels(font, self.notice.session.as_deref());
-            match TextureBuffer::from_memory(
-                renderer,
-                &pixels,
-                smithay::backend::allocator::Fourcc::Argb8888,
-                (width, height),
-                false,
-                1,
-                smithay::utils::Transform::Normal,
-                None,
-            ) {
-                Ok(texture) => self.notice.texture = Some(texture),
-                Err(error) => tracing::warn!(?error, "upload the lock notice"),
-            }
-        }
-        let shown = (width.min(size.0), height.min(size.1));
-        self.notice.texture.as_ref().map(|texture| {
-            TextureRenderElement::from_texture_buffer(
-                (
-                    f64::from((size.0 - shown.0) / 2),
-                    f64::from((size.1 - shown.1) / 2),
-                ),
-                texture,
-                None,
-                None,
-                Some(shown.into()),
-                Kind::Unspecified,
-            )
-            .into()
-        })
+        placement: crate::outputs::layout::ScenePlacement,
+        backdrops: &mut crate::scene::blur::Backdrops,
+    ) -> Vec<crate::scene::SceneElement> {
+        let Some(dialog) = &mut self.notice.dialog else {
+            return Vec::new();
+        };
+        let area = u32::try_from(size.0)
+            .ok()
+            .zip(u32::try_from(size.1).ok())
+            .and_then(|(width, height)| {
+                Rect::new(placement.origin.0, placement.origin.1, width, height).ok()
+            });
+        area.and_then(|area| dialog.place(area))
+            .map(|rect| dialog.elements(renderer, rect, placement, None, backdrops))
+            .unwrap_or_default()
     }
 }
 
@@ -313,7 +324,7 @@ impl Dispatch<ExtSessionLockManagerV1, ()> for State {
         if let Some(locked) = &mut state.session_lock.locked {
             tracing::info!(lock = ?lock.id(), "lock client holds the session lock");
             locked.holder = Some(lock);
-            locked.notice.visible = false;
+            locked.notice.dialog = None;
         }
         state.request_redraw();
     }
@@ -874,13 +885,16 @@ impl State {
         let Some(locked) = &mut self.session_lock.locked else {
             return;
         };
-        if locked.notice.visible == visible && locked.notice.session == session {
+        if locked.notice.dialog.is_some() == visible && locked.notice.session == session {
             return;
         }
-        locked.notice = Notice {
-            visible,
-            session,
-            texture: None,
+        locked.notice = if visible {
+            Notice::new(session, self.look.appearance())
+        } else {
+            Notice {
+                session,
+                dialog: None,
+            }
         };
         self.request_redraw();
     }

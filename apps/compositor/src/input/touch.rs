@@ -44,6 +44,8 @@ enum TouchSlotTarget {
     },
     /// The finger moves the secure prompt.
     Prompt,
+    /// The finger went down while one of the compositor's dialogs was open.
+    Dialog,
     /// The finger went down while the Alt+Tab switcher was open.
     Switcher,
     /// The finger went down while the overview was open.
@@ -222,7 +224,14 @@ impl State {
             return;
         }
         if covered {
-            self.touch.hold(slot, position, TouchSlotTarget::Consumed);
+            let target = if !self.is_window_operation_active()
+                && self.dialog_touch_down(slot, position, time)
+            {
+                TouchSlotTarget::Dialog
+            } else {
+                TouchSlotTarget::Consumed
+            };
+            self.touch.hold(slot, position, target);
             return;
         }
         if self.dismiss_popups_outside_at(position) {
@@ -321,6 +330,7 @@ impl State {
                 self.update_touch_drag(slot, position);
             }
             Some(TouchSlotTarget::Prompt) => self.update_prompt_touch_move(slot, position),
+            Some(TouchSlotTarget::Dialog) => self.dialog_touch_motion(slot, position, time),
             Some(TouchSlotTarget::Switcher) => self.switcher_touch_motion(slot, position),
             Some(TouchSlotTarget::Overview) => self.overview_touch_motion(slot, position),
             Some(TouchSlotTarget::Swipe) => {
@@ -389,6 +399,7 @@ impl State {
                 }
             }
             TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot), time),
+            TouchSlotTarget::Dialog => self.dialog_touch_up(slot, time),
             TouchSlotTarget::Switcher => self.switcher_touch_up(slot),
             TouchSlotTarget::Overview => self.overview_touch_up(slot),
             TouchSlotTarget::Swipe => {
@@ -426,6 +437,7 @@ impl State {
             self.cancel_switcher_press();
         }
         self.cancel_overview_press();
+        self.dialog_touch_cancel();
         if swiping {
             self.abandon_swipe();
         }
@@ -455,6 +467,7 @@ impl State {
             TouchSlotTarget::Caption { id: target, .. }
             | TouchSlotTarget::Drag { id: target, .. } => target == id,
             TouchSlotTarget::Prompt
+            | TouchSlotTarget::Dialog
             | TouchSlotTarget::Switcher
             | TouchSlotTarget::Overview
             | TouchSlotTarget::Swipe

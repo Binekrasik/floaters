@@ -430,7 +430,7 @@ impl State {
             MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
         };
         self.reveal_pointer();
-        if self.overview_scroll(-x, -y) {
+        if self.dialog_scroll(-x, -y) || self.overview_scroll(-x, -y) {
             return;
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -563,7 +563,6 @@ impl State {
             overview: &mut self.overview,
             recovery_prompt: self.recovery_prompt.as_mut(),
             confirm: self.confirm.as_mut(),
-            title_font: self.title_font.as_ref(),
             caption_hover,
             layers: &self.layers,
             preview: &mut self.preview,

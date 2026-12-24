@@ -419,6 +419,7 @@ impl State {
         self.switcher_motion();
         self.overview_motion();
         self.screenshot_motion();
+        self.dialog_motion();
         if self
             .title_bar_click
             .as_ref()
@@ -605,11 +606,7 @@ impl State {
         {
             return;
         }
-        // The exit prompt shows above the display confirmation card.
-        if (self.exit_prompt_open() && self.recovery_button(button, state))
-            || self.confirm_button(button, state)
-            || self.recovery_button(button, state)
-        {
+        if self.dialog_button(button, state) {
             return;
         }
         let Some(pointer) = self.seat.get_pointer() else {

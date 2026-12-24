@@ -54,7 +54,7 @@ Hotplug, seat pause, or a new stable source revision invalidates non-terminal wo
 - Every output's logical rectangle is its single source of truth for rendering, input conversion, cursor bounds, shell placement, and `xdg-output` publication.
 - Enabled outputs must not overlap and must form a connected graph sharing at least 64 logical pixels of edge so the pointer can reach every display.
 - Layout changes cancel active grabs, release pointer constraints, clamp the pointer to the nearest surviving output, refit maximized/snapped/fullscreen windows, and repair floating windows so at least a 64x16 px draggable region stays reachable.
-- The recovery/confirmation card renders in physical output coordinates above fullscreen and shell layers using a built-in font and opaque high-contrast controls. Confirmation requires fresh local input after the card has actually presented on every enabled output.
+- The recovery/confirmation card renders at each output's scale above fullscreen and shell layers. The compositor draws it itself with `thornyui` on the CPU, so it needs no client, and it uses the acrylic and accent of the shell's taskbar. Confirmation requires fresh local input after the card has actually presented on every enabled output.
 
 ## Transaction state machine
 

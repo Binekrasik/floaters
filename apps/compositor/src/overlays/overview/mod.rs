@@ -15,7 +15,6 @@
 //!
 //! Whether the overview is *open* is separate from its progress. An open overview takes all
 //! input. A swipe that opens it, or the glide that closes it, leaves input to the desktop.
-mod accent;
 mod hand;
 mod layout;
 mod material;
@@ -25,10 +24,11 @@ use crate::{
     animation::{Glide, VisualRect},
     config::schema::Animations,
     input::actions::Action,
+    overlays::appearance::accent,
     state::State,
 };
 use floaters_core::{OutputId, Rect, Side, WindowId, WindowManager, WorkspaceId};
-use floaters_ui::press::Press as Push;
+use floaters_ui::{appearance::Appearance, press::Press as Push};
 use hand::{Hand, Pose};
 use layout::{HEADER_HEIGHT, Slot, Strip, contains};
 use smithay::{
@@ -40,6 +40,7 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+use thornyui::Rgba;
 pub(crate) use visuals::View;
 
 /// How long the overview takes to open or close, before `animations.duration_scale`.
@@ -170,7 +171,18 @@ pub(crate) struct Overview {
     /// The finger aiming at the overview and where it is. The pointer aims while this is `None`.
     touch: Option<(TouchSlot, Point<f64, Logical>)>,
     visuals: visuals::Visuals,
-    accent: accent::Accent,
+    /// The shell's accent, which outlines the selected card and the current workspace.
+    accent: Accent,
+}
+
+/// The shell's default accent until `shell.toml` was read.
+#[derive(Clone, Copy)]
+struct Accent(Rgba);
+
+impl Default for Accent {
+    fn default() -> Self {
+        Self(accent(Appearance::default()))
+    }
 }
 
 impl Overview {
@@ -192,10 +204,13 @@ impl Overview {
         !self.order.is_empty() || !self.strips.is_empty()
     }
 
+    pub(crate) fn set_accent(&mut self, color: Rgba) {
+        self.accent = Accent(color);
+    }
+
     /// Starts following `policy`, if it isn't yet.
     fn appear(&mut self, policy: &WindowManager, settings: &Animations, now: Instant) {
         if !self.is_showing() {
-            self.accent.refresh();
             self.order = policy
                 .windows()
                 .rev()
@@ -221,7 +236,7 @@ impl Overview {
     /// Forgets everything but the accent.
     fn vanish(&mut self) {
         *self = Self {
-            accent: std::mem::take(&mut self.accent),
+            accent: self.accent,
             ..Self::default()
         };
     }
@@ -658,6 +673,7 @@ impl State {
             return;
         }
         let now = Instant::now();
+        self.follow_look_in_overview();
         let settings = self.animations.settings();
         self.overview.appear(&self.policy, settings, now);
         self.overview.held = false;
@@ -708,9 +724,17 @@ impl State {
         }
     }
 
+    /// Reads the shell's look again when the overview is about to appear.
+    fn follow_look_in_overview(&self) {
+        if !self.overview.is_showing() {
+            self.look.refresh();
+        }
+    }
+
     /// Lets a swipe take over the overview's progress, which it returns.
     pub(crate) fn grab_overview(&mut self, now: Instant) -> f64 {
         self.close_shell_popups();
+        self.follow_look_in_overview();
         self.overview
             .appear(&self.policy, self.animations.settings(), now);
         self.overview.held = true;

@@ -15,7 +15,7 @@ mod tests;
 
 pub(crate) use compose::Scene;
 pub(crate) use elements::{
-    cursor_elements, partition_buffers, retain_buffers, surface_elements, texture_in,
+    cursor_elements, icon_spec, partition_buffers, retain_buffers, surface_elements, texture_in,
     title_bar_icon, window_snapshot,
 };
 pub(crate) use geometry::{

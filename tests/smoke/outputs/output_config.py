@@ -17,7 +17,7 @@ from PIL import ImageCms
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import arguments, logs
-from harness.headless import CARD_BACKGROUND, CARD_SIZE, Compositor, Settings, rule
+from harness.headless import CARD_SIZE, Compositor, Settings, rule
 from harness.keys import KEY_DOWN, KEY_ENTER, KEY_LEFT, KEY_LEFTMETA, KEY_RIGHT
 
 CLEAR = (9, 11, 17)
@@ -32,8 +32,9 @@ def card_visible(image):
     width, height = image.size
     left = (width - CARD_SIZE[0]) // 2
     top = (height - CARD_SIZE[1]) // 2
-    # Sample inside the card, away from text and buttons.
-    return image.getpixel((left + 40, top + 85)) == CARD_BACKGROUND
+    # Inside the card, away from text and buttons: grained acrylic over the dark desktop.
+    acrylic = image.crop((left + 40, top + 100, left + 140, top + 140))
+    return all(24 <= low and high <= 48 for low, high in acrylic.getextrema())
 
 
 def run(binaries, artifacts):
@@ -96,7 +97,7 @@ def run(binaries, artifacts):
         for output in ("Headless-1", "Headless-2"):
             image = compositor.capture(output, f"trial-{output}.png")
             assert card_visible(image), output
-        # Keep changes sits at x 352..468 and y 100..140 of the card.
+        # Keep changes sits at x 330..456 and y 100..136 of the card.
         compositor.click((1280 - CARD_SIZE[0]) // 2 + 410, (720 - CARD_SIZE[1]) // 2 + 120)
         result = settings.wait(request, {"committed", "reverted"})
         assert result["state"] == "committed" and result["durability"] == "saved", result

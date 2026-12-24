@@ -2,7 +2,8 @@
 //! uwsm runs it.
 //!
 //! Ctrl+Alt+Delete and Ctrl+Alt+Escape open a prompt that Enter confirms and Escape cancels.
-//! Pressing them repeatedly exits without an answer.
+//! Confirming it logs out, which lets apps close first; see [`crate::session::logout`]. Pressing
+//! the shortcut repeatedly exits without an answer and without waiting for apps.
 //!
 //! Termination signals stop the event loop like a confirmed exit does, so the console, DRM state
 //! and clients get the same orderly shutdown when systemd or a terminal ends the compositor. The
@@ -11,7 +12,7 @@
 //!
 //! uwsm runs the compositor as the `wayland-wm@*.service` user unit and expects the session to
 //! end with `uwsm stop`, which stops graphical-session units in order before the compositor.
-//! A confirmed exit under uwsm runs it; the unit's stop then delivers SIGTERM here.
+//! Under uwsm the end of a logout runs it; the unit's stop then delivers SIGTERM here.
 use crate::state::State;
 use anyhow::{Context as _, Result};
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
@@ -106,16 +107,17 @@ impl State {
     /// Handles the exit shortcut: asks first, and ends the session when the shortcut is pressed
     /// repeatedly or no output can show the prompt.
     pub(crate) fn request_exit(&mut self, now: Instant) {
-        if self.exit_presses.press(now) || !self.show_exit_prompt() {
-            self.confirm_exit();
-        }
-    }
-    /// Closes the exit prompt and ends the session.
-    pub(crate) fn confirm_exit(&mut self) {
-        if self.exit_prompt_open() {
+        if self.exit_presses.press(now) {
+            if self.logout.is_some() {
+                // Already asked for once, and still waiting for apps or for uwsm.
+                self.running = false;
+                return;
+            }
             self.recovery_wait();
+            self.exit_session();
+        } else if !self.show_exit_prompt() {
+            self.exit_session();
         }
-        self.exit_session();
     }
     /// Ends the session: through `uwsm stop` when uwsm runs the compositor, otherwise at once.
     pub(crate) fn exit_session(&mut self) {

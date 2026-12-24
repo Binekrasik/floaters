@@ -139,6 +139,10 @@ pub(crate) fn window_snapshot(
 /// The icon a window's title bar shows, once it has loaded: the client's
 /// `xdg_toplevel_icon_v1` icon, or the icon of its app ID's desktop entry.
 pub(crate) fn title_bar_icon(managed: &ManagedWindow) -> Option<std::sync::Arc<thornyui::Image>> {
+    crate::window::title_bar::icon(&icon_spec(managed), managed.decoration.icon_pixels())
+}
+/// The icons to try for a window, for [`title_bar::icon`](crate::window::title_bar::icon).
+pub(crate) fn icon_spec(managed: &ManagedWindow) -> String {
     let (_, app_id) = managed.surface.metadata();
     let icon = crate::protocols::toplevel_icon::window_icon(managed.surface.wl_surface());
     let mut spec = String::new();
@@ -155,7 +159,7 @@ pub(crate) fn title_bar_icon(managed: &ManagedWindow) -> Option<std::sync::Arc<t
         }
         spec.push_str(&candidate);
     }
-    crate::window::title_bar::icon(&spec, managed.decoration.icon_pixels())
+    spec
 }
 pub(crate) fn partition_buffers(
     guards: Vec<SurfaceBuffer>,

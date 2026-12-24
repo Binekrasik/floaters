@@ -71,7 +71,7 @@ sudo ./packaging/portal/install.sh
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+Alt+Delete` / `Ctrl+Alt+Escape` | Ask to exit Floaters: `Enter` exits, `Escape` cancels. Five presses within 2 seconds exit without asking |
+| `Ctrl+Alt+Delete` / `Ctrl+Alt+Escape` | Ask to [log out](docs/guide/desktop.md#logging-out): `Enter` logs out, `Escape` cancels. Five presses within 2 seconds exit without asking |
 | `Ctrl+Alt+F1`..`F12` | Switch virtual terminal (DRM backend) |
 | `Ctrl+Alt+Shift+Backspace` | Revert display trial or reset to safe defaults |
 | `Super` (tap) | Open or close Start (`--shell`) |
@@ -105,7 +105,7 @@ Programs live in `apps/`, the libraries they share in `crates/`, and developer t
 | `crates/ipc` | `floaters-ipc` | Versioned JSON IPC protocol, its client, and output arrangement rules |
 | `crates/protocols` | `floaters-protocols` | Private Wayland protocol bindings (shell surfaces, switcher, prompts) |
 | `crates/desktop` | `floaters-desktop` | XDG directories, desktop entries, and application icons |
-| `crates/ui` | `floaters-ui` | Key translation, CPU-drawn frames, the shell appearance settings other windows follow, and the acrylic grain and card pushes of the overlays |
+| `crates/ui` | `floaters-ui` | Key translation, CPU-drawn frames, the shell appearance settings other windows follow, and the acrylic, dialog card and card pushes that the shell, the warden and the compositor share |
 | `tools/latency` | `floaters-latency` | Latency probe, capture and load generators |
 | `tools/test-clients` | `floaters-test-clients` | Wayland clients the smoke tests run |
 

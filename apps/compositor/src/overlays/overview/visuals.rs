@@ -559,7 +559,7 @@ impl Overview {
                 card.opacity,
             ));
             let outline = Picture::Card {
-                selected: (self.selected == Some(id)).then_some(self.accent.color),
+                selected: (self.selected == Some(id)).then_some(self.accent.0),
                 pointed: close.is_some(),
             };
             let frame = card.pose.apply(card.slot.frame);
@@ -622,7 +622,7 @@ impl Overview {
         let button = strip.button(progress, now);
         let button = pushed(Hit::NewWorkspace, button).apply(button);
         let (miniature_width, miniature_height) = strip.strip.miniature;
-        let drop = self.is_carrying().then_some(self.accent.color);
+        let drop = self.is_carrying().then_some(self.accent.0);
 
         layered
             .0
@@ -722,7 +722,7 @@ impl Overview {
             view,
             Part::Current,
             Picture::Current {
-                outline: self.accent.color,
+                outline: self.accent.0,
             },
             outline,
             (outline.w, outline.h),

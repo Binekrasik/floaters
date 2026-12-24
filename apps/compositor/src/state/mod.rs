@@ -171,7 +171,7 @@ pub(crate) struct State {
     output_scenes: Vec<PolicyScene>,
     pub(crate) animations: crate::animation::Animations,
     pub(crate) animation_timer: Option<RegistrationToken>,
-    pub(crate) recovery_prompt: Option<crate::window::responsiveness::Prompt>,
+    pub(crate) recovery_prompt: Option<crate::overlays::prompt::Prompt>,
     /// The highest open-file pressure reported since the use was last low.
     pub(crate) file_limit_reported: crate::runtime::fd_limit::Pressure,
     pub(crate) exit_presses: crate::runtime::lifecycle::ExitPresses,
@@ -271,6 +271,10 @@ pub(crate) struct State {
     pub(crate) unreached_plan: Option<(crate::outputs::Plan, crate::outputs::Plan)>,
     /// The display confirmation card, shown while a display trial runs.
     pub(crate) confirm: Option<crate::overlays::confirm::Card>,
+    /// The look of the shell, which the compositor's own dialogs share.
+    pub(crate) look: crate::overlays::appearance::ShellLook,
+    /// Set while the session waits for its apps to close.
+    pub(crate) logout: Option<crate::session::logout::Logout>,
 }
 impl State {
     #[cfg(test)]
@@ -313,7 +317,7 @@ impl State {
         crate::capture::init(&display);
         crate::protocols::fifo::init(&display);
         crate::protocols::tearing::init(&display);
-        crate::window::title_bar::start_icon_loader(&handle, Self::request_redraw);
+        crate::window::title_bar::start_icon_loader(&handle, Self::window_icons_loaded);
 
         let clock = Clock::<Monotonic>::new();
         let cursor_theme = if safe_mode {
@@ -448,9 +452,11 @@ impl State {
             lid: crate::outputs::lid::Lid::default(),
             unreached_plan: None,
             confirm: None,
+            look: crate::overlays::appearance::ShellLook::default(),
+            logout: None,
         };
         if !safe_mode {
-            state.follow_shell_accent();
+            state.follow_shell_look();
         }
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;

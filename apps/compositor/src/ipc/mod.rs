@@ -678,7 +678,8 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
         TestInput::Wheel { v120 } => {
             use smithay::backend::input::{Axis, AxisSource};
             let pointer = state.seat.get_pointer().ok_or("no pointer")?;
-            if state.overview_scroll(0.0, f64::from(v120) / 8.0) {
+            let pixels = f64::from(v120) / 8.0;
+            if state.dialog_scroll(0.0, pixels) || state.overview_scroll(0.0, pixels) {
                 return Ok(());
             }
             // A notch is 15 logical pixels, as libinput reports it.

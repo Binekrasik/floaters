@@ -73,6 +73,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/outputs/display_settings.py` | `floaters-display-settings` UI staging, layout drag, and apply flow | Vulkan render node, Pillow |
 | `tests/smoke/capture/screenshot.py` | Region/output capture, PNG and clipboard equality, popup preservation, open-file limit warning | Pillow, `wl-clipboard` |
 | `tests/smoke/session/secure_prompt.py` | `floaters-warden` secure mode, input isolation, and test prompt flow | Vulkan render node, Pillow |
+| `tests/smoke/session/logout.py` | Logging out with apps open: the prompt, the "Logging out" screen, cancelling, "Exit anyway" killing an app that refuses to close, and the session ending with its last app | Vulkan render node, GTK 3, GI, Pillow |
 | `tests/smoke/session/session_lock.py` | `Super+L`, logind lock and unlock on a fake logind, killed, missing, failing and refused lock screens, forged signals, output changes, and captures that go blank while locked; `--hyprlock` adds the real hyprlock, also with a screenshot of the desktop as its background | Vulkan render node, `dbus-broker-launch`, GTK 3, GI, Pillow |
 | `tests/smoke/capture/wlr_screencopy.py` | `zwlr_screencopy_manager_v1` compared with `ext-image-copy-capture-v1`: whole outputs, regions, `copy_with_damage`, pacing, the cursor, rotated and scaled outputs | Vulkan render node, GTK 3, GI, Pillow |
 | `tests/smoke/capture/screencast.py` | `ext-image-copy-capture-v1` and ScreenCast portal streaming | Vulkan render node, PipeWire |

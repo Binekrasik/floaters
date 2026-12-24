@@ -182,7 +182,6 @@ impl State {
                     overview: &mut self.overview,
                     recovery_prompt: self.recovery_prompt.as_mut(),
                     confirm: self.confirm.as_mut(),
-                    title_font: self.title_font.as_ref(),
                     caption_hover: hover,
                     layers: &self.layers,
                     effects_suspended: output.effects.suspended(),

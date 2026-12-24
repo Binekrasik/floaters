@@ -70,11 +70,7 @@ impl State {
         let modal = !isolated && (self.recovery_prompt.is_some() || self.confirm.is_some());
         let shooting = !isolated && self.screenshot.is_some();
         let mut screenshot_cancel = false;
-        let exit_prompt = self.exit_prompt_open();
-        let card = self.confirm.is_some() && !exit_prompt;
-        let mut wait = false;
-        let mut confirm_exit = false;
-        let mut card_choice = None;
+        let mut dialog_key = None;
         let mut configuration_recovery = false;
         let switcher_open = self.switcher.is_open();
         let mut switcher_key = None;
@@ -180,32 +176,7 @@ impl State {
                     ) {
                         return FilterResult::Intercept(action);
                     }
-                    let symbol = key.modified_sym().raw();
-                    if card {
-                        card_choice = match symbol {
-                            smithay::input::keyboard::keysyms::KEY_Escape => {
-                                Some(crate::overlays::confirm::Choice::Revert)
-                            }
-                            smithay::input::keyboard::keysyms::KEY_Return
-                            | smithay::input::keyboard::keysyms::KEY_KP_Enter => {
-                                Some(crate::overlays::confirm::Choice::Keep)
-                            }
-                            _ => None,
-                        };
-                    } else if exit_prompt {
-                        wait = symbol == smithay::input::keyboard::keysyms::KEY_Escape;
-                        confirm_exit = matches!(
-                            symbol,
-                            smithay::input::keyboard::keysyms::KEY_Return
-                                | smithay::input::keyboard::keysyms::KEY_KP_Enter
-                        );
-                    } else {
-                        wait = matches!(
-                            symbol,
-                            smithay::input::keyboard::keysyms::KEY_Escape
-                                | smithay::input::keyboard::keysyms::KEY_Return
-                        );
-                    }
+                    dialog_key = Some(super::dialogs::key_press(key.modified_sym(), modifiers));
                     return FilterResult::Intercept(None);
                 }
                 if shooting {
@@ -304,16 +275,8 @@ impl State {
             self.shortcut_keys.insert(keycode);
             self.keyboard_layout_key(key);
         }
-        if wait {
-            self.recovery_wait();
-        }
-        if confirm_exit {
-            self.confirm_exit();
-        }
-        if state == KeyState::Pressed
-            && let Some(choice) = card_choice
-        {
-            self.confirm_choice(choice);
+        if let Some(key) = dialog_key {
+            self.dialog_key(key);
         }
         if state == KeyState::Pressed
             && let Some(Some(action)) = action
