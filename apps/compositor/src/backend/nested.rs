@@ -381,7 +381,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     state.test_input = options.test_input;
     state.latency.enabled = options.latency_trace;
     application.state = Some(state);
-    let _cpu_priority = crate::runtime::cpu_priority::prioritize_event_loop();
+    let _cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(false);
     loop {
         if let PumpStatus::Exit(_) =
             host_loop.pump_app_events(Some(Duration::ZERO), &mut application)

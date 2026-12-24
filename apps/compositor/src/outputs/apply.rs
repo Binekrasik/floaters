@@ -66,6 +66,7 @@ impl State {
 
     /// Brings window policy, layers and the pointer in line with the backend's output areas.
     fn sync_output_geometry(&mut self) -> anyhow::Result<()> {
+        self.scene_changed();
         let areas = self.output_areas();
         let registered: Vec<_> = self.policy.outputs().collect();
         // Whatever the pointer is dragging keeps its place unless the desktop under it changed.

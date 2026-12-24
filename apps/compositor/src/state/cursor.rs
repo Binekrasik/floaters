@@ -23,6 +23,10 @@ impl State {
         &mut self,
         old: Option<smithay::utils::Rectangle<i32, Logical>>,
     ) {
+        // Client pointer images belong to the output under the pointer.
+        if self.drag_icon.is_some() || matches!(self.cursor, CursorImageStatus::Surface(_)) {
+            self.surface_outputs_dirty = true;
+        }
         let new = crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         let drag = self
             .drag_icon

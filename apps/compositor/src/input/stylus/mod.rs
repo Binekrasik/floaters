@@ -303,22 +303,13 @@ impl State {
         let curve = self.stylus.acceleration;
         // The output under the pen, or with the pen on its right or bottom edge, where a
         // driver that clips to the output puts it, the output that edge belongs to.
-        let areas: Vec<_> = self
-            .output_areas()
-            .into_iter()
-            .map(|(_, area)| area)
-            .collect();
-        let output = areas
-            .iter()
-            .find(|area| area.contains(pen.x, pen.y))
-            .or_else(|| {
-                areas.iter().find(|area| {
-                    area.contains(pen.x - 0.5, pen.y)
-                        || area.contains(pen.x, pen.y - 0.5)
-                        || area.contains(pen.x - 0.5, pen.y - 0.5)
-                })
+        let output = self.output_at(pen).map(|(_, area)| area).or_else(|| {
+            self.each_output_area().map(|(_, area)| area).find(|area| {
+                area.contains(pen.x - 0.5, pen.y)
+                    || area.contains(pen.x, pen.y - 0.5)
+                    || area.contains(pen.x - 0.5, pen.y - 0.5)
             })
-            .copied();
+        });
         let Some(active) = &mut self.stylus.active else {
             return pen;
         };

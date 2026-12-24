@@ -391,6 +391,13 @@ impl XWaylandClientData {
     pub fn user_data(&self) -> &UserDataMap {
         &self.data_map
     }
+
+    /// Process ID of the Xwayland server, `None` once its client disconnected.
+    ///
+    /// The server isn't reaped before then, so the ID can't belong to another process.
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.lock().unwrap().as_ref().map(Child::id)
+    }
 }
 
 /// Removes the `O_CLOEXEC` flag from a `RawFd`, causing it to leak when we

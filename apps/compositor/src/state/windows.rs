@@ -91,6 +91,7 @@ impl State {
                 {
                     tracing::warn!(?error, "keep the warden window on top");
                 }
+                self.surface_outputs_dirty = true;
                 self.windows.insert(
                     id,
                     ManagedWindow {
@@ -222,10 +223,25 @@ impl State {
             ),
             title,
         );
-        match constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
+        self.constrain_window(id, constraints);
+    }
+    /// Gives `id` the size limits its client set, which can resize it at once.
+    pub(crate) fn constrain_window(
+        &mut self,
+        id: WindowId,
+        constraints: Result<SizeConstraints, floaters_core::PolicyError>,
+    ) {
+        let geometry = |policy: &floaters_core::WindowManager| {
+            policy.window(id).map(floaters_core::Window::geometry)
+        };
+        let before = geometry(&self.policy);
+        if let Err(error) =
+            constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
         {
-            Ok(()) => {}
-            Err(error) => tracing::debug!(?error, "client size constraints rejected"),
+            tracing::debug!(?error, "client size constraints rejected");
+        }
+        if geometry(&self.policy) != before {
+            self.scene_changed();
         }
     }
     /// `requested_ack` is the configure serial the client had acknowledged when it sent the

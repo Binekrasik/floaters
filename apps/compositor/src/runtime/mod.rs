@@ -38,7 +38,17 @@ use smithay::{
 use crate::{
     backend::drm::{NativeBackend, select_device},
     cli::Options,
+    input::batch::Reach,
     state::{State, client_data},
+};
+
+/// Longest time spent on client requests before the event loop looks at input again. A request
+/// that takes longer still finishes. Tests count on one turn handling all they sent, even when
+/// the machine is busy.
+const DISPATCH_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_micros(300)
 };
 
 pub(crate) fn watch_sync(
@@ -179,7 +189,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register Wayland dispatch readiness")?;
-    let _cpu_priority = cpu_priority::prioritize_event_loop();
+    let _cpu_priority = cpu_priority::schedule_event_loop(options.realtime);
     run_native_loop(&mut event_loop, &mut display, &mut state)
 }
 
@@ -245,9 +255,9 @@ fn run_native_loop(
             timeout = Some(wait);
             continue;
         }
-        // A client that answers input can start before the compositor's own work.
+        // Input went out as it was dispatched; this covers whoever else heard of the events.
         if state.non_drag_event {
-            display.flush_clients().context("flush input events")?;
+            display.flush_clients().context("flush events")?;
         }
         // Client requests can take longer than the commits' lead.
         let committed = state.commit_due()?;
@@ -258,9 +268,7 @@ fn run_native_loop(
         } else {
             false
         };
-        if state.input_pending {
-            state.poll_input()?;
-        }
+        state.poll_input_if_ready()?;
         if !state.running {
             break;
         }
@@ -274,12 +282,16 @@ fn run_native_loop(
                 .context("flush client events before rendering")?;
         }
         let rendered = state.render()?;
+        state.poll_input_if_ready()?;
+        if !state.running {
+            break;
+        }
         // Also without sessions: a copy whose client is gone still has to be reaped.
         let captured = state.service_captures();
         if state.switcher.is_open() {
             state.follow_switcher_chrome();
         }
-        if rendered || captured || committed || !dispatched_clients {
+        if rendered || captured || committed || !dispatched_clients || state.non_drag_event {
             display.flush_clients().context("flush frame events")?;
         }
         let now = std::time::Duration::from_micros(state.clock.now().as_micros());
@@ -307,12 +319,13 @@ fn run_native_loop(
     Ok(())
 }
 
+/// Handles requests that clients sent, up to [`DISPATCH_BUDGET`]. Returns whether some are left.
 pub(crate) fn dispatch_clients(display: &mut Display<State>, state: &mut State) -> Result<bool> {
     let measure = state.latency.enabled;
     let started = measure.then(Instant::now);
     let (dispatched, more) = display
         .backend()
-        .dispatch_all_clients_bounded(state, 256, Duration::from_millis(1))
+        .dispatch_all_clients_bounded(state, 256, DISPATCH_BUDGET)
         .context("dispatch bounded Wayland requests")?;
     if dispatched > 0 {
         state.sync_pointer_constraint();
@@ -359,6 +372,28 @@ impl State {
         self.next_deadline(now)
             .map(|deadline| deadline.saturating_sub(now))
     }
+    /// Dispatches input that arrived since the event loop last waited, and sends it to its
+    /// clients. Cheap when none did, so it runs between the longer steps of a turn. A window
+    /// drag gets its motion once per frame instead, as no client waits for it.
+    ///
+    /// Any state can have changed afterwards: input closes windows, locks the session and exits.
+    pub(crate) fn poll_input_if_ready(&mut self) -> Result<()> {
+        if self.is_window_operation_active() && !self.input_pending {
+            return Ok(());
+        }
+        if self.headless.is_some() {
+            self.poll_headless_input();
+            return Ok(());
+        }
+        let ready = self.input_pending
+            || self.native_input.as_ref().is_some_and(|input| {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                let mut fds = [PollFd::new(input, PollFlags::IN)];
+                poll(&mut fds, Some(&Timespec::default())).is_ok_and(|ready| ready > 0)
+            });
+        if ready { self.poll_input() } else { Ok(()) }
+    }
+    /// Dispatches a batch of libinput events and sends them to their clients.
     pub(crate) fn poll_input(&mut self) -> Result<()> {
         use smithay::backend::input::{Event as _, InputEvent, PointerMotionEvent as _};
         let Some(mut input) = self.native_input.take() else {
@@ -371,6 +406,8 @@ impl State {
         )> = None;
         let mut saw_drag_motion = false;
         let mut saw_non_drag = false;
+        let batch_started = self.latency.enabled.then(Instant::now);
+        self.begin_input_batch();
         let result = input.dispatch_new_events(|event, ()| {
             if self.is_window_operation_active()
                 && let InputEvent::PointerMotion { event } = &event
@@ -395,7 +432,16 @@ impl State {
                 self.pointer_sample = Some(Duration::from_micros(time_us));
                 self.motion(self.pointer_location + delta, time_ms);
             }
+            let reach = match &event {
+                InputEvent::Keyboard { .. }
+                | InputEvent::PointerMotion { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. } => Reach::Focus,
+                _ => Reach::Anyone,
+            };
             self.process_input(event);
+            self.note_input_recipients(reach);
         });
         if let Some((delta, time_us, time_ms)) = pending_drag_motion.take() {
             self.reveal_pointer();
@@ -403,6 +449,7 @@ impl State {
             self.motion(self.pointer_location + delta, time_ms);
         }
         self.native_input = Some(input);
+        self.finish_input_batch(batch_started, saw_non_drag);
         let count = result.context("dispatch ready libinput events")?;
         self.input_pending = count >= 256;
         if saw_non_drag {

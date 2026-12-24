@@ -155,6 +155,12 @@ impl State {
             }
             Err(error) => return Err(error).context("start Xwayland"),
         };
+        if let Some(process) = client
+            .get_data::<smithay::xwayland::XWaylandClientData>()
+            .and_then(smithay::xwayland::XWaylandClientData::process_id)
+        {
+            crate::runtime::cpu_priority::shorten_xwayland_slice(process);
+        }
         let display = format!(":{}", server.display_number());
         self.xwayland.client = Some(client.clone());
         self.xwayland.display_number = Some(server.display_number());
@@ -450,6 +456,7 @@ impl State {
         let external_id = self.next_window_id;
         self.next_window_id = next_id;
         self.xwayland.pending.retain(|pending| pending != &window);
+        self.surface_outputs_dirty = true;
         self.windows.insert(
             id,
             ManagedWindow {
@@ -493,11 +500,7 @@ impl State {
         let size = |w: i32, h: i32| (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0));
         let constraints =
             crate::state::window_constraints(size(min.w, min.h), size(max.w, max.h), title);
-        if let Err(error) =
-            constraints.and_then(|constraints| self.policy.set_size_constraints(id, constraints))
-        {
-            tracing::debug!(?error, "X11 size constraints rejected");
-        }
+        self.constrain_window(id, constraints);
     }
 
     /// The X11 geometry of the client area of `id`, before the X11 scale.

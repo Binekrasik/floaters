@@ -22,7 +22,7 @@ sha2.workspace = true
 signal-hook-registry = "1.4"
 notify = "8"
 libc.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process", "event", "rand"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "event", "rand", "thread"] }
 floaters-core.workspace = true
 floaters-vulkan.workspace = true
 smithay = { workspace = true, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "desktop", "wayland_frontend", "xwayland"] }

@@ -147,6 +147,9 @@ pub(crate) struct State {
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
     /// What each surface tree was last told about its outputs and scale.
     pub(crate) surface_outputs: crate::protocols::surface_scale::SurfaceOutputs,
+    /// Whether an output, window, layer or pointer image changed since every surface tree was
+    /// last compared with [`Self::surface_outputs`].
+    pub(crate) surface_outputs_dirty: bool,
     /// Cursor state for an active client drag-and-drop grab.
     pub(crate) dnd_cursor: DndCursor,
     pub(crate) toplevel_drags: crate::protocols::toplevel_drag::ToplevelDrags,
@@ -187,7 +190,11 @@ pub(crate) struct State {
     /// The connected keyboards, whose lock LEDs follow the seat's keyboard state.
     pub(crate) led_keyboards: Vec<smithay::reexports::input::Device>,
     pub(crate) deferred_acquires: Vec<DeferredAcquire>,
+    /// Input events were read but not dispatched yet, so their file descriptor won't wake the
+    /// event loop for them.
     pub(crate) input_pending: bool,
+    /// The input events being dispatched, `None` outside of a batch.
+    pub(crate) input_batch: Option<crate::input::batch::InputBatch>,
     pub(crate) clients_readable: bool,
     pub(crate) drag_motion_only: bool,
     pub(crate) non_drag_event: bool,
@@ -342,6 +349,7 @@ impl State {
             cursor_theme,
             drag_icon: None,
             surface_outputs: crate::protocols::surface_scale::SurfaceOutputs::default(),
+            surface_outputs_dirty: true,
             dnd_cursor: DndCursor::Inactive,
             toplevel_drags: crate::protocols::toplevel_drag::ToplevelDrags::default(),
             toplevel_icons: crate::protocols::toplevel_icon::ToplevelIconCache::default(),
@@ -377,6 +385,7 @@ impl State {
             led_keyboards: Vec::new(),
             deferred_acquires: Vec::new(),
             input_pending: false,
+            input_batch: None,
             clients_readable: true,
             drag_motion_only: false,
             non_drag_event: false,

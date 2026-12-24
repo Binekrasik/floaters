@@ -1,13 +1,16 @@
 //! Pointer motion, buttons and the cursor they show.
 use super::{
     interaction::{InteractionSource, RESTORE_DRAG_THRESHOLD},
-    targets::{SurfaceTarget, caption_hover_from},
+    targets::{PointerHit, SurfaceTarget, caption_hover_from},
 };
-use crate::{input::actions::Action, state::State};
+use crate::{
+    input::actions::Action,
+    state::{DndCursor, State},
+};
 use floaters_core::WindowId;
 use smithay::{
     backend::input::ButtonState,
-    input::pointer::{ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
+    input::pointer::{ButtonEvent, CursorIcon, MotionEvent, PointerHandle, RelativeMotionEvent},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
 };
@@ -27,16 +30,36 @@ impl TitleBarClick {
     }
 }
 
+/// The compositor's own pointer image for what is under the pointer, `None` where the client
+/// chooses.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TargetCursor(Option<CursorIcon>);
+
+impl TargetCursor {
+    fn over(target: Option<&SurfaceTarget>) -> Self {
+        Self(match target {
+            Some(SurfaceTarget::Decoration(_, hit)) => Some(hit.cursor()),
+            Some(SurfaceTarget::Surface { .. }) => None,
+            None => Some(CursorIcon::Default),
+        })
+    }
+}
+
+/// Where a pointer event moves the pointer.
+#[derive(Clone, Copy)]
+enum Movement<'a> {
+    To(Point<f64, Logical>),
+    By(&'a RelativeMotionEvent),
+}
+
 impl State {
     pub(crate) fn update_pointer_cursor(&mut self) {
-        self.update_pointer_cursor_with(None);
+        self.update_pointer_cursor_with(PointerHit::Unknown);
     }
 
-    #[expect(
-        clippy::option_option,
-        reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
-    )]
-    fn update_pointer_cursor_with(&mut self, known_target: Option<Option<&SurfaceTarget>>) {
+    /// Ends pointer interactions whose window is gone, and shows the image that fits what is
+    /// under the pointer. During an input batch the image waits for the batch's end.
+    fn update_pointer_cursor_with(&mut self, hit: PointerHit<'_>) {
         if self
             .popup_grab
             .as_ref()
@@ -67,7 +90,20 @@ impl State {
         {
             self.title_bar_click = None;
         }
-        self.cursor_override = self.compositor_cursor_with(known_target);
+        let target = match hit {
+            PointerHit::Unknown => None,
+            PointerHit::Known(target) => Some(TargetCursor::over(target)),
+        };
+        if let Some(batch) = &mut self.input_batch {
+            batch.cursor_changed(target);
+        } else {
+            self.show_pointer_cursor(target);
+        }
+    }
+
+    /// Shows the pointer image for `target`, or for whatever is under the pointer when `None`.
+    pub(super) fn show_pointer_cursor(&mut self, target: Option<TargetCursor>) {
+        self.cursor_override = self.compositor_cursor(target);
         self.update_cursor();
     }
 
@@ -78,6 +114,9 @@ impl State {
     /// motion event. Clients hear of it only when the surface changes.
     pub(crate) fn refresh_hover(&mut self) -> Option<(WindowId, Action)> {
         let target = self.pointer_target();
+        if self.pointer_constraint.is_some() {
+            self.sync_pointer_constraint_with(PointerHit::Known(target.as_ref()));
+        }
         if self.pointer_follows_scene()
             && let Some(pointer) = self.seat.get_pointer()
         {
@@ -296,14 +335,7 @@ impl State {
         })
     }
 
-    #[expect(
-        clippy::option_option,
-        reason = "None means compute target on demand; Some(target) reuses the caller's hit test"
-    )]
-    fn compositor_cursor_with(
-        &self,
-        known_target: Option<Option<&SurfaceTarget>>,
-    ) -> Option<CursorIcon> {
+    fn compositor_cursor(&self, target: Option<TargetCursor>) -> Option<CursorIcon> {
         if let Some(icon) = self.high_priority_cursor_override() {
             return Some(icon);
         }
@@ -322,40 +354,67 @@ impl State {
         {
             return None;
         }
-        let computed;
-        let target = if let Some(target) = known_target {
-            target
-        } else {
-            computed = self.pointer_target();
-            computed.as_ref()
-        };
-        match target {
-            Some(SurfaceTarget::Decoration(_, hit)) => Some(hit.cursor()),
-            Some(SurfaceTarget::Surface { .. }) => None,
-            None => Some(CursorIcon::Default),
-        }
+        let TargetCursor(icon) =
+            target.unwrap_or_else(|| TargetCursor::over(self.pointer_target().as_ref()));
+        icon
     }
 
+    /// Moves the pointer to `position` and tells the client under it.
     pub(crate) fn motion(&mut self, position: Point<f64, Logical>, time: u32) {
-        if !position.x.is_finite() || !position.y.is_finite() {
+        self.move_pointer(Movement::To(position), time);
+    }
+
+    /// Moves the pointer by the motion of a relative device. The client gets the relative
+    /// motion, also where a constraint holds the pointer, and then the pointer's new position.
+    pub(crate) fn device_motion(&mut self, event: &RelativeMotionEvent, time: u32) {
+        self.move_pointer(Movement::By(event), time);
+    }
+
+    fn move_pointer(&mut self, movement: Movement<'_>, time: u32) {
+        let (Movement::To(finite) | Movement::By(&RelativeMotionEvent { delta: finite, .. })) =
+            movement;
+        if !finite.x.is_finite() || !finite.y.is_finite() {
             return;
         }
-        let dragging = self.interaction.is_some() || self.secure.is_moving();
-        if !dragging || self.pointer_constraint.is_some() {
-            self.sync_pointer_constraint();
-        }
+        // Releasing a constraint can move the pointer, so where a motion leads is known after.
+        self.verify_pointer_constraint();
+        let (position, relative) = match movement {
+            Movement::To(position) => (position, None),
+            Movement::By(event) => (
+                self.pointer_location + event.delta,
+                Some(event).filter(|event| {
+                    event.delta_unaccel.x.is_finite()
+                        && event.delta_unaccel.y.is_finite()
+                        && !self.is_window_operation_active()
+                }),
+            ),
+        };
         let Some(position) = self.constrained_pointer_position(position) else {
             if let Some(pointer) = self.seat.get_pointer() {
+                if let Some(event) = relative {
+                    pointer.relative_motion(self, self.constraint_focus(), event);
+                }
                 pointer.frame(self);
             }
             return;
         };
         let Some(position) = self.clamp_pointer_position(position) else {
+            if let Some(event) = relative
+                && let Some(pointer) = self.seat.get_pointer()
+            {
+                pointer.relative_motion(self, self.pointer_motion_focus(), event);
+            }
             return;
         };
-        let old_caption = self.last_caption_hover;
-        let old_cursor =
-            crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
+        let old_cursor = if self
+            .input_batch
+            .as_ref()
+            .is_some_and(super::batch::InputBatch::has_moved_pointer)
+        {
+            None
+        } else {
+            crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location)
+        };
         self.pointer_location = position;
         self.switcher_motion();
         self.screenshot_motion();
@@ -387,6 +446,11 @@ impl State {
                     Some(SurfaceTarget::Decoration(..)) | None => None,
                 }
             };
+            // The surface the pointer comes from gets the relative motion, which goes ahead of
+            // the position it leads to. The focus passed along only aims a grab that ends.
+            if let Some(event) = relative {
+                pointer.relative_motion(self, focus.clone(), event);
+            }
             pointer.motion(
                 self,
                 focus,
@@ -399,17 +463,26 @@ impl State {
             pointer.frame(self);
         }
         if !dragging || self.pointer_constraint.is_some() {
-            self.sync_pointer_constraint();
+            self.sync_pointer_constraint_with(PointerHit::Known(target.as_ref()));
         }
-        self.update_pointer_cursor_with(Some(target.as_ref()));
-        self.request_cursor_update(old_cursor);
-        let new_caption = caption_hover_from(target.as_ref());
-        self.last_caption_hover = new_caption;
-        if old_caption != new_caption {
+        self.update_pointer_cursor_with(PointerHit::Known(target.as_ref()));
+        if let Some(batch) = &mut self.input_batch {
+            batch.pointer_moved_from(old_cursor);
+        } else {
+            self.request_cursor_update(old_cursor);
+        }
+        self.highlight_caption(target.as_ref());
+    }
+
+    /// Redraws when the pointer went onto or off a caption button.
+    fn highlight_caption(&mut self, target: Option<&SurfaceTarget>) {
+        let hovered = caption_hover_from(target);
+        if std::mem::replace(&mut self.last_caption_hover, hovered) != hovered {
             self.request_redraw();
         }
     }
 
+    /// Sends relative motion alone, for a device whose position arrives separately.
     pub(crate) fn relative_motion(&mut self, event: &RelativeMotionEvent) {
         if !event.delta.x.is_finite()
             || !event.delta.y.is_finite()
@@ -419,9 +492,11 @@ impl State {
         {
             return;
         }
-        self.sync_pointer_constraint();
+        self.verify_pointer_constraint();
         if let Some(pointer) = self.seat.get_pointer() {
-            let focus = self.pointer_motion_focus();
+            let focus = self
+                .constraint_focus()
+                .or_else(|| self.pointer_motion_focus());
             pointer.relative_motion(self, focus, event);
         }
     }
@@ -533,12 +608,22 @@ impl State {
         {
             return;
         }
-        if !self.is_window_operation_active() {
-            self.motion(self.pointer_location, time);
-        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        let dropping = self.dnd_cursor != DndCursor::Inactive;
+        let mut target = self.pointer_target();
+        if !self.is_window_operation_active() {
+            let constrained = self.pointer_constraint.is_some();
+            self.sync_pointer_constraint_with(PointerHit::Known(target.as_ref()));
+            let changed = self.pointer_constraint.is_some() != constrained;
+            if changed || !self.client_knows_pointer(&pointer, target.as_ref()) {
+                self.motion(self.pointer_location, time);
+                target = self.pointer_target();
+            } else {
+                self.highlight_caption(target.as_ref());
+            }
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let previous_title_click = if state == ButtonState::Pressed {
             self.title_bar_click.take()
@@ -553,7 +638,7 @@ impl State {
                 self.consumed_buttons.insert(button);
                 return;
             }
-            if self.window_button_press(button, time, previous_title_click) {
+            if self.window_button_press(button, time, previous_title_click, target.as_ref()) {
                 return;
             }
         }
@@ -575,7 +660,30 @@ impl State {
             },
         );
         pointer.frame(self);
-        self.update_pointer_cursor();
+        // A drop gives the pointer back to the surface under it.
+        self.update_pointer_cursor_with(if dropping {
+            PointerHit::Unknown
+        } else {
+            PointerHit::Known(target.as_ref())
+        });
+    }
+
+    /// Whether the last pointer events sent already say that the pointer is at its position on
+    /// `target`. A window can move or appear under a resting pointer, and grabs that end hand
+    /// focus to what the last motion found, so those need a motion before a button.
+    fn client_knows_pointer(
+        &self,
+        pointer: &PointerHandle<Self>,
+        target: Option<&SurfaceTarget>,
+    ) -> bool {
+        let under = match target {
+            Some(SurfaceTarget::Surface { focus, .. }) => Some(focus),
+            Some(SurfaceTarget::Decoration(..)) | None => None,
+        };
+        self.popup_grab.is_none()
+            && self.dnd_cursor == DndCursor::Inactive
+            && pointer.current_location() == self.pointer_location
+            && pointer.current_focus_and_origin().as_ref() == under
     }
 
     fn window_button_press(
@@ -583,12 +691,13 @@ impl State {
         button: u32,
         time: u32,
         previous_title_click: Option<TitleBarClick>,
+        target: Option<&SurfaceTarget>,
     ) -> bool {
-        if self.start_modifier_interaction(button) {
+        if self.start_modifier_interaction(button, target) {
             return true;
         }
-        match self.pointer_target() {
-            Some(SurfaceTarget::Decoration(id, hit)) => {
+        match target {
+            Some(&SurfaceTarget::Decoration(id, hit)) => {
                 self.focus(id);
                 if button == 0x111 && hit == crate::window::decorations::Hit::TitleBar {
                     self.publish_window_menu(id, self.pointer_location);
@@ -618,7 +727,7 @@ impl State {
                 self.update_pointer_cursor();
                 true
             }
-            Some(SurfaceTarget::Surface {
+            Some(&SurfaceTarget::Surface {
                 window: Some(id), ..
             }) => {
                 self.focus(id);

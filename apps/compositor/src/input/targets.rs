@@ -26,6 +26,14 @@ pub(crate) enum SurfaceTarget {
     Decoration(WindowId, crate::window::decorations::Hit),
 }
 
+/// A hit test at the pointer position that a caller may already have done.
+#[derive(Clone, Copy)]
+pub(super) enum PointerHit<'a> {
+    /// Not done; whoever needs it looks.
+    Unknown,
+    Known(Option<&'a SurfaceTarget>),
+}
+
 pub(super) fn caption_hover_from(target: Option<&SurfaceTarget>) -> Option<(WindowId, Action)> {
     match target {
         Some(SurfaceTarget::Decoration(id, crate::window::decorations::Hit::Caption(action))) => {
@@ -342,12 +350,6 @@ impl State {
                 )
                 .map(|(surface, location)| (surface, location.to_f64()))
             })
-    }
-
-    pub(crate) fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
-        self.pointer_focus()
-            .filter(|(focused, _)| focused == surface)
-            .map(|(_, origin)| origin)
     }
 
     fn nearest_output_area(&self, position: Point<f64, Logical>) -> Option<Rect> {

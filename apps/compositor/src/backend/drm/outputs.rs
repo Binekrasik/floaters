@@ -62,6 +62,10 @@ impl NativeBackend {
             .device
             .resource_handles()
             .context("enumerate DRM resources")?;
+        // Forced probes, although each can block for as long as the display takes to answer. The
+        // kernel's interface requires one after every hotplug event: until then the status, modes
+        // and EDID it reports may be those from before, and which drivers update them sooner
+        // differs. This only runs at startup, on hotplug and when the session is activated.
         let connectors = resources
             .connectors()
             .iter()

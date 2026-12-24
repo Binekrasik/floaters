@@ -265,7 +265,13 @@ impl State {
         self.consumed_buttons.extend(lingering);
     }
 
-    pub(super) fn start_modifier_interaction(&mut self, button: u32) -> bool {
+    /// Starts the move or resize that Super with `button` asks for on `target`, which is under
+    /// the pointer.
+    pub(super) fn start_modifier_interaction(
+        &mut self,
+        button: u32,
+        target: Option<&SurfaceTarget>,
+    ) -> bool {
         if !matches!(button, 0x110 | 0x111)
             || !self
                 .seat
@@ -274,10 +280,10 @@ impl State {
         {
             return false;
         }
-        let id = match self.pointer_target() {
+        let id = match target {
             Some(
-                SurfaceTarget::Decoration(id, _)
-                | SurfaceTarget::Surface {
+                &SurfaceTarget::Decoration(id, _)
+                | &SurfaceTarget::Surface {
                     window: Some(id), ..
                 },
             ) => id,

@@ -1,13 +1,18 @@
 //! Test input read from a Unix socket.
+//!
+//! The backend owns the clients' streams, so that the event loop can also read them between the
+//! steps of a turn. calloop only watches a duplicate of each stream for readiness.
 use super::{MAX_INPUT_BATCH, MAX_INPUT_CLIENTS, MAX_INPUT_LINE};
-use crate::{frame::latency::Metric, state::State};
+use crate::{frame::latency::Metric, input::batch::Reach, state::State};
 use anyhow::{Context, Result};
 use floaters_core::{OutputId, Rect};
 use serde::Deserialize;
 use smithay::{
     backend::input::{ButtonState, KeyState},
     input::pointer::RelativeMotionEvent,
-    reexports::calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
+    reexports::calloop::{
+        Interest, LoopHandle, Mode, PostAction, RegistrationToken, generic::Generic,
+    },
 };
 use std::{
     io::{ErrorKind, Read},
@@ -34,6 +39,69 @@ impl Drop for InputSocketGuard {
     }
 }
 
+/// A connected sender of test input.
+pub(super) struct InputClient {
+    id: u64,
+    stream: UnixStream,
+    /// Bytes read but not applied yet.
+    pending: Vec<u8>,
+    /// The readiness source of the stream's duplicate.
+    pub(super) token: RegistrationToken,
+}
+
+impl InputClient {
+    /// Whether a complete message is buffered, which the socket's readiness doesn't show.
+    fn has_message(&self) -> bool {
+        self.pending.contains(&b'\n')
+    }
+
+    fn is_readable(&self) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+        poll(&mut fds, Some(&Timespec::default())).is_ok_and(|ready| ready > 0)
+    }
+}
+
+impl State {
+    /// Applies test input that arrived since the event loop last waited, and flushes it to its
+    /// clients. Must not run inside a readiness callback of an input socket.
+    pub(crate) fn poll_headless_input(&mut self) {
+        let ready: Vec<u64> = self
+            .headless
+            .iter()
+            .flat_map(|headless| &headless.input_clients)
+            .filter(|client| client.has_message() || client.is_readable())
+            .map(|client| client.id)
+            .collect();
+        for id in ready {
+            if let Some(token) = self.drain_input_client(id) {
+                self.handle.remove(token);
+            }
+        }
+    }
+
+    /// Applies one batch of a client's messages. Returns the readiness source of a client that
+    /// is done, for the caller to remove.
+    fn drain_input_client(&mut self, id: u64) -> Option<RegistrationToken> {
+        let headless = self.headless.as_mut()?;
+        let index = headless
+            .input_clients
+            .iter()
+            .position(|client| client.id == id)?;
+        let mut client = headless.input_clients.remove(index);
+        let open = drain_messages(&client.stream, &mut client.pending, self);
+        let headless = self.headless.as_mut()?;
+        let done = if open {
+            headless.input_clients.insert(index, client);
+            None
+        } else {
+            Some(client.token)
+        };
+        self.input_pending = headless.input_clients.iter().any(InputClient::has_message);
+        done
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum InputMessage {
@@ -52,10 +120,14 @@ pub(super) enum InputMessage {
     Button {
         code: u32,
         pressed: bool,
+        #[serde(default)]
+        sent_ns: Option<u64>,
     },
     Key {
         code: u32,
         pressed: bool,
+        #[serde(default)]
+        sent_ns: Option<u64>,
     },
     PixelProbe {
         output: String,
@@ -71,6 +143,16 @@ pub(super) enum InputMessage {
         width: u32,
         height: u32,
     },
+}
+
+/// Records how long an event sent at `sent_ns` took to get here.
+fn trace_dispatch(state: &mut State, now: Duration, sent_ns: Option<u64>) {
+    if let Some(sent_ns) = sent_ns {
+        state.latency.record(
+            Metric::InputDispatch,
+            now.saturating_sub(Duration::from_nanos(sent_ns)),
+        );
+    }
 }
 
 fn apply_input_message(state: &mut State, message: InputMessage) {
@@ -93,14 +175,21 @@ fn apply_input_message(state: &mut State, message: InputMessage) {
                 .latency
                 .record(Metric::InputDispatch, now.saturating_sub(sample));
             let delta = (dx, dy).into();
-            state.relative_motion(&RelativeMotionEvent {
-                delta,
-                delta_unaccel: delta,
-                utime: now_us,
-            });
-            state.motion(state.pointer_location + delta, time);
+            state.device_motion(
+                &RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: delta,
+                    utime: now_us,
+                },
+                time,
+            );
         }
-        InputMessage::Button { code, pressed } if (0x110..=0x117).contains(&code) => {
+        InputMessage::Button {
+            code,
+            pressed,
+            sent_ns,
+        } if (0x110..=0x117).contains(&code) => {
+            trace_dispatch(state, now, sent_ns);
             state.button(
                 code,
                 if pressed {
@@ -111,7 +200,12 @@ fn apply_input_message(state: &mut State, message: InputMessage) {
                 time,
             );
         }
-        InputMessage::Key { code, pressed } if code <= 767 => {
+        InputMessage::Key {
+            code,
+            pressed,
+            sent_ns,
+        } if code <= 767 => {
+            trace_dispatch(state, now, sent_ns);
             state.keyboard_input(
                 (code + 8).into(),
                 if pressed {
@@ -195,7 +289,7 @@ pub(super) fn listen_input_socket(
                     let under_limit = state
                         .headless
                         .as_ref()
-                        .is_some_and(|headless| headless.input_clients < MAX_INPUT_CLIENTS);
+                        .is_some_and(|headless| headless.input_clients.len() < MAX_INPUT_CLIENTS);
                     if !under_limit {
                         continue;
                     }
@@ -208,38 +302,35 @@ pub(super) fn listen_input_socket(
                         tracing::warn!(?error, "configure headless input client");
                         continue;
                     }
-                    let client_id = if let Some(headless) = &mut state.headless {
-                        headless.input_clients = headless.input_clients.saturating_add(1);
-                        let id = headless.next_input_id;
-                        headless.next_input_id = headless.next_input_id.wrapping_add(1);
-                        id
-                    } else {
+                    let watched = match stream.try_clone() {
+                        Ok(watched) => watched,
+                        Err(error) => {
+                            tracing::warn!(?error, "duplicate headless input client");
+                            continue;
+                        }
+                    };
+                    let Some(headless) = &mut state.headless else {
                         continue;
                     };
-                    let mut pending = Vec::new();
+                    let id = headless.next_input_id;
+                    headless.next_input_id = headless.next_input_id.wrapping_add(1);
                     match loop_handle.insert_source(
-                        Generic::new(stream, Interest::READ, Mode::Level),
-                        move |_, stream, state| {
-                            let action = drain_input_client(stream, &mut pending, state);
-                            if matches!(action, PostAction::Remove)
-                                && let Some(headless) = &mut state.headless
-                            {
-                                headless.input_clients = headless.input_clients.saturating_sub(1);
-                                headless.input_tokens.retain(|(id, _)| *id != client_id);
-                            }
-                            Ok(action)
+                        Generic::new(watched, Interest::READ, Mode::Level),
+                        move |_, _, state| {
+                            Ok(match state.drain_input_client(id) {
+                                Some(_) => PostAction::Remove,
+                                None => PostAction::Continue,
+                            })
                         },
                     ) {
-                        Ok(token) => {
-                            if let Some(headless) = &mut state.headless {
-                                headless.input_tokens.push((client_id, token));
-                            }
-                        }
+                        Ok(token) => headless.input_clients.push(InputClient {
+                            id,
+                            stream,
+                            pending: Vec::new(),
+                            token,
+                        }),
                         Err(error) => {
                             tracing::warn!(error = ?error.error, "register headless input client");
-                            if let Some(headless) = &mut state.headless {
-                                headless.input_clients = headless.input_clients.saturating_sub(1);
-                            }
                         }
                     }
                 }
@@ -252,15 +343,12 @@ pub(super) fn listen_input_socket(
     Ok(guard)
 }
 
+/// Reads `stream` and applies up to a batch of its messages. Returns whether more can follow.
 #[expect(
     clippy::too_many_lines,
     reason = "input framing, drag motion coalescing and batch flush stay together"
 )]
-fn drain_input_client(
-    mut stream: &UnixStream,
-    pending: &mut Vec<u8>,
-    state: &mut State,
-) -> PostAction {
+fn drain_messages(mut stream: &UnixStream, pending: &mut Vec<u8>, state: &mut State) -> bool {
     let mut scratch = [0u8; 1024];
     let mut eof = false;
     loop {
@@ -273,16 +361,18 @@ fn drain_input_client(
                 pending.extend_from_slice(&scratch[..count]);
                 if pending.len() > MAX_INPUT_LINE * 32 {
                     tracing::warn!("headless input client exceeded buffer bound; disconnecting");
-                    return PostAction::Remove;
+                    return false;
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => break,
             Err(error) => {
                 tracing::debug!(?error, "read headless input client");
-                return PostAction::Remove;
+                return false;
             }
         }
     }
+    let batch_started = state.latency.enabled.then(std::time::Instant::now);
+    state.begin_input_batch();
     let mut processed = 0usize;
     let mut offset = 0usize;
     let mut disconnect = false;
@@ -361,6 +451,7 @@ fn drain_input_client(
                 }
                 flush_motion(state, &mut pending_abs_motion, &mut pending_rel_motion);
                 apply_input_message(state, message);
+                state.note_input_recipients(Reach::Focus);
                 saw_non_drag = true;
                 processed += 1;
             }
@@ -373,19 +464,14 @@ fn drain_input_client(
     if offset > 0 {
         pending.drain(..offset);
     }
-    if disconnect {
-        return PostAction::Remove;
-    }
-    state.input_pending = pending.contains(&b'\n');
+    state.finish_input_batch(batch_started, saw_non_drag);
     if saw_non_drag {
         state.non_drag_event = true;
         state.drag_motion_only = false;
     } else if saw_drag_motion && !state.non_drag_event {
         state.drag_motion_only = true;
     }
-    if eof && pending.is_empty() {
-        PostAction::Remove
-    } else {
-        PostAction::Continue
-    }
+    // Nothing completes a message left unfinished at the end of the stream.
+    let done = eof && !pending.contains(&b'\n');
+    !disconnect && !done
 }

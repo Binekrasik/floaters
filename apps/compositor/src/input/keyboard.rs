@@ -19,6 +19,10 @@ fn key_action(
     key: &smithay::input::keyboard::KeysymHandle<'_>,
 ) -> Option<Action> {
     crate::input::actions::shortcut(modifiers, key.modified_sym().raw()).or_else(|| {
+        // Locking takes Super, and translating every other key would delay it for nothing.
+        if !modifiers.logo {
+            return None;
+        }
         key.raw_latin_sym_or_raw_current_sym()
             .and_then(|symbol| crate::input::actions::shortcut(modifiers, symbol.raw()))
             .filter(|action| *action == Action::Lock)

@@ -82,9 +82,7 @@ impl State {
         let mut fifo_signaled = Vec::new();
         for step in 0..output_count {
             let index = multi_order.as_ref().map_or(step, |order| order[step]);
-            if self.input_pending {
-                self.poll_input()?;
-            }
+            self.poll_input_if_ready()?;
             // Rendering the previous output may have taken until this or another one's commit.
             did_work |= self.commit_due()?;
             let now = Duration::from_micros(self.clock.now().as_micros());

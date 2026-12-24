@@ -11,7 +11,9 @@
 //! A commit updates its own tree, which covers new subsurfaces and popups. After each frame,
 //! [`State::sync_surface_outputs`] compares every window, layer, cursor and drag icon with what
 //! it last received and walks only trees whose outputs or scale changed, so a window dragged to
-//! another output or an output whose scale changed is told without waiting for a commit.
+//! another output or an output whose scale changed is told without waiting for a commit. It does
+//! so only after [`State::scene_changed`] or a moved client pointer image, which is what every
+//! change to the set of surfaces, to where they are and to the outputs ends in.
 //!
 //! A surface leaves and enters an output again when that output's scale changes. The `JetBrains`
 //! Runtime picks the size of a window's buffers only when the window enters an output, so without
@@ -213,9 +215,8 @@ impl State {
         self.windows = windows;
     }
 
-    /// Tells every window, layer, cursor and drag icon whose outputs or scale changed since
-    /// they were last told; see the module documentation.
-    pub(crate) fn sync_surface_outputs(&mut self) {
+    /// The outputs and scale of every window, layer, lock surface, cursor and drag icon.
+    fn surface_targets(&self) -> Vec<(WlSurface, Target)> {
         // Windows and layers are most of the roots, and need no search for who owns the surface.
         let mut targets = Vec::with_capacity(self.windows.len() + self.layers.len());
         for managed in self.windows.values() {
@@ -249,6 +250,24 @@ impl State {
                 targets.push((root, target));
             }
         }
+        targets
+    }
+
+    /// Tells every window, layer, cursor and drag icon whose outputs or scale changed since
+    /// they were last told; see the module documentation.
+    pub(crate) fn sync_surface_outputs(&mut self) {
+        if !std::mem::take(&mut self.surface_outputs_dirty) {
+            debug_assert!(
+                self.surface_targets().iter().all(|(root, target)| self
+                    .surface_outputs
+                    .sent
+                    .get(&root.id())
+                    == Some(target)),
+                "a change to the surfaces' outputs must mark them dirty"
+            );
+            return;
+        }
+        let targets = self.surface_targets();
         let mut outputs = None;
         let mut live = Vec::with_capacity(targets.len());
         for (root, target) in targets {

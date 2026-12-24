@@ -660,13 +660,12 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
             .into_iter()
             .all(f64::is_finite) =>
         {
-            let delta = (dx, dy).into();
-            state.relative_motion(&smithay::input::pointer::RelativeMotionEvent {
-                delta,
+            let event = smithay::input::pointer::RelativeMotionEvent {
+                delta: (dx, dy).into(),
                 delta_unaccel: (dx_unaccel, dy_unaccel).into(),
                 utime: state.clock.now().as_micros(),
-            });
-            state.motion(state.pointer_location + delta, time);
+            };
+            state.device_motion(&event, time);
         }
         TestInput::Button { code, pressed } if (0x110..=0x117).contains(&code) => state.button(
             code,

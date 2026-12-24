@@ -32,7 +32,7 @@ use smithay::{
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
-        calloop::{EventLoop, Interest, Mode, PostAction, RegistrationToken, generic::Generic},
+        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         wayland_server::{Display, DisplayHandle},
     },
     utils::{DeviceFd, Transform},
@@ -58,9 +58,8 @@ const MAX_INPUT_CLIENTS: usize = 4;
 pub(crate) struct HeadlessBackend {
     pub(crate) renderer: VulkanRenderer,
     pub(crate) outputs: Vec<HeadlessOutput>,
-    input_clients: usize,
+    input_clients: Vec<input_socket::InputClient>,
     next_input_id: u64,
-    input_tokens: Vec<(u64, RegistrationToken)>,
     display: DisplayHandle,
 }
 
@@ -196,9 +195,8 @@ impl HeadlessBackend {
             Self {
                 renderer,
                 outputs,
-                input_clients: 0,
+                input_clients: Vec::new(),
                 next_input_id: 1,
-                input_tokens: Vec::new(),
                 display: display.clone(),
             },
             render_path,
@@ -442,7 +440,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
-    let _cpu_priority = crate::runtime::cpu_priority::prioritize_event_loop();
+    let _cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(options.realtime);
 
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
@@ -455,8 +453,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             .context("dispatch headless events")?;
         if input_paused {
             if let Some(headless) = &state.headless {
-                for (_, token) in &headless.input_tokens {
-                    let _ = state.handle.enable(token);
+                for client in &headless.input_clients {
+                    let _ = state.handle.enable(&client.token);
                 }
             }
             input_paused = false;
@@ -482,12 +480,14 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             timeout = Some(wait);
             continue;
         }
+        // Input went out as it was dispatched; this covers whoever else heard of the events.
         if state.non_drag_event {
-            display.flush_clients().context("flush input events")?;
+            display.flush_clients().context("flush events")?;
         }
         let dispatched_clients = if state.clients_readable || clients_pending {
             state.clients_readable = false;
             clients_pending = crate::runtime::dispatch_clients(&mut display, &mut state)?;
+            state.poll_input_if_ready()?;
             true
         } else {
             false
@@ -504,15 +504,23 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         }
         let rendered = state.render_headless()?;
         state.confirm_lock();
+        state.poll_input_if_ready()?;
+        if !state.running {
+            break;
+        }
         // Also without sessions: a copy whose client is gone still has to be reaped.
         let captured = state.service_captures();
         if state.switcher.is_open() {
             state.follow_switcher_chrome();
         }
-        if rendered || captured || !dispatched_clients {
+        if rendered || captured || !dispatched_clients || state.non_drag_event {
             display
                 .flush_clients()
                 .context("flush headless frame events")?;
+        }
+        if state.latency.enabled {
+            let now = Duration::from_micros(state.clock.now().as_micros());
+            state.latency.report(now, "event_loop");
         }
         let now = Duration::from_micros(state.clock.now().as_micros());
         let deadline = state.next_deadline(now);
@@ -520,12 +528,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             Some(Duration::ZERO)
         } else if state.is_window_operation_active()
             && let Some(headless) = &state.headless
-            && !headless.input_tokens.is_empty()
+            && !headless.input_clients.is_empty()
             && let Some(deadline) = deadline
             && deadline > now.saturating_add(Duration::from_micros(600))
         {
-            for (_, token) in &headless.input_tokens {
-                let _ = state.handle.disable(token);
+            for client in &headless.input_clients {
+                let _ = state.handle.disable(&client.token);
             }
             input_paused = true;
             let wake_at = deadline
@@ -605,6 +613,8 @@ impl State {
         let mut fifo_signaled = Vec::new();
         for step in 0..output_count {
             let index = multi_order.as_ref().map_or(step, |order| order[step]);
+            // Rendering the previous output can take longer than the time between input events.
+            self.poll_input_if_ready()?;
             let now = Duration::from_micros(self.clock.now().as_micros());
             let pre_release = {
                 let Some(backend) = &self.headless else {

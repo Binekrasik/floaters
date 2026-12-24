@@ -493,6 +493,11 @@ where
     pub fn current_focus(&self) -> Option<<D as SeatHandler>::PointerFocus> {
         self.inner.lock().unwrap().focus.clone().map(|(focus, _)| focus)
     }
+
+    /// Retrieve the current pointer focus and the global origin its last events were sent with
+    pub fn current_focus_and_origin(&self) -> Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)> {
+        self.inner.lock().unwrap().focus.clone()
+    }
 }
 
 /// This inner handle is accessed from inside a pointer grab logic, and directly

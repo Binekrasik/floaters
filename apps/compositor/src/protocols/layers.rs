@@ -237,6 +237,7 @@ impl State {
     }
 
     pub(crate) fn arrange_layers(&mut self) -> anyhow::Result<()> {
+        self.scene_changed();
         let mut changed = false;
         for (id, bounds, output) in self.layer_outputs() {
             let zone = {
@@ -801,6 +802,7 @@ impl WlrLayerShellHandler for State {
             transition: None,
             taskbar: None,
         });
+        self.surface_outputs_dirty = true;
     }
 
     fn layer_destroyed(&mut self, surface: smithay::wayland::shell::wlr_layer::LayerSurface) {

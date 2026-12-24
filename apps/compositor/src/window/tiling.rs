@@ -232,6 +232,7 @@ impl State {
             window.restore_geometry(),
             pointer,
         )?;
+        self.scene_changed();
         let result = self
             .policy
             .restore(id)

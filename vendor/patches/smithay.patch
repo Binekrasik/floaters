@@ -1643,6 +1643,20 @@
      }
  
      fn relative_motion(
+--- a/src/input/pointer/mod.rs
++++ b/src/input/pointer/mod.rs
+@@ -493,6 +493,11 @@
+     pub fn current_focus(&self) -> Option<<D as SeatHandler>::PointerFocus> {
+         self.inner.lock().unwrap().focus.clone().map(|(focus, _)| focus)
+     }
++
++    /// Retrieve the current pointer focus and the global origin its last events were sent with
++    pub fn current_focus_and_origin(&self) -> Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)> {
++        self.inner.lock().unwrap().focus.clone()
++    }
+ }
+ 
+ /// This inner handle is accessed from inside a pointer grab logic, and directly
 --- a/src/input/touch/grab.rs
 +++ b/src/input/touch/grab.rs
 @@ -245,11 +245,11 @@
@@ -1815,6 +1829,20 @@
                  Ok(len) if (buf[..len]).contains(&b'\n') => return Ok(self.x11_socket.take()),
                  Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
                  Err(err) => return Err(err.into()),
+@@ -391,6 +391,13 @@
+     pub fn user_data(&self) -> &UserDataMap {
+         &self.data_map
+     }
++
++    /// Process ID of the Xwayland server, `None` once its client disconnected.
++    ///
++    /// The server isn't reaped before then, so the ID can't belong to another process.
++    pub fn process_id(&self) -> Option<u32> {
++        self.child.lock().unwrap().as_ref().map(Child::id)
++    }
+ }
+ 
+ /// Removes the `O_CLOEXEC` flag from a `RawFd`, causing it to leak when we
 --- a/src/xwayland/xwm/mod.rs
 +++ b/src/xwayland/xwm/mod.rs
 @@ -268,6 +268,11 @@

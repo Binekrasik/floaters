@@ -7,6 +7,31 @@ use crate::{
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 
 #[test]
+fn a_window_that_moves_has_its_outputs_compared_again() -> anyhow::Result<()> {
+    let event_loop = EventLoop::<State>::try_new()?;
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new(display.handle(), "test", event_loop.handle())?;
+    let (_wire, _surface, id) = window_client(&mut display, &mut state, false)?;
+    let other = floaters_core::OutputId(2);
+    state
+        .policy
+        .add_output(other, Rect::new(1280, 0, 1280, 800)?)?;
+    state.configure_windows();
+    state.sync_surface_outputs();
+    assert!(!state.surface_outputs_dirty);
+    // Asserts in itself that nothing was missed.
+    state.sync_surface_outputs();
+    state
+        .policy
+        .move_resize(id, other, Rect::new(1400, 100, 200, 200)?)?;
+    state.configure_windows();
+    assert!(state.surface_outputs_dirty);
+    state.sync_surface_outputs();
+    state.sync_surface_outputs();
+    Ok(())
+}
+
+#[test]
 fn a_scale_change_sends_leave_and_enter_for_that_output_only() -> anyhow::Result<()> {
     const ENTER: u32 = 0;
     const LEAVE: u32 = 1;
