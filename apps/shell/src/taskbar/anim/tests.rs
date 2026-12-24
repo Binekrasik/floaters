@@ -26,6 +26,8 @@ fn group(name: &str, windows: &[u64], focused: bool, pending: bool) -> TaskGroup
 fn snapshot(windows: &[(u64, &str, bool, &str)]) -> Snapshot {
     Snapshot {
         workspace: 0,
+        workspaces: vec![0],
+        overview: false,
         animating: false,
         focused: windows.first().map(|w| w.0),
         windows: windows

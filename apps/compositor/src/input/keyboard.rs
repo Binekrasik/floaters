@@ -74,6 +74,8 @@ impl State {
         let mut configuration_recovery = false;
         let switcher_open = self.switcher.is_open();
         let mut switcher_key = None;
+        let overview_open = self.overview.is_open();
+        let mut overview_key = None;
         let layouts_open = self.keyboard_layouts.is_open();
         let mut layout_key = None;
         let mut volume_key = false;
@@ -157,6 +159,7 @@ impl State {
                 data.super_tap = (state == KeyState::Pressed
                     && !modal
                     && !switcher_open
+                    && !overview_open
                     && matches!(
                         key.modified_sym().raw(),
                         smithay::input::keyboard::keysyms::KEY_Super_L
@@ -220,12 +223,30 @@ impl State {
                                 | Action::SwitchVt(_)
                                 | Action::Lock
                                 | Action::Workspace(_)
+                                | Action::Overview
                                 | Action::Screenshot
                         )
                     ) {
                         return FilterResult::Intercept(action);
                     }
                     switcher_key = Some((key.modified_sym().raw(), modifiers.shift));
+                    return FilterResult::Intercept(None);
+                }
+                if overview_open {
+                    if matches!(
+                        action,
+                        Some(
+                            Action::Exit
+                                | Action::SwitchVt(_)
+                                | Action::Lock
+                                | Action::Workspace(_)
+                                | Action::Overview
+                                | Action::Screenshot
+                        )
+                    ) {
+                        return FilterResult::Intercept(action);
+                    }
+                    overview_key = Some((key.modified_sym().raw(), modifiers.shift));
                     return FilterResult::Intercept(None);
                 }
                 if layouts_open || data.keyboard_layouts.switchable() {
@@ -270,6 +291,10 @@ impl State {
         if let Some((symbol, shift)) = switcher_key {
             self.shortcut_keys.insert(keycode);
             self.switcher_key(symbol, shift);
+        }
+        if let Some((symbol, shift)) = overview_key {
+            self.shortcut_keys.insert(keycode);
+            self.overview_key(symbol, shift);
         }
         if let Some(key) = layout_key {
             self.shortcut_keys.insert(keycode);

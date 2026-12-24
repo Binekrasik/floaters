@@ -385,7 +385,7 @@ fn bar_layout_left_to_right(width: u32, group_count: usize, options: BarOptions)
 /// overflowed windows share the overflow button.
 pub(crate) fn published_layout(
     layout: &BarLayout,
-    workspace: u8,
+    workspace: u32,
     group_count: usize,
     windows_of: impl Fn(usize) -> Vec<u64>,
 ) -> TaskbarLayout {

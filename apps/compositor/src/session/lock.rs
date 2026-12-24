@@ -553,6 +553,7 @@ impl State {
         self.drop_desktop_frames();
         self.cancel_screenshot();
         self.finish_switcher(false);
+        self.dismiss_overview();
         self.finish_keyboard_layout(false);
         self.cancel_prompt_move();
         self.reset_input();

@@ -4,6 +4,8 @@ use floaters_ipc::{ShellIntegration, ShortcutEvent};
 fn snapshot_with(shortcuts: Vec<ShortcutEvent>) -> Snapshot {
     Snapshot {
         workspace: 0,
+        workspaces: vec![0],
+        overview: false,
         animating: false,
         focused: None,
         windows: Vec::new(),

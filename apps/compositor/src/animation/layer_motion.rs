@@ -93,6 +93,17 @@ pub(crate) struct Visual {
     pub(crate) blur: f32,
 }
 
+impl Visual {
+    /// The same look at `opacity`, from 0 to 1, with a backdrop that fades along.
+    pub(crate) fn faded(self, opacity: f32) -> Self {
+        Self {
+            alpha: self.alpha * opacity,
+            blur: self.blur * opacity,
+            ..self
+        }
+    }
+}
+
 /// A surface at rest.
 pub(crate) const AT_REST: Visual = Visual {
     alpha: 1.0,

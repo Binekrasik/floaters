@@ -17,6 +17,8 @@ use std::collections::HashMap;
 
 /// Maximum simultaneous touch slots tracked to bound memory and client state.
 const MAX_TOUCH_SLOTS: usize = 32;
+/// [`crate::input::swipe::FINGERS`] as a divisor.
+const FINGER_COUNT: f64 = 3.0;
 /// Minimum drag distance before a touch drag restores a maximized window or moves a tile.
 const TOUCH_RESTORE_THRESHOLD: f64 = 8.0;
 
@@ -44,6 +46,10 @@ enum TouchSlotTarget {
     Prompt,
     /// The finger went down while the Alt+Tab switcher was open.
     Switcher,
+    /// The finger went down while the overview was open.
+    Overview,
+    /// One of the fingers swiping the workspaces or the overview.
+    Swipe,
     Consumed,
     None,
 }
@@ -65,6 +71,18 @@ impl TouchState {
         self.slots
             .values()
             .any(|active| matches!(active.target, TouchSlotTarget::Drag { .. }))
+    }
+
+    /// Tracks the finger on `slot`, which `target` gets from now on.
+    fn hold(&mut self, slot: TouchSlot, position: Point<f64, Logical>, target: TouchSlotTarget) {
+        self.slots.insert(slot, ActiveTouch { position, target });
+    }
+
+    /// Whether the fingers form a swipe.
+    fn is_swiping(&self) -> bool {
+        self.slots
+            .values()
+            .any(|active| matches!(active.target, TouchSlotTarget::Swipe))
     }
 
     /// Whether any finger is currently resizing `id`.
@@ -129,6 +147,52 @@ impl TouchState {
 }
 
 impl State {
+    /// Turns a finger that joins two others into a swipe, or ignores one that joins a swipe.
+    /// Returns whether it took the finger.
+    ///
+    /// Clients see the fingers they had until then cancelled, so a tap or scroll that was about
+    /// to start doesn't complete.
+    fn swipe_touch_down(&mut self, slot: TouchSlot, position: Point<f64, Logical>) -> bool {
+        let target = if self.touch.is_swiping() {
+            TouchSlotTarget::Consumed
+        } else if self.touch.slots.len() + 1 == crate::input::swipe::FINGERS
+            && !self.touch.slots.contains_key(&slot)
+            && self.desktop_accepts_gestures()
+            && let Some((_, area)) = self.output_at(position)
+        {
+            self.touch_cancel_clients();
+            self.cancel_overview_press();
+            for active in self.touch.slots.values_mut() {
+                active.target = TouchSlotTarget::Swipe;
+            }
+            self.swipe_begin(crate::input::swipe::Surface::Touchscreen {
+                width: area.width().into(),
+                height: area.height().into(),
+            });
+            TouchSlotTarget::Swipe
+        } else {
+            return false;
+        };
+        self.touch.hold(slot, position, target);
+        true
+    }
+
+    /// Lets the fingers of a swipe that ended lift without doing anything.
+    fn drop_swiping_fingers(&mut self) {
+        for active in self.touch.slots.values_mut() {
+            if matches!(active.target, TouchSlotTarget::Swipe) {
+                active.target = TouchSlotTarget::Consumed;
+            }
+        }
+    }
+
+    /// Cancels every touch point clients hold.
+    fn touch_cancel_clients(&mut self) {
+        if let Some(touch) = self.seat.get_touch() {
+            touch.cancel(self);
+        }
+    }
+
     pub(crate) fn touch_down(&mut self, slot: TouchSlot, position: Point<f64, Logical>, time: u32) {
         let Some(position) = self.clamp_pointer_position(position) else {
             return;
@@ -137,6 +201,9 @@ impl State {
             return;
         }
         self.super_tap = None;
+        if self.swipe_touch_down(slot, position) {
+            return;
+        }
         // Nothing covers the lock surfaces of a locked session.
         let locked = self.is_locked();
         let covered = !locked
@@ -145,34 +212,21 @@ impl State {
                 || self.confirm.is_some()
                 || self.is_window_operation_active());
         if !locked && !covered && self.switcher.is_open() {
-            self.touch.slots.insert(
-                slot,
-                ActiveTouch {
-                    position,
-                    target: TouchSlotTarget::Switcher,
-                },
-            );
+            self.touch.hold(slot, position, TouchSlotTarget::Switcher);
             self.switcher_touch_down(slot, position);
             return;
         }
+        if !locked && !covered && self.overview.is_open() {
+            self.touch.hold(slot, position, TouchSlotTarget::Overview);
+            self.overview_touch_down(slot, position);
+            return;
+        }
         if covered {
-            self.touch.slots.insert(
-                slot,
-                ActiveTouch {
-                    position,
-                    target: TouchSlotTarget::Consumed,
-                },
-            );
+            self.touch.hold(slot, position, TouchSlotTarget::Consumed);
             return;
         }
         if self.dismiss_popups_outside_at(position) {
-            self.touch.slots.insert(
-                slot,
-                ActiveTouch {
-                    position,
-                    target: TouchSlotTarget::Consumed,
-                },
-            );
+            self.touch.hold(slot, position, TouchSlotTarget::Consumed);
             return;
         }
         let target = match self.coarse_target_at(position) {
@@ -227,9 +281,7 @@ impl State {
                 TouchSlotTarget::None
             }
         };
-        self.touch
-            .slots
-            .insert(slot, ActiveTouch { position, target });
+        self.touch.hold(slot, position, target);
     }
 
     pub(crate) fn touch_motion(
@@ -241,12 +293,11 @@ impl State {
         let Some(position) = self.clamp_pointer_position(position) else {
             return;
         };
-        if !self.touch.slots.contains_key(&slot) {
+        let Some(active) = self.touch.slots.get_mut(&slot) else {
             return;
-        }
-        if let Some(active) = self.touch.slots.get_mut(&slot) {
-            active.position = position;
-        }
+        };
+        let moved = position - active.position;
+        active.position = position;
         let target = self
             .touch
             .slots
@@ -271,6 +322,11 @@ impl State {
             }
             Some(TouchSlotTarget::Prompt) => self.update_prompt_touch_move(slot, position),
             Some(TouchSlotTarget::Switcher) => self.switcher_touch_motion(slot, position),
+            Some(TouchSlotTarget::Overview) => self.overview_touch_motion(slot, position),
+            Some(TouchSlotTarget::Swipe) => {
+                // Together the fingers' shares move by what their centre moves.
+                self.swipe_update(moved.downscale(FINGER_COUNT), time);
+            }
             Some(
                 TouchSlotTarget::Caption { .. } | TouchSlotTarget::Consumed | TouchSlotTarget::None,
             )
@@ -334,6 +390,11 @@ impl State {
             }
             TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot), time),
             TouchSlotTarget::Switcher => self.switcher_touch_up(slot),
+            TouchSlotTarget::Overview => self.overview_touch_up(slot),
+            TouchSlotTarget::Swipe => {
+                self.drop_swiping_fingers();
+                self.swipe_end(false, time);
+            }
             TouchSlotTarget::Consumed => {}
         }
     }
@@ -359,9 +420,14 @@ impl State {
                 _ => None,
             })
             .collect();
+        let swiping = self.touch.is_swiping();
         self.touch.slots.clear();
         if held_switcher {
             self.cancel_switcher_press();
+        }
+        self.cancel_overview_press();
+        if swiping {
+            self.abandon_swipe();
         }
         for id in drag_ids {
             self.set_resizing(id, false);
@@ -371,9 +437,7 @@ impl State {
         if !self.is_window_operation_active() {
             self.release_x11_pointer_grab(false);
         }
-        if let Some(touch) = self.seat.get_touch() {
-            touch.cancel(self);
-        }
+        self.touch_cancel_clients();
     }
 
     pub(crate) fn cancel_surface_touch(&mut self, surface: &WlSurface) {
@@ -392,6 +456,8 @@ impl State {
             | TouchSlotTarget::Drag { id: target, .. } => target == id,
             TouchSlotTarget::Prompt
             | TouchSlotTarget::Switcher
+            | TouchSlotTarget::Overview
+            | TouchSlotTarget::Swipe
             | TouchSlotTarget::Consumed
             | TouchSlotTarget::None => false,
         });

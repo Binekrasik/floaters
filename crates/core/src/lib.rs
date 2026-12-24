@@ -39,9 +39,9 @@ pub enum PolicyError {
 mod geometry;
 mod tiles;
 mod windows;
+mod workspaces;
 
 pub use geometry::{Rect, ResizeEdge, SizeConstraints};
 pub use tiles::TileDrop;
-pub use windows::{
-    CASCADE_STEP, OutputId, Placement, Snap, Window, WindowId, WindowManager, WorkspaceId,
-};
+pub use windows::{CASCADE_STEP, OutputId, Placement, Snap, Window, WindowId, WindowManager};
+pub use workspaces::{Side, WorkspaceId};

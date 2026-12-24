@@ -115,6 +115,15 @@ const RADIUS: f64 = 4.0;
 pub(crate) struct RoundedPreview {
     inner: CropRenderElement<MotionElement>,
     opacity: f32,
+    /// The rounded rectangle to clip to, instead of the image's own.
+    clip: Option<RoundedClip>,
+}
+
+/// A rounded rectangle in the output's physical pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoundedClip {
+    pub(crate) region: Rectangle<i32, Physical>,
+    pub(crate) radius: f32,
 }
 
 impl RoundedPreview {
@@ -122,11 +131,19 @@ impl RoundedPreview {
         Some(Self {
             inner: CropRenderElement::from_element(inner, 1.0, bounds)?,
             opacity: 1.0,
+            clip: None,
         })
     }
 }
 
 impl RoundedPreview {
+    /// Rounds the corners of `clip` instead of the thumbnail's, for one that is part of a
+    /// larger picture.
+    pub(crate) fn clipped_to(mut self, clip: RoundedClip) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+
     /// Draws the thumbnail at `opacity`, in 0 to 1, for a surface in transition.
     pub(crate) fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
@@ -183,8 +200,12 @@ impl RenderElement<VulkanRenderer> for RoundedPreview {
             clippy::cast_possible_truncation,
             reason = "the radius is a few pixels"
         )]
-        let radius = (RADIUS * f64::from(dst.size.w) / f64::from(logical.size.w)) as f32;
-        frame.draw_with_rounded_clip(dst, radius, |frame| {
+        let own = RoundedClip {
+            region: dst,
+            radius: (RADIUS * f64::from(dst.size.w) / f64::from(logical.size.w)) as f32,
+        };
+        let clip = self.clip.unwrap_or(own);
+        frame.draw_with_rounded_clip(clip.region, clip.radius, |frame| {
             frame.draw_with_opacity(self.opacity, |frame| {
                 self.inner.draw(frame, src, dst, damage, &[])
             })

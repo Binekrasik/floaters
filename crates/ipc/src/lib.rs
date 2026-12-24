@@ -52,8 +52,9 @@ pub enum Command {
     },
     /// Switch the active workspace.
     Workspace {
-        /// Workspace index, from 0 to 255.
-        index: u8,
+        /// Zero-based place in [`Snapshot::workspaces`]. Any place past the last one creates one
+        /// workspace at the end, unless the last one is still empty.
+        index: u32,
     },
     /// Publish the painted taskbar layout for one output.
     Taskbar {
@@ -83,7 +84,7 @@ pub enum Command {
 #[serde(deny_unknown_fields)]
 pub struct TaskbarLayout {
     /// Workspace whose windows appear on this taskbar.
-    pub workspace: u8,
+    pub workspace: u32,
     /// At most 512 visible taskbar buttons.
     pub buttons: Vec<TaskbarButton>,
 }
@@ -191,6 +192,23 @@ pub enum TestInput {
     TouchFrame,
     /// Cancel all active touch points.
     TouchCancel,
+    /// Fingers start a swipe on a simulated touchpad.
+    SwipeBegin {
+        /// How many fingers touch it.
+        fingers: u32,
+    },
+    /// The swiping fingers move, in libinput's unaccelerated touchpad units.
+    SwipeUpdate {
+        /// Horizontal movement since the last event, to the right.
+        dx: f64,
+        /// Vertical movement since the last event, downwards.
+        dy: f64,
+    },
+    /// The swiping fingers lift.
+    SwipeEnd {
+        /// Whether the touchpad took the swipe back, as when another finger joins it.
+        cancelled: bool,
+    },
     /// Stylus proximity enter or leave in nested logical pixels.
     StylusProximity {
         /// Horizontal position.
@@ -252,8 +270,14 @@ pub struct Response {
 /// Current desktop state, sufficient to rebuild shell state after a restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// Active workspace.
-    pub workspace: u8,
+    /// Identity of the active workspace, one of [`Snapshot::workspaces`].
+    pub workspace: u32,
+    /// Identities of every workspace, left to right.
+    #[serde(default)]
+    pub workspaces: Vec<u32>,
+    /// Whether the workspace overview is open.
+    #[serde(default)]
+    pub overview: bool,
     /// Whether window animations are still running.
     #[serde(default)]
     pub animating: bool,
@@ -379,8 +403,8 @@ pub struct Window {
     pub title: String,
     /// Application identity, bounded to 128 characters.
     pub app_id: String,
-    /// Assigned workspace.
-    pub workspace: u8,
+    /// Identity of the assigned workspace.
+    pub workspace: u32,
     /// Assigned output.
     pub output: u32,
     /// Current target rectangle, x/y/width/height in logical pixels.
@@ -536,7 +560,7 @@ mod tests {
             command: Command::Taskbar {
                 output: u32::MAX,
                 layout: TaskbarLayout {
-                    workspace: u8::MAX,
+                    workspace: u32::MAX,
                     buttons: (0..512)
                         .map(|index| TaskbarButton {
                             window: u64::MAX - index,
@@ -563,6 +587,9 @@ mod tests {
             r#"{"type":"touch_up","slot":0}"#,
             r#"{"type":"touch_frame"}"#,
             r#"{"type":"touch_cancel"}"#,
+            r#"{"type":"swipe_begin","fingers":3}"#,
+            r#"{"type":"swipe_update","dx":-12.5,"dy":3.0}"#,
+            r#"{"type":"swipe_end","cancelled":false}"#,
             r#"{"type":"stylus_proximity","x":300.0,"y":200.0,"in_proximity":true}"#,
             r#"{"type":"stylus_motion","x":310.0,"y":210.0,"pressure":0.5,"tilt_x":10.0,"tilt_y":-5.0}"#,
             r#"{"type":"stylus_tip","x":310.0,"y":210.0,"down":true,"pressure":0.75}"#,

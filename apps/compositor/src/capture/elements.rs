@@ -320,6 +320,7 @@ impl State {
             policy: &self.policy,
             animations: &self.animations,
             switcher: &mut self.switcher,
+            overview: &mut self.overview,
             recovery_prompt: self.recovery_prompt.as_mut(),
             confirm: self.confirm.as_mut(),
             title_font: self.title_font.as_ref(),

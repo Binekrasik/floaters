@@ -1,8 +1,9 @@
-//! Single-owner window placement, stacking, focus, workspaces and output migration.
+//! Single-owner window placement, stacking, focus and output migration.
 
 use crate::{
     MAX_OUTPUTS, MAX_WINDOWS, PolicyError, Rect, ResizeEdge, SizeConstraints,
     tiles::{Split, Splits, split_of},
+    workspaces::{WorkspaceId, Workspaces},
 };
 use std::collections::BTreeMap;
 
@@ -13,9 +14,6 @@ pub const CASCADE_STEP: u32 = 32;
 /// Output identity supplied by the platform backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputId(pub u32);
-/// Workspace identity. All 256 values are valid.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkspaceId(pub u8);
 /// Generational identity, opaque to protocol clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId {
@@ -137,8 +135,8 @@ pub struct WindowManager {
     stack: Vec<WindowId>,
     pub(crate) outputs: BTreeMap<OutputId, Output>,
     pub(crate) splits: Splits,
-    workspace: WorkspaceId,
-    focused: Option<WindowId>,
+    pub(crate) workspaces: Workspaces,
+    pub(crate) focused: Option<WindowId>,
     limit: usize,
 }
 impl WindowManager {
@@ -149,7 +147,7 @@ impl WindowManager {
             stack: Vec::new(),
             outputs: BTreeMap::new(),
             splits: Splits::new(),
-            workspace: WorkspaceId::default(),
+            workspaces: Workspaces::new(),
             focused: None,
             limit: window_limit.min(MAX_WINDOWS),
         }
@@ -241,10 +239,6 @@ impl WindowManager {
     pub fn output_bounds(&self, output: OutputId) -> Option<Rect> {
         self.outputs.get(&output).map(|output| output.bounds)
     }
-    /// Current workspace.
-    pub fn workspace(&self) -> WorkspaceId {
-        self.workspace
-    }
     /// Current keyboard focus.
     pub fn focused(&self) -> Option<WindowId> {
         self.focused
@@ -271,7 +265,7 @@ impl WindowManager {
     /// Whether the window participates in the current scene and hit testing.
     pub fn is_visible(&self, id: WindowId) -> bool {
         self.window(id).is_some_and(|w| {
-            !w.minimized && w.workspace == self.workspace && self.outputs.contains_key(&w.output)
+            !w.minimized && w.workspace == self.workspace() && self.outputs.contains_key(&w.output)
         })
     }
     /// The output at the desktop origin, or the first output when none is there.
@@ -384,7 +378,8 @@ impl WindowManager {
         });
         self.stack.push(id);
         self.sort_bands();
-        if workspace == self.workspace {
+        self.workspace_gained_window(workspace);
+        if workspace == self.workspace() {
             self.focused = Some(id);
         }
         Ok(id)
@@ -399,7 +394,8 @@ impl WindowManager {
         reason = "window lookup validates the slot immediately above"
     )]
     pub fn remove_window(&mut self, id: WindowId) -> Result<(), PolicyError> {
-        let parent = self.window_mut(id)?.parent;
+        let window = self.window_mut(id)?;
+        let (parent, workspace) = (window.parent, window.workspace);
         let slot = self.slots.get_mut(id.slot).expect("validated slot");
         slot.window = None;
         slot.generation = slot.generation.saturating_add(1);
@@ -416,6 +412,7 @@ impl WindowManager {
             self.focused = parent;
         }
         self.repair_focus();
+        self.workspace_lost_window(workspace);
         Ok(())
     }
     /// Makes `id` a dialog or tool window of `parent`, or a window of its own.
@@ -489,7 +486,8 @@ impl WindowManager {
         if !self.outputs.contains_key(&output) {
             return Err(PolicyError::UnknownOutput);
         }
-        self.workspace = self.window_mut(id)?.workspace;
+        let workspace = self.window_mut(id)?.workspace;
+        self.enter_workspace(workspace);
         for relative in self.lineage(id).chain(self.family(id)).collect::<Vec<_>>() {
             self.window_mut(relative)?.minimized = false;
         }
@@ -723,19 +721,13 @@ impl WindowManager {
         window.unsized_restore = false;
         Ok(())
     }
-    /// Switches workspace and selects its topmost visible window.
-    pub fn switch_workspace(&mut self, workspace: WorkspaceId) {
-        self.workspace = workspace;
-        self.focused = None;
-        self.repair_focus();
-    }
     /// Selects the next eligible Alt-Tab window without changing stacking order.
     /// Commit with [`Self::focus`] after the modifier is released.
     pub fn cycle_candidate(&self, current: Option<WindowId>, backwards: bool) -> Option<WindowId> {
         let eligible: Vec<_> = self
             .windows()
             .rev()
-            .filter(|w| w.workspace == self.workspace && self.outputs.contains_key(&w.output))
+            .filter(|w| w.workspace == self.workspace() && self.outputs.contains_key(&w.output))
             .map(Window::id)
             .collect();
         let index = current.and_then(|id| eligible.iter().position(|candidate| *candidate == id));
@@ -778,7 +770,7 @@ impl WindowManager {
         self.repair_focus();
         Ok(())
     }
-    fn repair_focus(&mut self) {
+    pub(crate) fn repair_focus(&mut self) {
         if self.focused.is_some_and(|id| self.is_visible(id)) {
             return;
         }

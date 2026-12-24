@@ -72,7 +72,20 @@ pub(crate) fn physical_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
 
 /// Draws `bar` into premultiplied BGRA pixels of [`physical_size`].
 pub(crate) fn pixels(bar: &TitleBar<'_>) -> Vec<u8> {
-    PAINTER.with_borrow_mut(|painter| painter.paint(bar))
+    paint(bar.width, bar.height, bar.scale, |painter, scene| {
+        painter.build(scene, bar);
+    })
+}
+
+/// Premultiplied BGRA pixels of [`physical_size`] for a picture of `width` × `height` logical
+/// pixels at `scale`, drawn by `build` with the typeface, glyphs and theme of title bars.
+pub(crate) fn paint(
+    width: u32,
+    height: u32,
+    scale: f64,
+    build: impl FnOnce(&mut Painter, &mut Scene),
+) -> Vec<u8> {
+    PAINTER.with_borrow_mut(|painter| painter.paint(width, height, scale, build))
 }
 
 /// The window icon for `spec` at `physical` pixels, or `None` while it loads. A spec lists
@@ -137,8 +150,8 @@ thread_local! {
     static PAINTER: RefCell<Painter> = RefCell::new(Painter::default());
 }
 
-/// The text, glyph and icon caches of the event loop's title bars.
-struct Painter {
+/// The text, glyph and icon caches of everything the event loop draws like a title bar.
+pub(crate) struct Painter {
     theme: Theme,
     /// Created for the first title, since it loads the bundled typeface.
     text: Option<TextSystem>,
@@ -182,14 +195,62 @@ impl Painter {
         None
     }
 
-    fn paint(&mut self, bar: &TitleBar<'_>) -> Vec<u8> {
-        let (width, height) = physical_size(bar.width, bar.height, bar.scale);
+    /// The colors to draw with.
+    pub(crate) fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Draws `glyph` centred in `cell`.
+    pub(crate) fn glyph(&mut self, scene: &mut Scene, glyph: Glyph, cell: Bounds, color: Rgba) {
+        controls::glyph(scene, &mut self.glyphs, glyph, cell, GLYPH, color);
+    }
+
+    /// Draws one line of text vertically centred in `room`, from its left edge or `centred`,
+    /// ending in an ellipsis where it doesn't fit.
+    pub(crate) fn line(
+        &mut self,
+        scene: &mut Scene,
+        line: &str,
+        room: Bounds,
+        size: f32,
+        centred: bool,
+        color: Rgba,
+    ) {
+        let line = thornyui::text::single_line(line);
+        if room.width <= 0.0 || line.is_empty() {
+            return;
+        }
+        let text = self.text.get_or_insert_with(TextSystem::new);
+        let style = TextStyle {
+            line_height: LINE_HEIGHT,
+            ..TextStyle::single_line(size, FontWeight::SEMIBOLD)
+        };
+        let layout = text.layout_text(&line, &style, Some(room.width), scene.scale());
+        let indent = if centred {
+            ((room.width - layout.width()) / 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        let y = room.y + (room.height - layout.line_height()) / 2.0;
+        scene.push_clip(room);
+        scene.text_layout(&layout, room.x + indent, y, color);
+        scene.pop_clip();
+    }
+
+    fn paint(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f64,
+        build: impl FnOnce(&mut Self, &mut Scene),
+    ) -> Vec<u8> {
+        let (width, height) = physical_size(width, height, scale);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "scales are at most 3, well inside f32"
         )]
-        let mut scene = Scene::new(bar.scale as f32);
-        self.build(&mut scene, bar);
+        let mut scene = Scene::new(scale as f32);
+        build(self, &mut scene);
         let mut out = vec![0; width as usize * height as usize * 4];
         if !render_into(
             &scene,
@@ -288,20 +349,14 @@ impl Painter {
             x += ICON as f32 + GAP;
         }
         let end = first - GAP;
-        let title = thornyui::text::single_line(bar.title);
-        if end > x && !title.is_empty() {
-            let text = self.text.get_or_insert_with(TextSystem::new);
-            let style = TextStyle {
-                line_height: LINE_HEIGHT,
-                ..TextStyle::single_line(TEXT_CONTROL, FontWeight::SEMIBOLD)
-            };
-            let room = end - x;
-            let layout = text.layout_text(&title, &style, Some(room), scene.scale());
-            let y = (height - layout.line_height()) / 2.0;
-            scene.push_clip(Bounds::new(x, 0.0, room, height));
-            scene.text_layout(&layout, x, y, foreground(bar.focused));
-            scene.pop_clip();
-        }
+        self.line(
+            scene,
+            bar.title,
+            Bounds::new(x, 0.0, end - x, height),
+            TEXT_CONTROL,
+            false,
+            foreground(bar.focused),
+        );
         if clipped {
             scene.pop_clip();
         }

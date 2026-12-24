@@ -183,7 +183,7 @@ mod tests {
         ])
     }
 
-    fn snapshot(windows: &[(u64, &str, u8, u32, bool)], focused: Option<u64>) -> Snapshot {
+    fn snapshot(windows: &[(u64, &str, u32, u32, bool)], focused: Option<u64>) -> Snapshot {
         let windows = windows
             .iter()
             .map(|(id, app_id, workspace, output, minimized)| Window {
@@ -202,6 +202,8 @@ mod tests {
             .collect();
         Snapshot {
             workspace: 0,
+            workspaces: vec![0],
+            overview: false,
             animating: false,
             focused,
             windows,

@@ -412,6 +412,8 @@ mod tests {
     fn snapshot(focused: Option<u64>, minimized: bool) -> Snapshot {
         Snapshot {
             workspace: 0,
+            workspaces: vec![0],
+            overview: false,
             animating: false,
             focused,
             windows: vec![Window {

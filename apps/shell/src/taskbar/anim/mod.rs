@@ -130,7 +130,7 @@ pub(crate) struct SyncInput<'a> {
 #[derive(Default)]
 pub(crate) struct TaskbarAnim {
     initialized: bool,
-    workspace: u8,
+    workspace: u32,
     width: u32,
     density: BarDensity,
     apps: HashMap<GroupKey, AppAnim>,

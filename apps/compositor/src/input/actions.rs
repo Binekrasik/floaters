@@ -1,6 +1,6 @@
 //! User actions share policy, whether requested by a shortcut, decoration, or shell.
 use crate::state::State;
-use floaters_core::{Placement, Snap, WindowId, WorkspaceId};
+use floaters_core::{Placement, Snap, WindowId};
 use smithay::{
     input::keyboard::{ModifiersState, keysyms},
     utils::{Logical, Point},
@@ -17,7 +17,10 @@ pub(crate) enum Action {
     Fullscreen,
     Snap(Snap),
     Cycle(bool),
-    Workspace(i8),
+    /// Switches to the workspace this many places to the right, creating one past an end.
+    Workspace(i32),
+    /// Opens or closes the workspace overview.
+    Overview,
     ShowDesktop,
     /// Toggles keeping the window above windows that are not kept on top.
     AlwaysOnTop,
@@ -182,12 +185,18 @@ pub(crate) fn shortcut(modifiers: &ModifiersState, symbol: u32) -> Option<Action
         if modifiers.shift && !modifiers.ctrl && matches!(symbol, keysyms::KEY_s | keysyms::KEY_S) {
             return Some(Action::Screenshot);
         }
+        if modifiers.ctrl || modifiers.shift {
+            match symbol {
+                keysyms::KEY_Left => return Some(Action::Workspace(-1)),
+                keysyms::KEY_Right => return Some(Action::Workspace(1)),
+                keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab if !modifiers.ctrl => {
+                    return Some(Action::Overview);
+                }
+                _ => {}
+            }
+        }
         if modifiers.ctrl {
-            return match symbol {
-                keysyms::KEY_Left => Some(Action::Workspace(-1)),
-                keysyms::KEY_Right => Some(Action::Workspace(1)),
-                _ => None,
-            };
+            return None;
         }
         if !modifiers.shift && !modifiers.alt && matches!(symbol, keysyms::KEY_l | keysyms::KEY_L) {
             return Some(Action::Lock);
@@ -253,15 +262,16 @@ impl State {
                 }
                 return;
             }
-            Action::Workspace(direction) => {
+            Action::Workspace(steps) => {
                 self.finish_switcher(false);
-                let current = self.policy.workspace().0;
-                self.policy.switch_workspace(WorkspaceId(if direction < 0 {
-                    current.saturating_sub(1)
-                } else {
-                    current.saturating_add(1)
-                }));
-                self.configure_windows();
+                if self.policy.step_workspace(steps) {
+                    self.configure_windows();
+                }
+                return;
+            }
+            Action::Overview => {
+                self.finish_switcher(false);
+                self.toggle_overview();
                 return;
             }
             Action::ShowDesktop => {
@@ -327,6 +337,7 @@ impl State {
             | Action::SwitchVt(_)
             | Action::Cycle(_)
             | Action::Workspace(_)
+            | Action::Overview
             | Action::ShowDesktop
             | Action::Shell(_)
             | Action::Screenshot
@@ -405,6 +416,37 @@ mod tests {
                 ));
             }
         }
+    }
+    #[test]
+    fn super_shift_moves_between_workspaces_and_opens_the_overview() {
+        let held = |ctrl, shift| ModifiersState {
+            logo: true,
+            ctrl,
+            shift,
+            ..ModifiersState::default()
+        };
+        for modifiers in [held(false, true), held(true, false)] {
+            assert_eq!(
+                shortcut(&modifiers, keysyms::KEY_Left),
+                Some(Action::Workspace(-1))
+            );
+            assert_eq!(
+                shortcut(&modifiers, keysyms::KEY_Right),
+                Some(Action::Workspace(1))
+            );
+        }
+        for tab in [keysyms::KEY_Tab, keysyms::KEY_ISO_Left_Tab] {
+            assert_eq!(shortcut(&held(false, true), tab), Some(Action::Overview));
+            assert_eq!(shortcut(&held(false, false), tab), None);
+        }
+        assert_eq!(
+            shortcut(&held(false, false), keysyms::KEY_Left),
+            Some(Action::Snap(Snap::Left))
+        );
+        assert_eq!(
+            shortcut(&held(false, true), keysyms::KEY_Up),
+            Some(Action::Maximize)
+        );
     }
     #[test]
     fn recovery_needs_shift_with_ctrl_and_alt() {

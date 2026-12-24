@@ -22,7 +22,10 @@ impl State {
             self.session_lock.focus().cloned().map(KeyboardFocus::from)
         } else if self.secure.is_active() {
             self.secure.surface().cloned().map(KeyboardFocus::from)
-        } else if self.recovery_prompt.is_some() || self.switcher.is_open() {
+        } else if self.recovery_prompt.is_some()
+            || self.switcher.is_open()
+            || self.overview.is_open()
+        {
             None
         } else {
             self.exclusive_layer_focus()

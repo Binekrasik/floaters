@@ -402,7 +402,7 @@ fn desktop_trace_preserves_focus_geometry_capacity_and_rejected_operations() {
         random ^= random >> 7;
         random ^= random << 17;
         let output = OutputId(u32::try_from(random % 4).unwrap());
-        let workspace = WorkspaceId(u8::try_from((random >> 8) % 4).unwrap());
+        let workspace = WorkspaceId(u32::try_from((random >> 8) % 4).unwrap());
         let windows: Vec<_> = desktop.windows().map(Window::id).collect();
         let current = usize::try_from((random >> 16) % 16).unwrap();
         let id = windows.get(current).copied().or(stale);

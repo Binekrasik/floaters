@@ -848,7 +848,7 @@ fn valid_taskbar_layout(layout: &TaskbarLayout, size: smithay::utils::Size<i32, 
 fn taskbar_target(
     layout: &TaskbarLayout,
     window: u64,
-    workspace: u8,
+    workspace: u32,
     origin: Point<i32, Logical>,
     size: smithay::utils::Size<i32, Logical>,
 ) -> Option<Rect> {

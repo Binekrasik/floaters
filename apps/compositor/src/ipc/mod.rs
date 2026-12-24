@@ -3,7 +3,7 @@
 //! whenever the desktop snapshot differs from the last one it was sent.
 use crate::{input::actions::Action, state::State};
 use anyhow::{Context, Result};
-use floaters_core::{Placement, Snap, WorkspaceId};
+use floaters_core::{Placement, Snap};
 use floaters_ipc::{Command, Request, Response, Snapshot, TestInput, VERSION, WindowAction};
 use smithay::reexports::calloop::{
     Interest, LoopHandle, Mode, PostAction, RegistrationToken,
@@ -566,8 +566,7 @@ fn process_request(state: &mut State, bytes: &[u8]) -> Vec<u8> {
         Command::Watch => return error_response("snapshot watches need their own connection"),
         Command::Exit => state.running = false,
         Command::Workspace { index } => {
-            state.policy.switch_workspace(WorkspaceId(index));
-            state.configure_windows();
+            state.show_workspace_at(index);
         }
         Command::Taskbar { output, layout } => {
             if let Err(error) = state.set_taskbar_layout(floaters_core::OutputId(output), layout) {
@@ -680,6 +679,9 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
         TestInput::Wheel { v120 } => {
             use smithay::backend::input::{Axis, AxisSource};
             let pointer = state.seat.get_pointer().ok_or("no pointer")?;
+            if state.overview_scroll(0.0, f64::from(v120) / 8.0) {
+                return Ok(());
+            }
             // A notch is 15 logical pixels, as libinput reports it.
             let frame = smithay::input::pointer::AxisFrame::new(time)
                 .source(AxisSource::Wheel)
@@ -716,6 +718,13 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
         }
         TestInput::TouchFrame => state.touch_frame(),
         TestInput::TouchCancel => state.touch_cancel(),
+        TestInput::SwipeBegin { fingers } => {
+            if usize::try_from(fingers) == Ok(crate::input::swipe::FINGERS) {
+                state.swipe_begin(crate::input::swipe::Surface::Touchpad);
+            }
+        }
+        TestInput::SwipeUpdate { dx, dy } => state.swipe_update((dx, dy).into(), time),
+        TestInput::SwipeEnd { cancelled } => state.swipe_end(cancelled, time),
         TestInput::StylusProximity { .. }
         | TestInput::StylusMotion { .. }
         | TestInput::StylusTip { .. }
@@ -886,6 +895,8 @@ pub(crate) fn snapshot(state: &State) -> Snapshot {
     let switcher_output = state.shortcut_output();
     Snapshot {
         workspace: state.policy.workspace().0,
+        workspaces: state.policy.workspaces().iter().map(|id| id.0).collect(),
+        overview: state.overview.is_open(),
         animating: state.animation_timer.is_some(),
         focused,
         windows,

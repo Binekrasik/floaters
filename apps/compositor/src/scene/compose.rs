@@ -5,8 +5,9 @@ use super::{
         blur_region, cursor_elements, render_offscreen, retain_buffers, surface_elements,
         transitioned_surface_elements, window_snapshot,
     },
-    geometry::{shows_on, window_content_viewport, window_geometry_origin},
+    geometry::{window_content_viewport, window_geometry_origin},
     scaled,
+    stage::Stage,
 };
 use crate::{outputs::layout::ScenePlacement, scene::SceneElement, state::ManagedWindow};
 use anyhow::{Context, Result};
@@ -26,6 +27,7 @@ pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) animations: &'a crate::animation::Animations,
     pub(crate) switcher: &'a mut crate::overlays::switcher::WindowSwitcher,
+    pub(crate) overview: &'a mut crate::overlays::overview::Overview,
     pub(crate) recovery_prompt: Option<&'a mut crate::window::responsiveness::Prompt>,
     /// The display confirmation card, drawn above everything on every output.
     pub(crate) confirm: Option<&'a mut crate::overlays::confirm::Card>,
@@ -390,14 +392,18 @@ impl Scene<'_> {
             retain_buffers(&icon.surface, &mut guards);
             surfaces.push(icon.surface.clone());
         }
+        // Every part of the overview has to agree on one time.
+        let now = std::time::Instant::now();
+        let overview = scene.overview.progress(now);
         let needs_early_windows = scene.switcher.is_open()
+            || overview > 0.0
             || scene.layers.iter().any(|entry| {
                 entry.output == output_id
                     && entry.mapped
                     && entry.surface.namespace() == crate::protocols::layers::PICKER_NAMESPACE
             });
         let early_windows = needs_early_windows
-            .then(|| scene.window_elements(renderer, output_id, origin, backdrops));
+            .then(|| scene.window_elements(renderer, output_id, placement, backdrops, now));
         scene.switcher_elements(
             renderer,
             output_id,
@@ -408,6 +414,22 @@ impl Scene<'_> {
             &mut guards,
         );
         elements.extend(prompt.map(|(_, element)| element));
+        if overview > 0.0 {
+            let mut view = crate::overlays::overview::View {
+                policy: scene.policy,
+                windows: scene.windows,
+                layers: scene.layers,
+                slide: &scene.animations.slide,
+                output: output_id,
+                placement,
+                now,
+            };
+            let (front, front_surfaces, front_guards) =
+                scene.overview.front_elements(renderer, &mut view);
+            elements.extend(front);
+            surfaces.extend(front_surfaces);
+            guards.extend(front_guards);
+        }
         scene.layer_elements(
             renderer,
             output_id,
@@ -422,7 +444,7 @@ impl Scene<'_> {
             .x11_popups
             .iter()
             .rev()
-            .filter(|popup| popup.visible(scene.policy, scene.windows))
+            .filter(|popup| overview <= 0.0 && popup.visible(scene.policy, scene.windows))
         {
             elements.extend(surface_elements(
                 renderer,
@@ -442,12 +464,25 @@ impl Scene<'_> {
             scene.push_window_elements(
                 renderer,
                 output_id,
-                origin,
+                placement,
                 backdrops,
+                now,
                 &mut elements,
                 &mut surfaces,
                 &mut guards,
             );
+        }
+        if overview > 0.0 {
+            let view = crate::overlays::overview::View {
+                policy: scene.policy,
+                windows: scene.windows,
+                layers: scene.layers,
+                slide: &scene.animations.slide,
+                output: output_id,
+                placement,
+                now,
+            };
+            elements.extend(scene.overview.back_elements(renderer, &view));
         }
         scene.layer_elements(
             renderer,
@@ -586,8 +621,9 @@ impl Scene<'_> {
         &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         backdrops: &mut blur::Backdrops,
+        now: std::time::Instant,
     ) -> (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>) {
         let mut elements = Vec::new();
         let mut surfaces = Vec::new();
@@ -595,8 +631,9 @@ impl Scene<'_> {
         self.push_window_elements(
             renderer,
             output_id,
-            origin,
+            placement,
             backdrops,
+            now,
             &mut elements,
             &mut surfaces,
             &mut guards,
@@ -612,32 +649,44 @@ impl Scene<'_> {
         &mut self,
         renderer: &mut VulkanRenderer,
         output_id: floaters_core::OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         backdrops: &mut blur::Backdrops,
+        now: std::time::Instant,
         elements: &mut Vec<SceneElement>,
         surfaces: &mut Vec<WlSurface>,
         guards: &mut Vec<SurfaceBuffer>,
     ) {
-        let now = std::time::Instant::now();
+        let origin = placement.origin;
+        let stage = Stage::new(
+            self.policy,
+            &self.animations.slide,
+            self.overview,
+            output_id,
+            now,
+        );
         for id in self.animations.stack().rev() {
             self.animations
-                .departing(self.policy, id, output_id, origin, now, elements, guards);
+                .departing(&stage, id, origin, elements, guards);
             let Some(window) = self.policy.window(id) else {
                 continue;
             };
             let rect = window.geometry();
             let visual = self.animations.rect(window.id(), rect, now);
-            if !self.policy.is_visible(window.id())
-                || !shows_on(self.policy, window.output(), visual, output_id)
-            {
+            if stage.place_window(window, rect, visual).is_none() {
                 continue;
             }
             let Some(managed) = self.windows.get_mut(&window.id()) else {
                 continue;
             };
-            if self.has_popups {
-                let popup_origin =
-                    window_geometry_origin(managed, rect, window.placement()) - Point::from(origin);
+            if self.has_popups
+                && stage.progress <= 0.0
+                && let Some(shift) = stage
+                    .shift(window.workspace())
+                    .and_then(crate::input::rounded_i32)
+            {
+                let popup_origin = window_geometry_origin(managed, rect, window.placement())
+                    - Point::from(origin)
+                    + Point::from((shift, 0));
                 for (popup, offset) in
                     PopupManager::popups_for_surface(managed.surface.wl_surface())
                 {
@@ -673,6 +722,7 @@ impl Scene<'_> {
             } else {
                 visual
             };
+            let visual = stage.place_window(window, rect, visual).unwrap_or(visual);
             elements.extend(snapshot.elements.iter().map(|element| {
                 crate::animation::MotionElement::new(
                     std::rc::Rc::clone(element),
@@ -717,6 +767,17 @@ impl Scene<'_> {
         let settings = self.layer_blur.settings();
         let motion = self.animations.settings();
         let now = std::time::Instant::now();
+        // Panels make way for the overview; the wallpaper stays behind it.
+        let fade = if foreground {
+            1.0 - self.overview.progress(now)
+        } else {
+            1.0
+        };
+        if fade <= 0.0 {
+            return;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
+        let fade = fade as f32;
         let mut previous_preview_ids = if foreground && !self.preview.ids.is_empty() {
             std::mem::take(&mut self.preview.ids)
         } else {
@@ -729,7 +790,7 @@ impl Scene<'_> {
                     && entry.layer_kind == kind
                     && crate::protocols::layers::layer_visible(entry, self.layers, self.policy)
             }) {
-                let visual = entry.visual(motion, now);
+                let visual = entry.visual(motion, now).faded(fade);
                 let location = entry.location + Point::from((0, visual.y_offset));
                 // Previews sit above the picker's own surface; the list is front to back.
                 if entry.surface.namespace() == crate::protocols::layers::PICKER_NAMESPACE {

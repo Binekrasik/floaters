@@ -320,6 +320,7 @@ impl State {
             crate::cursor::bounds(&self.cursor, &self.cursor_theme, self.pointer_location);
         self.pointer_location = position;
         self.switcher_motion();
+        self.overview_motion();
         self.screenshot_motion();
         if self
             .title_bar_click
@@ -485,7 +486,10 @@ impl State {
             self.secure_button(button, state, time);
             return;
         }
-        if self.screenshot_button(button, state) || self.switcher_button(button, state) {
+        if self.screenshot_button(button, state)
+            || self.switcher_button(button, state)
+            || self.overview_button(button, state)
+        {
             return;
         }
         // The exit prompt shows above the display confirmation card.

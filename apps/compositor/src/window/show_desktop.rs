@@ -62,7 +62,7 @@ mod tests {
     use super::*;
     use floaters_core::{OutputId, Rect, WorkspaceId};
 
-    fn open(policy: &mut WindowManager, workspace: u8) -> WindowId {
+    fn open(policy: &mut WindowManager, workspace: u32) -> WindowId {
         policy
             .create_window(
                 OutputId(1),

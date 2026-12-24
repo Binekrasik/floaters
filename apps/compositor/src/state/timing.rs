@@ -253,7 +253,7 @@ impl State {
         fifo.into_iter().chain(commit_timing).min()
     }
     /// Whether `output_id` is currently showing a fullscreen window that requested tearing and has
-    /// no compositor overlays (session lock, switcher, secure prompt, screenshot, confirmation card or recovery
+    /// no compositor overlays (session lock, switcher, overview, secure prompt, screenshot, confirmation card or recovery
     /// prompt) covering it.
     pub(crate) fn output_allows_tearing(&self, output_id: floaters_core::OutputId) -> bool {
         if self.is_locked()
@@ -261,6 +261,11 @@ impl State {
             || self.screenshot.is_some()
             || self.confirm.is_some()
             || self.switcher.is_open()
+            || self.overview.is_showing()
+            || self
+                .animations
+                .slide
+                .is_displaced(std::time::Instant::now())
             || self.recovery_prompt.is_some()
         {
             return false;

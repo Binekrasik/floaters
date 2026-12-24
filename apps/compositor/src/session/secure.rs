@@ -502,6 +502,7 @@ impl State {
     fn enter_secure_mode(&mut self) {
         tracing::info!("secure mode on");
         self.finish_switcher(false);
+        self.dismiss_overview();
         self.finish_keyboard_layout(false);
         // On a locked session input belongs to the lock screen, and the prompt waits beneath.
         if !self.is_locked() {

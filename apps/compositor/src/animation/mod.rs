@@ -1,11 +1,13 @@
 //! Desktop window transitions run on the event-loop thread; popup and layer trees never enter this module.
 //! Snapshots own render elements and buffer guards until the last exit frame retires.
 mod element;
+mod glide;
 pub(crate) mod layer_motion;
 #[cfg(test)]
 mod tests;
 mod tiling;
 mod transition;
+mod workspaces;
 
 pub(crate) use element::MotionElement;
 use transition::{
@@ -13,7 +15,9 @@ use transition::{
 };
 pub(crate) use transition::{VisualRect, ease};
 
+pub(crate) use glide::Glide;
 pub(crate) use tiling::TilingPreview;
+pub(crate) use workspaces::{Reach, WorkspaceSlide};
 
 use crate::{
     scene::{SceneElement, SurfaceBuffer},
@@ -102,8 +106,15 @@ pub(crate) struct Animations {
     departing: Vec<Departing>,
     stack: Vec<WindowId>,
     pub(crate) tiling_preview: Option<TilingPreview>,
+    /// The view's way from one workspace to another.
+    pub(crate) slide: WorkspaceSlide,
 }
 impl Animations {
+    /// Lets the view over the workspaces glide back to the current one.
+    pub(crate) fn release_slide(&mut self, now: Instant) {
+        self.slide.release(&self.settings, now);
+    }
+
     pub(crate) fn settings(&self) -> &crate::config::schema::Animations {
         &self.settings
     }
@@ -128,10 +139,9 @@ impl Animations {
         now: Instant,
     ) {
         self.tracked.retain(|id, _| windows.contains_key(id));
-        self.departing.retain(|departing| {
-            policy.output_bounds(departing.output).is_some()
-                && departing.workspace == policy.workspace()
-        });
+        self.slide.sync(policy, &self.settings, now);
+        self.departing
+            .retain(|departing| policy.output_bounds(departing.output).is_some());
         for window in policy.windows() {
             let id = window.id();
             let Some(managed) = windows.get_mut(&id) else {
@@ -480,7 +490,8 @@ impl Animations {
         true
     }
     pub(crate) fn tick(&mut self, now: Instant) -> bool {
-        let mut active = false;
+        let mut active = self.slide.is_gliding(now);
+        self.slide.settle(now);
         for old in self.tracked.values_mut() {
             if let Some(motion) = &old.transition {
                 if motion.finished(now) {
@@ -511,6 +522,7 @@ impl Animations {
             old.dragged = None;
         }
         self.tiling_preview = None;
+        self.slide.finish();
     }
     pub(crate) fn settle_window(&mut self, id: WindowId) {
         if let Some(tracked) = self.tracked.get_mut(&id) {
@@ -518,17 +530,11 @@ impl Animations {
         }
         self.departing.retain(|departing| departing.id != id);
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "appends to the two parallel scene lists built by the caller"
-    )]
     pub(crate) fn departing(
         &self,
-        policy: &WindowManager,
+        stage: &crate::scene::Stage<'_>,
         id: WindowId,
-        output: OutputId,
         origin: (i32, i32),
-        now: Instant,
         elements: &mut Vec<SceneElement>,
         buffers: &mut Vec<SurfaceBuffer>,
     ) {
@@ -536,10 +542,10 @@ impl Animations {
             let Some(rect) = old.snapshot.rect else {
                 continue;
             };
-            let visual = old.transition.sample(now);
-            if !crate::scene::shows_on(policy, old.output, visual, output) {
+            let visual = old.transition.sample(stage.now);
+            let Some(visual) = stage.place(old.workspace, old.output, visual) else {
                 continue;
-            }
+            };
             elements.extend(old.snapshot.elements.iter().map(|element| {
                 MotionElement::new(Rc::clone(element), rect, visual, origin).into()
             }));
@@ -581,13 +587,24 @@ impl State {
         }) {
             self.sync_tiling_preview(now);
         }
-        if self.animation_timer.is_some() || !self.animations.tick(now) {
+        self.run_animations(now);
+    }
+    /// Advances every animation of windows, workspaces and the overview. Returns whether any
+    /// still runs.
+    pub(crate) fn tick_animations(&mut self, now: Instant) -> bool {
+        let desktop = self.animations.tick(now);
+        let overview = self.tick_overview(now);
+        desktop || overview
+    }
+    /// Keeps frames coming until every animation has ended.
+    pub(crate) fn run_animations(&mut self, now: Instant) {
+        if self.animation_timer.is_some() || !self.tick_animations(now) {
             return;
         }
         match self.handle.insert_source(
             Timer::from_duration(Duration::from_millis(8)),
             |_, (), state| {
-                let active = state.animations.tick(Instant::now());
+                let active = state.tick_animations(Instant::now());
                 state.request_redraw();
                 if active {
                     TimeoutAction::ToDuration(Duration::from_millis(8))

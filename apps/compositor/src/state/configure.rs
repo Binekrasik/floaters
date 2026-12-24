@@ -107,6 +107,8 @@ impl State {
             }
         }
         self.sync_animations();
+        self.sync_overview();
+        self.schedule_vacated_workspace();
         self.refresh_recovery_prompt(Instant::now());
         self.reconcile_focus();
         for id in self.windows.keys() {

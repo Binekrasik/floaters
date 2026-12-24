@@ -13,6 +13,7 @@ mod surface_handlers;
 mod tests;
 mod timing;
 mod windows;
+mod workspaces;
 
 use crate::{
     backend::drm::NativeBackend, input::Interaction, scene::Decoration, window::WindowSurface,
@@ -187,6 +188,11 @@ pub(crate) struct State {
     pub(crate) running: bool,
     pub(crate) show_desktop: crate::window::show_desktop::ShowDesktop,
     pub(crate) switcher: crate::overlays::switcher::WindowSwitcher,
+    pub(crate) overview: crate::overlays::overview::Overview,
+    /// Three fingers moving the workspaces or the overview.
+    pub(crate) swipe: Option<crate::input::swipe::Swipe>,
+    /// Removes the current workspace a moment after its last window closed.
+    vacated_workspace: Option<RegistrationToken>,
     /// The shell child, absent only in unit tests.
     pub(crate) companion: Option<crate::session::companion::Companion>,
     pub(crate) test_input: bool,
@@ -376,6 +382,9 @@ impl State {
             running: true,
             show_desktop: crate::window::show_desktop::ShowDesktop::default(),
             switcher: crate::overlays::switcher::WindowSwitcher::default(),
+            overview: crate::overlays::overview::Overview::default(),
+            swipe: None,
+            vacated_workspace: None,
             companion: None,
             test_input: false,
             ipc_clients: 0,

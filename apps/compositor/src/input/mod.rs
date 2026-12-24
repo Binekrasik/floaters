@@ -8,6 +8,7 @@ pub(crate) mod keyboard_layouts;
 mod pointer;
 pub(crate) mod pointer_constraints;
 pub(crate) mod stylus;
+pub(crate) mod swipe;
 mod targets;
 #[cfg(test)]
 mod tests;

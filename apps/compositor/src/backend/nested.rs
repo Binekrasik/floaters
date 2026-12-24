@@ -169,23 +169,7 @@ impl ApplicationHandler for Application {
                     );
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (x, y) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 15.0, f64::from(y) * 15.0),
-                    MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
-                };
-                state.reveal_pointer();
-                if let Some(pointer) = state.seat.get_pointer() {
-                    pointer.axis(
-                        state,
-                        AxisFrame::new(time)
-                            .source(smithay::backend::input::AxisSource::Wheel)
-                            .value(smithay::backend::input::Axis::Horizontal, -x)
-                            .value(smithay::backend::input::Axis::Vertical, -y),
-                    );
-                    pointer.frame(state);
-                }
-            }
+            WindowEvent::MouseWheel { delta, .. } => state.nested_wheel(delta, time),
             WindowEvent::Touch(touch) => state.nested_touch(touch, time),
             WindowEvent::RedrawRequested => {
                 if let Some(nested) = &mut state.nested {
@@ -440,6 +424,27 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 
 impl State {
+    fn nested_wheel(&mut self, delta: MouseScrollDelta, time: u32) {
+        let (x, y) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 15.0, f64::from(y) * 15.0),
+            MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
+        };
+        self.reveal_pointer();
+        if self.overview_scroll(-x, -y) {
+            return;
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.axis(
+                self,
+                AxisFrame::new(time)
+                    .source(smithay::backend::input::AxisSource::Wheel)
+                    .value(smithay::backend::input::Axis::Horizontal, -x)
+                    .value(smithay::backend::input::Axis::Vertical, -y),
+            );
+            pointer.frame(self);
+        }
+    }
+
     fn nested_touch(&mut self, touch: winit::event::Touch, time: u32) {
         let slot = smithay::backend::input::TouchSlot::from(u32::try_from(touch.id).ok());
         let position = (touch.location.x, touch.location.y).into();
@@ -554,6 +559,7 @@ impl State {
             policy: &self.policy,
             animations: &self.animations,
             switcher: &mut self.switcher,
+            overview: &mut self.overview,
             recovery_prompt: self.recovery_prompt.as_mut(),
             confirm: self.confirm.as_mut(),
             title_font: self.title_font.as_ref(),

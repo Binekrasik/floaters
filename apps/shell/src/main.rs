@@ -51,6 +51,8 @@ fn main() -> Result<()> {
         .context("read initial shell desktop snapshot")?
         .unwrap_or(Snapshot {
             workspace: 0,
+            workspaces: vec![0],
+            overview: false,
             animating: false,
             focused: None,
             windows: Vec::new(),

@@ -74,6 +74,7 @@ impl State {
         if self.recovery_prompt.is_some()
             || self.confirm.is_some()
             || self.switcher.is_open()
+            || self.overview.is_open()
             || self.screenshot.is_some()
         {
             return None;
@@ -221,6 +222,7 @@ impl State {
         }
         if self.recovery_prompt.is_some()
             || self.switcher.is_open()
+            || self.overview.is_open()
             || self.screenshot.is_some()
             || self.layer_focus_at(position, true).is_some()
             || self.x11_popup_focus_at(position).is_some()

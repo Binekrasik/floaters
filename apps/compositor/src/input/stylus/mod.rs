@@ -894,6 +894,7 @@ impl State {
             // A contact that ends by leaving the tablet is not a click on an Alt+Tab card.
             if !active.pointer_buttons.is_empty() {
                 self.cancel_switcher_press();
+                self.cancel_overview_press();
             }
             for button in active.pointer_buttons {
                 self.button(button, ButtonState::Released, time);
@@ -915,6 +916,7 @@ impl State {
                 tool_handle.proximity_out(time);
             }
             self.switcher_motion();
+            self.overview_motion();
         }
         self.request_stylus_damage(old_bounds, None);
     }

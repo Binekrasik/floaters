@@ -151,6 +151,7 @@ impl State {
             .is_none_or(|card| card.trial != view.id)
         {
             self.finish_switcher(false);
+            self.dismiss_overview();
             self.cancel_pointer_input();
             self.confirm = Some(Card {
                 trial: view.id,

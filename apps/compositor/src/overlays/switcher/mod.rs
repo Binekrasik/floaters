@@ -268,7 +268,7 @@ impl State {
             self.configure_windows();
             // A minimized selection restores at its final geometry on the first frame.
             self.animations.settle_window(session.selected);
-            if !self.animations.tick(std::time::Instant::now())
+            if !self.tick_animations(std::time::Instant::now())
                 && let Some(timer) = self.animation_timer.take()
             {
                 self.handle.remove(timer);

@@ -96,7 +96,7 @@ fn snapshot_watch_sends_the_current_snapshot_and_then_only_changes() -> Result<(
             next_line(&mut event_loop, &mut state, &client, &mut received, quiet)?.is_none(),
             "an unchanged desktop sends nothing"
         );
-        state.policy.switch_workspace(WorkspaceId(3));
+        state.policy.switch_workspace(floaters_core::WorkspaceId(3));
         state.configure_windows();
         let changed = next_line(&mut event_loop, &mut state, &client, &mut received, wait)?
             .expect("changed snapshot");

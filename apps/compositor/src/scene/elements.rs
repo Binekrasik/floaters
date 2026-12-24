@@ -138,7 +138,7 @@ pub(crate) fn window_snapshot(
 }
 /// The icon a window's title bar shows, once it has loaded: the client's
 /// `xdg_toplevel_icon_v1` icon, or the icon of its app ID's desktop entry.
-fn title_bar_icon(managed: &ManagedWindow) -> Option<std::sync::Arc<thornyui::Image>> {
+pub(crate) fn title_bar_icon(managed: &ManagedWindow) -> Option<std::sync::Arc<thornyui::Image>> {
     let (_, app_id) = managed.surface.metadata();
     let icon = crate::protocols::toplevel_icon::window_icon(managed.surface.wl_surface());
     let mut spec = String::new();

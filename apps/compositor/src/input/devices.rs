@@ -1,18 +1,19 @@
 //! Libinput events and device configuration.
-use super::geometry::rounded_i32;
+use super::{geometry::rounded_i32, swipe};
 use crate::state::State;
 use floaters_core::Rect;
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, Event, InputEvent, KeyboardKeyEvent,
-            PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, ProximityState,
-            TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
-            TabletToolTipState, TouchEvent,
+            AbsolutePositionEvent, Axis, AxisSource, Event, GestureBeginEvent, GestureEndEvent,
+            InputEvent, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
+            TabletToolTipEvent, TabletToolTipState, TouchEvent,
         },
         libinput::LibinputInputBackend,
     },
     input::pointer::{AxisFrame, RelativeMotionEvent},
+    reexports::input::event::gesture::GestureEventCoordinates as _,
     utils::{Logical, Point},
     wayland::tablet_manager::TabletDescriptor,
 };
@@ -88,6 +89,12 @@ impl State {
                 {
                     return;
                 }
+                if self.overview_scroll(
+                    event.amount(Axis::Horizontal).unwrap_or(0.0),
+                    event.amount(Axis::Vertical).unwrap_or(0.0),
+                ) {
+                    return;
+                }
                 if let Some(pointer) = self.seat.get_pointer() {
                     let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
                     for axis in [Axis::Horizontal, Axis::Vertical] {
@@ -108,6 +115,20 @@ impl State {
                     pointer.axis(self, frame);
                     pointer.frame(self);
                 }
+            }
+            InputEvent::GestureSwipeBegin { event } => {
+                if usize::try_from(GestureBeginEvent::fingers(&event)) == Ok(swipe::FINGERS) {
+                    self.swipe_begin(swipe::Surface::Touchpad);
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                self.record_input_dispatch(Event::time(&event));
+                // Pointer acceleration would make the same movement travel differently far.
+                let delta = (event.dx_unaccelerated(), event.dy_unaccelerated());
+                self.swipe_update(delta.into(), event.time_msec());
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                self.swipe_end(GestureEndEvent::cancelled(&event), event.time_msec());
             }
             InputEvent::TouchDown { event } => {
                 self.record_input_dispatch(event.time());

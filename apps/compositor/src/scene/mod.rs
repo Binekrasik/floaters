@@ -9,18 +9,21 @@ mod geometry;
 mod present;
 pub(crate) mod scaled;
 pub(crate) mod scanout;
+mod stage;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use compose::Scene;
 pub(crate) use elements::{
     cursor_elements, partition_buffers, retain_buffers, surface_elements, texture_in,
-    window_snapshot,
+    title_bar_icon, window_snapshot,
 };
 pub(crate) use geometry::{
     content_origin, content_size_matches, reaches, shows_on, surface_geometry, title_height,
     window_content_viewport, window_geometry_origin,
 };
+
+pub(crate) use stage::Stage;
 
 use anyhow::Result;
 use floaters_vulkan::VulkanRenderer;
