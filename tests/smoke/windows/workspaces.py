@@ -5,7 +5,9 @@ Asserts that Super+Shift+Left/Right create and switch workspaces and that empty 
 that a swipe moves the desktop with the fingers, holds still with them, turns back with them and
 goes where they were heading when they lift; the same for the overview; that three fingers on a
 touchscreen do what they do on a touchpad and take their touches back from the client beneath; and
-that the overview's cards, workspace strip and add button work with pointer, wheel and keys.
+that the overview's cards, workspace strip and add button work with pointer, wheel and keys; that
+its windows cover everything else in it, its outlines follow the accent in shell.toml, and its
+strip stays in front of the windows for a moment after a switch.
 Positions are measured in captures. `--scale` runs the first output scaled.
 
 It never touches the running desktop.
@@ -23,6 +25,7 @@ from harness.keys import BTN_LEFT, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_LEFTMETA, K
 
 sys.dont_write_bytecode = True
 RED, GREEN, BLUE = (200, 40, 40), (40, 160, 80), (40, 80, 200)
+ACCENTS = (225, 173, 255), (120, 255, 10)
 # Touchpad units that move by one workspace, that open the overview, and that decide the axis.
 WORKSPACE, OVERVIEW, SLOP = 400.0, 300.0, 8.0
 
@@ -340,6 +343,66 @@ class Test:
         self.expect(1, 3, what="Escape to close the overview")
         print("overview: ok")
 
+    def set_accent(self, colour):
+        settings = self.compositor.config.with_name("shell.toml")
+        settings.write_text('schema_version = 1\n[appearance]\naccent = "#{:02x}{:02x}{:02x}"\n'.format(*colour))
+
+    def outline(self, name, accent):
+        """The box around everything in `accent` above the taskbar, which uses the accent too."""
+        image = self.compositor.capture("Headless-1", f"{name}.png")
+        return bounds(image.crop((0, 0, image.width, round(image.height - 44 * self.scale))), accent)
+
+    def test_overview_look(self):
+        for accent in ACCENTS:
+            self.set_accent(accent)
+            self.toggle_overview()
+            self.expect(1, 3, True)
+            self.compositor.wait_for(lambda: self.outline("accent", accent), f"outlines in {accent}", 3)
+            self.keys(KEY_ESC)
+            self.expect(1, 3)
+        self.step(KEY_LEFT)
+        self.expect(0, 3)
+        self.toggle_maximized()
+        self.begin()
+        self.move(dy=-SLOP)
+        self.move(dy=-OVERVIEW / 5)
+        self.rest()
+        capture = self.compositor.capture("Headless-1", "windows-in-front.png")
+        # The card's title and the top of the strip are behind the window by now.
+        middle = capture.crop((480, 300, 1440, 850))
+        assert middle.getcolors(1) == [(middle.width * middle.height, RED)], "something covers the window"
+        self.lift(cancelled=True)
+        self.expect(0, 3)
+        self.toggle_maximized()
+        print("overview layers and accent: ok")
+
+    def toggle_maximized(self):
+        response = self.compositor.request({"type": "action", "action": "maximize", "window": None})
+        assert response["error"] is None, response
+        self.compositor.wait_for(lambda: not self.compositor.snapshot()["animating"], "the window to resize")
+
+    def test_strip_lingers(self):
+        accent = ACCENTS[-1]
+        self.step(KEY_RIGHT)
+        self.expect(1, 3)
+        self.toggle_maximized()
+        self.step(KEY_LEFT)
+        self.expect(0, 3)
+        self.toggle_overview()
+        self.expect(0, 3, True)
+        height, y = self.strip()
+        # The second of three miniatures beside the button, which is as wide as they are high.
+        self.compositor.click(self.width / 2 - height / 2 - 8, y)
+        # The slide takes 300 ms, and the strip stays for 500 ms more.
+        time.sleep(0.5)
+        assert self.state() == (1, 3, False), self.state()
+        held = self.outline("strip-held", accent)
+        assert held is not None, "the strip isn't up in front of the window"
+        assert abs(held[1] / self.scale - (y - height / 2 - 2)) < 2, f"the strip moved: {held}"
+        self.compositor.wait_for(lambda: self.outline("strip-hidden", accent) is None, "the strip to hide", 3)
+        self.toggle_maximized()
+        print("strip after a switch: ok")
+
     def test_strip_scrolls(self):
         self.step(KEY_RIGHT)
         self.expect(2, 3)
@@ -386,6 +449,8 @@ class Test:
         self.test_overview_swipe()
         self.test_touchscreen()
         self.test_overview()
+        self.test_overview_look()
+        self.test_strip_lingers()
         self.test_strip_scrolls()
 
 

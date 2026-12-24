@@ -36,7 +36,8 @@
 //! a capture of its blurred region instead of filtering every frame. The first frame captures
 //! at once, and so does a frame whose region or settings changed. When elements behind the
 //! backdrop change, it captures again at most every [`REFRESH`] and blends the new capture in
-//! over [`FADE`]. When live blur returns, the last capture fades out over it.
+//! over [`FADE`]. When live blur returns, the last capture fades out over it. The workspace
+//! overview's backdrop works like that all the time.
 mod cache;
 mod elements;
 
@@ -175,7 +176,10 @@ impl Backdrops {
     pub(crate) fn next_frame(&self, now: Instant) -> Option<Instant> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.cache.next_frame(self.suspended, now))
+            .filter_map(|entry| {
+                let captured = self.suspended || entry.key.is_captured();
+                entry.cache.next_frame(captured, now)
+            })
             .min()
     }
 
@@ -226,7 +230,8 @@ impl Backdrops {
             None => (region, radius),
         };
         let frame = self.frame;
-        let (suspended, now) = (self.suspended, self.now.unwrap_or_else(Instant::now));
+        let captured = self.suspended || key.is_captured();
+        let now = self.now.unwrap_or_else(Instant::now);
         let index = if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
             index
         } else {
@@ -253,7 +258,7 @@ impl Backdrops {
         entry.frame = Some(frame);
         let strength = strength.clamp(0.0, 1.0);
         let plan = entry.cache.plan(
-            suspended,
+            captured,
             now,
             region,
             radius,

@@ -395,8 +395,9 @@ impl Scene<'_> {
         // Every part of the overview has to agree on one time.
         let now = std::time::Instant::now();
         let overview = scene.overview.progress(now);
+        let strip_is_held = scene.overview.strip_is_held(now);
         let needs_early_windows = scene.switcher.is_open()
-            || overview > 0.0
+            || strip_is_held
             || scene.layers.iter().any(|entry| {
                 entry.output == output_id
                     && entry.mapped
@@ -414,18 +415,10 @@ impl Scene<'_> {
             &mut guards,
         );
         elements.extend(prompt.map(|(_, element)| element));
-        if overview > 0.0 {
-            let mut view = crate::overlays::overview::View {
-                policy: scene.policy,
-                windows: scene.windows,
-                layers: scene.layers,
-                slide: &scene.animations.slide,
-                output: output_id,
-                placement,
-                now,
-            };
+        if strip_is_held || overview > 0.0 {
+            let (overview, mut view) = scene.overview_view(output_id, placement, now);
             let (front, front_surfaces, front_guards) =
-                scene.overview.front_elements(renderer, &mut view);
+                overview.front_elements(renderer, &mut view, backdrops);
             elements.extend(front);
             surfaces.extend(front_surfaces);
             guards.extend(front_guards);
@@ -472,17 +465,13 @@ impl Scene<'_> {
                 &mut guards,
             );
         }
-        if overview > 0.0 {
-            let view = crate::overlays::overview::View {
-                policy: scene.policy,
-                windows: scene.windows,
-                layers: scene.layers,
-                slide: &scene.animations.slide,
-                output: output_id,
-                placement,
-                now,
-            };
-            elements.extend(scene.overview.back_elements(renderer, &view));
+        if strip_is_held || overview > 0.0 {
+            let (overview, mut view) = scene.overview_view(output_id, placement, now);
+            let (back, back_surfaces, back_guards) =
+                overview.back_elements(renderer, &mut view, backdrops);
+            elements.extend(back);
+            surfaces.extend(back_surfaces);
+            guards.extend(back_guards);
         }
         scene.layer_elements(
             renderer,
@@ -495,6 +484,29 @@ impl Scene<'_> {
             &mut guards,
         );
         Ok((elements, surfaces, guards))
+    }
+
+    /// The overview, and what it shows on `output` at `now`.
+    fn overview_view(
+        &mut self,
+        output: floaters_core::OutputId,
+        placement: ScenePlacement,
+        now: std::time::Instant,
+    ) -> (
+        &mut crate::overlays::overview::Overview,
+        crate::overlays::overview::View<'_>,
+    ) {
+        let view = crate::overlays::overview::View {
+            policy: self.policy,
+            windows: self.windows,
+            layers: self.layers,
+            slide: &self.animations.slide,
+            output,
+            placement,
+            blur: self.layer_blur.settings(),
+            now,
+        };
+        (self.overview, view)
     }
 
     /// What an output shows in secure mode, front to back: the compositor's default cursor, the
@@ -769,7 +781,7 @@ impl Scene<'_> {
         let now = std::time::Instant::now();
         // Panels make way for the overview; the wallpaper stays behind it.
         let fade = if foreground {
-            1.0 - self.overview.progress(now)
+            self.overview.panel_opacity(now)
         } else {
             1.0
         };

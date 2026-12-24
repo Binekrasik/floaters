@@ -17,7 +17,8 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Snap / fullscreen | 200 ms | Shared curve for geometry, 83 ms fade if opacity changes |
 | Tile swap, or a dragged tile returning | 200 ms | Shared curve for geometry |
 | Workspace switch | 300 ms | Slide the workspaces sideways along the shared curve; set by `WORKSPACE_SWITCH_DURATION` in [`animation/workspaces.rs`](../../apps/compositor/src/animation/workspaces.rs) |
-| Overview open / close | 300 ms | Move windows between their places and their cards; the strip rises from the bottom edge |
+| Overview open / close | 300 ms | Move windows between their places and their cards; the strip rises from the bottom edge, and the shell's panels fade in the first third |
+| Overview strip after a switch | 300 ms | Stay up while the desktop slides to the workspace picked from the strip and for `STRIP_LINGER` (500 ms) more, then sink |
 | Overview cards rearranging | 200 ms | Shared curve for card geometry |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |
 

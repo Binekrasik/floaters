@@ -1,11 +1,13 @@
 //! The overview's render elements.
 //!
 //! Windows on their cards aren't drawn here: the scene draws them as always, at the place
-//! [`Overview::place`] gives. This adds what surrounds them, which is the dimmed desktop and the
-//! highlight behind them, and the headers and the workspace strip in front.
+//! [`Overview::place`] gives. This adds what is behind them: the workspace strip, the cards'
+//! headers and highlights, and the material over the desktop. A strip that stays up while the
+//! overview closes goes in front of the windows instead.
 use super::{
     HEADER_HEIGHT, Hit, Overview,
     layout::{LABEL_HEIGHT, Slot, between},
+    material::{Area, Material},
 };
 use crate::{
     animation::{MotionElement, VisualRect, WorkspaceSlide},
@@ -13,12 +15,17 @@ use crate::{
     outputs::layout::ScenePlacement,
     overlays::switcher::thumbnail::{RoundedClip, RoundedPreview},
     protocols::layers::Layer,
-    scene::{SceneElement, SurfaceBuffer, retain_buffers, surface_elements, window_snapshot},
+    scene::{
+        SceneElement, SurfaceBuffer,
+        blur::{BackdropKey, Backdrops},
+        retain_buffers, surface_elements, window_snapshot,
+    },
     state::ManagedWindow,
     window::title_bar::{self, Painter},
 };
 use floaters_core::{OutputId, Rect, WindowId, WindowManager, WorkspaceId};
-use floaters_vulkan::{VulkanRenderer, VulkanTexture};
+use floaters_ui::acrylic::DARK_EDGE;
+use floaters_vulkan::{BlurSettings, VulkanRenderer, VulkanTexture};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -37,11 +44,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use thornyui::{Bounds, Glyph, Image, Quad, Scene, theme};
+use thornyui::{Bounds, Glyph, Image, Quad, Rgba, Scene, rgba, theme};
 
-/// How dark the desktop behind the cards gets, and the strip's own background on top of it.
-const DIM: f32 = 0.55;
-const STRIP_FILL: [f32; 4] = [0.05, 0.05, 0.05, 0.6];
 /// Fill of a miniature without a wallpaper.
 const MINIATURE_FILL: [f32; 4] = [0.14, 0.14, 0.14, 1.0];
 const CARD_RADIUS: f32 = 10.0;
@@ -57,6 +61,8 @@ pub(crate) struct View<'a> {
     pub(crate) slide: &'a WorkspaceSlide,
     pub(crate) output: OutputId,
     pub(crate) placement: ScenePlacement,
+    /// How the desktop behind the material blurs, or `None` with blur turned off.
+    pub(crate) blur: Option<BlurSettings>,
     pub(crate) now: Instant,
 }
 impl View<'_> {
@@ -71,7 +77,7 @@ impl View<'_> {
     }
 }
 
-/// The elements in front of the windows, front to back, with the surfaces they show and the
+/// Elements front to back, with the surfaces they show and the
 /// guards of those surfaces' buffers.
 type Layered = (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>);
 
@@ -98,14 +104,16 @@ enum Picture {
         close: Option<bool>,
     },
     Highlight {
-        selected: bool,
+        /// The color of the outline around the selected card.
+        outline: Option<Rgba>,
         pointed: bool,
     },
     Label {
         number: usize,
-        current: bool,
     },
-    Current,
+    Current {
+        outline: Rgba,
+    },
     Pointed,
     Button {
         pointed: bool,
@@ -145,8 +153,8 @@ struct OutputVisuals {
     /// Miniatures show the same surfaces as the desktop, so their elements need their own IDs,
     /// which stay the same from frame to frame for damage tracking.
     miniature_ids: HashMap<(Owner, Id), Id>,
-    dim: SolidColorBuffer,
-    strip: SolidColorBuffer,
+    material: Option<Material>,
+    strip_edge: SolidColorBuffer,
     miniature_fill: SolidColorBuffer,
 }
 
@@ -203,34 +211,30 @@ fn paint(picture: &Picture, (width, height): (u32, u32), painter: &mut Painter, 
                 painter.glyph(scene, Glyph::Close, cell, theme.text_primary);
             }
         }
-        Picture::Highlight { selected, pointed } => {
+        Picture::Highlight { outline, pointed } => {
             let fill = if *pointed {
                 theme.selected
             } else {
                 theme.hover
             };
             let mut quad = Quad::filled(all, fill).rounded(CARD_RADIUS);
-            if *selected {
-                quad = quad.border(OUTLINE, theme.accent);
+            if let Some(color) = outline {
+                quad = quad.border(OUTLINE, *color);
             }
             scene.quad(quad);
         }
-        Picture::Label { number, current } => painter.line(
+        Picture::Label { number } => painter.line(
             scene,
             &format!("Workspace {number}"),
             all,
             theme::TEXT_CAPTION,
             true,
-            if *current {
-                theme.text_primary
-            } else {
-                theme.text_secondary
-            },
+            theme.text_primary,
         ),
-        Picture::Current => scene.quad(
-            Quad::filled(all, thornyui::Rgba::TRANSPARENT)
+        Picture::Current { outline } => scene.quad(
+            Quad::filled(all, Rgba::TRANSPARENT)
                 .rounded(MINIATURE_RADIUS + OUTLINE)
-                .border(OUTLINE, theme.accent),
+                .border(OUTLINE, *outline),
         ),
         Picture::Pointed => scene.quad(Quad::filled(all, theme.selected).rounded(MINIATURE_RADIUS)),
         Picture::Button { pointed } => {
@@ -246,6 +250,39 @@ fn paint(picture: &Picture, (width, height): (u32, u32), painter: &mut Painter, 
 }
 
 impl OutputVisuals {
+    /// Covers `region` of the output with the material at `opacity`, over the blurred desktop.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one area of the material and the lists it is added to"
+    )]
+    fn push_material(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        view: &View<'_>,
+        backdrops: &mut Backdrops,
+        area: Area,
+        region: Rectangle<i32, Physical>,
+        opacity: f32,
+        elements: &mut Vec<SceneElement>,
+    ) {
+        if let Some(material) =
+            Material::at_scale(&mut self.material, renderer, view.placement.scale)
+        {
+            material.cover(renderer, area, region, opacity, elements);
+        }
+        let key = match area {
+            Area::Backdrop => BackdropKey::Overview,
+            Area::Strip => BackdropKey::OverviewStrip,
+        };
+        if let Some(settings) = view.blur {
+            elements.extend(
+                backdrops
+                    .element(key, region, 0.0, settings, opacity)
+                    .map(SceneElement::from),
+            );
+        }
+    }
+
     /// `picture` stretched over `rect` at `opacity`, drawn again only when it, its scale or
     /// `size`, the logical size to draw it for, changed.
     #[expect(
@@ -368,45 +405,81 @@ fn scaled_into(card: VisualRect, from: Rect, rect: Rect) -> VisualRect {
 }
 
 impl Overview {
-    /// What the overview draws in front of the windows of `view`: the workspace strip and the
-    /// headers of the cards.
+    /// What the overview draws in front of the windows and panels of `view`, which is only a
+    /// strip that stays while the rest closes.
     pub(crate) fn front_elements(
         &mut self,
         renderer: &mut VulkanRenderer,
         view: &mut View<'_>,
+        backdrops: &mut Backdrops,
     ) -> Layered {
         let mut layered = Layered::default();
-        let progress = self.progress(view.now);
-        if progress <= 0.0 {
-            return layered;
-        }
-        let mut visuals = self
-            .visuals
-            .outputs
-            .remove(&view.output)
-            .unwrap_or_default();
+        let visuals = self.visuals.outputs.entry(view.output).or_default();
         visuals.drawn.clear();
-        self.push_strip(renderer, &mut visuals, view, progress, &mut layered);
-        self.push_headers(renderer, &mut visuals, view, progress, &mut layered.0);
-        self.visuals.outputs.insert(view.output, visuals);
+        if self.strip_is_held(view.now) {
+            self.with_visuals(view.output, |overview, visuals| {
+                overview.push_strip(renderer, visuals, view, backdrops, &mut layered);
+            });
+        }
         layered
     }
 
-    /// What the overview draws right behind the windows of `view`: the highlighted cards and
-    /// the dimming of the desktop. Call after [`Self::front_elements`].
+    /// What the overview draws behind the windows of `view` and in front of the desktop. Call
+    /// after [`Self::front_elements`].
     pub(crate) fn back_elements(
         &mut self,
         renderer: &mut VulkanRenderer,
-        view: &View<'_>,
-    ) -> Vec<SceneElement> {
-        let mut elements = Vec::new();
+        view: &mut View<'_>,
+        backdrops: &mut Backdrops,
+    ) -> Layered {
+        let mut layered = Layered::default();
         let progress = self.progress(view.now);
-        let (Some(bounds), Some(mut visuals)) = (
-            view.policy.output_bounds(view.output),
-            self.visuals.outputs.remove(&view.output),
-        ) else {
-            return elements;
-        };
+        self.with_visuals(view.output, |overview, visuals| {
+            if progress > 0.0 {
+                if !overview.strip_is_held(view.now) {
+                    overview.push_strip(renderer, visuals, view, backdrops, &mut layered);
+                }
+                let elements = &mut layered.0;
+                overview.push_headers(renderer, visuals, view, progress, elements);
+                overview.push_highlights(renderer, visuals, view, progress, elements);
+                if let Some(bounds) = view.policy.output_bounds(view.output) {
+                    let all = view.local(bounds.into());
+                    #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
+                    let opacity = progress as f32;
+                    visuals.push_material(
+                        renderer,
+                        view,
+                        backdrops,
+                        Area::Backdrop,
+                        all,
+                        opacity,
+                        elements,
+                    );
+                }
+            }
+            let OutputVisuals {
+                pictures, drawn, ..
+            } = visuals;
+            pictures.retain(|part, _| drawn.contains(part));
+        });
+        layered
+    }
+
+    /// Runs `draw` with the textures of `output`, which it may change while it reads the rest.
+    fn with_visuals(&mut self, output: OutputId, draw: impl FnOnce(&Self, &mut OutputVisuals)) {
+        let mut visuals = self.visuals.outputs.remove(&output).unwrap_or_default();
+        draw(self, &mut visuals);
+        self.visuals.outputs.insert(output, visuals);
+    }
+
+    fn push_highlights(
+        &self,
+        renderer: &mut VulkanRenderer,
+        visuals: &mut OutputVisuals,
+        view: &View<'_>,
+        progress: f64,
+        elements: &mut Vec<SceneElement>,
+    ) {
         let pointed = self.hover.and_then(Hit::window);
         for (id, slot, _) in self.visible_cards(view) {
             let selected = self.selected == Some(id);
@@ -414,7 +487,7 @@ impl Overview {
                 continue;
             }
             let picture = Picture::Highlight {
-                selected,
+                outline: selected.then_some(self.accent.color),
                 pointed: pointed == Some(id),
             };
             elements.extend(visuals.picture(
@@ -427,21 +500,6 @@ impl Overview {
                 progress,
             ));
         }
-        let size = (
-            i32::try_from(bounds.width()).unwrap_or(i32::MAX),
-            i32::try_from(bounds.height()).unwrap_or(i32::MAX),
-        );
-        #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
-        visuals
-            .dim
-            .update(size, [0.0, 0.0, 0.0, DIM * progress as f32]);
-        elements.push(solid(&visuals.dim, (0, 0)));
-        let OutputVisuals {
-            pictures, drawn, ..
-        } = &mut visuals;
-        pictures.retain(|part, _| drawn.contains(part));
-        self.visuals.outputs.insert(view.output, visuals);
-        elements
     }
 
     /// The cards of `view`'s output whose workspace is in view, moved along with it, and the
@@ -511,7 +569,7 @@ impl Overview {
         renderer: &mut VulkanRenderer,
         visuals: &mut OutputVisuals,
         view: &mut View<'_>,
-        progress: f64,
+        backdrops: &mut Backdrops,
         layered: &mut Layered,
     ) {
         let (Some(strip), Some(bounds)) = (
@@ -521,6 +579,7 @@ impl Overview {
             return;
         };
         let now = view.now;
+        let progress = self.strip_progress(now);
         let area = strip.strip.area(progress);
         let output = VisualRect::from(bounds);
         let shows = |card: VisualRect| card.x < output.x + output.w && card.x + card.w > output.x;
@@ -533,7 +592,7 @@ impl Overview {
 
         layered
             .0
-            .extend(current_outline(renderer, visuals, view, &cards, button));
+            .extend(self.current_outline(renderer, visuals, view, &cards, button));
         if shows(button) {
             let picture = Picture::Button {
                 pointed: self.hover == Some(Hit::NewWorkspace),
@@ -558,10 +617,7 @@ impl Overview {
                 h: LABEL_HEIGHT,
                 ..*card
             };
-            let picture = Picture::Label {
-                number: index + 1,
-                current: *workspace == view.policy.workspace(),
-            };
+            let picture = Picture::Label { number: index + 1 };
             layered.0.extend(visuals.picture(
                 renderer,
                 view,
@@ -594,45 +650,62 @@ impl Overview {
             );
         }
         visuals.miniature_ids = next_ids;
-        let area = view.local(area);
-        visuals.strip.update((area.size.w, area.size.h), STRIP_FILL);
+        let output = view.local(output);
+        let Some(area) = view.local(area).intersection(output) else {
+            return;
+        };
+        visuals
+            .strip_edge
+            .update((area.size.w, 1), premultiplied(rgba(DARK_EDGE)));
         layered
             .0
-            .push(solid(&visuals.strip, (area.loc.x, area.loc.y)));
+            .push(solid(&visuals.strip_edge, (area.loc.x, area.loc.y)));
+        visuals.push_material(
+            renderer,
+            view,
+            backdrops,
+            Area::Strip,
+            area,
+            1.0,
+            &mut layered.0,
+        );
     }
-}
 
-/// The outline around the miniature of the current workspace in `cards`. It follows the view over
-/// the workspaces, onto the `button` for a new one while a swipe heads there.
-fn current_outline(
-    renderer: &mut VulkanRenderer,
-    visuals: &mut OutputVisuals,
-    view: &View<'_>,
-    cards: &[(WorkspaceId, VisualRect)],
-    button: VisualRect,
-) -> Option<SceneElement> {
-    let index = cards
-        .iter()
-        .position(|(id, _)| *id == view.policy.workspace())?;
-    let place = f64::from(u32::try_from(index).ok()?) + view.slide.offset(view.now);
-    let current = along(cards, button, place)?;
-    let around = f64::from(OUTLINE);
-    let outline = VisualRect {
-        x: current.x - around,
-        y: current.y - around,
-        w: current.w + 2.0 * around,
-        h: current.h + 2.0 * around,
-        opacity: 1.0,
-    };
-    visuals.picture(
-        renderer,
-        view,
-        Part::Current,
-        Picture::Current,
-        outline,
-        (outline.w, outline.h),
-        1.0,
-    )
+    /// The outline around the miniature of the current workspace in `cards`. It follows the view over
+    /// the workspaces, onto the `button` for a new one while a swipe heads there.
+    fn current_outline(
+        &self,
+        renderer: &mut VulkanRenderer,
+        visuals: &mut OutputVisuals,
+        view: &View<'_>,
+        cards: &[(WorkspaceId, VisualRect)],
+        button: VisualRect,
+    ) -> Option<SceneElement> {
+        let index = cards
+            .iter()
+            .position(|(id, _)| *id == view.policy.workspace())?;
+        let place = f64::from(u32::try_from(index).ok()?) + view.slide.offset(view.now);
+        let current = along(cards, button, place)?;
+        let around = f64::from(OUTLINE);
+        let outline = VisualRect {
+            x: current.x - around,
+            y: current.y - around,
+            w: current.w + 2.0 * around,
+            h: current.h + 2.0 * around,
+            opacity: 1.0,
+        };
+        visuals.picture(
+            renderer,
+            view,
+            Part::Current,
+            Picture::Current {
+                outline: self.accent.color,
+            },
+            outline,
+            (outline.w, outline.h),
+            1.0,
+        )
+    }
 }
 
 /// The rectangle at the fractional index `place` along `cards` and then `button`.
@@ -657,6 +730,16 @@ fn along(
     let from = *stops.get(index)?;
     let to = *stops.get(index + 1).unwrap_or(&from);
     Some(between(from, to, place - place.floor()))
+}
+
+fn premultiplied(color: Rgba) -> [f32; 4] {
+    let Rgba {
+        red,
+        green,
+        blue,
+        alpha,
+    } = color;
+    [red * alpha, green * alpha, blue * alpha, alpha]
 }
 
 fn solid(buffer: &SolidColorBuffer, at: (i32, i32)) -> SceneElement {

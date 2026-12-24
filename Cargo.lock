@@ -1172,6 +1172,7 @@ dependencies = [
  "floaters-desktop",
  "floaters-ipc",
  "floaters-protocols",
+ "floaters-ui",
  "floaters-vulkan",
  "futures-lite",
  "lcms2",

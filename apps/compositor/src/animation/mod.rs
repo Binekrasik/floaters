@@ -17,7 +17,7 @@ pub(crate) use transition::{VisualRect, ease};
 
 pub(crate) use glide::Glide;
 pub(crate) use tiling::TilingPreview;
-pub(crate) use workspaces::{Reach, WorkspaceSlide};
+pub(crate) use workspaces::{Reach, WORKSPACE_SWITCH_DURATION, WorkspaceSlide};
 
 use crate::{
     scene::{SceneElement, SurfaceBuffer},

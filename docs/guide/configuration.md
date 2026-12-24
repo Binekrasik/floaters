@@ -48,7 +48,7 @@ All animation and decoration color fields reload live:
 
 ## Layer blur
 
-`[layer_blur]` filters content behind mapped layer-shell surfaces whose namespace matches an entry in `namespaces` (up to 64 entries, 1 to 128 bytes each, no control characters). The tiling indicator and Alt+Tab switcher use the same filter settings whenever `enabled = true`, regardless of `namespaces`.
+`[layer_blur]` filters content behind mapped layer-shell surfaces whose namespace matches an entry in `namespaces` (up to 64 entries, 1 to 128 bytes each, no control characters). The tiling indicator, Alt+Tab switcher and workspace overview use the same filter settings whenever `enabled = true`, regardless of `namespaces`.
 
 - **`size` (`1`..`32`) and `passes` (`1`..`8`).** Sets blur strength (`passes` horizontal and vertical 5-tap Gaussian passes with `size / 2` physical-pixel tap spacing, about 10.4 px standard deviation at defaults). Computed on an output-locked downsampled grid so moving surfaces do not shimmer.
 - **Color tuning.** `saturation` and `contrast` range from `0.0` to `2.0` (`1.0` neutral); `color_bias` adds `[R, G, B]` in `[-1.0, 1.0]` before clamping to `[0, 1]`.

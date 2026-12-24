@@ -3,17 +3,22 @@
 //!
 //! One number, the progress, says how far the overview is open. A swipe sets it directly; the
 //! shortcut and clicks glide it to an end. Everything drawn is a function of it: windows move
-//! between their place on the desktop and their card, the strip rises, the desktop behind dims
+//! between their place on the desktop and their card, the strip rises, the desktop behind blurs
 //! and the shell's panels fade. The compositor draws all of it itself, so following a finger
 //! never waits on the shell.
 //!
+//! The windows are in front of everything else. Only a strip that stays while the overview closes
+//! onto another workspace is in front of them, as it would be hidden otherwise.
+//!
 //! Whether the overview is *open* is separate from its progress. An open overview takes all
 //! input. A swipe that opens it, or the glide that closes it, leaves input to the desktop.
+mod accent;
 mod layout;
+mod material;
 mod visuals;
 
 use crate::{
-    animation::{Glide, VisualRect},
+    animation::{Glide, VisualRect, WORKSPACE_SWITCH_DURATION},
     config::schema::Animations,
     input::actions::Action,
     state::State,
@@ -35,6 +40,11 @@ pub(crate) use visuals::View;
 pub(crate) const OVERVIEW_DURATION: Duration = Duration::from_millis(300);
 /// How long cards and miniatures take to make room for each other, before the same scale.
 const REARRANGE_DURATION: Duration = Duration::from_millis(200);
+/// How long the strip stays once the desktop has slid to the workspace picked from it.
+const STRIP_LINGER: Duration = Duration::from_millis(500);
+/// How far the overview is open when the shell's panels have faded, so little of the strip rises
+/// behind the taskbar.
+const PANELS_GONE: f64 = 0.35;
 /// How far a press moves on the strip before it scrolls instead of clicking.
 const SCROLL_THRESHOLD: f64 = 8.0;
 /// Size of a minimized window's image as its card fades in, relative to the final one.
@@ -120,6 +130,8 @@ pub(crate) struct Overview {
     progress: Glide,
     /// Whether a swipe holds the progress.
     held: bool,
+    /// How far the strip is up on its own account, after a workspace was picked from it.
+    strip_hold: Glide,
     /// Windows in the order of their cards: the most recently used first when the overview
     /// appeared, then newer ones.
     order: Vec<WindowId>,
@@ -134,6 +146,7 @@ pub(crate) struct Overview {
     /// The finger aiming at the overview and where it is. The pointer aims while this is `None`.
     touch: Option<(TouchSlot, Point<f64, Logical>)>,
     visuals: visuals::Visuals,
+    accent: accent::Accent,
 }
 
 impl Overview {
@@ -146,6 +159,27 @@ impl Overview {
     pub(crate) fn progress(&self, now: Instant) -> f64 {
         self.progress.sample(now).clamp(0.0, 1.0)
     }
+    /// How much of the shell's panels shows, from 0 to 1.
+    pub(crate) fn panel_opacity(&self, now: Instant) -> f64 {
+        (1.0 - self.progress(now) / PANELS_GONE).max(0.0)
+    }
+    /// How far the strip is up, from 0 to 1.
+    fn strip_progress(&self, now: Instant) -> f64 {
+        self.progress(now).max(self.strip_hold.sample(now))
+    }
+    /// Whether the strip stays up while the rest of the overview closes. It is in front of the
+    /// windows and panels then.
+    pub(crate) fn strip_is_held(&self, now: Instant) -> bool {
+        self.strip_hold.sample(now) > self.progress(now)
+    }
+    /// Keeps the strip up until the desktop has slid to another workspace and a little longer.
+    fn hold_strip(&mut self, settings: &Animations, now: Instant) {
+        let slide = WORKSPACE_SWITCH_DURATION.mul_f64(settings.duration_scale.max(0.0));
+        self.strip_hold.set(self.strip_progress(now));
+        // A glide that starts later rests until then.
+        self.strip_hold
+            .glide(0.0, OVERVIEW_DURATION, settings, now + slide + STRIP_LINGER);
+    }
     /// Whether any part of the overview may show.
     pub(crate) fn is_showing(&self) -> bool {
         !self.order.is_empty() || !self.strips.is_empty()
@@ -154,6 +188,7 @@ impl Overview {
     /// Starts following `policy`, if it isn't yet.
     fn appear(&mut self, policy: &WindowManager, settings: &Animations, now: Instant) {
         if !self.is_showing() {
+            self.accent.refresh();
             self.order = policy
                 .windows()
                 .rev()
@@ -171,9 +206,18 @@ impl Overview {
             && self.is_showing()
             && !self.progress.is_gliding(now)
             && self.progress.target() <= 0.0
+            && !self.strip_hold.is_gliding(now)
         {
-            *self = Self::default();
+            self.vanish();
         }
+    }
+
+    /// Forgets everything but the accent.
+    fn vanish(&mut self) {
+        *self = Self {
+            accent: std::mem::take(&mut self.accent),
+            ..Self::default()
+        };
     }
 
     /// Follows the desktop's windows, workspaces and outputs while the overview shows.
@@ -304,6 +348,7 @@ impl Overview {
     /// Whether something moves on its own at `now`.
     fn is_gliding(&self, now: Instant) -> bool {
         self.progress.is_gliding(now)
+            || self.strip_hold.is_gliding(now)
             || self.cards.values().any(|card| card.moved.is_gliding(now))
             || self.strips.values().any(|view| {
                 view.scroll.is_gliding(now)
@@ -354,7 +399,7 @@ impl Overview {
     }
 
     fn hit(&self, policy: &WindowManager, point: Point<f64, Logical>, now: Instant) -> Option<Hit> {
-        let progress = self.progress(now);
+        let progress = self.strip_progress(now);
         let output = output_at(policy, point)?;
         if let Some(view) = self.strips.get(&output)
             && contains(view.strip.area(progress), point)
@@ -497,6 +542,15 @@ impl State {
         self.overview_changed(now);
     }
 
+    /// Closes the overview while the desktop slides to the workspace just picked from the strip,
+    /// which stays up to show where that is.
+    fn close_overview_onto_workspace(&mut self) {
+        self.configure_windows();
+        self.overview
+            .hold_strip(self.animations.settings(), Instant::now());
+        self.close_overview();
+    }
+
     /// Gives input to whoever has it now and shows the change.
     fn overview_changed(&mut self, now: Instant) {
         self.reconcile_focus();
@@ -510,7 +564,7 @@ impl State {
     pub(crate) fn dismiss_overview(&mut self) {
         self.abandon_swipe();
         if self.overview.is_showing() {
-            self.overview = Overview::default();
+            self.overview.vanish();
             self.overview_changed(Instant::now());
         }
     }
@@ -740,20 +794,74 @@ impl State {
             Hit::Window(id) => self.activate_from_overview(id),
             Hit::Close(id) => self.apply_action(Action::Close, Some(id)),
             Hit::Workspace(id) => {
-                if self.policy.workspace() != id {
+                if self.policy.workspace() == id {
+                    self.close_overview();
+                } else {
                     self.policy.switch_workspace(id);
-                    self.configure_windows();
+                    self.close_overview_onto_workspace();
                 }
-                self.close_overview();
             }
             Hit::NewWorkspace => {
                 if self.policy.create_workspace(Side::Right) {
-                    self.configure_windows();
+                    self.close_overview_onto_workspace();
+                } else {
+                    self.close_overview();
                 }
-                self.close_overview();
             }
             Hit::Outside => self.close_overview(),
             Hit::Strip => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_strip_outlasts_the_switch_and_then_sinks() {
+        let settings = Animations::default();
+        let start = Instant::now();
+        let mut overview = Overview {
+            progress: Glide::at(1.0),
+            ..Overview::default()
+        };
+        assert!(
+            !overview.strip_is_held(start),
+            "an open strip is behind windows"
+        );
+        overview.hold_strip(&settings, start);
+        overview
+            .progress
+            .glide(0.0, OVERVIEW_DURATION, &settings, start);
+
+        let sinks = start + WORKSPACE_SWITCH_DURATION + STRIP_LINGER;
+        for now in [start + OVERVIEW_DURATION / 2, sinks] {
+            assert!(overview.strip_is_held(now));
+            assert!((overview.strip_progress(now) - 1.0).abs() < 1e-9);
+            assert!(overview.is_gliding(now), "frames keep coming");
+        }
+        let gone = sinks + OVERVIEW_DURATION;
+        let sinking = overview.strip_progress(sinks + OVERVIEW_DURATION / 2);
+        assert!(sinking > 0.0 && sinking < 1.0);
+        assert!(!overview.strip_is_held(gone) && !overview.is_gliding(gone));
+    }
+
+    #[test]
+    fn the_strip_leaves_at_once_without_animations() {
+        let settings = Animations {
+            enabled: false,
+            ..Animations::default()
+        };
+        let now = Instant::now();
+        let mut overview = Overview {
+            progress: Glide::at(1.0),
+            ..Overview::default()
+        };
+        overview.hold_strip(&settings, now);
+        overview
+            .progress
+            .glide(0.0, OVERVIEW_DURATION, &settings, now);
+        assert!(overview.strip_progress(now) <= 0.0);
     }
 }

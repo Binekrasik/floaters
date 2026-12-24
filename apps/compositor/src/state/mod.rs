@@ -431,6 +431,9 @@ impl State {
             unreached_plan: None,
             confirm: None,
         };
+        if !safe_mode {
+            state.follow_shell_accent();
+        }
         state.arm_cursor_animation();
         state.start_responsiveness_checks()?;
         Ok(state)
