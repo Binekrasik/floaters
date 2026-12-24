@@ -1,13 +1,25 @@
 //! Commits held back by fences, FIFO barriers and target times.
 use super::State;
 use floaters_core::Placement;
+use rustix::event::{PollFd, PollFlags, Timespec};
 use smithay::{
-    reexports::wayland_server::{
-        Client, Resource, backend::DisconnectReason, protocol::wl_surface::WlSurface,
+    backend::allocator::dmabuf::Dmabuf,
+    reexports::{
+        calloop::{Interest, Mode, PostAction, generic::Generic},
+        wayland_server::{
+            Client, Resource, backend::DisconnectReason, protocol::wl_surface::WlSurface,
+        },
     },
-    wayland::compositor::CompositorHandler,
+    wayland::compositor::{self, CompositorHandler},
 };
-use std::time::Duration;
+use std::{
+    os::fd::OwnedFd,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 pub(super) struct DeferredAcquireBlocker(pub(super) std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -21,6 +33,44 @@ impl smithay::wayland::compositor::Blocker for DeferredAcquireBlocker {
     }
 }
 
+/// Holds back a commit until the implicit fences its buffer had when it arrived are signaled.
+///
+/// Polling the DMA-BUF instead would also wait for the compositor's own later frames: amdgpu
+/// records every submission as a writer of every shared buffer in it, also of those it only
+/// keeps mapped.
+pub(super) struct ImplicitFenceBlocker(Arc<AtomicUsize>);
+
+impl smithay::wayland::compositor::Blocker for ImplicitFenceBlocker {
+    fn state(&self) -> smithay::wayland::compositor::BlockerState {
+        if self.0.load(Ordering::Acquire) == 0 {
+            smithay::wayland::compositor::BlockerState::Released
+        } else {
+            smithay::wayland::compositor::BlockerState::Pending
+        }
+    }
+}
+
+/// The unsignaled fences of the writes a DMA-BUF is waiting for, one per underlying buffer.
+/// # Errors
+/// When a plane's fences can't be exported.
+pub(super) fn implicit_fences(dmabuf: &Dmabuf) -> anyhow::Result<Vec<OwnedFd>> {
+    let mut seen = Vec::new();
+    let mut fences = Vec::new();
+    for plane in dmabuf.handles() {
+        let buffer = rustix::fs::fstat(plane)?.st_ino;
+        if seen.contains(&buffer) {
+            continue;
+        }
+        seen.push(buffer);
+        let fence = floaters_vulkan::pending_writes(plane)?;
+        let mut ready = [PollFd::new(&fence, PollFlags::IN)];
+        if rustix::event::poll(&mut ready, Some(&Timespec::default()))? == 0 {
+            fences.push(fence);
+        }
+    }
+    Ok(fences)
+}
+
 pub(crate) struct DeferredAcquire {
     pub(super) surface: WlSurface,
     pub(super) acquire: smithay::wayland::drm_syncobj::DrmSyncPoint,
@@ -28,6 +78,41 @@ pub(crate) struct DeferredAcquire {
 }
 
 impl State {
+    /// Holds back the commit being made to `surface` until all `fences` are signaled.
+    pub(super) fn wait_for_implicit_fences(&mut self, surface: &WlSurface, fences: Vec<OwnedFd>) {
+        if fences.is_empty() {
+            return;
+        }
+        let remaining = Arc::new(AtomicUsize::new(fences.len()));
+        compositor::add_blocker(surface, ImplicitFenceBlocker(Arc::clone(&remaining)));
+        for fence in fences {
+            let client = surface.client();
+            let display = self.display.clone();
+            let remaining = Arc::clone(&remaining);
+            let inserted = self.handle.insert_source(
+                Generic::new(fence, Interest::READ, Mode::Level),
+                move |_, _, state| {
+                    if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                        && let Some(client) = &client
+                    {
+                        state
+                            .client_compositor_state(client)
+                            .blocker_cleared(state, &display);
+                    }
+                    Ok(PostAction::Remove)
+                },
+            );
+            if let Err(error) = inserted {
+                tracing::error!(?error, "register implicit fence");
+                if let Some(client) = surface.client() {
+                    self.display
+                        .backend_handle()
+                        .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                }
+                return;
+            }
+        }
+    }
     /// Checks deferred explicit-sync acquire points once a pending flip finishes; signaled points
     /// release immediately without ever creating an eventfd, and still-pending points are promoted
     /// to an eventfd blocker so slow clients never stall the compositor.

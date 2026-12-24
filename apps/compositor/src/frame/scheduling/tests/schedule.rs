@@ -25,10 +25,10 @@ fn latched(cost: Duration) -> (Schedule, Duration) {
 }
 
 #[test]
-fn slow_gpu_frames_wait_for_their_fence_while_a_hardware_cursor_moves() {
+fn frames_two_refreshes_late_wait_for_their_fence_and_go_once_finished() {
     let mut schedule = Schedule::default();
     schedule.set_cursor_plane(true);
-    let slow = schedule.interval() + Duration::from_millis(1);
+    let slow = schedule.interval() * 2 + Duration::from_millis(1);
     for _ in 0..SLOW_WAITS - 1 {
         schedule.observe_render_wait(slow);
     }
@@ -38,6 +38,16 @@ fn slow_gpu_frames_wait_for_their_fence_while_a_hardware_cursor_moves() {
     );
     schedule.observe_render_wait(slow);
     assert!(schedule.hold_fenced_commit());
+    let now = monotonic_now();
+    schedule.presentation = Some(now);
+    let frame = |ready| PreparedState {
+        ready,
+        fencing: true,
+        hardware_cursor: true,
+        allow_tearing: false,
+    };
+    assert_eq!(schedule.prepared_commit_at(frame(false), now), None);
+    assert_eq!(schedule.prepared_commit_at(frame(true), now), Some(now));
     schedule.set_cursor_plane(false);
     assert!(
         !schedule.hold_fenced_commit(),
@@ -408,10 +418,10 @@ fn assert_even_cursor(shown: &[Shown], interval: Duration, case: &str) -> usize 
 }
 
 #[test]
-fn cursor_keeps_one_phase_whatever_the_desktop_does() {
+fn cursor_keeps_one_phase_while_frames_finish_within_a_refresh() {
     let us = Duration::from_micros;
     for damage_every in [us(1000), us(7000), us(13_000), us(50_000)] {
-        for cost in [us(300), us(900), us(3000), us(5000), us(9000), us(20_000)] {
+        for cost in [us(300), us(900), us(3000)] {
             let (shown, interval) = moving_cursor(|_| cost, damage_every);
             let case = format!("{cost:?} per frame, damage every {damage_every:?}");
             let frames = assert_even_cursor(&shown, interval, &case);
@@ -435,7 +445,30 @@ fn drags_present_every_refresh_while_the_gpu_keeps_up() {
 }
 
 #[test]
-fn a_late_frame_holds_back_the_moving_cursor_only_once() {
+fn windows_and_cursor_keep_every_refresh_while_the_gpu_is_a_refresh_behind() {
+    // Finished frames of a client faster than the display, whose work the GPU does first.
+    for client_frame in [3300, 4500, 5700] {
+        for behind in [1, 2] {
+            let cost = Duration::from_micros(client_frame * behind - 200);
+            let (shown, interval) =
+                moving_cursor(|_| cost, Duration::from_micros(client_frame / 50 * 50));
+            let case = format!("{cost:?} per frame, damage every {client_frame} us");
+            let settled = &shown[20..];
+            for pair in settled.windows(2) {
+                assert_eq!(pair[1].since(&pair[0]), interval, "{case}: held");
+            }
+            let frames = settled.iter().filter(|flip| flip.desktop).count();
+            assert!(
+                frames + 1 >= settled.len(),
+                "{case}: {frames} of {} refreshes",
+                settled.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_late_frame_holds_back_the_cursor_only_until_it_shows() {
     let cost = |frame: u32| {
         if frame % 12 == 11 {
             Duration::from_millis(25)
@@ -444,14 +477,15 @@ fn a_late_frame_holds_back_the_moving_cursor_only_once() {
         }
     };
     let (shown, interval) = moving_cursor(cost, Duration::from_millis(1));
-    // The first late frame went with its fence, as frames before it had finished in time.
-    let late = shown
-        .windows(2)
-        .position(|pair| pair[1].since(&pair[0]) > interval)
-        .expect("one late frame")
-        + 1;
-    let frames = assert_even_cursor(&shown[late + 1..], interval, "25 ms frames");
-    assert!(frames > 25, "{frames} desktop frames");
+    let mut late = 0;
+    for pair in shown.windows(2) {
+        let gap = pair[1].since(&pair[0]);
+        if gap > interval {
+            assert!(pair[1].desktop && gap <= interval * 5, "{gap:?}");
+            late += 1;
+        }
+    }
+    assert!(late > 2, "{late} late frames");
 }
 
 #[test]
@@ -480,38 +514,36 @@ fn the_latch_lead_eases_back_after_a_slow_frame() {
     while lead > settled {
         schedule.observe_frame_cost(Duration::from_micros(600));
         let next = schedule.latch_lead();
-        assert!(lead.saturating_sub(next) < schedule.interval() / 100);
+        assert!(lead.saturating_sub(next) < schedule.interval() / 50);
         lead = next;
         frames += 1;
-        assert!(frames < 200, "the lead settles again");
+        assert!(frames < 40, "the lead settles again");
     }
 }
 
 #[test]
-fn unfinished_frames_go_with_their_fence_unless_that_could_hold_back_the_cursor() {
+fn unfinished_frames_go_with_their_fence_while_the_cursor_moves() {
     let (mut schedule, vblank) = latched(Duration::from_micros(600));
     schedule.set_cursor_plane(true);
+    schedule.request_cursor();
+    damage(&mut schedule, vblank);
+    schedule.render_started(vblank);
     let unfinished = PreparedState {
         ready: false,
         fencing: true,
         hardware_cursor: true,
         allow_tearing: false,
     };
-    damage(&mut schedule, vblank);
-    schedule.render_started(vblank);
-    let stuck = schedule.commit_at(vblank);
-    assert_eq!(schedule.prepared_commit_at(unfinished, stuck), Some(stuck));
-    // While it moves, too, as long as such frames have been finishing in time.
-    schedule.cursor_moved = Some(vblank);
-    assert_eq!(schedule.prepared_commit_at(unfinished, stuck), Some(stuck));
-    schedule.fence_successes = 0;
+    let commit = schedule.commit_at(vblank);
     assert_eq!(
-        schedule.prepared_commit_at(unfinished, stuck),
-        None,
-        "its flip could hold back the cursor"
+        schedule.prepared_commit_at(unfinished, vblank),
+        Some(commit)
     );
-    let rested = vblank + CURSOR_MOTION;
-    assert!(schedule.prepared_commit_at(unfinished, rested).is_some());
+    let unsupported = PreparedState {
+        fencing: false,
+        ..unfinished
+    };
+    assert_eq!(schedule.prepared_commit_at(unsupported, vblank), None);
 }
 
 #[test]

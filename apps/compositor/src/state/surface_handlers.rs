@@ -3,7 +3,7 @@ use super::{
     State,
     clients::ClientState,
     configure::{record_commit_ack_serial, take_commit_ack_serial},
-    timing::{DeferredAcquire, DeferredAcquireBlocker},
+    timing::{DeferredAcquire, DeferredAcquireBlocker, implicit_fences},
 };
 use smithay::{
     backend::{
@@ -120,7 +120,7 @@ impl CompositorHandler for State {
                 if acquire.is_signaled() {
                     return;
                 }
-                if state.has_pending_flip() {
+                if state.defers_acquires() {
                     let signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     compositor::add_blocker(
                         surface,
@@ -169,9 +169,15 @@ impl CompositorHandler for State {
                 }
                 return;
             }
-            if let Some(dmabuf) = dmabuf
-                && let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ)
-            {
+            let Some(dmabuf) = dmabuf else {
+                return;
+            };
+            if let Ok(fences) = implicit_fences(&dmabuf) {
+                state.wait_for_implicit_fences(surface, fences);
+                return;
+            }
+            // Drivers without sync files, whose buffers can only be polled.
+            if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
                 let client = surface.client();
                 let display = state.display.clone();
                 match state.handle.insert_source(source, move |(), _, state| {

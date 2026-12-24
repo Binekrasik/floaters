@@ -26,6 +26,7 @@ mod upload;
 mod wsi;
 
 use device::{Device, create_device};
+pub use dma_sync::pending_writes;
 use flight::{Flight, SubmitScratch};
 use formats::{DmaFormat, query_formats};
 pub(super) use image::{HostBuffer, Image, with_host_bytes};

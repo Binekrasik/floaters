@@ -1,11 +1,18 @@
 //! Fences exchanged with DMA-BUF reservation objects.
 use crate::Error;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 #[repr(C)]
 struct DmaSync {
     flags: u32,
     fd: i32,
+}
+/// A sync file of the writes to a DMA-BUF that are pending now. Work submitted later doesn't
+/// extend it, unlike polling the DMA-BUF itself.
+/// # Errors
+/// When the kernel or the exporting driver doesn't support sync files.
+pub fn pending_writes(dma: BorrowedFd<'_>) -> Result<OwnedFd, Error> {
+    export_dma_sync(dma.as_raw_fd(), false)
 }
 pub(super) fn export_dma_sync(dma: i32, write: bool) -> Result<OwnedFd, Error> {
     let mut argument = DmaSync {

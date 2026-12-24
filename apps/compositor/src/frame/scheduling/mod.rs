@@ -30,10 +30,6 @@ struct DesktopFrame {
     /// Whether late latching delayed its start. Never set for damage that came after the
     /// latch point.
     latched: bool,
-    /// The first refresh whose commit point found it still rendering.
-    unfinished_for: Option<Duration>,
-    /// Set just before the frame is presented; see [`Schedule::observe_frame_cost`].
-    cost: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,9 +84,12 @@ impl Penalty {
     }
 }
 
-/// Consecutive render waits that must all reach half the refresh interval before a
-/// preparation may overlap a pending flip, so one slow frame does not enable overlap.
+/// How many recent render waits must reach half the refresh interval before a preparation may
+/// overlap a pending flip, so one slow frame does not enable overlap.
 const SLOW_WAITS: usize = 3;
+/// Render waits that count as recent. A GPU that is behind still finishes a frame quickly now and
+/// then, and without overlap the one after it would start too late.
+const RECENT_WAITS: usize = 16;
 /// Recent frame costs (CPU render, submission to GPU completion and KMS commit CPU) the latch
 /// lead covers.
 const LATCH_COSTS: usize = 16;
@@ -105,15 +104,12 @@ const LATCH_MARGIN: Duration = Duration::from_micros(1500);
 const COMMIT_LEAD: Duration = Duration::from_micros(1500);
 /// How long before its refresh a frame must finish on the GPU for a fenced commit to make it.
 const FENCE_MARGIN: Duration = Duration::from_micros(500);
-/// How many frames in a row that were unfinished at their commit point must finish in time for
-/// the moving cursor to go with such a frame again after one was late.
-const FENCE_TRUST: u32 = 16;
 /// How much the latch lead gives up per frame once slow frames are past, as a fraction of the
 /// refresh. A sudden change would show as a jump of the windows that move with the pointer.
-const LEAD_DECAY: u32 = 256;
-/// How long after its last change the hardware cursor counts as moving. A moving cursor never
-/// waits for a desktop frame that is late.
-const CURSOR_MOTION: Duration = Duration::from_millis(100);
+const LEAD_DECAY: u32 = 64;
+/// The same fraction while frames overlap. How long the GPU takes then follows the phase between
+/// a busy client's frames and the refresh, so the slowest frames return only after a while.
+const OVERLAP_LEAD_DECAY: u32 = 512;
 /// How long the latest presentation predicts later refreshes. Display and CPU clocks drift
 /// apart by tens of parts per million, so the extrapolated phase stays well within the
 /// commit lead for this long; an older one could put a commit point after the real refresh.
@@ -137,7 +133,7 @@ pub(crate) struct Schedule {
     /// The refresh the pending flip was committed for, unless it had to wait for the GPU.
     commit_aim: Option<Duration>,
     /// Most recent render waits, newest first.
-    render_waits: [Duration; SLOW_WAITS],
+    render_waits: [Duration; RECENT_WAITS],
     /// Most recent frame costs, in a ring starting anywhere.
     costs: [Duration; LATCH_COSTS],
     next_cost: usize,
@@ -145,9 +141,6 @@ pub(crate) struct Schedule {
     cost_samples: usize,
     /// The frame cost the latch lead covers: at least the slowest recent one.
     covered_cost: Duration,
-    /// Latest frames in a row that were unfinished at their commit point but finished in time
-    /// for its refresh, up to [`FENCE_TRUST`].
-    fence_successes: u32,
     /// Extra latch lead after frames that weren't finished for the refresh they were latched for.
     latch_penalty: Penalty,
     /// Extra commit lead after commits that missed the next refresh with nothing left to render.
@@ -156,8 +149,6 @@ pub(crate) struct Schedule {
     /// performance overlay set nothing.
     damaged_at: Option<Duration>,
     cursor_dirty: bool,
-    /// When the cursor last changed.
-    cursor_moved: Option<Duration>,
     hardware_cursor: bool,
     /// Whether the display refreshes when a flip arrives rather than at fixed times.
     variable_refresh: bool,
@@ -176,17 +167,15 @@ impl Default for Schedule {
             rendering: None,
             pending_since: None,
             commit_aim: None,
-            render_waits: [Duration::ZERO; SLOW_WAITS],
+            render_waits: [Duration::ZERO; RECENT_WAITS],
             costs: [Duration::ZERO; LATCH_COSTS],
             next_cost: 0,
             cost_samples: 0,
             covered_cost: Duration::ZERO,
-            fence_successes: FENCE_TRUST,
             latch_penalty: Penalty::default(),
             commit_penalty: Penalty::default(),
             damaged_at: None,
             cursor_dirty: false,
-            cursor_moved: None,
             hardware_cursor: false,
             variable_refresh: false,
             presentation: None,
@@ -237,7 +226,6 @@ impl Schedule {
     }
     pub(crate) fn request_cursor(&mut self) {
         self.cursor_dirty = true;
-        self.cursor_moved = Some(monotonic_now());
         if !self.hardware_cursor {
             self.request();
         }
@@ -257,11 +245,25 @@ impl Schedule {
         self.tearing = tearing;
     }
     /// Whether a frame still rendering should wait for its fence in userspace instead of
-    /// going to KMS with it: the output shows a hardware cursor and each of the recent
-    /// render waits exceeded the refresh interval. A fenced commit would then keep the flip
-    /// pending, and cursor-only commits blocked, for more than a refresh.
+    /// going to KMS with it: the output shows a hardware cursor and each of the latest
+    /// render waits exceeded two refreshes. Desktop frames then can't show on every refresh
+    /// anyway, and a fenced commit would block cursor-only commits for as long.
     pub(crate) fn hold_fenced_commit(&self) -> bool {
-        self.hardware_cursor && self.render_waits.iter().all(|wait| *wait > self.interval)
+        self.hardware_cursor
+            && self
+                .render_waits
+                .iter()
+                .take(SLOW_WAITS)
+                .all(|wait| *wait > self.interval.saturating_mul(2))
+    }
+    /// Whether the GPU is so far behind that a desktop frame starts while the flip of the one
+    /// before it is still pending.
+    pub(crate) fn overlapping(&self) -> bool {
+        self.render_waits
+            .iter()
+            .filter(|wait| **wait >= self.interval / 2)
+            .count()
+            >= SLOW_WAITS
     }
     pub(crate) fn cursor_dirty(&self) -> bool {
         self.cursor_dirty
@@ -285,11 +287,7 @@ impl Schedule {
     }
     fn overlap_deadline(&self) -> Option<Duration> {
         self.pending_since.map(|since| {
-            if self
-                .render_waits
-                .iter()
-                .all(|wait| *wait >= self.interval / 2)
-            {
+            if self.overlapping() {
                 since
             } else {
                 since.saturating_add(self.interval)
@@ -309,6 +307,9 @@ impl Schedule {
     fn slowest_cost(&self) -> Duration {
         self.costs.iter().max().copied().unwrap_or_default()
     }
+    fn fastest_cost(&self) -> Duration {
+        self.costs.iter().min().copied().unwrap_or_default()
+    }
     /// How long before a refresh a latched frame starts rendering: the covered frame cost with
     /// a quarter on top, the commit lead or [`LATCH_MARGIN`] if that is
     /// longer, and any miss penalty.
@@ -317,6 +318,10 @@ impl Schedule {
             .saturating_add(self.covered_cost / 4)
             .saturating_add(self.commit_lead().max(LATCH_MARGIN))
             .saturating_add(self.latch_penalty.extra)
+    }
+    fn presents_every_refresh(&self, now: Duration) -> bool {
+        self.desktop_presentation
+            .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2))
     }
     /// While the output presents every refresh, a desktop frame starts [`Self::latch_lead`]
     /// before the next refresh instead of right after the previous one, so it samples input
@@ -327,11 +332,8 @@ impl Schedule {
         if self.tearing || self.cost_samples < LATCH_COSTS {
             return None;
         }
-        let active = self
-            .desktop_presentation
-            .is_some_and(|previous| now.saturating_sub(previous) < self.interval.saturating_mul(2));
         let lead = self.latch_lead();
-        if !active || lead >= self.interval {
+        if !self.presents_every_refresh(now) || lead >= self.interval {
             return None;
         }
         self.target(now).map(|target| target.saturating_sub(lead))
@@ -344,6 +346,18 @@ impl Schedule {
             .saturating_add(self.commit_penalty.extra)
             .min(self.interval / 2)
     }
+    /// The least commit lead that lets overlapping frames keep up. Each one starts once the
+    /// one before it is committed and has until the end of the next refresh, so when it
+    /// takes longer than a refresh, the commit has to leave it that much more time.
+    fn overlap_lead(&self, now: Duration) -> Duration {
+        if !self.overlapping() || !self.presents_every_refresh(now) {
+            return Duration::ZERO;
+        }
+        self.covered_cost
+            .saturating_add(FENCE_MARGIN)
+            .saturating_sub(self.interval)
+            .min(self.interval)
+    }
     /// When a commit that shows the cursor goes to KMS: [`Self::commit_lead`] before the next
     /// refresh, or at `now` when none is scheduled. A time before `now` means at once.
     ///
@@ -351,8 +365,9 @@ impl Schedule {
     /// committing that right after a refresh would show it no sooner, with a cursor position
     /// most of a refresh older than its neighbours'.
     pub(crate) fn commit_at(&self, now: Duration) -> Duration {
+        let lead = self.commit_lead().max(self.overlap_lead(now));
         self.target(now)
-            .map_or(now, |refresh| refresh.saturating_sub(self.commit_lead()))
+            .map_or(now, |refresh| refresh.saturating_sub(lead))
     }
     /// When the prepared frame goes to KMS, `None` while a flip is pending or the frame has to
     /// wait for the GPU first. A frame with the hardware cursor waits for
@@ -360,9 +375,13 @@ impl Schedule {
     /// until then a cursor-only flip can still go instead.
     ///
     /// An unfinished frame goes with its render fence, so the kernel flips on the first refresh
-    /// after the GPU is done. The flip stays pending until then and holds back the cursor, so
-    /// while that moves, a frame goes this way only if it should finish in time and the latest
-    /// such frames did.
+    /// after the GPU is done and the next frame can start. A late one holds back the cursor,
+    /// which costs that a refresh but never the windows. Two kinds stay in userspace while
+    /// unfinished:
+    /// - One that can't make this refresh, while no other frame waits for it to go. It shows
+    ///   just as soon from the next commit point, and a new cursor position goes first.
+    /// - Any frame once each takes over two refreshes. They go as soon as they are finished,
+    ///   because the next one can't start before.
     pub(crate) fn prepared_commit_at(
         &self,
         frame: PreparedState,
@@ -371,43 +390,33 @@ impl Schedule {
         if self.pending() {
             return None;
         }
-        let shows_cursor = frame.hardware_cursor && !frame.allow_tearing;
+        let hold = self.hold_fenced_commit();
         if !frame.ready {
-            let fenced = frame.fencing
-                && if shows_cursor && self.cursor_moving(now) {
-                    self.fence_successes >= FENCE_TRUST
-                        && self.rendering.as_ref().is_some_and(|prepared| {
-                            self.finishes_in_time(prepared.frame.started, now)
-                        })
-                } else {
-                    !self.hold_fenced_commit()
-                };
-            if !fenced {
+            let cursor_first = self.cursor_dirty
+                && !self.overlapping()
+                && self.rendering.as_ref().is_some_and(|prepared| {
+                    !self.finishes_in_time(prepared.frame.started, self.fastest_cost(), now)
+                });
+            if !frame.fencing || hold || cursor_first {
                 return None;
             }
         }
-        Some(if shows_cursor {
+        Some(if frame.hardware_cursor && !frame.allow_tearing && !hold {
             self.commit_at(now)
         } else {
             now
         })
     }
-    fn cursor_moving(&self, now: Duration) -> bool {
-        self.cursor_dirty
-            || self
-                .cursor_moved
-                .is_some_and(|moved| now.saturating_sub(moved) < CURSOR_MOTION)
-    }
-    /// Whether a desktop frame started at `started` can still carry the cursor to the refresh
-    /// that a commit at `now` reaches, if it takes as long as the slowest recent one. Without a
-    /// scheduled refresh it may take half of one.
-    fn finishes_in_time(&self, started: Duration, now: Duration) -> bool {
+    /// Whether a desktop frame started at `started` that takes `cost` can still carry the
+    /// cursor to the refresh that a commit at `now` reaches. Without a scheduled refresh it may
+    /// take half of one.
+    fn finishes_in_time(&self, started: Duration, cost: Duration, now: Duration) -> bool {
         let latest = self
             .target(now)
             .map_or(started.saturating_add(self.interval / 2), |refresh| {
                 refresh.saturating_sub(FENCE_MARGIN)
             });
-        started.saturating_add(self.slowest_cost()).max(now) <= latest
+        started.saturating_add(cost).max(now) <= latest
     }
     /// Wakeup time for a `wp_commit_timer_v1` target on this fixed-refresh output.
     ///
@@ -437,18 +446,23 @@ impl Schedule {
     /// Records the CPU render, submission to GPU completion and KMS commit time of the pending
     /// desktop frame, just before [`Self::completed`].
     pub(crate) fn observe_frame_cost(&mut self, cost: Duration) {
-        if let Some(Presentation::Desktop(frame)) = &mut self.pending {
-            frame.cost = Some(cost);
-        }
         if let Some(slot) = self.costs.get_mut(self.next_cost) {
             *slot = cost;
         }
         self.next_cost = (self.next_cost + 1) % LATCH_COSTS;
         self.cost_samples = (self.cost_samples + 1).min(LATCH_COSTS);
-        self.covered_cost = self
-            .covered_cost
-            .saturating_sub(self.interval / LEAD_DECAY)
-            .max(self.slowest_cost());
+        let kept = if self.overlapping() {
+            self.covered_cost
+                .saturating_sub(self.interval / OVERLAP_LEAD_DECAY)
+        } else {
+            // Above this cost the lead covers the whole refresh and nothing is latched, so
+            // giving that part up at once doesn't show.
+            let latchable = self.interval.saturating_sub(LATCH_MARGIN) * 4 / 5;
+            self.covered_cost
+                .min(latchable)
+                .saturating_sub(self.interval / LEAD_DECAY)
+        };
+        self.covered_cost = kept.max(self.slowest_cost());
     }
     fn cursor_deadline(&self, now: Duration) -> Option<Duration> {
         if !self.hardware_cursor || !self.cursor_dirty || self.pending() {
@@ -456,10 +470,9 @@ impl Schedule {
         }
         // A desktop frame that starts in time carries the cursor. A prepared one shares this
         // commit point, and the cursor goes alone if that frame isn't finished by then.
-        if self
-            .desktop_deadline(now)
-            .is_some_and(|start| self.finishes_in_time(start.max(self.retry), now))
-        {
+        if self.desktop_deadline(now).is_some_and(|start| {
+            self.finishes_in_time(start.max(self.retry), self.slowest_cost(), now)
+        }) {
             return None;
         }
         Some(self.commit_at(now))
@@ -491,8 +504,6 @@ impl Schedule {
                     damaged_at: self.damaged_at.take(),
                     aim: None,
                     latched: false,
-                    unfinished_for: None,
-                    cost: None,
                 },
             })
         });
@@ -520,8 +531,6 @@ impl Schedule {
                     damaged_at,
                     aim,
                     latched,
-                    unfinished_for: None,
-                    cost: None,
                 },
             });
         }
@@ -536,14 +545,6 @@ impl Schedule {
         let refresh = self.target(now);
         self.pending_since = Some(now);
         self.commit_aim = refresh.filter(|_| !fenced);
-        let unfinished = match &mut self.pending {
-            Some(Presentation::Desktop(frame)) if fenced => Some(frame),
-            Some(Presentation::Cursor) => self.rendering.as_mut().map(|next| &mut next.frame),
-            _ => None,
-        };
-        if let Some(frame) = unfinished {
-            frame.unfinished_for = frame.unfinished_for.or(refresh);
-        }
     }
     pub(crate) fn cancel_render(&mut self) {
         if let Some(prepared) = self.rendering.take() {
@@ -610,16 +611,6 @@ impl Schedule {
                         self.latch_penalty.miss(self.interval / 4, self.interval);
                     }
                 }
-                if let (Some(refresh), Some(cost)) = (frame.unfinished_for, frame.cost) {
-                    let finished = frame.started.saturating_add(cost);
-                    let fenced_late = commit_aim.is_none()
-                        && presentation > refresh.saturating_add(MISS_TOLERANCE);
-                    if finished.saturating_add(FENCE_MARGIN) > refresh || fenced_late {
-                        self.fence_successes = 0;
-                    } else {
-                        self.fence_successes = (self.fence_successes + 1).min(FENCE_TRUST);
-                    }
-                }
             }
             if let Some(aim) = commit_aim {
                 if presentation <= aim.saturating_add(MISS_TOLERANCE) {
@@ -641,13 +632,12 @@ impl Schedule {
         self.commit_aim = None;
         self.cost_samples = 0;
         self.covered_cost = Duration::ZERO;
-        self.fence_successes = FENCE_TRUST;
         self.hardware_cursor = false;
         self.cursor_dirty = true;
         self.pending = None;
         self.cancel_render();
         self.damaged_at = None;
-        self.render_waits = [Duration::ZERO; SLOW_WAITS];
+        self.render_waits = [Duration::ZERO; RECENT_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;
         self.retry = Duration::ZERO;
@@ -656,7 +646,7 @@ impl Schedule {
     }
     pub(crate) fn resume(&mut self) {
         // An outstanding KMS flip still owns its completion event across session activation.
-        self.render_waits = [Duration::ZERO; SLOW_WAITS];
+        self.render_waits = [Duration::ZERO; RECENT_WAITS];
         self.presentation = None;
         self.desktop_presentation = None;
         self.retry = Duration::ZERO;

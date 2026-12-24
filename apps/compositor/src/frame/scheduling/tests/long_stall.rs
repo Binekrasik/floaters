@@ -60,7 +60,7 @@ fn overdue_flip_admits_one_latest_snapshot_and_retains_damage_under_backpressure
 }
 
 #[test]
-fn sustained_render_waits_enable_overlap_and_quick_recovery_restores_shallow_admission() {
+fn repeated_render_waits_enable_overlap_until_they_are_long_past() {
     let mut schedule = Schedule::default();
     let now = Duration::from_secs(1);
     let slow = schedule.interval / 2;
@@ -85,12 +85,14 @@ fn sustained_render_waits_enable_overlap_and_quick_recovery_restores_shallow_adm
     schedule.submitted();
     schedule.flip_started(now, false);
     schedule.request_damage();
-    assert!(!schedule.desktop_due(now));
-    schedule.observe_render_wait(slow);
     assert!(
-        !schedule.desktop_due(now),
-        "one quick frame in the window disables overlap"
+        schedule.desktop_due(now),
+        "one quick frame keeps the overlap"
     );
+    for _ in 1..RECENT_WAITS {
+        schedule.observe_render_wait(Duration::from_micros(100));
+    }
+    assert!(!schedule.desktop_due(now));
 }
 
 #[test]

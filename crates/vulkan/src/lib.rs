@@ -8,6 +8,7 @@
 mod blur;
 mod ffi;
 pub use blur::BlurSettings;
+pub use ffi::pending_writes;
 mod presentation;
 
 pub use presentation::PresentationWindow;

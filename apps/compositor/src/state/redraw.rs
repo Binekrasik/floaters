@@ -29,6 +29,23 @@ impl State {
                 .any(|output| output.enabled() && output.schedule.pending())
         })
     }
+    /// Whether client buffers that aren't ready yet can be looked at again once the pending
+    /// flip completes, which saves an event source for each. Not while the GPU is behind:
+    /// frames then overlap the pending flip and need new client content before it completes.
+    pub(crate) fn defers_acquires(&self) -> bool {
+        let overlapping = |schedule: &crate::frame::scheduling::Schedule| schedule.overlapping();
+        self.has_pending_flip()
+            && !self
+                .backend
+                .iter()
+                .flat_map(|backend| &backend.outputs)
+                .any(|output| overlapping(&output.schedule))
+            && !self
+                .headless
+                .iter()
+                .flat_map(|backend| &backend.outputs)
+                .any(|output| overlapping(&output.schedule))
+    }
     pub(crate) fn output_areas(&self) -> Vec<(floaters_core::OutputId, Rect)> {
         #[cfg(test)]
         if let Some(area) = self.test_output_area {
