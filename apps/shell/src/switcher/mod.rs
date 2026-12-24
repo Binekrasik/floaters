@@ -17,14 +17,10 @@ use crate::{
     ui::layout,
 };
 use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
-use floaters_ui::acrylic;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use floaters_ui::{acrylic, press::Press};
+use std::{sync::Arc, time::Instant};
 use thornyui::{
     Bounds, FontWeight, Image, Quad, Scene, TextSystem,
-    anim::{Animated, Curve, Easing, Spring, Transition},
     controls::drop_shadow,
     geometry::coordinate,
     rgba,
@@ -40,11 +36,6 @@ const HOVER_FILL: u32 = 0xffff_ff26;
 const CARD_RADIUS: f32 = 6.0;
 /// Width of the outline around the selected card, drawn in the gap outside its bounds.
 const OUTLINE_WIDTH: f32 = 2.0;
-/// How much a fully pressed card shrinks.
-const PRESS_SHRINK: f32 = 0.04;
-const PRESS_DOWN: Transition =
-    Transition::timed(Duration::from_millis(110), Easing::Out(Curve::Cubic));
-const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.34, 0.82));
 /// The size the compositor counts a card's scale in fractions of.
 const SCALE_ONE: f32 = 65536.0;
 const CARD_PADDING: u32 = 5;
@@ -113,51 +104,8 @@ pub(crate) fn model(snapshot: &Snapshot, switcher: &Switcher) -> Model {
     }
 }
 
-/// A card sinking under a press, or coming back after one that did not end in a click.
-pub(crate) struct CardPress {
-    window: u64,
-    /// 0 at rest, 1 fully pressed.
-    level: Animated<f32>,
-}
-
-impl CardPress {
-    /// Moves `press` toward what `pressed` asks for, and drops it once its card is at rest.
-    pub(crate) fn track(
-        press: &mut Option<Self>,
-        pressed: Option<u64>,
-        reduced_motion: bool,
-        now: Instant,
-    ) {
-        if let Some(window) = pressed
-            && press.as_ref().is_none_or(|press| press.window != window)
-        {
-            *press = Some(Self {
-                window,
-                level: Animated::new(0.0),
-            });
-        }
-        let Some(active) = press else {
-            return;
-        };
-        let (target, transition) = match (pressed, reduced_motion) {
-            (Some(_), false) => (1.0, &PRESS_DOWN),
-            (None, false) => (0.0, &PRESS_UP),
-            (Some(_), true) => (1.0, &Transition::Instant),
-            (None, true) => (0.0, &Transition::Instant),
-        };
-        active.level.animate_to(target, transition, now);
-        if !active.level.settle(now) && pressed.is_none() {
-            *press = None;
-        }
-    }
-
-    /// The card's size in 65536ths. The release spring overshoots, but a card never exceeds its
-    /// layout, where it would cover its neighbours' outline.
-    fn scale(&self, now: Instant) -> u32 {
-        let scale = 1.0 - PRESS_SHRINK * self.level.value(now).clamp(0.0, 1.0);
-        layout::whole_pixels(scale * SCALE_ONE)
-    }
-}
+/// The press on a card, named by its window.
+pub(crate) type CardPress = Press<u64>;
 
 /// Maps a card's layout onto the surface: shrunk around the card's centre, or unchanged at scale 1.
 #[derive(Clone, Copy)]
@@ -282,7 +230,10 @@ pub(crate) fn paint(
     scene: &mut Scene,
     text: &mut TextSystem,
 ) -> PaintOutput {
-    let shrunk = press.map(|press| (press.window, press.scale(now)));
+    let shrunk = press.map(|press| {
+        let scale = layout::whole_pixels(press.scale(now) * SCALE_ONE);
+        (press.target(), scale)
+    });
     let session_name = match model {
         Some(model) => SessionNameUpdate::Set(NamedSession {
             chrome: model.chrome,
@@ -326,7 +277,7 @@ pub(crate) fn paint(
     }
     PaintOutput {
         session_name,
-        animating: press.is_some_and(|press| press.level.is_animating(now)),
+        animating: press.is_some_and(|press| press.is_animating(now)),
         ..PaintOutput::default()
     }
 }
@@ -502,36 +453,6 @@ mod tests {
         assert!(model.cards[0].hovered);
         assert!(!model.cards[1].hovered, "the selection is not a hover");
         assert_eq!(model.pressed, Some(1));
-    }
-
-    #[test]
-    fn a_press_shrinks_its_card_and_a_cancelled_one_returns_to_rest() {
-        let start = Instant::now();
-        let later = |ms| start + Duration::from_millis(ms);
-        let mut press = None;
-        CardPress::track(&mut press, Some(1), false, start);
-        let scale = |press: &Option<CardPress>, now| press.as_ref().map(|press| press.scale(now));
-        assert_eq!(scale(&press, start), Some(65536));
-        CardPress::track(&mut press, Some(1), false, later(500));
-        assert_eq!(scale(&press, later(500)), Some(62915), "4% smaller");
-        assert!(
-            press
-                .as_ref()
-                .is_some_and(|press| !press.level.is_animating(later(500)))
-        );
-
-        CardPress::track(&mut press, None, false, later(500));
-        assert!(press.is_some(), "the card springs back");
-        for ms in (500..3000).step_by(8) {
-            assert!(scale(&press, later(ms)).is_none_or(|scale| scale <= 65536));
-            CardPress::track(&mut press, None, false, later(ms));
-        }
-        assert!(press.is_none());
-
-        CardPress::track(&mut press, Some(1), true, start);
-        assert_eq!(scale(&press, start), Some(62915), "reduced motion jumps");
-        CardPress::track(&mut press, None, true, start);
-        assert!(press.is_none());
     }
 
     #[test]
