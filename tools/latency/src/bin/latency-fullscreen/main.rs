@@ -10,11 +10,11 @@
 //! the same client and buffers take the composition path instead.
 //!
 //! Every event is one JSON line on standard output, with `CLOCK_MONOTONIC` times.
-mod buffers;
-
 use anyhow::{Context, Result, bail, ensure};
-use buffers::{Preference, ResponseAllocator, Tranche};
-use floaters_latency::{emit, monotonic_ns, presented_ns, shared_file};
+use floaters_latency::{
+    buffers::{self, Preference, ResponseAllocator, Tranche},
+    emit, monotonic_ns, presented_ns, shared_file,
+};
 use serde_json::json;
 use smithay::backend::allocator::{Buffer, dmabuf::Dmabuf};
 use std::{fs::File, io::Write, os::fd::AsFd};

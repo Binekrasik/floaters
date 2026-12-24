@@ -5,6 +5,8 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::Write};
 
+pub mod buffers;
+
 /// Fixed response colors in XRGB8888, indexed by the pointer's half of the probe window.
 pub const COLORS: [u32; 2] = [0x00e8_3048, 0x0028_b8e8];
 

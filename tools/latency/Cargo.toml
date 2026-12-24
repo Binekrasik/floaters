@@ -11,7 +11,7 @@ ash.workspace = true
 floaters-vulkan.workspace = true
 rustix = { workspace = true, features = ["fs", "time"] }
 serde_json.workspace = true
-smithay = { workspace = true, features = ["backend_gbm"] }
+smithay = { workspace = true, features = ["backend_gbm", "xwayland"] }
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client", "unstable"] }
 wayland-protocols-wlr = { workspace = true, features = ["client"] }

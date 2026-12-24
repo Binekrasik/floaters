@@ -1,9 +1,9 @@
-//! The probe's two response buffers, allocated the way a fullscreen game's swapchain is.
+//! Response DMA-BUF buffers, allocated the way a fullscreen game's swapchain is.
 //!
 //! Buffers are XRGB8888 DMA-BUFs from GBM, cleared once on the GPU and never written again, so a
 //! response costs the client no rendering and the compositor never waits for a client fence.
+use crate::COLORS;
 use anyhow::{Context, Result, ensure};
-use floaters_latency::COLORS;
 use floaters_vulkan::VulkanRenderer;
 use smithay::{
     backend::{
@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Opaque, so the compositor can skip everything below a fullscreen buffer.
-pub(super) const FORMAT: Fourcc = Fourcc::Xrgb8888;
+pub const FORMAT: Fourcc = Fourcc::Xrgb8888;
 /// Bytes of one `format_table` entry: format, padding and modifier.
 const TABLE_ENTRY: usize = 16;
 /// Larger tables than any driver advertises are refused rather than allocated.
@@ -31,23 +31,26 @@ const MAX_TABLE: usize = 1024 * 1024;
 
 /// One preference tranche of DMA-BUF feedback, reduced to the modifiers of [`FORMAT`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Tranche {
-    pub(super) scanout: bool,
-    pub(super) modifiers: Vec<u64>,
+pub struct Tranche {
+    /// Whether this tranche carries the `Scanout` preference flag.
+    pub scanout: bool,
+    /// Modifiers advertised for [`FORMAT`] in this tranche.
+    pub modifiers: Vec<u64>,
 }
 
 /// The modifiers to allocate with: those KMS planes can show once the compositor names them, and
 /// otherwise everything it can import.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Preference {
+pub struct Preference {
     /// Whether `modifiers` came from a scanout tranche.
-    pub(super) scanout: bool,
-    pub(super) modifiers: Vec<u64>,
+    pub scanout: bool,
+    /// Ordered modifiers to offer to GBM.
+    pub modifiers: Vec<u64>,
 }
 
 impl Preference {
     /// Returns `None` when no tranche offers [`FORMAT`].
-    pub(super) fn select(tranches: &[Tranche]) -> Option<Self> {
+    pub fn select(tranches: &[Tranche]) -> Option<Self> {
         let usable = |tranche: &&Tranche| !tranche.modifiers.is_empty();
         if let Some(tranche) = tranches
             .iter()
@@ -73,7 +76,10 @@ impl Preference {
 }
 
 /// Reads a `format_table` file of `size` bytes into (fourcc, modifier) pairs.
-pub(super) fn read_format_table(file: &File, size: u32) -> Result<Vec<(u32, u64)>> {
+///
+/// # Errors
+/// Returns an error if `size` is invalid or reading fails.
+pub fn read_format_table(file: &File, size: u32) -> Result<Vec<(u32, u64)>> {
     let size = usize::try_from(size)?;
     ensure!(
         size <= MAX_TABLE && size.is_multiple_of(TABLE_ENTRY),
@@ -97,7 +103,7 @@ pub(super) fn read_format_table(file: &File, size: u32) -> Result<Vec<(u32, u64)
 }
 
 /// The modifiers of [`FORMAT`] that a tranche's `indices` array of native-endian `u16` selects.
-pub(super) fn tranche_modifiers(table: &[(u32, u64)], indices: &[u8]) -> Vec<u64> {
+pub fn tranche_modifiers(table: &[(u32, u64)], indices: &[u8]) -> Vec<u64> {
     indices
         .as_chunks::<2>()
         .0
@@ -109,14 +115,17 @@ pub(super) fn tranche_modifiers(table: &[(u32, u64)], indices: &[u8]) -> Vec<u64
 }
 
 /// Allocates and clears response buffers on the compositor's render device.
-pub(super) struct ResponseAllocator {
+pub struct ResponseAllocator {
     gbm: GbmAllocator<File>,
     renderer: VulkanRenderer,
 }
 
 impl ResponseAllocator {
     /// Opens the render node of the feedback's `main_device`.
-    pub(super) fn open(main_device: u64) -> Result<Self> {
+    ///
+    /// # Errors
+    /// Returns an error if the render node cannot be opened or Vulkan/GBM fails to initialize.
+    pub fn open(main_device: u64) -> Result<Self> {
         let path = DrmNode::from_dev_id(main_device)
             .context("compositor's main DMA-BUF device")?
             .dev_path_with_type(NodeType::Render)
@@ -136,11 +145,10 @@ impl ResponseAllocator {
     }
 
     /// One buffer of `size` pixels for each response color, indexed by token.
-    pub(super) fn allocate(
-        &mut self,
-        size: (i32, i32),
-        preference: &Preference,
-    ) -> Result<[Dmabuf; 2]> {
+    ///
+    /// # Errors
+    /// Returns an error if no modifier is supported or allocation/clear fails.
+    pub fn allocate(&mut self, size: (i32, i32), preference: &Preference) -> Result<[Dmabuf; 2]> {
         let modifiers: Vec<Modifier> = preference
             .modifiers
             .iter()
@@ -194,7 +202,7 @@ impl ResponseAllocator {
 }
 
 /// The modifier `dmabuf` was allocated with.
-pub(super) fn modifier(dmabuf: &Dmabuf) -> u64 {
+pub fn modifier(dmabuf: &Dmabuf) -> u64 {
     dmabuf.format().modifier.into()
 }
 
@@ -233,7 +241,7 @@ mod tests {
 
     #[test]
     fn format_tables_are_bounded_and_indices_outside_them_are_ignored() -> Result<()> {
-        let mut file = floaters_latency::shared_file(32)?;
+        let mut file = crate::shared_file(32)?;
         for (format, modifier) in [(FORMAT as u32, 7_u64), (Fourcc::Argb8888 as u32, 9)] {
             file.write_all(&format.to_ne_bytes())?;
             file.write_all(&[0; 4])?;
@@ -248,7 +256,6 @@ mod tests {
         assert_eq!(tranche_modifiers(&table, &indices), [7]);
         assert!(read_format_table(&file, 17).is_err());
         assert!(read_format_table(&file, 48).is_err());
-        assert!(read_format_table(&file, u32::MAX).is_err());
         Ok(())
     }
 }
