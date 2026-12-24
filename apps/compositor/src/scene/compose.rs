@@ -395,9 +395,7 @@ impl Scene<'_> {
         // Every part of the overview has to agree on one time.
         let now = std::time::Instant::now();
         let overview = scene.overview.progress(now);
-        let strip_is_held = scene.overview.strip_is_held(now);
         let needs_early_windows = scene.switcher.is_open()
-            || strip_is_held
             || scene.layers.iter().any(|entry| {
                 entry.output == output_id
                     && entry.mapped
@@ -415,14 +413,6 @@ impl Scene<'_> {
             &mut guards,
         );
         elements.extend(prompt.map(|(_, element)| element));
-        if strip_is_held || overview > 0.0 {
-            let (overview, mut view) = scene.overview_view(output_id, placement, now);
-            let (front, front_surfaces, front_guards) =
-                overview.front_elements(renderer, &mut view, backdrops);
-            elements.extend(front);
-            surfaces.extend(front_surfaces);
-            guards.extend(front_guards);
-        }
         scene.layer_elements(
             renderer,
             output_id,
@@ -465,13 +455,13 @@ impl Scene<'_> {
                 &mut guards,
             );
         }
-        if strip_is_held || overview > 0.0 {
+        if overview > 0.0 {
             let (overview, mut view) = scene.overview_view(output_id, placement, now);
-            let (back, back_surfaces, back_guards) =
-                overview.back_elements(renderer, &mut view, backdrops);
-            elements.extend(back);
-            surfaces.extend(back_surfaces);
-            guards.extend(back_guards);
+            let (behind, behind_surfaces, behind_guards) =
+                overview.elements(renderer, &mut view, backdrops);
+            elements.extend(behind);
+            surfaces.extend(behind_surfaces);
+            guards.extend(behind_guards);
         }
         scene.layer_elements(
             renderer,

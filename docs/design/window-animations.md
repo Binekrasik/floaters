@@ -20,7 +20,6 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Overview open / close | 300 ms | Move windows between their places and their cards; the strip rises from the bottom edge, and the shell's panels fade in the first third |
 | Overview press | 110 ms, then a spring | Shrink a card or workspace by 4%, shared with Alt+Tab in `floaters_ui::press` |
 | Overview card picked up / flying back / landing | 150 / 250 / 200 ms | Shrink the card to its window at the size of a miniature under the pointer; its position follows the pointer directly |
-| Overview strip after a switch | 300 ms | Stay up while the desktop slides to the workspace picked from the strip and for `STRIP_LINGER` (500 ms) more, then sink |
 | Overview cards rearranging | 200 ms | Shared curve for card geometry |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |
 

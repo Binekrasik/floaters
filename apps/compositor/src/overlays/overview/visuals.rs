@@ -465,42 +465,18 @@ struct ShownCard {
 }
 
 impl Overview {
-    /// What the overview draws in front of the windows and panels of `view`, which is only a
-    /// strip that stays while the rest closes.
-    pub(crate) fn front_elements(
+    /// What the overview draws behind the windows of `view` and in front of the desktop.
+    pub(crate) fn elements(
         &mut self,
         renderer: &mut VulkanRenderer,
         view: &mut View<'_>,
         backdrops: &mut Backdrops,
     ) -> Layered {
         let mut layered = Layered::default();
-        let visuals = self.visuals.outputs.entry(view.output).or_default();
-        visuals.drawn.clear();
-        if self.strip_is_held(view.now) {
-            self.with_visuals(view.output, |overview, visuals| {
-                overview.push_strip(renderer, visuals, view, backdrops, &mut layered);
-            });
-        }
-        layered
-    }
-
-    /// What the overview draws behind the windows of `view` and in front of the desktop. Call
-    /// after [`Self::front_elements`].
-    pub(crate) fn back_elements(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        view: &mut View<'_>,
-        backdrops: &mut Backdrops,
-    ) -> Layered {
-        let mut layered = Layered::default();
-        let progress = self.progress(view.now);
         self.with_visuals(view.output, |overview, visuals| {
-            if progress > 0.0 {
-                if !overview.strip_is_held(view.now) {
-                    overview.push_strip(renderer, visuals, view, backdrops, &mut layered);
-                }
-                overview.push_cards(renderer, visuals, view, backdrops, &mut layered.0);
-            }
+            visuals.drawn.clear();
+            overview.push_strip(renderer, visuals, view, backdrops, &mut layered);
+            overview.push_cards(renderer, visuals, view, backdrops, &mut layered.0);
             let OutputVisuals {
                 pictures, drawn, ..
             } = visuals;
@@ -629,7 +605,7 @@ impl Overview {
             return;
         };
         let now = view.now;
-        let progress = self.strip_progress(now);
+        let progress = self.progress(now);
         let area = strip.strip.area(progress);
         let output = VisualRect::from(bounds);
         let shows = |card: VisualRect| card.x < output.x + output.w && card.x + card.w > output.x;

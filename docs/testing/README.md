@@ -58,7 +58,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | Script | What it verifies | Key dependencies |
 | --- | --- | --- |
 | `tests/smoke/windows/visual.py` | End-to-end window controls, snapping, fullscreen, workspaces, Alt+Tab, resize, shell launch/recovery, Vulkan validation | `cage`, `grim`, `zenity` |
-| `tests/smoke/windows/workspaces.py` | Workspace shortcuts, creation and removal; three-finger swipes on a touchpad and a touchscreen, measured in captures while held, turned back, let go and caught; the overview's cards, strip and add button, its layers and accent, pushing and carrying cards by pointer and finger, and the strip after a switch; `--scale` scales the first output | Vulkan render node, Pillow, GTK 3 |
+| `tests/smoke/windows/workspaces.py` | Workspace shortcuts, creation and removal; three-finger swipes on a touchpad and a touchscreen, measured in captures while held, turned back, let go and caught; the overview's cards, strip and add button, its layers and accent, staying open through switches, and pushing and carrying cards by pointer and finger, a lone window to the add button included; `--scale` scales the first output | Vulkan render node, Pillow, GTK 3 |
 | `tests/smoke/shell/alt_tab.py` | Switcher acrylic chrome, live blur reload, Wayland/X11/minimized previews, shell crash fallback, switcher-only mode | `cage`, `grim`, Xwayland, Pillow, GTK 3 |
 | `tests/smoke/shell/layer_blur.py` | Live `[layer_blur]` reload, shell transparency, and tint math with Vulkan validation | `cage`, `grim`, Pillow |
 | `tests/smoke/outputs/configuration.py` | Live config IPC, slider previews, owner loss, rename-over edits, managed saves, `--supervisor` recovery | `cage`, `grim` |

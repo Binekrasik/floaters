@@ -7,8 +7,8 @@ goes where they were heading when they lift; the same for the overview; that thr
 touchscreen do what they do on a touchpad and take their touches back from the client beneath; and
 that the overview's cards, workspace strip and add button work with pointer, wheel and keys; that
 its windows cover everything else in it, cards sink under a press
-and can be carried to workspaces by pointer and finger, its outlines follow the accent in shell.toml, and its
-strip stays in front of the windows for a moment after a switch.
+and can be carried to workspaces by pointer and finger, its outlines follow the accent in shell.toml, and
+that switching, creating and rearranging workspaces leaves it open.
 Positions are measured in captures. `--scale` runs the first output scaled.
 
 It never touches the running desktop.
@@ -323,15 +323,18 @@ class Test:
         self.toggle_overview()
         self.expect(0, 2, True)
         self.compositor.click(*self.add_button(2))
-        self.expect(2, 3, what="the add button to create a workspace")
+        self.expect(2, 3, True, "the add button to create a workspace in the open overview")
+        self.compositor.click(*self.add_button(3))
+        time.sleep(0.2)
+        self.expect(2, 3, True, "the add button to keep the overview next to an empty workspace")
         self.window(BLUE)
-        self.toggle_overview()
-        self.expect(2, 3, True)
-        # The first miniature is as far from the middle as the add button is, on the other side.
-        _, y = self.strip()
-        height = self.strip()[0]
-        self.compositor.click(self.width / 2 - 3 * (height * self.width / self.height + 16) / 2, y)
-        self.expect(0, 3, what="a click on a miniature to switch")
+        self.expect(2, 3, True, "a new window to keep the overview")
+        self.compositor.click(*self.miniature(1, 3))
+        self.expect(1, 3, True, "a click on a miniature to switch in the open overview")
+        self.compositor.click(*self.miniature(0, 3))
+        self.expect(0, 3, True, "a second switch in the same overview")
+        self.compositor.click(*self.miniature(0, 3))
+        self.expect(0, 3, what="a click on the current miniature to close the overview")
         self.toggle_overview()
         self.expect(0, 3, True)
         self.step(KEY_RIGHT)
@@ -375,6 +378,8 @@ class Test:
         self.lift(cancelled=True)
         self.expect(0, 3)
         self.toggle_maximized()
+        self.step(KEY_RIGHT)
+        self.expect(1, 3)
         print("overview layers and accent: ok")
 
     def toggle_maximized(self):
@@ -455,33 +460,26 @@ class Test:
         send({"type": "touch_frame"})
         self.expect(0, 3, True, "a window carried to the add button by a finger")
         assert self.workspace_of(GREEN) == 2
+        self.compositor.click(*self.miniature(2, 3))
+        self.expect(2, 3, True, "the new workspace")
+        time.sleep(0.4)
+        rest = self.card_window("cards-alone", GREEN)
+        grip = ((rest[0] + rest[2]) / 2 / self.scale, (rest[1] + rest[3]) / 2 / self.scale)
+        send({"type": "motion", "x": grip[0], "y": grip[1]})
+        button(True)
+        carry(self.add_button(3))
+        button(False)
+        self.expect(2, 4, True, "a lone window of the last workspace carried to the add button")
+        time.sleep(0.4)
+        self.expect(2, 4, True, "the emptied workspace to stay")
+        assert self.workspace_of(GREEN) == 3
+        self.compositor.click(*self.miniature(0, 4))
+        self.expect(0, 3, True, "the emptied workspace to disappear when left")
         self.keys(KEY_ESC)
         self.expect(0, 3)
         self.step(KEY_RIGHT)
         self.expect(1, 3)
         print("pushing and carrying cards: ok")
-
-    def test_strip_lingers(self):
-        accent = ACCENTS[-1]
-        self.step(KEY_RIGHT)
-        self.expect(1, 3)
-        self.toggle_maximized()
-        self.step(KEY_LEFT)
-        self.expect(0, 3)
-        self.toggle_overview()
-        self.expect(0, 3, True)
-        height, y = self.strip()
-        # The second of three miniatures beside the button, which is as wide as they are high.
-        self.compositor.click(self.width / 2 - height / 2 - 8, y)
-        # The slide takes 300 ms, and the strip stays for 500 ms more.
-        time.sleep(0.5)
-        assert self.state() == (1, 3, False), self.state()
-        held = self.outline("strip-held", accent)
-        assert held is not None, "the strip isn't up in front of the window"
-        assert abs(held[1] / self.scale - (y - height / 2 - 2)) < 2, f"the strip moved: {held}"
-        self.compositor.wait_for(lambda: self.outline("strip-hidden", accent) is None, "the strip to hide", 3)
-        self.toggle_maximized()
-        print("strip after a switch: ok")
 
     def test_strip_scrolls(self):
         self.step(KEY_RIGHT)
@@ -508,7 +506,9 @@ class Test:
             "the strip to scroll")
         time.sleep(0.4)
         self.compositor.click(self.width - self.strip()[0] / 2 - 20, y)
-        self.expect(count, count + 1, what="the add button at the end of the strip")
+        self.expect(count, count + 1, True, "the add button at the end of the strip")
+        self.keys(KEY_ESC)
+        self.expect(count, count + 1)
         for remaining in range(count, 1, -1):
             self.step(KEY_LEFT)
             self.expect(remaining - 1, remaining)
@@ -530,7 +530,6 @@ class Test:
         self.test_touchscreen()
         self.test_overview()
         self.test_overview_look()
-        self.test_strip_lingers()
         self.test_cards()
         self.test_strip_scrolls()
 

@@ -133,18 +133,9 @@ impl WindowManager {
         self.repair_focus();
         Ok(())
     }
-    /// Whether [`Self::move_to_new_workspace`] would move `id`. The last window of the last
-    /// workspace would only trade that one for an equal one.
-    pub fn can_move_to_new_workspace(&self, id: WindowId) -> bool {
-        let moving = self.relatives(id);
-        let last = self.workspaces.order.last();
-        self.can_create_workspace(Side::Right)
-            && self
-                .windows()
-                .any(|window| Some(&window.workspace()) == last && !moving.contains(&window.id()))
-    }
-    /// Adds a workspace at the right end and [moves](Self::move_to_workspace) `id` there, if
-    /// [`Self::can_move_to_new_workspace`]. Returns whether it did.
+    /// Adds a workspace at the right end and [moves](Self::move_to_workspace) `id` there. Returns
+    /// whether it did, which [`Self::can_create_workspace`] decides. The current workspace stays
+    /// even without windows, like a new one: removing it would undo what adding one did.
     ///
     /// # Errors
     /// Returns [`PolicyError::UnknownWindow`] or [`PolicyError::UnknownOutput`].
@@ -159,11 +150,13 @@ impl WindowManager {
         if self.work_area(output).is_none() {
             return Err(PolicyError::UnknownOutput);
         }
-        if !self.can_move_to_new_workspace(id) {
+        if !self.can_create_workspace(Side::Right) {
             return Ok(false);
         }
+        let was_vacated = self.workspaces.vacated;
         let workspace = self.workspaces.add(Side::Right);
         self.move_to_workspace(id, workspace, output)?;
+        self.workspaces.vacated = was_vacated;
         Ok(true)
     }
     /// `id`, the window it belongs to at the top, and everything that belongs to that.
@@ -422,15 +415,26 @@ mod tests {
     }
 
     #[test]
-    fn a_window_alone_at_the_end_needs_no_new_workspace() {
+    fn a_lone_window_moved_to_a_new_workspace_leaves_an_empty_one_behind() {
         let mut desktop = desktop();
         let window = open(&mut desktop);
-        assert!(!desktop.can_move_to_new_workspace(window));
-        assert!(!desktop.move_to_new_workspace(window, OUTPUT).unwrap());
+        let first = desktop.workspace();
+        assert!(desktop.move_to_new_workspace(window, OUTPUT).unwrap());
+        let second = desktop.window(window).unwrap().workspace();
+        assert_eq!(desktop.workspaces(), [first, second]);
+        assert_eq!(desktop.workspace(), first, "the view stays");
+        assert!(!desktop.workspace_is_vacated());
+        desktop.switch_workspace(second);
+        assert_eq!(desktop.workspaces(), [second], "it goes once it is left");
+    }
+
+    #[test]
+    fn an_empty_workspace_at_the_end_already_is_the_new_one() {
+        let mut desktop = desktop();
+        let window = open(&mut desktop);
         desktop.create_workspace(Side::Right);
-        assert!(!desktop.can_move_to_new_workspace(window), "it is empty");
-        open(&mut desktop);
-        assert!(desktop.can_move_to_new_workspace(window));
+        assert!(!desktop.move_to_new_workspace(window, OUTPUT).unwrap());
+        assert_eq!(desktop.workspaces().len(), 2);
     }
 
     #[test]
