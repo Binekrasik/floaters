@@ -40,8 +40,10 @@ const READ_SPACING: Duration = Duration::from_millis(100);
 pub(crate) struct Network {
     /// The connection in use, or `None` when there is none.
     pub(crate) connection: Option<Uplink>,
-    /// The Wi-Fi hardware, or `None` when there is none.
-    pub(crate) wifi: Option<Wifi>,
+    /// The other medium, when it is connected as well without being in use.
+    pub(crate) idle: Option<Medium>,
+    /// The Wi-Fi network's signal, or `None` without a network or before it is known.
+    pub(crate) signal: Option<Signal>,
     /// The hotspot, or `None` while it is off.
     pub(crate) hotspot: Option<Hotspot>,
 }
@@ -69,13 +71,6 @@ pub(crate) enum Access {
     Offline,
     /// The network wants a login on a page of its own first.
     Portal,
-}
-
-/// Wi-Fi hardware.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Wifi {
-    /// The connected network's signal, or `None` without one.
-    pub(crate) signal: Option<Signal>,
 }
 
 /// The strength of a Wi-Fi signal.
@@ -370,7 +365,8 @@ impl State {
                 medium: link.medium,
                 access,
             }),
-            wifi: reading.wifi,
+            idle: reading.idle,
+            signal: reading.signal,
             hotspot: self.hotspot.shown(),
         })
     }

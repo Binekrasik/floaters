@@ -20,6 +20,7 @@ use crate::{
         DisplayId, ShellContext, TimerAction,
         input::{KeyEvent, PointerButton, PointerEvent},
     },
+    status::Section,
     ui::{
         layout,
         layout::{AppSlot, BarDensity},
@@ -38,8 +39,8 @@ pub(crate) enum BarHit {
     Search,
     App(GroupKey),
     Overflow,
-    /// The status area's indicators, which open the sound panel.
-    Status,
+    /// A section of the status area. The sound section opens the sound panel.
+    Status(Section),
     Clock,
     ShowDesktop,
     /// The chevron that opens the tray drawer.
@@ -138,7 +139,7 @@ impl Shell {
             Some(BarTarget::Start) => bar.start,
             Some(BarTarget::Search) => bar.search,
             Some(BarTarget::Overflow) => bar.overflow,
-            Some(BarTarget::Status) => bar.status,
+            Some(BarTarget::Sound) => bar.sound,
             Some(BarTarget::ShowDesktop) => bar.desktop,
             Some(BarTarget::App(_)) | None => bar.clock,
         };
@@ -180,7 +181,9 @@ impl Shell {
                         });
                     }
                 }
-                Some((BarHit::Status, slot)) => self.status_scrolled(display, slot, &scroll),
+                Some((BarHit::Status(Section::Sound), slot)) => {
+                    self.sound_scrolled(display, slot, &scroll);
+                }
                 _ => {}
             },
         }
@@ -357,8 +360,8 @@ impl Shell {
         if !keep_drawer {
             self.close_tray_drawer(cx);
         }
-        // Releasing over the status area toggles the panel, so it stays until then.
-        if !(button == PointerButton::Left && hit == Some(BarHit::Status)) {
+        // Releasing over the sound section toggles the panel, so it stays until then.
+        if !(button == PointerButton::Left && hit == Some(BarHit::Status(Section::Sound))) {
             self.close_sound_panel(cx);
         }
         if button == PointerButton::Left
@@ -460,7 +463,9 @@ impl Shell {
         };
         match (button, target) {
             (PointerButton::Left, BarHit::Chevron) => self.toggle_tray_drawer(display, cx),
-            (PointerButton::Left, BarHit::Status) => self.toggle_sound_panel(display, false, cx),
+            (PointerButton::Left, BarHit::Status(Section::Sound)) => {
+                self.toggle_sound_panel(display, false, cx);
+            }
             (button, BarHit::Tray(address)) => {
                 let slot = self
                     .taskbar_hit(display, x, y)
@@ -481,7 +486,7 @@ impl Shell {
             (PointerButton::Left, BarHit::Search) => self.toggle_start(display, true, cx),
             (PointerButton::Left, BarHit::App(key)) => self.group_click(display, &key, cx),
             (PointerButton::Right, BarHit::App(key)) => self.open_group_menu(display, &key, cx),
-            (PointerButton::Right, BarHit::Background | BarHit::Status | BarHit::Clock) => {
+            (PointerButton::Right, BarHit::Background | BarHit::Status(_) | BarHit::Clock) => {
                 self.open_taskbar_menu(display, layout::whole_pixels(x), cx);
             }
             (PointerButton::Middle, BarHit::App(key)) => self.group_new_instance(display, &key, cx),
@@ -536,10 +541,12 @@ impl Shell {
                 return Some((BarHit::Tray(item.address.clone()), *rect));
             }
         }
-        if let Some(rect) = panel.bar.status
-            && contains(rect)
-        {
-            return Some((BarHit::Status, rect));
+        for section in [Section::Sound, Section::System] {
+            if let Some(rect) = panel.bar.section(section)
+                && contains(rect)
+            {
+                return Some((BarHit::Status(section), rect));
+            }
         }
         if let Some(rect) = panel.bar.clock
             && contains(rect)
@@ -560,13 +567,14 @@ impl Shell {
         if self.bar_tooltip.is_none() && self.tooltip_timer.is_none() {
             return;
         }
-        let hovered = self
-            .panels
-            .iter()
-            .find(|(_, panel)| panel.ui.hovered == Some(BarHit::Status))
-            .and_then(|(display, panel)| Some((*display, panel.bar.status?)));
-        if let Some((display, slot)) = hovered
-            && let Some(text) = self.taskbar_tooltip_text(display, &BarHit::Status)
+        let hovered = self.panels.iter().find_map(|(display, panel)| {
+            let Some(BarHit::Status(section)) = panel.ui.hovered else {
+                return None;
+            };
+            Some((*display, section, panel.bar.section(section)?))
+        });
+        if let Some((display, section, slot)) = hovered
+            && let Some(text) = self.status.describe(section, self.strings())
         {
             self.cancel_tooltip_timer(cx);
             self.show_bar_tooltip(display, text, slot, cx);
@@ -584,7 +592,7 @@ impl Shell {
             BarHit::Background => None,
             BarHit::ShowDesktop => Some(self.strings().show_desktop.clone()),
             BarHit::Chevron => Some(self.strings().show_hidden_icons.clone()),
-            BarHit::Status => self.status.describe(self.strings()),
+            BarHit::Status(section) => self.status.describe(*section, self.strings()),
             BarHit::Tray(address) => self
                 .tray
                 .item(address)

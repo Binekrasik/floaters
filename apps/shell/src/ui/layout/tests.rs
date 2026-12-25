@@ -51,36 +51,60 @@ fn taskbar_order_widths_and_gaps_match_the_specification() {
 
 #[test]
 fn the_status_area_sits_between_the_tray_and_the_clock() {
-    for direction in [Direction::LeftToRight, Direction::RightToLeft] {
-        let options = BarOptions {
-            direction,
-            tray_icons: 1,
-            status_width: 70,
-            ..BarOptions::default()
-        };
-        let layout = bar_layout(1920, 30, options);
-        let clock = layout.clock.expect("the clock fits");
-        let status = layout.status.expect("the status area fits");
-        let tray = layout.tray[0];
-        assert_eq!(status.width, 70);
-        if direction == Direction::LeftToRight {
-            assert_eq!(status.right(), clock.x);
-            assert_eq!(tray.right(), status.x);
-        } else {
-            assert_eq!(clock.right(), status.x);
-            assert_eq!(status.right(), tray.x);
-        }
-        let clear = |rect: Rect| rect.right() <= status.x || rect.x >= status.right();
-        assert!(layout.apps.iter().all(|slot| clear(slot.rect)));
-        assert!(layout.overflow.is_none_or(clear));
-    }
-    // Without indicators, or on a bar too narrow for them, the area stays out.
-    assert_eq!(bar_layout(1920, 3, BarOptions::default()).status, None);
-    let narrow = BarOptions {
-        status_width: 140,
+    let options = BarOptions {
+        tray_icons: 1,
+        sound_width: 50,
+        system_width: 70,
         ..BarOptions::default()
     };
-    assert_eq!(bar_layout(400, 3, narrow).status, None);
+    let layout = bar_layout(1920, 30, options);
+    let clock = layout.clock.expect("the clock fits");
+    let system = slot(clock.x - 70, 70, BAR_HEIGHT);
+    let sound = slot(system.x - 50, 50, BAR_HEIGHT);
+    assert_eq!((layout.sound, layout.system), (Some(sound), Some(system)));
+    assert_eq!(layout.tray[0].right(), sound.x);
+    let clear = |rect: Rect| rect.right() <= sound.x;
+    assert!(layout.apps.iter().all(|slot| clear(slot.rect)));
+    assert!(layout.overflow.is_none_or(clear));
+
+    let mirrored = bar_layout(
+        1920,
+        30,
+        BarOptions {
+            direction: Direction::RightToLeft,
+            ..options
+        },
+    );
+    assert_eq!(mirrored.sound, Some(sound.mirrored(1920)));
+    assert_eq!(mirrored.system, Some(system.mirrored(1920)));
+}
+
+#[test]
+fn a_section_of_the_status_area_leaves_no_gap_when_it_is_empty() {
+    for (sound_width, system_width) in [(50, 0), (0, 70), (0, 0)] {
+        let options = BarOptions {
+            tray_icons: 1,
+            sound_width,
+            system_width,
+            ..BarOptions::default()
+        };
+        let layout = bar_layout(1920, 3, options);
+        let clock = layout.clock.expect("the clock fits");
+        let width = |section: Option<Rect>| section.map_or(0, |rect| rect.width);
+        assert_eq!(
+            (width(layout.sound), width(layout.system)),
+            (sound_width, system_width)
+        );
+        assert_eq!(layout.tray[0].right() + sound_width + system_width, clock.x);
+    }
+    // On a bar too narrow for both, neither shows.
+    let narrow = BarOptions {
+        sound_width: 70,
+        system_width: 70,
+        ..BarOptions::default()
+    };
+    let layout = bar_layout(400, 3, narrow);
+    assert_eq!((layout.sound, layout.system), (None, None));
 }
 
 #[test]

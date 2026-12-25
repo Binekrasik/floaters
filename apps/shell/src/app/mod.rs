@@ -76,8 +76,8 @@ pub(crate) enum BarTarget {
     Search,
     App(GroupKey),
     Overflow,
-    /// The status area, when it has a sound panel to open.
-    Status,
+    /// The status area's sound section, which opens the sound panel.
+    Sound,
     ShowDesktop,
 }
 

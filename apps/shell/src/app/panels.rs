@@ -7,6 +7,7 @@ use crate::{
         DisplayId, LayerAnchor, LayerKeyboard, LayerSpec, ShellContext, ShellLayer, TimerAction,
         service::Request,
     },
+    status::Section,
     switcher::OverlaySlot,
     taskbar,
     taskbar::TaskbarState,
@@ -237,13 +238,18 @@ impl Shell {
                 .get(&display)
                 .map_or(preferred_density, |panel| panel.density(preferred_density));
             let clock_width = self.measure_clock_width(density, cx);
-            let status_width = crate::status::measure_width(
-                &self.theme,
-                &self.locale.strings,
-                &self.status,
-                density,
-                cx.text_mut(),
-            );
+            let mut section_width = |section| {
+                crate::status::measure_width(
+                    &self.theme,
+                    &self.locale.strings,
+                    &self.status,
+                    section,
+                    density,
+                    cx.text_mut(),
+                )
+            };
+            let sound_width = section_width(Section::Sound);
+            let system_width = section_width(Section::System);
             let groups = groups::build(&groups::GroupSource {
                 snapshot: &self.snapshot,
                 catalog: &self.catalog,
@@ -261,7 +267,8 @@ impl Shell {
                 density,
                 tray_icons,
                 tray_drawer,
-                status_width,
+                sound_width,
+                system_width,
             };
             let theme = self.surface_theme_for_output(output_id, "floaters-taskbar");
             let Some(panel) = self.panels.get_mut(&display) else {

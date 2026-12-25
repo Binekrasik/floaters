@@ -131,13 +131,20 @@ Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_windo
 
 ### Status area
 
-Between the notification area and the clock, the status area shows the hotspot, Bluetooth, the wired network, Wi-Fi, the microphone, the volume and the battery, as far as there is something to show. It takes at most a third of the taskbar and hides on narrower ones. It is one control: hovering describes everything in it ("Wi-Fi connected · Microphone muted · Volume 40% · Charging, 85%"), clicking opens the sound panel and right-click opens the taskbar menu.
+Between the notification area and the clock, the status area shows two controls, each as far as there is something to show:
+
+- **Sound.** The microphone and the volume. Clicking opens the sound panel.
+- **System.** The hotspot, Bluetooth, the network and the battery. It has nothing to open.
+
+Each lights up by itself under the pointer, and hovering describes what is in it ("Microphone muted · Volume 40%" or "Wi-Fi connected · Charging, 85%"). Right-clicking either opens the taskbar menu. Together they take at most a third of the taskbar and hide on narrower ones.
+
+The indicators in detail:
 
 - **Volume and microphone.** The speaker has four icons: muted or 0%, 1-35%, 36-75% and above 75%. The microphone has two: recording, and muted or at 0%. Both follow the default devices of the PulseAudio or PipeWire server through `libpulse`, which reports changes made by any program. A device that doesn't exist is left out; without a server both are, and the shell connects again every 2 seconds.
 - **Battery.** A white battery filled to its charge and the percentage, from UPower's display device on the system D-Bus (`PropertiesChanged` signals, no polling). While it charges, the battery carries a bolt. Otherwise it carries a plus in the power saver profile and two chevrons in the performance profile, from power-profiles-daemon or TuneD's `tuned-ppd` (`org.freedesktop.UPower.PowerProfiles`); the tooltip names the profile in either case, also while charging. It is left out when there is no battery, as on a desktop, or no UPower.
 - **Volume slider.** Whenever something adjusts the default output, whether a key or another program, a slider slides up from the volume icon, as window previews do. It leaves 1.5 seconds after the last change and stays while the pointer is over it. Keys show it on the output with the pointer, scrolling on the output it happens on, other changes on the focused window's output. Switching to another output device doesn't show it, nor do changes in that device's first second, when the server restores its volume.
 - **Scrolling.** Scrolling over the speaker or the microphone turns that device up or down by 2% per wheel notch, up to 100%. Touchpads take a step every 15 pixels. Turning the output up unmutes it; the microphone stays muted. Either way the device's slider slides up from its icon, or glides over from the other device's as window previews do between applications. Programs that adjust the microphone, as calls do, don't bring up its slider.
-- **Sound panel.** A slider for the output and one for the microphone, each with its icon as a button that mutes or unmutes it. Dragging the output's slider unmutes it; the microphone stays muted until its button is pressed. `Escape`, a click elsewhere or another click on the status area closes the panel. `Super+T` reaches the status area from the keyboard.
+- **Sound panel.** A slider for the output and one for the microphone, each with its icon as a button that mutes or unmutes it. Dragging the output's slider unmutes it; the microphone stays muted until its button is pressed. `Escape`, a click elsewhere or another click on the sound icons closes the panel. `Super+T` reaches them from the keyboard.
 
 The volume keys (XKB keycodes 123 and 122), which headphone buttons and wheels send too, turn the default output up and down in steps of 2%, up to 100%, and repeat while held. Turning up also unmutes. They work with any modifier held, over fullscreen windows and Alt+Tab, but not over a secure prompt. The compositor only takes them while a taskbar is on screen; otherwise applications get them.
 
@@ -147,16 +154,16 @@ These indicators follow NetworkManager and BlueZ through signals on the system D
 
 | Icon | Meaning |
 | --- | --- |
-| Crossed out globe | No network connection at all |
-| Two arrows with dots | Wired network. Greyed out while Wi-Fi is in use |
-| Wi-Fi waves | Wi-Fi with one to three bars for a signal of up to 33%, up to 66% and above; missing bars are faint. Shown whenever there is Wi-Fi hardware, greyed out unless it is in use |
+| Crossed out globe | No network connection at all, in place of the next two |
+| Two arrows with dots | Wired network, while connected |
+| Wi-Fi waves | Wi-Fi with one to three bars for a signal of up to 33%, up to 66% and above; missing bars are faint. Shown while connected |
 | Rings around a dot | Hotspot, while it starts or runs, with or without internet access |
 | Rings with an exclamation mark | The hotspot failed or its radio is blocked. Shows until the hotspot runs again, or for a minute once the device is ready again. Turning the hotspot off or connecting to another network is no failure |
 | Bluetooth | Struck through when off, plain when on, with two dots when any device is connected |
 
 On the connection in use, an exclamation mark stands for no internet access and a question mark for a network that wants a login on its own page first. The dots blink, half a second on and half a second off, while the connection is being made or checked, and while a hotspot starts.
 
-The connection in use is the one with the default route; a VPN counts as the network below it. What is neither wired nor Wi-Fi, such as mobile broadband, uses the wired icon.
+With both connected, the one that isn't in use is greyed out. The connection in use is the one with the default route; a VPN counts as the network below it. What is neither wired nor Wi-Fi, such as mobile broadband, uses the wired icon.
 
 **Internet access.** The shell checks a new connection at once and then every 30 seconds. It pings a server picked at random, and another one each second until one answers, and gives up after 5 seconds. The servers, interval and timeout are in [`shell.toml`](shell-settings.md). When the first ping goes unanswered, it also asks the servers for a web page over plain HTTP. They don't serve one, so a page or a redirect elsewhere comes from the network's login page. NetworkManager's own connectivity check counts for login pages as well if it is turned on. Pinging needs `net.ipv4.ping_group_range` to include the user, as it does by default with systemd; without it, connections count as online unless NetworkManager says otherwise.
 

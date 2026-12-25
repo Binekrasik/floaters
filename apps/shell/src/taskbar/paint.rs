@@ -6,6 +6,7 @@ use super::{
 use crate::{
     app::{BarTarget, Shell},
     runtime::{DisplayId, PaintOutput, surface_protocols::BlurRequest},
+    status::Section,
     ui::{
         a11y,
         a11y::{A11yTarget, TreeBuilder},
@@ -404,9 +405,12 @@ pub(crate) fn paint(
         toolbar_children.push(id);
     }
 
-    if let Some(rect) = bar.status {
-        let focused = keyboard == Some(&BarTarget::Status);
-        let visual = panel.ui.anim.status_visual(now);
+    for section in [Section::Sound, Section::System] {
+        let Some(rect) = bar.section(section) else {
+            continue;
+        };
+        let focused = section == Section::Sound && keyboard == Some(&BarTarget::Sound);
+        let visual = panel.ui.anim.section_visual(section, now);
         let gap = coordinate(density.gap());
         let slot = Bounds::from(rect);
         paint_tile(
@@ -431,21 +435,27 @@ pub(crate) fn paint(
             &theme,
             shell.strings(),
             &shell.status,
+            section,
             density,
             mark_slot(rect, visual),
             visual.press_scale,
             blink,
         );
         let id = tree.alloc();
-        let sound = shell.status.has_sound();
-        let role = if sound { Role::Button } else { Role::Label };
-        let mut node = a11y::node(role, shell.strings().a11y_status.clone(), rect);
-        if sound {
-            node.set_expanded(sound_open);
-            a11y::clickable(&mut node);
-            tree.bind_target(id, A11yTarget::TaskbarStatus);
+        let mut node = match section {
+            Section::Sound => {
+                let mut node = a11y::node(Role::Button, shell.strings().a11y_sound.clone(), rect);
+                node.set_expanded(sound_open);
+                a11y::clickable(&mut node);
+                tree.bind_target(id, A11yTarget::TaskbarSound);
+                node
+            }
+            Section::System => a11y::node(Role::Label, shell.strings().a11y_status.clone(), rect),
+        };
+        if focused {
+            tree.set_focus(id);
         }
-        if let Some(value) = shell.status.describe(shell.strings()) {
+        if let Some(value) = shell.status.describe(section, shell.strings()) {
             node.set_value(value);
         }
         tree.push(id, node);
@@ -495,7 +505,7 @@ pub(crate) fn paint(
         reduced_motion,
         animating,
         repaint_at: blink
-            .filter(|_| bar.status.is_some())
+            .filter(|_| bar.system.is_some())
             .map(|blink| blink.next),
         a11y: Some(tree.finish()),
         ..PaintOutput::default()

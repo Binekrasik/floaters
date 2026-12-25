@@ -305,7 +305,7 @@ impl Shell {
             BarTarget::Search => self.toggle_start(display, true, cx),
             BarTarget::App(key) => self.group_click(display, &key, cx),
             BarTarget::Overflow => self.open_overflow_menu(display, cx),
-            BarTarget::Status => self.toggle_sound_panel(display, true, cx),
+            BarTarget::Sound => self.toggle_sound_panel(display, true, cx),
             BarTarget::ShowDesktop => {
                 self.dismiss_all_popups(cx);
                 self.window_action(WindowAction::ShowDesktop, None, cx);
@@ -323,7 +323,7 @@ impl Shell {
         let Some(panel) = self.panels.get_mut(&display) else {
             return;
         };
-        let targets = bar_targets(panel, self.status.has_sound());
+        let targets = bar_targets(panel);
         let Some(current) = panel
             .keyboard
             .as_ref()
@@ -348,7 +348,7 @@ impl Shell {
         cx: &mut ShellContext<'_>,
     ) {
         if let Some(panel) = self.panels.get_mut(&display) {
-            let targets = bar_targets(panel, self.status.has_sound());
+            let targets = bar_targets(panel);
             panel.keyboard = if end {
                 targets.last().cloned()
             } else {
@@ -359,9 +359,9 @@ impl Shell {
     }
 }
 
-/// The focusable taskbar controls in visual order; the status area counts while it has `sound`
-/// to control.
-fn bar_targets(panel: &crate::app::Panel, sound: bool) -> Vec<BarTarget> {
+/// The focusable taskbar controls in visual order. Of the status area only the sound section has
+/// something to open.
+fn bar_targets(panel: &crate::app::Panel) -> Vec<BarTarget> {
     let mut targets = Vec::new();
     if panel.bar.start.is_some() {
         targets.push(BarTarget::Start);
@@ -380,8 +380,8 @@ fn bar_targets(panel: &crate::app::Panel, sound: bool) -> Vec<BarTarget> {
     if panel.bar.overflow.is_some() {
         targets.push(BarTarget::Overflow);
     }
-    if sound && panel.bar.status.is_some() {
-        targets.push(BarTarget::Status);
+    if panel.bar.sound.is_some() {
+        targets.push(BarTarget::Sound);
     }
     if panel.bar.desktop.is_some() {
         targets.push(BarTarget::ShowDesktop);

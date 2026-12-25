@@ -33,6 +33,7 @@ mod tests;
 use super::BarHit;
 use crate::{
     model::groups::{GroupKey, TaskGroup},
+    status::Section,
     ui::layout::{BarDensity, BarLayout},
 };
 use floaters_ipc::Snapshot;
@@ -141,8 +142,10 @@ pub(crate) struct TaskbarAnim {
     desktop: ChromeAnim,
     /// The tray drawer's chevron; its selection turns it from pointing up to pointing down.
     chevron: ChromeAnim,
-    /// The status area, selected while the sound panel is open.
-    status: ChromeAnim,
+    /// The status area's sound section, selected while the sound panel is open.
+    sound: ChromeAnim,
+    /// The status area's other section.
+    system: ChromeAnim,
     /// Tray icons by address, kept while they move or stay lit.
     tray: HashMap<String, ChromeAnim>,
     overflow_x: Option<Animated<f32>>,
@@ -402,12 +405,17 @@ impl TaskbarAnim {
             reduced_motion,
             now,
         );
-        self.status.set_pointer(
-            hovered == Some(&BarHit::Status),
-            active_press(&BarHit::Status),
+        let sound = BarHit::Status(Section::Sound);
+        self.sound.set_pointer(
+            hovered == Some(&sound),
+            active_press(&sound),
             reduced_motion,
             now,
         );
+        // It opens nothing, so it doesn't answer a press.
+        let system = BarHit::Status(Section::System);
+        self.system
+            .set_pointer(hovered == Some(&system), false, reduced_motion, now);
         if let Some(BarHit::Tray(address)) = hovered {
             self.tray.entry(address.clone()).or_default();
         }
@@ -452,10 +460,10 @@ impl TaskbarAnim {
         }
     }
 
-    /// Lights the status area while the sound panel is open above it.
+    /// Lights the status area's sound section while the sound panel is open above it.
     pub(crate) fn set_sound_open(&mut self, open: bool, reduced_motion: bool, now: Instant) {
-        if (self.status.selected.target() > 0.5) != open {
-            self.status.set_selected(open, reduced_motion, 0.0, now);
+        if (self.sound.selected.target() > 0.5) != open {
+            self.sound.set_selected(open, reduced_motion, 0.0, now);
         }
     }
 
@@ -472,7 +480,8 @@ impl TaskbarAnim {
         active |= self.overflow.settle(now);
         active |= self.desktop.settle(now);
         active |= self.chevron.settle(now);
-        active |= self.status.settle(now);
+        active |= self.sound.settle(now);
+        active |= self.system.settle(now);
         // An icon at rest and unlit needs no state; it starts from rest when lit again.
         self.tray.retain(|_, icon| {
             let moving = icon.settle(now);
@@ -501,7 +510,8 @@ impl TaskbarAnim {
         self.overflow.snap();
         self.desktop.snap();
         self.chevron.snap();
-        self.status.snap();
+        self.sound.snap();
+        self.system.snap();
         for icon in self.tray.values_mut() {
             icon.snap();
         }
@@ -534,8 +544,11 @@ impl TaskbarAnim {
         self.chevron.sample(now)
     }
 
-    pub(crate) fn status_visual(&self, now: Instant) -> ChromeVisual {
-        self.status.sample(now)
+    pub(crate) fn section_visual(&self, section: Section, now: Instant) -> ChromeVisual {
+        match section {
+            Section::Sound => self.sound.sample(now),
+            Section::System => self.system.sample(now),
+        }
     }
 
     pub(crate) fn tray_visual(&self, address: &str, now: Instant) -> ChromeVisual {

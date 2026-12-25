@@ -41,8 +41,8 @@ pub(crate) enum A11yTarget {
     TaskbarShowDesktop,
     /// The chevron that opens the tray drawer.
     TrayChevron,
-    /// The status area, which opens the sound panel.
-    TaskbarStatus,
+    /// The status area's sound section, which opens the sound panel.
+    TaskbarSound,
     /// A device's mute button in the sound panel.
     SoundMute(Device),
     /// A device's volume slider.

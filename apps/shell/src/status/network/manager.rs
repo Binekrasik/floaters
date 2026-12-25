@@ -1,5 +1,5 @@
 //! What `NetworkManager` says about the connections, read from its objects on the system bus.
-use super::{Medium, Signal, Wifi, hotspot::Running};
+use super::{Medium, Signal, hotspot::Running};
 use crate::status::bus::{self, Objects, Signals};
 use std::collections::HashMap;
 use zbus::{
@@ -75,9 +75,11 @@ pub(super) enum Connectivity {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Reading {
     pub(super) link: Option<Link>,
-    /// The Wi-Fi hardware, or `None` when there is none.
-    pub(super) wifi: Option<Wifi>,
-    /// The access point whose signal [`Self::wifi`] shows.
+    /// The other medium, when it is connected as well.
+    pub(super) idle: Option<Medium>,
+    /// The signal of the Wi-Fi network in [`Self::link`] or [`Self::idle`].
+    pub(super) signal: Option<Signal>,
+    /// The access point [`Self::signal`] is from.
     pub(super) access_point: Option<String>,
     pub(super) hotspot: Option<Running>,
     pub(super) connectivity: Connectivity,
@@ -258,6 +260,16 @@ impl<'a> ActiveConnection<'a> {
     fn wireless(&self) -> Option<&'a Properties> {
         self.device?.2.get(WIRELESS)
     }
+
+    /// Whether its device is a network card, not a bridge, a tunnel or the like.
+    fn is_hardware(&self) -> bool {
+        self.device.is_some_and(|(_, device, _)| {
+            matches!(
+                number(device, "DeviceType"),
+                Some(TYPE_ETHERNET | TYPE_WIFI)
+            )
+        })
+    }
 }
 
 /// The connections `objects` has, in the order they were made.
@@ -324,14 +336,24 @@ fn reading(
         .and_then(|(_, interfaces)| interfaces.get(SERVICE));
     let primary = manager.and_then(|manager| object(manager, "PrimaryConnection"));
     let link = link(&links, primary);
+    let in_use = |connection: &ActiveConnection<'_>| {
+        link.as_ref()
+            .is_some_and(|link| link.path == connection.path)
+    };
+    let idle = link.as_ref().and_then(|link| {
+        links
+            .iter()
+            .filter(|connection| connection.connected && connection.is_hardware())
+            .filter_map(|connection| medium(connection.kind))
+            .find(|medium| *medium != link.medium)
+    });
     let access_point = links
         .iter()
-        .filter(|connection| connection.kind == WIFI)
-        // With several Wi-Fi devices, the one in use counts.
-        .max_by_key(|connection| {
-            link.as_ref()
-                .is_some_and(|link| link.path == connection.path)
+        .filter(|connection| {
+            connection.kind == WIFI && (connection.connected || in_use(connection))
         })
+        // With several Wi-Fi devices, the one in use counts.
+        .max_by_key(|connection| in_use(connection))
         .and_then(|connection| object(connection.wireless()?, "ActiveAccessPoint"));
     let signal = access_point.and_then(|access_point| {
         let (_, properties) =
@@ -343,7 +365,8 @@ fn reading(
         .is_some_and(|enabled| matches!(&**enabled, Value::Bool(true)));
     Reading {
         link,
-        wifi: (!wifi_devices.is_empty()).then_some(Wifi { signal }),
+        idle,
+        signal,
         access_point: access_point.map(str::to_owned),
         hotspot: hotspots.first().and_then(|hotspot| {
             Some(Running {
@@ -365,20 +388,12 @@ fn link(links: &[&ActiveConnection<'_>], primary: Option<&str>) -> Option<Link> 
     let primary = links
         .iter()
         .find(|connection| Some(connection.path) == primary);
-    let hardware = |connection: &&&ActiveConnection<'_>| {
-        connection.device.is_some_and(|(_, device, _)| {
-            matches!(
-                number(device, "DeviceType"),
-                Some(TYPE_ETHERNET | TYPE_WIFI)
-            )
-        })
-    };
     let chosen = primary
         .filter(|connection| medium(connection.kind).is_some())
         .or_else(|| {
             links
                 .iter()
-                .filter(hardware)
+                .filter(|connection| connection.is_hardware())
                 .min_by_key(|connection| (!connection.connected, connection.kind == WIFI))
         })
         .or(primary)?;
@@ -489,22 +504,24 @@ mod tests {
     const ETHERNET: &str = "802-3-ethernet";
 
     #[test]
-    fn without_a_connection_only_the_hardware_shows() {
+    fn hardware_without_a_connection_shows_nothing() {
         let mut fake = Fake::new("/");
         fake.device("/eth", TYPE_ETHERNET, None);
         let read = fake.read();
-        assert_eq!((read.link, read.wifi, read.hotspot), (None, None, None));
+        assert_eq!((read.link, read.idle, read.hotspot), (None, None, None));
         fake.device("/wlan", TYPE_WIFI, None);
         // The container bridge that is always there is no connection to anything.
         fake.device("/docker", 13, Some(("/9", "bridge", ACTIVATED)));
         let read = fake.read();
-        assert_eq!(read.link, None);
-        assert_eq!(read.wifi, Some(Wifi { signal: None }));
+        assert_eq!((read.link, read.idle, read.signal), (None, None, None));
     }
 
     #[test]
     fn the_primary_connection_is_the_one_in_use() {
-        for (primary, medium) in [("/1", Medium::Wired), ("/2", Medium::Wifi)] {
+        for (primary, medium, other) in [
+            ("/1", Medium::Wired, Medium::Wifi),
+            ("/2", Medium::Wifi, Medium::Wired),
+        ] {
             let mut fake = Fake::new(primary);
             fake.device("/eth", TYPE_ETHERNET, Some(("/1", ETHERNET, ACTIVATED)));
             fake.device("/wlan", TYPE_WIFI, Some(("/2", WIFI, ACTIVATED)));
@@ -514,12 +531,7 @@ mod tests {
             assert_eq!((link.medium, link.connected), (medium, true));
             assert_eq!(link.path, primary);
             assert_eq!(read.access_point.as_deref(), Some("/ap"));
-            assert_eq!(
-                read.wifi,
-                Some(Wifi {
-                    signal: Some(Signal::Fair)
-                })
-            );
+            assert_eq!((read.idle, read.signal), (Some(other), Some(Signal::Fair)));
             assert_eq!(read.connectivity, Connectivity::Portal);
         }
     }
@@ -530,8 +542,11 @@ mod tests {
         let mut fake = Fake::new("/");
         fake.device("/wlan", TYPE_WIFI, Some(("/1", WIFI, ACTIVATING)));
         fake.device("/eth", TYPE_ETHERNET, Some(("/2", ETHERNET, ACTIVATED)));
-        let link = fake.read().link.expect("a connection");
+        fake.wireless("/wlan", "/ap", 45, 2);
+        let read = fake.read();
+        let link = read.link.expect("a connection");
         assert_eq!((link.medium, link.connected), (Medium::Wired, true));
+        assert_eq!((read.idle, read.signal), (None, None), "not connected yet");
         // A tunnel over Wi-Fi has the default route.
         let mut fake = Fake::new("/5");
         fake.device("/wg", 29, Some(("/5", "wireguard", ACTIVATED)));
@@ -561,7 +576,7 @@ mod tests {
             fake.wireless("/wlan", "/own", 100, mode);
             let read = fake.read();
             assert_eq!(read.link.expect("wired").medium, Medium::Wired);
-            assert_eq!(read.wifi, Some(Wifi { signal: None }));
+            assert_eq!((read.idle, read.signal), (None, None));
             let hotspot = read.hotspot.expect("a hotspot");
             assert_eq!(hotspot.device, "/wlan");
             assert_eq!(hotspot.active, state == ACTIVATED);

@@ -6,7 +6,8 @@ echo requests are real but never leave it, and decides whether they are answered
 answers in their place. A GIO helper stands in for NetworkManager and BlueZ on a private bus that stands
 in for the system bus. The test finds the indicators in captures of the taskbar and checks how they
 change, how their dots blink, which servers are asked and how often, and what a changed shell.toml does.
-The icons of every state land in icons.png in the artifacts directory. It never touches the real system
+With a private sound server and a fake battery it also checks that the sound icons and the rest are two
+controls. The icons of every state land in icons.png in the artifacts directory. It never touches the real system
 or session bus, the network or the running desktop.
 """
 import http.server
@@ -26,9 +27,12 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import arguments, logs
+from harness.battery import Battery
 from harness.bus import start_private_bus
 from harness.headless import Compositor
+from harness.keys import KEY_ESC
 from harness.pixels import differs
+from harness.sound import PROGRAMS, Sound
 
 SERVERS = ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9")
 INSIDE = "FLOATERS_NETWORK_SMOKE"
@@ -38,6 +42,7 @@ OUTPUT = "1024x360@60"
 INTERVAL, TIMEOUT = 5, 1
 # Seconds that blinking dots show, and then hide.
 BLINK = 0.5
+ELSEWHERE = 24
 
 NM = "org.freedesktop.NetworkManager"
 NM_PATH = "/org/freedesktop/NetworkManager"
@@ -188,6 +193,11 @@ class Services:
         self.put(device, f"{NM}.Device", ActiveConnection=("o", path), State=("u", 100 if state == ACTIVATED else 50))
         self.manager()
 
+    def prefer(self, device):
+        """Gives the default route to `device`."""
+        self.active = {other: (path, other == device) for other, (path, _) in self.active.items()}
+        self.manager()
+
     def activated(self, device):
         path, _ = self.active[device]
         self.put(path, f"{NM}.Connection.Active", State=("u", ACTIVATED))
@@ -255,30 +265,35 @@ class Internet:
             threading.Thread(target=self.page.serve_forever, daemon=True).start()
 
 
-def icons(bar):
-    """The images of the status area's icons from left to right. They are 8 pixels apart, and the clock
-    comes after them."""
+def spans(bar):
+    """The first and last column of each of the status area's icons from left to right. They are at least 8
+    pixels apart, and the clock comes after them."""
     width, height = bar.size
     gray = bar.convert("L")
     background = gray.getpixel((0, 2))
     inked = [any(abs(gray.getpixel((x, y)) - background) > 9 for y in range(6, height - 6)) for x in range(width)]
-    spans = []
+    found = []
     for x, ink in enumerate(inked):
-        if ink and spans and x - spans[-1][1] <= 6:
-            spans[-1][1] = x
+        if ink and found and x - found[-1][1] <= 6:
+            found[-1][1] = x
         elif ink:
-            spans.append([x, x])
-    return [bar.crop((left, 0, right + 1, height)) for left, right in spans if right < width - 100]
+            found.append([x, x])
+    return [(left, right) for left, right in found if right < width - 100]
+
+
+def icons(bar):
+    return [bar.crop((left, 0, right + 1, bar.height)) for left, right in spans(bar)]
 
 
 def is_grey(icon):
     return max(icon.convert("L").tobytes()) < 150
 
 
-def same(first, second):
-    """Whether two lists of icons look the same. A wider or narrower one doesn't."""
+def same(first, second, tolerance=4):
+    """Whether two lists of icons look the same. A wider or narrower one doesn't. In another place the
+    bar's grain behind them differs, which takes a `tolerance` of ELSEWHERE."""
     return len(first) == len(second) and all(
-        a.size == b.size and not differs(a, b, tolerance=4) for a, b in zip(first, second))
+        a.size == b.size and not differs(a, b, tolerance=tolerance) for a, b in zip(first, second))
 
 
 class Taskbar:
@@ -288,10 +303,14 @@ class Taskbar:
         self.sheet = artifacts / "icons.png"
         self.seen = {}
 
-    def icons(self):
+    def end(self):
+        """The end of the bar, with the status area and the clock."""
         image = self.compositor.capture("Headless-1", "bar.png")
         width, total = image.size
-        return icons(image.crop((width - 520, total - self.height, width, total)))
+        return image.crop((width - 520, total - self.height, width, total)).convert("RGB")
+
+    def icons(self):
+        return icons(self.end())
 
     def expect(self, name, count, like=None, unlike=(), timeout=8):
         """Waits for `count` icons that stay put for longer than a blink, look like the state `like` and
@@ -367,39 +386,43 @@ class Taskbar:
 def check_wired(taskbar, services, internet):
     taskbar.expect("no connection", 1)
     services.device(WIFI, 2)
-    shown = taskbar.expect("no connection, Wi-Fi hardware", 2)
-    assert not is_grey(shown[0]) and is_grey(shown[1]), "only Wi-Fi is grey"
+    taskbar.expect("no connection, Wi-Fi hardware", 1, like="no connection")
     services.connect(ETHERNET)
-    shown = taskbar.expect("wired", 2, unlike=["no connection, Wi-Fi hardware"])
-    assert not is_grey(shown[0]) and is_grey(shown[1]), "only Wi-Fi is grey"
+    shown = taskbar.expect("wired", 1, unlike=["no connection"])
+    assert not is_grey(shown[0]), "it is in use"
 
     # Found out by the next regular check, and later that it is over.
     internet.answers(False)
-    alert = taskbar.expect("wired, offline", 2, unlike=["wired"], timeout=INTERVAL + TIMEOUT + 4)
-    assert same(alert[1:], shown[1:]), "Wi-Fi rests"
+    taskbar.expect("wired, offline", 1, unlike=["wired"], timeout=INTERVAL + TIMEOUT + 4)
     internet.login_page(True)
-    taskbar.expect("wired, login page", 2, unlike=["wired", "wired, offline"], timeout=INTERVAL + TIMEOUT + 4)
+    taskbar.expect("wired, login page", 1, unlike=["wired", "wired, offline"], timeout=INTERVAL + TIMEOUT + 4)
     internet.login_page(False)
     internet.answers(True)
-    taskbar.expect("wired again", 2, like="wired", timeout=INTERVAL + TIMEOUT + 4)
+    taskbar.expect("wired again", 1, like="wired", timeout=INTERVAL + TIMEOUT + 4)
 
     # NetworkManager's own finding counts at once when its check is on, even while servers answer.
     services.manager(connectivity=2, checks=True)
-    taskbar.expect("wired, login page by NetworkManager", 2, like="wired, login page", timeout=3)
+    taskbar.expect("wired, login page by NetworkManager", 1, like="wired, login page", timeout=3)
     services.manager(connectivity=4, checks=True)
-    taskbar.expect("wired after the login", 2, like="wired", timeout=3)
+    taskbar.expect("wired after the login", 1, like="wired", timeout=3)
     services.manager()
 
 
 def check_wifi(taskbar, services, internet):
+    services.connect(WIFI, state=ACTIVATING, strength=90, primary=False)
+    taskbar.expect("wired, Wi-Fi connecting", 1, like="wired")
     services.connect(WIFI, strength=90)
-    taskbar.expect("both, wired in use", 2, like="wired")
+    shown = taskbar.expect("both, wired in use", 2)
+    assert same(shown[:1], taskbar.seen["wired"], ELSEWHERE) and is_grey(shown[1]), "only Wi-Fi is grey"
+    services.prefer(WIFI)
+    shown = taskbar.expect("both, Wi-Fi in use", 2, unlike=["both, wired in use"])
+    assert is_grey(shown[0]) and not is_grey(shown[1]), "only the wired icon is grey"
     services.disconnect(ETHERNET)
     for bars, strength in ((3, 90), (2, 50), (1, 20)):
         services.strength(strength)
         others = [f"Wi-Fi {other}" for other in range(bars + 1, 4)]
-        shown = taskbar.expect(f"Wi-Fi {bars}", 2, unlike=["wired", *others])
-        assert is_grey(shown[0]) and not is_grey(shown[1]), "only the wired icon is grey"
+        shown = taskbar.expect(f"Wi-Fi {bars}", 1, unlike=["no connection", "wired", *others])
+        assert not is_grey(shown[0]), "it is in use"
     looks = [f"Wi-Fi {bars}" for bars in (1, 2, 3)]
     for what, page in (("offline", False), ("login page", True)):
         internet.answers(False)
@@ -409,9 +432,12 @@ def check_wifi(taskbar, services, internet):
         for bars, strength in ((1, 20), (2, 50), (3, 90)):
             services.strength(strength)
             name = f"Wi-Fi {bars}, {what}"
-            taskbar.expect(name, 2, unlike=looks, timeout=INTERVAL + TIMEOUT + 4)
+            taskbar.expect(name, 1, unlike=["no connection", *looks], timeout=INTERVAL + TIMEOUT + 4)
             looks.append(name)
     internet.login_page(False)
+    services.disconnect(WIFI)
+    taskbar.expect("disconnected", 1, like="no connection")
+    services.connect(WIFI, strength=90)
 
 
 def configure(compositor, extra=""):
@@ -427,13 +453,13 @@ def check_blinking(taskbar, services, internet, compositor):
     """Nothing answers, and a long timeout leaves time to watch."""
     internet.answers(False)
     configure(compositor, "[network]\ncheck_timeout = 60\n")
-    taskbar.expect_blinking("Wi-Fi, checking", 1, taskbar.seen["Wi-Fi 3"][1])
+    taskbar.expect_blinking("Wi-Fi, checking", 0, taskbar.seen["Wi-Fi 3"][0])
     services.disconnect(WIFI)
     services.connect(ETHERNET)
     taskbar.expect_blinking("wired, checking", 0, taskbar.seen["wired"][0])
     # The check ends as soon as a server answers.
     internet.answers(True)
-    taskbar.expect("wired after a long check", 2, like="wired", timeout=3)
+    taskbar.expect("wired after a long check", 1, like="wired", timeout=3)
 
 
 def check_hotspot(taskbar, services):
@@ -441,56 +467,56 @@ def check_hotspot(taskbar, services):
     services.put(WIFI, f"{NM}.Device.Wireless", ActiveAccessPoint=("o", "/"), Mode=("u", 2))
     services.connections += 1
     deadline = time.monotonic() + 5
-    while len(taskbar.icons()) != 3 and time.monotonic() < deadline:
+    while len(taskbar.icons()) != 2 and time.monotonic() < deadline:
         time.sleep(0.05)
     services.activated(WIFI)
-    active = taskbar.expect("hotspot", 3)
+    active = taskbar.expect("hotspot", 2)
     assert not is_grey(active[0]), "the hotspot is on"
     services.connect(WIFI, state=ACTIVATING, profile="hotspot", primary=False)
     taskbar.expect_blinking("hotspot, starting", 0, active[0])
     # Starting the access point's DHCP server fails.
     services.end(WIFI, state=120, reason=18)
-    taskbar.expect("hotspot, failed", 3, unlike=["hotspot"])
+    taskbar.expect("hotspot, failed", 2, unlike=["hotspot"])
     services.connect(WIFI, profile="hotspot", primary=False)
-    taskbar.expect("hotspot, started again", 3, like="hotspot")
+    taskbar.expect("hotspot, started again", 2, like="hotspot")
     # Turned off by the user.
     services.end(WIFI, state=110, reason=39)
-    taskbar.expect("hotspot, turned off", 2, like="wired")
+    taskbar.expect("hotspot, turned off", 1, like="wired")
     services.connect(WIFI, profile="hotspot", primary=False)
-    taskbar.expect("hotspot, on again", 3, like="hotspot")
+    taskbar.expect("hotspot, on again", 2, like="hotspot")
     # The radio is blocked while it runs.
     services.end(WIFI, state=20, reason=0, after=20)
-    taskbar.expect("hotspot, blocked", 3, like="hotspot, failed")
+    taskbar.expect("hotspot, blocked", 2, like="hotspot, failed")
     services.connect(WIFI, profile="hotspot", primary=False)
     services.disconnect(ETHERNET)
-    offline = taskbar.expect("hotspot without internet access", 3, unlike=["hotspot", "hotspot, failed"])
+    offline = taskbar.expect("hotspot without internet access", 2, unlike=["hotspot", "hotspot, failed"])
     assert same(offline[:1], active[:1]), "a hotspot without internet access is no problem of its own"
     services.connect(ETHERNET)
     services.end(WIFI, state=110, reason=39)
-    taskbar.expect("hotspot, off", 2, like="wired")
+    taskbar.expect("hotspot, off", 1, like="wired")
 
 
 def check_bluetooth(taskbar, services):
     services.run(BLUEZ)
     services.bluetooth("/org/bluez/hci0", "Adapter1", Powered=("b", False))
-    taskbar.expect("Bluetooth off", 3)
+    taskbar.expect("Bluetooth off", 2)
     services.bluetooth("/org/bluez/hci0", "Adapter1", Powered=("b", True))
-    taskbar.expect("Bluetooth on", 3, unlike=["Bluetooth off"])
+    taskbar.expect("Bluetooth on", 2, unlike=["Bluetooth off"])
     for number in (1, 2):
         services.bluetooth(f"/org/bluez/hci0/dev_{number}", "Device1", Connected=("b", False))
     services.bluetooth("/org/bluez/hci0/dev_1", "Device1", Connected=("b", True))
-    taskbar.expect("Bluetooth connected", 3, unlike=["Bluetooth off", "Bluetooth on"])
+    taskbar.expect("Bluetooth connected", 2, unlike=["Bluetooth off", "Bluetooth on"])
     services.bluetooth("/org/bluez/hci0/dev_2", "Device1", Connected=("b", True))
     services.bluetooth("/org/bluez/hci0/dev_1", "Device1", Connected=("b", False))
-    taskbar.expect("another Bluetooth device connected", 3, like="Bluetooth connected")
+    taskbar.expect("another Bluetooth device connected", 2, like="Bluetooth connected")
     services.bluetooth("/org/bluez/hci0/dev_2", "Device1", Connected=("b", False))
-    taskbar.expect("Bluetooth disconnected", 3, like="Bluetooth on")
+    taskbar.expect("Bluetooth disconnected", 2, like="Bluetooth on")
     services.run(NM, up=False)
     taskbar.expect("without NetworkManager", 1)
     services.run(NM)
-    taskbar.expect("NetworkManager is back", 3, like="Bluetooth on")
+    taskbar.expect("NetworkManager is back", 2, like="Bluetooth on")
     services.tell(do="remove", service=BLUEZ, path="/org/bluez/hci0")
-    taskbar.expect("without a Bluetooth adapter", 2, like="wired")
+    taskbar.expect("without a Bluetooth adapter", 1, like="wired")
 
 
 def check_servers(internet, compositor):
@@ -508,14 +534,67 @@ def check_servers(internet, compositor):
     print(f"  servers: asked {len(asked)} of {len(SERVERS)}, then only the configured one every {gaps} s", flush=True)
 
 
-def check_compact(taskbar, services, compositor):
-    services.bluetooth("/org/bluez/hci0", "Adapter1", Powered=("b", True))
+def check_compact(taskbar, compositor):
     configure(compositor, "[experimental]\ncompact_taskbar = true\n")
     compositor.wait_for(
         lambda: any(layer["namespace"] == "floaters-taskbar" and layer["geometry"][3] == 32
                     for layer in compositor.snapshot()["layers"]), "compact taskbar")
     taskbar.height = 32
-    taskbar.expect("compact", 3)
+    taskbar.expect("compact", 2)
+
+
+def lit(before, after):
+    """The first and last column that differ between two images of the bar's end, left of the clock."""
+    width, height = before.size
+    changed = [x for x in range(width - 100)
+               if differs(before.crop((x, 0, x + 1, height)), after.crop((x, 0, x + 1, height)), tolerance=2)]
+    return (changed[0], changed[-1]) if changed else None
+
+
+def check_sections(taskbar, compositor, battery, artifacts):
+    """The sound icons are one control, and the connections with the battery another beside it."""
+    # High enough that no part of the pointer reaches the bar.
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 100.0})
+    battery.set(True, 85, 2)
+    sound = Sound(compositor.runtime, compositor.env, artifacts)
+    try:
+        # The microphone, the speaker, Bluetooth, the network, and the battery with its percentage.
+        deadline = time.monotonic() + 10
+        while len(spans(taskbar.end())) < 5 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        rest = taskbar.end()
+        found = spans(rest)
+        assert len(found) >= 5, f"icons at {found}"
+        screen_width, screen_height = compositor.capture("Headless-1", "sections.png").size
+        left = screen_width - rest.width
+
+        def hover(first, last):
+            """Where the bar lights up with the pointer between two icons, and that middle."""
+            middle = left + (found[first][0] + found[last][1]) / 2
+            compositor.test_input({"type": "motion", "x": middle, "y": screen_height - taskbar.height / 2})
+            # Longer than the highlight's fade and the tooltip's delay.
+            time.sleep(1.2)
+            return lit(rest, taskbar.end()), middle
+
+        def panel():
+            return any(layer["namespace"] == "floaters-sound" for layer in compositor.snapshot()["layers"])
+
+        system, middle = hover(2, len(found) - 1)
+        compositor.capture("Headless-1", "sections-system.png")
+        compositor.click(middle, screen_height - taskbar.height / 2)
+        time.sleep(0.5)
+        assert not panel(), "the connections and the battery open no sound panel"
+        audio, middle = hover(0, 1)
+        compositor.capture("Headless-1", "sections-sound.png")
+        assert audio and audio[0] < found[0][0] and found[1][1] < audio[1] < found[2][0], (audio, found)
+        assert system and found[1][1] < system[0] < found[2][0] and found[-1][1] < system[1], (system, found)
+        assert audio[1] < system[0], f"the highlights {audio} and {system} overlap"
+        compositor.click(middle, screen_height - taskbar.height / 2)
+        compositor.wait_for(panel, "the sound icons open the sound panel")
+        print(f"  sections: sound lights up {audio}, the rest {system}", flush=True)
+    finally:
+        sound.close()
 
 
 def run(binaries, artifacts):
@@ -525,8 +604,10 @@ def run(binaries, artifacts):
     (artifacts / "system").mkdir(exist_ok=True)
     system_bus = start_private_bus(artifacts / "system", runtime, system_env)
     address = system_env["DBUS_SESSION_BUS_ADDRESS"]
-    services = compositor = taskbar = None
+    services = compositor = taskbar = battery = None
     try:
+        battery = Battery(artifacts, address)
+        battery.set(False, 0, 0)
         services = Services(artifacts, address)
         services.manager()
         services.device(ETHERNET, 1)
@@ -546,12 +627,19 @@ def run(binaries, artifacts):
         check_hotspot(taskbar, services)
         check_bluetooth(taskbar, services)
         check_servers(internet, compositor)
-        check_compact(taskbar, services, compositor)
+        services.bluetooth("/org/bluez/hci0", "Adapter1", Powered=("b", True))
+        check_sections(taskbar, compositor, battery, artifacts)
+        battery.set(False, 0, 0)
+        compositor.key(KEY_ESC)
+        compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+        check_compact(taskbar, compositor)
     finally:
         if taskbar:
             taskbar.save()
         if compositor:
             compositor.close()
+        if battery:
+            battery.close()
         for process in (services and services.process, system_bus):
             if process and process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -566,7 +654,7 @@ def run(binaries, artifacts):
 def main():
     parser = arguments.parser(__doc__)
     args = parser.parse_args()
-    arguments.require(parser, "unshare", "ip", "dbus-broker-launch")
+    arguments.require(parser, "unshare", "ip", "dbus-broker-launch", *PROGRAMS)
     if INSIDE not in os.environ:
         os.environ[INSIDE] = "1"
         os.execvp("unshare", ["unshare", "--user", "--map-current-user", "--keep-caps", "--net", sys.executable,

@@ -166,7 +166,7 @@ impl Shell {
             (SurfaceRole::Taskbar(display), A11yTarget::TrayChevron, A11yAction::Click) => {
                 self.toggle_tray_drawer(display, cx);
             }
-            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarStatus, A11yAction::Click) => {
+            (SurfaceRole::Taskbar(display), A11yTarget::TaskbarSound, A11yAction::Click) => {
                 self.toggle_sound_panel(display, false, cx);
             }
             (SurfaceRole::Sound(_), A11yTarget::SoundMute(device), A11yAction::Click) => {

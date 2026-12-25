@@ -467,8 +467,8 @@ impl Shell {
         }
     }
 
-    /// Turns the device whose icon is under the pointer in `display`'s status area, at `slot`.
-    pub(crate) fn status_scrolled(&mut self, display: DisplayId, slot: Rect, scroll: &Scroll) {
+    /// Turns the device whose icon is under the pointer in `display`'s sound section, at `slot`.
+    pub(crate) fn sound_scrolled(&mut self, display: DisplayId, slot: Rect, scroll: &Scroll) {
         let Some(density) = self
             .panels
             .get(&display)
@@ -499,7 +499,7 @@ impl Shell {
             .find(|display| self.panels.contains_key(display))
     }
 
-    /// Opens the panel above `display`'s status area, or closes it when it is open there.
+    /// Opens the panel above `display`'s sound section, or closes it when it is open there.
     /// `keyboard` gives the first slider the keyboard.
     pub(crate) fn toggle_sound_panel(
         &mut self,
@@ -594,7 +594,7 @@ impl Shell {
         }
     }
 
-    /// Lets each taskbar light its status area while the panel is open above it.
+    /// Lets each taskbar light its sound section while the panel is open above it.
     fn refresh_status_tiles(&self, cx: &mut ShellContext<'_>) {
         for panel in self.panels.values() {
             cx.mark_dirty(panel.surface);
@@ -680,7 +680,7 @@ impl Shell {
             Kind::Panel => Device::Sink,
         };
         // A bar too narrow for the status area leaves the popup at the end the area belongs to.
-        let centre = bar.bar.status.map_or_else(
+        let centre = bar.bar.sound.map_or_else(
             || if rtl { 0 } else { work_area.right() },
             |slot| status::icon_centre(&self.status, device, density, slot, rtl),
         );

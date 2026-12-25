@@ -1,4 +1,5 @@
 //! The taskbar.
+use crate::status::Section;
 use floaters_ipc::{TaskbarButton, TaskbarLayout};
 use thornyui::{Direction, Rect};
 
@@ -146,8 +147,10 @@ pub(crate) struct BarLayout {
     pub(crate) tray: Vec<Rect>,
     /// The chevron that opens the tray drawer, when the drawer holds icons.
     pub(crate) chevron: Option<Rect>,
-    /// The status area between the tray and the clock, when it has something to show.
-    pub(crate) status: Option<Rect>,
+    /// The status area's sections between the tray and the clock, each when it has something to
+    /// show: the sound devices, then the connections and the battery.
+    pub(crate) sound: Option<Rect>,
+    pub(crate) system: Option<Rect>,
 }
 
 impl BarLayout {
@@ -158,6 +161,14 @@ impl BarLayout {
             .find(|slot| slot.group == group)
             .map(|slot| slot.rect)
             .or(self.overflow)
+    }
+
+    /// The slot of the status area's `section`.
+    pub(crate) fn section(&self, section: Section) -> Option<Rect> {
+        match section {
+            Section::Sound => self.sound,
+            Section::System => self.system,
+        }
     }
 }
 
@@ -176,8 +187,9 @@ pub(crate) struct BarOptions {
     pub(crate) tray_icons: usize,
     /// Whether tray icons wait in the drawer.
     pub(crate) tray_drawer: bool,
-    /// Width the status area's indicators need; zero leaves the area out.
-    pub(crate) status_width: u32,
+    /// Widths the status area's sections need; zero leaves a section out.
+    pub(crate) sound_width: u32,
+    pub(crate) system_width: u32,
 }
 
 impl Default for BarOptions {
@@ -188,7 +200,8 @@ impl Default for BarOptions {
             density: BarDensity::Regular,
             tray_icons: 0,
             tray_drawer: false,
-            status_width: 0,
+            sound_width: 0,
+            system_width: 0,
         }
     }
 }
@@ -240,38 +253,42 @@ fn mirror_bar(layout: BarLayout, width: u32) -> BarLayout {
             .map(|rect| rect.mirrored(width))
             .collect(),
         chevron: mirror(layout.chevron),
-        status: mirror(layout.status),
+        sound: mirror(layout.sound),
+        system: mirror(layout.system),
     }
 }
 
-/// The status area, the pinned tray icons and the drawer's chevron, from the clock toward the
-/// bar's start: all hidden with the clock.
-fn end_controls(
-    width: u32,
-    clock: Option<Rect>,
-    options: BarOptions,
-) -> (Option<Rect>, Vec<Rect>, Option<Rect>) {
+/// The controls between the application buttons and the clock.
+struct EndControls {
+    chevron: Option<Rect>,
+    tray: Vec<Rect>,
+    sound: Option<Rect>,
+    system: Option<Rect>,
+}
+
+/// Places the system section, the sound section, the pinned tray icons and the drawer's chevron,
+/// from the clock toward the bar's start: all hidden with the clock.
+fn end_controls(width: u32, clock: Option<Rect>, options: BarOptions) -> EndControls {
     let BarOptions {
         density,
         tray_icons,
         tray_drawer,
-        status_width,
+        sound_width,
+        system_width,
         ..
     } = options;
     let bar_height = density.height();
-    // The status area shows with the clock while it takes at most a third of the bar.
-    let status = clock
-        .filter(|_| status_width > 0 && status_width <= width / 3)
-        .map(|clock| {
-            slot(
-                clock.x.saturating_sub(status_width),
-                status_width,
-                bar_height,
-            )
-        });
+    // The status area shows with the clock while its sections take at most a third of the bar.
+    let status_shown = sound_width.saturating_add(system_width) <= width / 3;
+    let before = |end: Option<Rect>, section: u32| {
+        end.filter(|_| status_shown && section > 0)
+            .map(|end| slot(end.x.saturating_sub(section), section, bar_height))
+    };
+    let system = before(clock, system_width);
+    let sound = before(system.or(clock), sound_width);
     // The tray shows with the clock, and takes at most a third of what the clock and status
     // area leave.
-    let end = status.or(clock);
+    let end = sound.or(system).or(clock);
     let (tray, chevron) = end.map_or((Vec::new(), None), |end| {
         let side = density.tray_slot();
         let budget = end.x / 3;
@@ -287,7 +304,12 @@ fn end_controls(
             .collect();
         (tray, chevron)
     });
-    (status, tray, chevron)
+    EndControls {
+        chevron,
+        tray,
+        sound,
+        system,
+    }
 }
 
 fn bar_layout_left_to_right(width: u32, group_count: usize, options: BarOptions) -> BarLayout {
@@ -319,10 +341,16 @@ fn bar_layout_left_to_right(width: u32, group_count: usize, options: BarOptions)
         (Some(start), None) => start.right() + gap,
         (None, None) => 0,
     };
-    let (status, tray, chevron) = end_controls(width, clock, options);
+    let EndControls {
+        chevron,
+        tray,
+        sound,
+        system,
+    } = end_controls(width, clock, options);
     let tray_left = chevron
         .or_else(|| tray.first().copied())
-        .or(status)
+        .or(sound)
+        .or(system)
         .map(|rect| rect.x);
     let apps_right = match (&clock, tray_left) {
         (_, Some(left)) => left.saturating_sub(gap),
@@ -375,7 +403,8 @@ fn bar_layout_left_to_right(width: u32, group_count: usize, options: BarOptions)
         desktop,
         tray,
         chevron,
-        status,
+        sound,
+        system,
     }
 }
 
