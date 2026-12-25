@@ -13,13 +13,13 @@
 //! A third worker owns `shell.toml`: it saves the newest preferences atomically and watches the
 //! file for user edits, sending a valid new state or a notice that keeps the last valid one.
 //!
-//! The full shell also runs the notification area's D-Bus host and the status area's battery and
-//! volume watchers, each on a thread of its own.
+//! The full shell also runs the notification area's D-Bus host and the status area's battery,
+//! volume, network and Bluetooth watchers, each on a thread of its own.
 use crate::{
-    model::preferences::{self, FileStamp, Preferences},
+    model::preferences::{self, FileStamp, NetworkCheck, Preferences},
     runtime::ipc::{self, Watch, WatchEvent},
     status::{
-        self,
+        self, StatusEvent,
         audio::{self, AudioRequest, AudioRequests},
     },
     tray::{self, TrayEvent, TrayRequest},
@@ -132,7 +132,7 @@ pub(crate) enum Event {
     /// The notification area changed.
     Tray(TrayEvent),
     /// A status indicator changed.
-    Status(status::StatusEvent),
+    Status(StatusEvent),
     /// The compositor IPC failed in a way the shell cannot recover from.
     Fatal(Error),
 }
@@ -142,10 +142,15 @@ pub(crate) struct Requests {
     queue: SyncSender<Request>,
     /// Holds only the newest unsaved preferences text.
     saves: Latest<String>,
-    /// The notification area's requests; `None` when the shell runs without one.
-    tray: Option<async_channel::Sender<TrayRequest>>,
-    /// The audio server's requests; `None` when the shell runs without a status area.
-    audio: Option<AudioRequests>,
+    /// `None` when the shell runs without a taskbar.
+    desktop: Option<DesktopRequests>,
+}
+
+/// The way to the workers of the notification and status areas.
+struct DesktopRequests {
+    tray: async_channel::Sender<TrayRequest>,
+    audio: AudioRequests,
+    network: async_channel::Sender<NetworkCheck>,
 }
 
 impl Requests {
@@ -164,15 +169,23 @@ impl Requests {
     /// Queues `request` for the notification area. A full queue drops it: tray requests are
     /// clicks, and a click the tray is too busy for is better lost than late.
     pub(crate) fn tray(&self, request: TrayRequest) {
-        if let Some(tray) = &self.tray {
-            let _ = tray.try_send(request);
+        if let Some(desktop) = &self.desktop {
+            let _ = desktop.tray.try_send(request);
         }
     }
 
     /// Queues `request` for the audio server. A full queue drops it, as for the tray.
     /// Returns the queued request's serial.
     pub(crate) fn audio(&self, request: AudioRequest) -> Option<u64> {
-        self.audio.as_ref()?.send(request)
+        self.desktop.as_ref()?.audio.send(request)
+    }
+
+    /// Changes how the network watcher checks for internet access.
+    pub(crate) fn check_network(&self, check: NetworkCheck) {
+        if let Some(desktop) = &self.desktop {
+            // Replaces settings not yet read. Fails only once the watcher has stopped.
+            let _ = desktop.network.force_send(check);
+        }
     }
 }
 
@@ -204,15 +217,15 @@ pub(crate) struct Service {
 }
 
 impl Service {
-    /// Starts the workers; `desktop` adds the notification area, battery and volume threads of
-    /// the full shell.
+    /// Starts the workers; `desktop` adds the notification area and status threads of the full
+    /// shell, which check for internet access as it says.
     ///
     /// # Errors
     /// Returns an error when the OS refuses to create a worker thread or the audio queue.
     pub(crate) fn start(
         socket: PathBuf,
         preferences_path: Option<PathBuf>,
-        desktop: bool,
+        desktop: Option<NetworkCheck>,
         ping: &Ping,
     ) -> anyhow::Result<(Self, Requests, ServiceChannels)> {
         let (request_sender, request_receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
@@ -226,46 +239,13 @@ impl Service {
             ping: Some(ping.clone()),
         };
         let settings_events = event_sender.clone();
-        let tray_events = event_sender.clone();
-        let power_events = event_sender.clone();
-        let audio_events = event_sender.clone();
         let mut service = Self {
             stop: Arc::clone(&stop),
-            threads: Vec::with_capacity(6),
+            threads: Vec::with_capacity(8),
         };
-        let (mut tray, mut audio) = (None, None);
-        if desktop {
-            let (sender, receiver) = async_channel::bounded(REQUEST_CAPACITY);
-            tray = Some(sender);
-            service.spawn("shell-tray", {
-                let stop = Arc::clone(&stop);
-                move || {
-                    tray::host::run(
-                        |event| tray_events.send(Event::Tray(event)),
-                        &receiver,
-                        &stop,
-                    );
-                }
-            })?;
-            service.spawn("shell-power", {
-                let stop = Arc::clone(&stop);
-                move || {
-                    status::power::run(|event| power_events.send(Event::Status(event)), &stop);
-                }
-            })?;
-            let (sender, inbox) = audio::channel()?;
-            audio = Some(sender);
-            service.spawn("shell-audio", {
-                let stop = Arc::clone(&stop);
-                move || {
-                    audio::run(
-                        |event| audio_events.send(Event::Status(event)),
-                        &inbox,
-                        &stop,
-                    );
-                }
-            })?;
-        }
+        let desktop = desktop
+            .map(|check| service.start_desktop(check, &event_sender))
+            .transpose()?;
         service.spawn("shell-requests", {
             let socket = socket.clone();
             let stop = Arc::clone(&stop);
@@ -298,11 +278,58 @@ impl Service {
             Requests {
                 queue: request_sender,
                 saves,
-                tray,
-                audio,
+                desktop,
             },
             ServiceChannels { snapshots, events },
         ))
+    }
+
+    /// Starts the notification area and the status area's workers.
+    fn start_desktop(
+        &mut self,
+        check: NetworkCheck,
+        events: &Events,
+    ) -> std::io::Result<DesktopRequests> {
+        let (tray, tray_inbox) = async_channel::bounded(REQUEST_CAPACITY);
+        let (audio, audio_inbox) = audio::channel()?;
+        let (network, network_inbox) = async_channel::bounded(1);
+        let stop = Arc::clone(&self.stop);
+        let sender = events.clone();
+        self.spawn("shell-tray", move || {
+            tray::host::run(|event| sender.send(Event::Tray(event)), &tray_inbox, &stop);
+        })?;
+        self.spawn_status("shell-power", events, |send, stop| {
+            status::power::run(send, stop);
+        })?;
+        self.spawn_status("shell-network", events, move |send, stop| {
+            status::network::run(send, check, &network_inbox, stop);
+        })?;
+        self.spawn_status("shell-bluetooth", events, |send, stop| {
+            status::bluetooth::run(send, stop);
+        })?;
+        self.spawn_status("shell-audio", events, move |send, stop| {
+            audio::run(send, &audio_inbox, stop);
+        })?;
+        Ok(DesktopRequests {
+            tray,
+            audio,
+            network,
+        })
+    }
+
+    /// Runs `follow`, which reports an indicator's changes until the flag it gets is set, on a
+    /// thread this service joins.
+    fn spawn_status(
+        &mut self,
+        name: &str,
+        events: &Events,
+        follow: impl FnOnce(&dyn Fn(StatusEvent), &AtomicBool) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let events = events.clone();
+        let stop = Arc::clone(&self.stop);
+        self.spawn(name, move || {
+            follow(&|event| events.send(Event::Status(event)), &stop);
+        })
     }
 
     /// Runs `body` on a thread this service joins.

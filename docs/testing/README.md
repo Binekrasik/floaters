@@ -31,7 +31,7 @@ rustc --edition 2021 --test vendor/smithay-0.7.0/src/backend/drm/compositor/curs
 
 ## Smoke test scripts
 
-Smoke scripts run Floaters in an isolated headless session (either `--backend headless` directly on a Vulkan render node, or nested inside headless `cage` with `WLR_RENDERER=vulkan`). Every script starts a private D-Bus session bus via `dbus-broker-launch` so test shells, the warden, and activation environment updates never touch your live desktop session.
+Smoke scripts run Floaters in an isolated headless session (either `--backend headless` directly on a Vulkan render node, or nested inside headless `cage` with `WLR_RENDERER=vulkan`). Every script starts a private D-Bus session bus via `dbus-broker-launch` so test shells, the warden, and activation environment updates never touch your live desktop session. The system bus address points nowhere unless a script starts one of its own, so the machine's network, Bluetooth and battery don't change the taskbar.
 
 Build the release binaries first:
 
@@ -69,6 +69,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/outputs/lid.py` | A simulated laptop's screen following its lid: docked, alone, closed before startup, with settings saved or a trial running meanwhile, and forged signals | Vulkan render node, `dbus-broker-launch`, GI |
 | `tests/smoke/outputs/output_scale.py` | Headless fractional scaling: refused fractional-pixel scales, scaled layout and capture size, `wp_fractional_scale_v1` / `wl_surface.enter` traffic, a client buffer drawn 1:1, an X11 client's outputs, DPI, 1:1 drawing and pointer input, and the shell on a scaled output; `--scale` picks the scale (default 1.5) | Vulkan render node, Xwayland, `xprop`, Pillow, GTK 3 |
 | `tests/smoke/shell/battery.py` | Taskbar battery indicator at regular and compact heights against a fake UPower and power profile service on a private system bus: placement, charge and profile changes, removal | Vulkan render node, `dbus-broker-launch`, GI, Pillow |
+| `tests/smoke/shell/network.py` | Taskbar network, Wi-Fi, hotspot and Bluetooth indicators in every state, how their dots blink, login pages, and the servers, interval and timeout of the internet check, against a fake NetworkManager and BlueZ on a private system bus; runs in a network namespace that owns the servers' addresses | Vulkan render node, `unshare` with user namespaces, `ip`, `dbus-broker-launch`, GI, Pillow |
 | `tests/smoke/shell/sound.py` | Volume and microphone indicators, volume keys, volume slider, sound panel, server restart, against a private PipeWire with null devices | Vulkan render node, `dbus-broker-launch`, `pipewire`, `wireplumber`, `pipewire-pulse`, `pactl`, Pillow |
 | `tests/smoke/outputs/display_settings.py` | `floaters-display-settings` UI staging, layout drag, and apply flow | Vulkan render node, Pillow |
 | `tests/smoke/capture/screenshot.py` | Region/output capture, PNG and clipboard equality, popup preservation, open-file limit warning | Pillow, `wl-clipboard` |

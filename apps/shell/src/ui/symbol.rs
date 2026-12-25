@@ -9,7 +9,9 @@
 use crate::ui::icons;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use thornyui::{Icon, Image, geometry::coordinate};
-use tiny_skia::{FillRule, Mask, Path, PathBuilder, PathSegment, Point, Transform};
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Mask, Path, PathBuilder, PathSegment, Point, Stroke, Transform,
+};
 
 /// The battery symbols' natural size in logical pixels.
 pub(crate) const BATTERY: (f32, f32) = (17.6, 9.0);
@@ -25,6 +27,9 @@ const CROWDED_SPILL: f32 = 0.25;
 
 /// The corner radius of a partly filled battery's level, in logical pixels.
 const LEVEL_RADIUS: f32 = 0.75;
+
+/// The empty space around a sign, in logical pixels.
+const SIGN_MARGIN: f32 = 1.0;
 
 /// Masks each cache holds before it starts over.
 const CACHED: usize = 256;
@@ -47,37 +52,95 @@ struct Edge {
 type Edges = Vec<Edge>;
 
 thread_local! {
-    /// Masks by icon and side.
-    static ICONS: Cache<(&'static str, u32)> = RefCell::new(HashMap::new());
+    /// Masks by icon, side and whether the dots show.
+    static ICONS: Cache<(&'static str, u32, bool)> = RefCell::new(HashMap::new());
     static BATTERIES: Cache<BatteryKey> = RefCell::new(HashMap::new());
 }
 
 /// `icon`'s mask, `side` physical pixels square, or `None` when it isn't one of the shell's icons
 /// or its SVG does not parse.
 pub(crate) fn icon(icon: Icon, side: u32) -> Option<Arc<Image>> {
-    cached(&ICONS, (icon.name(), side), || {
-        let shapes = shapes(icons::svg(icon)?)?;
-        let scale = coordinate(side) / 16.0;
-        let body = shapes.iter().filter(|shape| shape.part != Part::Badge);
-        let body = Fit::centred(body.map(|shape| &shape.path), scale);
-        let mut mask = Mask::new(side, side)?;
-        for shape in &shapes {
-            // Badges don't affect the body or each other, so what two icons share looks the same in
-            // both. They follow the body's rows to stay level with it.
-            let badge = (shape.part == Part::Badge).then(|| Fit {
-                x: Fit::centred(std::iter::once(&shape.path), scale).x,
-                y: body.y.clone(),
-            });
-            let fit = badge.as_ref().unwrap_or(&body);
-            mask.fill_path(
-                &fit.apply(&shape.path)?,
-                shape.rule,
-                true,
-                Transform::identity(),
-            );
-        }
-        white(&mask, false)
+    cached(&ICONS, (icon.name(), side, true), || {
+        icon_mask(&shapes(icons::svg(icon)?)?, side)
     })
+}
+
+/// [`icon`] without its dots, for the half of a blink that hides them. Everything else is in the
+/// same pixels.
+pub(crate) fn icon_without_dots(icon: Icon, side: u32) -> Option<Arc<Image>> {
+    cached(&ICONS, (icon.name(), side, false), || {
+        let mut shapes = shapes(icons::svg(icon)?)?;
+        for shape in &mut shapes {
+            if shape.part == Part::Dot {
+                shape.opacity = 0.0;
+            }
+        }
+        icon_mask(&shapes, side)
+    })
+}
+
+fn icon_mask(shapes: &[Shape], side: u32) -> Option<Image> {
+    let scale = coordinate(side) / 16.0;
+    let body = shapes.iter().filter(|shape| shape.part.shapes_body());
+    let body = Fit::centred(body.map(|shape| &shape.path), scale);
+    let mut mask = Mask::new(side, side)?;
+    for shape in shapes {
+        // Badges and signs don't affect the body or each other, so what two icons share looks the
+        // same in both. A badge follows the body's rows to stay level with it.
+        let own = || Fit::centred(std::iter::once(&shape.path), scale);
+        let path = match shape.part {
+            Part::Badge => Fit {
+                x: own().x,
+                y: body.y.clone(),
+            }
+            .apply(&shape.path)?,
+            Part::Sign => own().apply(&shape.path)?,
+            Part::Body | Part::Level | Part::Dot => body.apply(&shape.path)?,
+        };
+        if shape.part == Part::Sign {
+            clear_around(&mut mask, &path, SIGN_MARGIN * scale)?;
+        }
+        fill(&mut mask, &path, shape.rule, shape.opacity)?;
+    }
+    white(&mask, false)
+}
+
+/// Adds `path` to `mask` at `opacity`.
+fn fill(mask: &mut Mask, path: &Path, rule: FillRule, opacity: f32) -> Option<()> {
+    if opacity >= 1.0 {
+        mask.fill_path(path, rule, true, Transform::identity());
+        return Some(());
+    }
+    let mut faint = Mask::new(mask.width(), mask.height())?;
+    faint.fill_path(path, rule, true, Transform::identity());
+    for (drawn, &alpha) in mask.data_mut().iter_mut().zip(faint.data()) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "at most 255 and not negative"
+        )]
+        let alpha = (f32::from(alpha) * opacity.max(0.0)).round() as u8;
+        *drawn = (*drawn).max(alpha);
+    }
+    Some(())
+}
+
+/// Empties `mask` under `path` and `margin` pixels around it.
+fn clear_around(mask: &mut Mask, path: &Path, margin: f32) -> Option<()> {
+    let outline = Stroke {
+        width: margin * 2.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let mut cleared = Mask::new(mask.width(), mask.height())?;
+    for area in [&path.stroke(&outline, 1.0)?, path] {
+        cleared.fill_path(area, FillRule::Winding, true, Transform::identity());
+    }
+    for (drawn, &cleared) in mask.data_mut().iter_mut().zip(cleared.data()) {
+        *drawn = (*drawn).min(255 - cleared);
+    }
+    Some(())
 }
 
 /// The battery symbol `icon` filled to `percent`, `height` logical pixels tall at `scale`. The
@@ -138,7 +201,7 @@ fn battery_mask(shapes: &[Shape], percent: u8, target_height: f32, scale: f32) -
         .iter()
         .map(|shape| match shape.part {
             Part::Badge => badge.apply(&shape.path),
-            Part::Body | Part::Level => fit.apply(&shape.path),
+            Part::Body | Part::Level | Part::Dot | Part::Sign => fit.apply(&shape.path),
         })
         .collect::<Option<Vec<Path>>>()?;
     let width = paths
@@ -235,6 +298,21 @@ enum Part {
     /// `badge` or `badge-outer`: a sign beside the body that names its state, such as a battery's
     /// bolt or a speaker's waves.
     Badge,
+    /// `dot`: dots that blink while something is under way. They shape the body even while hidden.
+    Dot,
+    /// `sign`: a mark over the body's corner, such as an exclamation mark, with
+    /// [`SIGN_MARGIN`] of empty space around it.
+    Sign,
+}
+
+impl Part {
+    /// Whether the part takes part in fitting the body to the pixel grid.
+    fn shapes_body(self) -> bool {
+        match self {
+            Self::Body | Self::Level | Self::Dot => true,
+            Self::Badge | Self::Sign => false,
+        }
+    }
 }
 
 /// A filled path in logical pixels.
@@ -242,6 +320,7 @@ struct Shape {
     path: Path,
     rule: FillRule,
     part: Part,
+    opacity: f32,
 }
 
 /// The filled paths of an SVG, or `None` when it does not parse.
@@ -269,8 +348,11 @@ fn collect(group: &usvg::Group, shapes: &mut Vec<Shape>) -> Option<()> {
                     part: match path.id() {
                         "level" => Part::Level,
                         "badge" | "badge-outer" => Part::Badge,
+                        "dot" => Part::Dot,
+                        "sign" => Part::Sign,
                         _ => Part::Body,
                     },
+                    opacity: fill.opacity().get(),
                 });
             }
             _ => {}
@@ -681,5 +763,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hiding_the_dots_changes_nothing_else() {
+        for side in [15, 16, 18, 19, 20, 24, 32] {
+            for blinking in [
+                icons::ETHERNET,
+                icons::WIFI_1,
+                icons::WIFI_2,
+                icons::WIFI_3,
+                icons::HOTSPOT,
+            ] {
+                let lit = icon(blinking, side).expect("a bundled symbol");
+                let hidden = icon_without_dots(blinking, side).expect("a bundled symbol");
+                let (mut gone, mut kept) = (0, 0);
+                for (x, y) in (0..side).flat_map(|y| (0..side).map(move |x| (x, y))) {
+                    match (alpha(&lit, x, y), alpha(&hidden, x, y)) {
+                        (lit, hidden) if lit == hidden => kept += u32::from(lit > 0),
+                        (lit, hidden) => {
+                            assert!(hidden < lit, "{}: {side}", blinking.name());
+                            gone += 1;
+                        }
+                    }
+                }
+                assert!(gone > 0 && kept > gone, "{}: {side}", blinking.name());
+            }
+        }
+    }
+
+    #[test]
+    fn signs_stand_clear_of_an_otherwise_unchanged_body() {
+        for side in [16, 19, 24, 32] {
+            for (plain, signed) in [
+                (icons::WIFI_1, icons::WIFI_1_ALERT),
+                (icons::WIFI_2, icons::WIFI_2_QUESTION),
+                (icons::WIFI_3, icons::WIFI_3_ALERT),
+            ] {
+                let plain = icon(plain, side).expect("a bundled symbol");
+                let signed = icon(signed, side).expect("a bundled symbol");
+                for x in 0..side / 2 {
+                    assert_eq!(column(&plain, x), column(&signed, x), "{side}: {x}");
+                }
+                let bottom_right = |mask: &Image| -> u32 {
+                    (side * 3 / 4..side)
+                        .flat_map(|x| (side * 3 / 4..side).map(move |y| (x, y)))
+                        .map(|(x, y)| u32::from(alpha(mask, x, y)))
+                        .sum()
+                };
+                assert_eq!(bottom_right(&plain), 0, "{side}");
+                assert!(bottom_right(&signed) > 0, "{side}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_weaker_signal_leaves_the_bars_it_lacks_faint() {
+        let ink = |of| -> u32 {
+            let mask = icon(of, 32).expect("a bundled symbol");
+            (0..32).flat_map(|x| column(&mask, x)).map(u32::from).sum()
+        };
+        let strengths = [icons::WIFI_1, icons::WIFI_2, icons::WIFI_3].map(ink);
+        assert!(strengths.is_sorted_by(|a, b| a < b), "{strengths:?}");
     }
 }

@@ -4,15 +4,27 @@
 //! caps and joins. Axis-aligned strokes sit on half units, so they cover whole pixels at 16
 //! logical pixels and scale 1 or 2.
 //!
-//! The speaker, microphone and battery are Material Symbols Rounded (Apache License 2.0,
+//! The status area's icons are Material Symbols Rounded (Apache License 2.0,
 //! `assets/icons/LICENSE-material-symbols.txt`), instances of the variable font at optical size 20.
 //! Each has the weight that makes its strokes about 1.3 units wide at the size it is drawn: 350
-//! for the speaker, 400 for the microphone and 325 for the battery. The speaker has the same
-//! cone at every volume, with the waves and the cross as separate badges, the microphone uses a wider view box so its height matches the
-//! speaker and text, and a battery is 17.6 by 9 units with its paths split into the body, `level`
-//! and `badge`. The performance badge is `keyboard_double_arrow_up` at weight 700, reduced to fit
-//! the end of a shortened battery. Both the taskbar and the sound popups draw them through
-//! [`crate::ui::symbol`], which keeps them sharp at any scale.
+//! for the speaker, 400 for the microphone, 325 for the battery, 100 for Wi-Fi, 400 for the
+//! hotspot and 450 for the other network and Bluetooth icons. The view boxes make the icons about as tall as the
+//! microphone, or as wide as the speaker with both waves.
+//!
+//! Path ids tell [`crate::ui::symbol`], which keeps the icons sharp at any scale in the taskbar and
+//! the sound popups, what a path is for:
+//!
+//! - The speaker has the same cone at every volume, with the waves and the cross as `badge`s.
+//! - A battery is 17.6 by 9 units with its paths split into the body, `level` and `badge`. The
+//!   performance badge is `keyboard_double_arrow_up` at weight 700, reduced to fit the end of a
+//!   shortened battery.
+//! - The `dot`s of the wired, Wi-Fi and hotspot icons blink.
+//! - A `sign` is the exclamation mark of `wifi_tethering_error` or the question mark of
+//!   `globe_2_question` in the bottom right corner. It clears the body around it, so the body is
+//!   the same with and without one.
+//!
+//! Wi-Fi is `android_wifi_3_bar`, whose bars are the dot and two arcs. The symbols have no fewer
+//! bars, so the bars a weaker signal lacks are faint instead.
 use thornyui::Icon;
 
 macro_rules! icons {
@@ -88,6 +100,42 @@ icons! {
     BATTERY_SAVER = "battery-saver";
     /// A battery in the performance profile: two chevrons pointing up.
     BATTERY_PERFORMANCE = "battery-performance";
+    /// No network connection: a crossed out globe.
+    NETWORK_NONE = "network-none";
+    /// A wired connection.
+    ETHERNET = "ethernet";
+    /// A wired connection without internet access.
+    ETHERNET_ALERT = "ethernet-alert";
+    /// A wired connection behind a login page.
+    ETHERNET_QUESTION = "ethernet-question";
+    /// Wi-Fi with a weak signal.
+    WIFI_1 = "wifi-1";
+    /// Weak Wi-Fi without internet access.
+    WIFI_1_ALERT = "wifi-1-alert";
+    /// Weak Wi-Fi behind a login page.
+    WIFI_1_QUESTION = "wifi-1-question";
+    /// Wi-Fi with a fair signal.
+    WIFI_2 = "wifi-2";
+    /// Fair Wi-Fi without internet access.
+    WIFI_2_ALERT = "wifi-2-alert";
+    /// Fair Wi-Fi behind a login page.
+    WIFI_2_QUESTION = "wifi-2-question";
+    /// Wi-Fi with a good signal.
+    WIFI_3 = "wifi-3";
+    /// Good Wi-Fi without internet access.
+    WIFI_3_ALERT = "wifi-3-alert";
+    /// Good Wi-Fi behind a login page.
+    WIFI_3_QUESTION = "wifi-3-question";
+    /// A hotspot.
+    HOTSPOT = "hotspot";
+    /// A hotspot that failed or is blocked.
+    HOTSPOT_ALERT = "hotspot-alert";
+    /// Bluetooth that is off.
+    BLUETOOTH_OFF = "bluetooth-off";
+    /// Bluetooth without a connected device.
+    BLUETOOTH = "bluetooth";
+    /// Bluetooth with a connected device.
+    BLUETOOTH_CONNECTED = "bluetooth-connected";
 }
 
 /// `icon`'s SVG, when it is one of the shell's icons.

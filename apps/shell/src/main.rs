@@ -81,8 +81,8 @@ fn main() -> Result<()> {
             },
         );
     let (ping, ping_source) = make_ping().context("create event loop wakeup")?;
-    let (service, requests, channels) =
-        Service::start(socket, settings_path, mode == Mode::Full, &ping)?;
+    let desktop = (mode == Mode::Full).then(|| initial_preferences.network_check.clone());
+    let (service, requests, channels) = Service::start(socket, settings_path, desktop, &ping)?;
     let shell = Shell::new(snapshot, requests, mode, initial_preferences);
     let outcome = runtime::run(shell, channels, ping, ping_source);
     drop(service);

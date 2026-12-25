@@ -1,12 +1,16 @@
-//! The status area between the notification area and the clock: the microphone, the volume and
-//! the battery.
+//! The status area between the notification area and the clock: the hotspot, Bluetooth, the wired
+//! network, Wi-Fi, the microphone, the volume and the battery.
 //!
 //! [`Status`] holds what the indicators show. Worker threads report changes as
-//! [`StatusEvent`]s; [`power`] follows `UPower`'s display device and the power profile, and
+//! [`StatusEvent`]s; [`network`] follows the connections and their internet access, [`bluetooth`]
+//! the Bluetooth hardware, [`power`] `UPower`'s display device and the power profile, and
 //! [`audio`] the default sound devices. The taskbar gives the area one slot, [`measure_width`]
 //! wide, and draws it with [`paint`]. It hides when no indicator has anything to show. The slot
 //! highlights and takes the pointer as one control.
 pub(crate) mod audio;
+pub(crate) mod bluetooth;
+mod bus;
+pub(crate) mod network;
 pub(crate) mod power;
 
 use crate::{
@@ -14,12 +18,24 @@ use crate::{
     ui::{icons, layout::BarDensity, squish::squished},
 };
 use audio::{AudioEvent, Device, Level};
-use std::{cell::RefCell, collections::HashMap};
+use bluetooth::Bluetooth;
+use network::{Access, Hotspot, Medium, Network, Signal, Uplink, Wifi};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use thornyui::{
     Bounds, FontWeight, Icon, Rgba, Scene, TextSystem, Theme,
     geometry::coordinate,
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL},
 };
+
+/// How long the dots of a blinking icon show, and then hide.
+const BLINK: Duration = Duration::from_millis(500);
+
+/// How opaque the icon of a connection that isn't in use is.
+const UNUSED_OPACITY: f32 = 0.4;
 
 /// What the battery reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +86,10 @@ pub(crate) enum StatusEvent {
     Battery(Option<Battery>),
     /// A default sound device changed.
     Audio(AudioEvent),
+    /// The network changed, or `None` when nothing manages it.
+    Network(Option<Network>),
+    /// Bluetooth changed, or `None` when there is no hardware for it.
+    Bluetooth(Option<Bluetooth>),
 }
 
 /// What the status area shows.
@@ -80,6 +100,10 @@ pub(crate) struct Status {
     pub(crate) volume: Option<Level>,
     /// The microphone's volume, or `None` without a microphone.
     pub(crate) microphone: Option<Level>,
+    pub(crate) network: Option<Network>,
+    pub(crate) bluetooth: Option<Bluetooth>,
+    /// When the icons that blink began to; they blink together.
+    blinking_since: Option<Instant>,
     /// The last volume request for the output and the microphone; older readings are stale.
     volume_serial: u64,
     microphone_serial: u64,
@@ -110,7 +134,32 @@ impl Status {
                 *shown = level;
                 changed
             }
+            StatusEvent::Network(network) => {
+                let changed = self.network != network;
+                self.network = network;
+                let blinks = self.indicators().iter().any(|indicator| indicator.blinks);
+                self.blinking_since =
+                    blinks.then(|| self.blinking_since.unwrap_or_else(Instant::now));
+                changed
+            }
+            StatusEvent::Bluetooth(bluetooth) => {
+                let changed = self.bluetooth != bluetooth;
+                self.bluetooth = bluetooth;
+                changed
+            }
         }
+    }
+
+    /// Whether blinking dots are hidden at `now` and when that changes, or `None` while nothing
+    /// blinks.
+    pub(crate) fn blink(&self, now: Instant) -> Option<Blink> {
+        let since = self.blinking_since?;
+        let halves = now.saturating_duration_since(since).as_millis() / BLINK.as_millis();
+        let halves = u32::try_from(halves).unwrap_or(u32::MAX - 1);
+        Some(Blink {
+            hidden: halves % 2 == 1,
+            next: since + BLINK * (halves + 1),
+        })
     }
 
     fn device(&mut self, device: Device) -> (&mut Option<Level>, &mut u64) {
@@ -137,7 +186,26 @@ impl Status {
 
     /// The tooltip, which also serves as the accessible value: "Volume 40% · Charging, 85%".
     pub(crate) fn describe(&self, strings: &Strings) -> Option<String> {
+        let hotspot = self.network.and_then(|network| network.hotspot);
         let parts: Vec<String> = [
+            hotspot.map(|hotspot| {
+                match hotspot {
+                    Hotspot::Starting => &strings.hotspot_starting,
+                    Hotspot::Active => &strings.hotspot_active,
+                    Hotspot::Failed => &strings.hotspot_failed,
+                }
+                .clone()
+            }),
+            self.bluetooth.map(|bluetooth| {
+                match bluetooth {
+                    Bluetooth::Off => &strings.bluetooth_off,
+                    Bluetooth::On => &strings.bluetooth_on,
+                    Bluetooth::Connected => &strings.bluetooth_connected,
+                }
+                .clone()
+            }),
+            self.network
+                .map(|network| describe_connection(strings, network.connection)),
             self.microphone.map(|level| {
                 describe_level(
                     strings,
@@ -175,13 +243,156 @@ impl Status {
         Some(format!("{charge} · {profile}"))
     }
 
-    /// The sound devices' icons in reading order.
-    fn icons(&self) -> impl Iterator<Item = Icon> {
-        self.microphone
-            .map(microphone_icon)
+    /// The icons before the battery in reading order.
+    fn indicators(&self) -> Vec<Indicator> {
+        let hotspot = self.network.and_then(|network| network.hotspot);
+        let wired = self
+            .network
+            .map(|network| wired_indicator(network.connection));
+        let wifi = self
+            .network
+            .and_then(|network| Some(wifi_indicator(network.wifi?, network.connection)));
+        hotspot
+            .map(hotspot_indicator)
             .into_iter()
-            .chain(self.volume.map(volume_icon))
+            .chain(self.bluetooth.map(bluetooth_indicator))
+            .chain(wired)
+            .chain(wifi)
+            .chain(self.microphone.map(|level| Indicator {
+                device: Some(Device::Source),
+                ..Indicator::new(microphone_icon(level))
+            }))
+            .chain(self.volume.map(|level| Indicator {
+                device: Some(Device::Sink),
+                ..Indicator::new(volume_icon(level))
+            }))
+            .collect()
     }
+}
+
+/// Where a blink is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Blink {
+    /// Whether the dots are hidden.
+    hidden: bool,
+    /// When that changes.
+    pub(crate) next: Instant,
+}
+
+/// One icon of the status area.
+#[derive(Clone, Copy)]
+struct Indicator {
+    icon: Icon,
+    /// The sound device it stands for, if any.
+    device: Option<Device>,
+    /// Whether it is greyed out, as a connection that isn't in use.
+    unused: bool,
+    /// Whether its dots blink.
+    blinks: bool,
+}
+
+impl Indicator {
+    fn new(icon: Icon) -> Self {
+        Self {
+            icon,
+            device: None,
+            unused: false,
+            blinks: false,
+        }
+    }
+}
+
+fn hotspot_indicator(hotspot: Hotspot) -> Indicator {
+    Indicator {
+        blinks: hotspot == Hotspot::Starting,
+        ..Indicator::new(match hotspot {
+            Hotspot::Starting | Hotspot::Active => icons::HOTSPOT,
+            Hotspot::Failed => icons::HOTSPOT_ALERT,
+        })
+    }
+}
+
+fn bluetooth_indicator(bluetooth: Bluetooth) -> Indicator {
+    Indicator::new(match bluetooth {
+        Bluetooth::Off => icons::BLUETOOTH_OFF,
+        Bluetooth::On => icons::BLUETOOTH,
+        Bluetooth::Connected => icons::BLUETOOTH_CONNECTED,
+    })
+}
+
+/// The wired network's icon, which also tells when there is no connection at all.
+fn wired_indicator(connection: Option<Uplink>) -> Indicator {
+    match connection {
+        None => Indicator::new(icons::NETWORK_NONE),
+        Some(Uplink {
+            medium: Medium::Wifi,
+            ..
+        }) => Indicator {
+            unused: true,
+            ..Indicator::new(icons::ETHERNET)
+        },
+        Some(Uplink {
+            medium: Medium::Wired,
+            access,
+        }) => Indicator {
+            blinks: access == Access::Checking,
+            ..Indicator::new(match access {
+                Access::Checking | Access::Online => icons::ETHERNET,
+                Access::Offline => icons::ETHERNET_ALERT,
+                Access::Portal => icons::ETHERNET_QUESTION,
+            })
+        },
+    }
+}
+
+fn wifi_indicator(wifi: Wifi, connection: Option<Uplink>) -> Indicator {
+    let Some(Uplink {
+        medium: Medium::Wifi,
+        access,
+    }) = connection
+    else {
+        return Indicator {
+            unused: true,
+            ..Indicator::new(match wifi.signal {
+                Some(Signal::Weak) => icons::WIFI_1,
+                Some(Signal::Fair) => icons::WIFI_2,
+                // Without a network there is no signal to show, only the hardware.
+                Some(Signal::Good) | None => icons::WIFI_3,
+            })
+        };
+    };
+    let (plain, alert, question) = match wifi.signal {
+        // While connecting, the signal isn't known yet.
+        Some(Signal::Weak) | None => (icons::WIFI_1, icons::WIFI_1_ALERT, icons::WIFI_1_QUESTION),
+        Some(Signal::Fair) => (icons::WIFI_2, icons::WIFI_2_ALERT, icons::WIFI_2_QUESTION),
+        Some(Signal::Good) => (icons::WIFI_3, icons::WIFI_3_ALERT, icons::WIFI_3_QUESTION),
+    };
+    Indicator {
+        blinks: access == Access::Checking,
+        ..Indicator::new(match access {
+            Access::Checking | Access::Online => plain,
+            Access::Offline => alert,
+            Access::Portal => question,
+        })
+    }
+}
+
+/// The connection in use and its internet access: "Wi-Fi connected".
+fn describe_connection(strings: &Strings, connection: Option<Uplink>) -> String {
+    let Some(Uplink { medium, access }) = connection else {
+        return strings.network_none.clone();
+    };
+    let network = match medium {
+        Medium::Wired => &strings.network_wired,
+        Medium::Wifi => &strings.network_wifi,
+    };
+    let template = match access {
+        Access::Checking => &strings.network_checking,
+        Access::Online => &strings.network_online,
+        Access::Offline => &strings.network_offline,
+        Access::Portal => &strings.network_portal,
+    };
+    Strings::fill(template, &[("network", network)])
 }
 
 /// `level` filled into `template`, or `muted` as it is.
@@ -224,7 +435,7 @@ struct Metrics {
     mark: (f32, f32),
     /// Space between the mark and the percentage.
     spacing: f32,
-    /// Side of the microphone and volume icons.
+    /// Side of the icons before the battery.
     icon: f32,
     /// Space between neighbouring indicators.
     gap: f32,
@@ -293,7 +504,8 @@ pub(crate) fn measure_width(
         );
         metrics.mark.0 + metrics.spacing + label
     });
-    let widths = status.icons().map(|_| metrics.icon).chain(battery);
+    let icons = status.indicators().into_iter().map(|_| metrics.icon);
+    let widths = icons.chain(battery);
     // Every indicator but the first has a gap before it.
     let Some(content) = widths.reduce(|total, width| total + metrics.gap + width) else {
         return 0;
@@ -317,19 +529,16 @@ pub(crate) fn icon_centre(
     slot: thornyui::Rect,
     rtl: bool,
 ) -> u32 {
-    let (shown, microphone_first) = match device {
-        Device::Sink => (status.volume, status.microphone.is_some()),
-        Device::Source => (status.microphone, false),
-    };
-    if shown.is_none() {
+    let indicators = status.indicators();
+    let Some(index) = indicators
+        .iter()
+        .position(|indicator| indicator.device == Some(device))
+    else {
         return slot.x + slot.width / 2;
-    }
-    let metrics = Metrics::of(density);
-    let before = if microphone_first {
-        metrics.icon + metrics.gap
-    } else {
-        0.0
     };
+    let metrics = Metrics::of(density);
+    #[expect(clippy::cast_precision_loss, reason = "there are a handful of icons")]
+    let before = (metrics.icon + metrics.gap) * index as f32;
     let offset = crate::ui::layout::whole_pixels(metrics.padding + before + metrics.icon / 2.0);
     if rtl {
         slot.right().saturating_sub(offset)
@@ -339,7 +548,7 @@ pub(crate) fn icon_centre(
 }
 
 /// The device whose icon is at `x` in the status area at `slot`. Each icon's area reaches half way
-/// to its neighbours and to the slot's edges, and the battery belongs to neither.
+/// to its neighbours and to the slot's edges; the other indicators belong to neither device.
 pub(crate) fn device_at(
     status: &Status,
     density: BarDensity,
@@ -353,26 +562,23 @@ pub(crate) fn device_at(
     } else {
         x - coordinate(slot.x)
     };
-    let devices: Vec<Device> = [
-        status.microphone.map(|_| Device::Source),
-        status.volume.map(|_| Device::Sink),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let indicators = status.indicators();
     let mut end = metrics.padding - metrics.gap / 2.0;
-    for &device in &devices {
+    for indicator in &indicators {
         end += metrics.icon + metrics.gap;
         if from_start < end {
-            return Some(device);
+            return indicator.device;
         }
     }
-    devices.last().copied().filter(|_| status.battery.is_none())
+    indicators
+        .last()
+        .filter(|_| status.battery.is_none())
+        .and_then(|indicator| indicator.device)
 }
 
-/// Draws the indicators centred in `bounds`: the microphone, the volume, then a white battery
-/// filled to its charge, badged with its state, and its percentage. A press leaves each symbol
-/// `press_scale` of its size about its own centre.
+/// Draws the indicators centred in `bounds`: the icons, then a white battery filled to its charge,
+/// badged with its state, and its percentage. A press leaves each symbol `press_scale` of its size
+/// about its own centre. Blinking icons go without their dots while `blink` hides them.
 #[expect(
     clippy::too_many_arguments,
     reason = "the indicators' content, where they go and how far they are pressed"
@@ -386,6 +592,7 @@ pub(crate) fn paint(
     density: BarDensity,
     bounds: Bounds,
     press_scale: f32,
+    blink: Option<Blink>,
 ) {
     let metrics = Metrics::of(density);
     let size = (metrics.text)(theme);
@@ -398,11 +605,11 @@ pub(crate) fn paint(
         );
         (battery, label)
     });
-    let icons: Vec<Icon> = status.icons().collect();
+    let indicators = status.indicators();
     let battery_width = battery
         .as_ref()
         .map(|(_, label)| metrics.mark.0 + metrics.spacing + label.width());
-    let Some(content) = icons
+    let Some(content) = indicators
         .iter()
         .map(|_| metrics.icon)
         .chain(battery_width)
@@ -429,11 +636,24 @@ pub(crate) fn paint(
     let visual_centre = visual_centre_px / scale;
     let icon_pixels = crate::ui::stroke::physical_side(metrics.icon, scale);
     let mut before = 0.0;
-    for icon in icons {
-        if let Some(mask) = crate::ui::symbol::icon(icon, icon_pixels) {
+    for indicator in indicators {
+        let mask = if indicator.blinks && blink.is_some_and(|blink| blink.hidden) {
+            crate::ui::symbol::icon_without_dots(indicator.icon, icon_pixels)
+        } else {
+            crate::ui::symbol::icon(indicator.icon, icon_pixels)
+        };
+        if let Some(mask) = mask {
             let middle = place(before, metrics.icon) + metrics.icon / 2.0;
             let mask = squished(&mask, press_scale);
-            crate::ui::stroke::draw(scene, &mask, middle, visual_centre, WHITE);
+            let color = Rgba {
+                alpha: if indicator.unused {
+                    UNUSED_OPACITY
+                } else {
+                    1.0
+                },
+                ..WHITE
+            };
+            crate::ui::stroke::draw(scene, &mask, middle, visual_centre, color);
         }
         before += metrics.icon + metrics.gap;
     }
@@ -742,6 +962,212 @@ mod tests {
         assert_eq!(
             status.describe(&strings).as_deref(),
             Some("Microphone muted · Volume 40% · Charging, 85%")
+        );
+    }
+
+    fn network(connection: Option<(Medium, Access)>, wifi: Option<Wifi>) -> Network {
+        Network {
+            connection: connection.map(|(medium, access)| Uplink { medium, access }),
+            wifi,
+            hotspot: None,
+        }
+    }
+
+    fn wifi(signal: Option<Signal>) -> Wifi {
+        Wifi { signal }
+    }
+
+    /// The names of the icons shown, with whether they are greyed out and whether they blink.
+    fn shown(status: &Status) -> Vec<(&'static str, bool, bool)> {
+        status
+            .indicators()
+            .iter()
+            .map(|indicator| (indicator.icon.name(), indicator.unused, indicator.blinks))
+            .collect()
+    }
+
+    #[test]
+    fn the_wired_icon_follows_the_internet_access() {
+        for (access, icon, blinks) in [
+            (Access::Checking, "ethernet", true),
+            (Access::Online, "ethernet", false),
+            (Access::Offline, "ethernet-alert", false),
+            (Access::Portal, "ethernet-question", false),
+        ] {
+            let status = Status {
+                network: Some(network(Some((Medium::Wired, access)), None)),
+                ..Status::default()
+            };
+            assert_eq!(shown(&status), [(icon, false, blinks)]);
+        }
+        let nothing = Status {
+            network: Some(network(None, None)),
+            ..Status::default()
+        };
+        assert_eq!(shown(&nothing), [("network-none", false, false)]);
+    }
+
+    #[test]
+    fn wifi_follows_the_signal_and_access_and_greys_out_the_wired_icon() {
+        for (signal, bars) in [(Signal::Weak, 1), (Signal::Fair, 2), (Signal::Good, 3)] {
+            for (access, sign, blinks) in [
+                (Access::Checking, "", true),
+                (Access::Online, "", false),
+                (Access::Offline, "-alert", false),
+                (Access::Portal, "-question", false),
+            ] {
+                let status = Status {
+                    network: Some(network(
+                        Some((Medium::Wifi, access)),
+                        Some(wifi(Some(signal))),
+                    )),
+                    ..Status::default()
+                };
+                let icon = format!("wifi-{bars}{sign}");
+                assert_eq!(
+                    shown(&status),
+                    [("ethernet", true, false), (icon.as_str(), false, blinks)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wifi_that_is_not_in_use_is_grey_and_never_blinks() {
+        let shown = |connection, signal| {
+            let status = Status {
+                network: Some(network(connection, Some(wifi(signal)))),
+                ..Status::default()
+            };
+            shown(&status)
+        };
+        let wired = Some((Medium::Wired, Access::Checking));
+        assert_eq!(
+            shown(wired, Some(Signal::Fair)),
+            [("ethernet", false, true), ("wifi-2", true, false)]
+        );
+        assert_eq!(
+            shown(None, None),
+            [("network-none", false, false), ("wifi-3", true, false)]
+        );
+    }
+
+    #[test]
+    fn hotspot_and_bluetooth_come_first_and_only_when_there_is_something_to_show() {
+        let mut status = Status {
+            volume: Some(level(80)),
+            ..Status::default()
+        };
+        for (bluetooth, icon) in [
+            (Bluetooth::Off, "bluetooth-off"),
+            (Bluetooth::On, "bluetooth"),
+            (Bluetooth::Connected, "bluetooth-connected"),
+        ] {
+            assert!(status.apply(StatusEvent::Bluetooth(Some(bluetooth))));
+            assert_eq!(shown(&status)[0], (icon, false, false));
+        }
+        for (hotspot, icon, blinks) in [
+            (Hotspot::Starting, "hotspot", true),
+            (Hotspot::Active, "hotspot", false),
+            (Hotspot::Failed, "hotspot-alert", false),
+        ] {
+            // Without internet access it is the plain icon all the same.
+            let network = Network {
+                hotspot: Some(hotspot),
+                ..network(None, None)
+            };
+            status.apply(StatusEvent::Network(Some(network)));
+            assert_eq!(
+                shown(&status),
+                [
+                    (icon, false, blinks),
+                    ("bluetooth-connected", false, false),
+                    ("network-none", false, false),
+                    ("volume-high", false, false),
+                ]
+            );
+        }
+        status.apply(StatusEvent::Network(None));
+        status.apply(StatusEvent::Bluetooth(None));
+        assert_eq!(shown(&status), [("volume-high", false, false)]);
+    }
+
+    #[test]
+    fn dots_show_for_half_a_second_and_hide_for_another() {
+        let mut status = Status::default();
+        let checking = network(Some((Medium::Wired, Access::Checking)), None);
+        assert_eq!(status.blink(Instant::now()), None);
+        status.apply(StatusEvent::Network(Some(checking)));
+        let start = status.blinking_since.expect("it blinks");
+        let at = |status: &Status, milliseconds| {
+            let blink = status
+                .blink(start + Duration::from_millis(milliseconds))
+                .expect("it blinks");
+            (blink.hidden, (blink.next - start).as_millis())
+        };
+        assert_eq!(at(&status, 0), (false, 500));
+        assert_eq!(at(&status, 499), (false, 500));
+        assert_eq!(at(&status, 500), (true, 1000));
+        assert_eq!(at(&status, 999), (true, 1000));
+        assert_eq!(at(&status, 1000), (false, 1500));
+        // Another icon that starts to blink keeps the rhythm.
+        status.apply(StatusEvent::Network(Some(Network {
+            hotspot: Some(Hotspot::Starting),
+            ..checking
+        })));
+        assert_eq!(status.blinking_since, Some(start));
+        let online = network(Some((Medium::Wired, Access::Online)), None);
+        status.apply(StatusEvent::Network(Some(online)));
+        assert_eq!(status.blink(start), None);
+    }
+
+    #[test]
+    fn network_icons_push_the_sound_icons_along_and_take_no_scrolling() {
+        let slot = thornyui::Rect::new(1000, 0, 200, 44);
+        let status = Status {
+            volume: Some(level(40)),
+            network: Some(network(None, Some(wifi(None)))),
+            ..Status::default()
+        };
+        let at = |x| device_at(&status, BarDensity::Regular, slot, false, x);
+        assert_eq!(at(1001.0), None);
+        assert_eq!(at(1000.0 + 8.0 + 24.0 + 10.0), None);
+        assert_eq!(at(1000.0 + 8.0 + 48.0 + 8.0), Some(Device::Sink));
+        assert_eq!(
+            icon_centre(&status, Device::Sink, BarDensity::Regular, slot, false),
+            1000 + 8 + 48 + 8
+        );
+    }
+
+    #[test]
+    fn descriptions_name_the_connection_in_use() {
+        let strings = strings();
+        let describe = |status: &Status| status.describe(&strings).expect("a description");
+        let mut status = Status {
+            network: Some(network(None, Some(wifi(None)))),
+            ..Status::default()
+        };
+        assert_eq!(describe(&status), "No network connection");
+        for (access, text) in [
+            (Access::Checking, "Wi-Fi: checking internet access"),
+            (Access::Online, "Wi-Fi connected"),
+            (Access::Offline, "Wi-Fi: no internet access"),
+            (Access::Portal, "Wi-Fi: sign-in required"),
+        ] {
+            status.network = Some(network(
+                Some((Medium::Wifi, access)),
+                Some(wifi(Some(Signal::Good))),
+            ));
+            assert_eq!(describe(&status), text);
+        }
+        status.bluetooth = Some(Bluetooth::On);
+        status.network = Some(Network {
+            hotspot: Some(Hotspot::Active),
+            ..network(Some((Medium::Wired, Access::Online)), None)
+        });
+        assert_eq!(
+            describe(&status),
+            "Hotspot on · Bluetooth on · Ethernet connected"
         );
     }
 }

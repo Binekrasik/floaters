@@ -259,9 +259,9 @@ fn end_controls(
         ..
     } = options;
     let bar_height = density.height();
-    // The status area shows with the clock while it takes at most a sixth of the bar.
+    // The status area shows with the clock while it takes at most a third of the bar.
     let status = clock
-        .filter(|_| status_width > 0 && status_width <= width / 6)
+        .filter(|_| status_width > 0 && status_width <= width / 3)
         .map(|clock| {
             slot(
                 clock.x.saturating_sub(status_width),

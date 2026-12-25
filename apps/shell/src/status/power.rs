@@ -6,18 +6,18 @@
 //! reports the battery, or `None` while there is none: on a desktop, or without `UPower`. With a
 //! battery it also follows the active profile of power-profiles-daemon, or of `TuneD` through
 //! tuned-ppd, which serve the same interface; without either the profile is balanced. Only
-//! changes are reported. A lost bus connection is retried every [`RETRY`]; the thread ends when
-//! the service stops.
-use super::{Battery, Charge, Profile, StatusEvent};
+//! changes are reported. A lost bus connection is retried; the thread ends when the service stops.
+use super::{
+    Battery, Charge, Profile, StatusEvent,
+    bus::{self, CALL_TIMEOUT, PROPERTIES, STOP_POLL},
+};
 use futures_lite::{StreamExt as _, future, stream};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
 };
 use zbus::{
-    Connection, MatchRule, MessageStream, fdo,
-    message::Type as MessageType,
+    Connection, MessageStream, fdo,
     zvariant::{OwnedValue, Value},
 };
 
@@ -27,13 +27,6 @@ const DEVICE: &str = "org.freedesktop.UPower.Device";
 /// The power profile service's name and interface.
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-/// How long a service gets to answer one call.
-const CALL_TIMEOUT: Duration = Duration::from_secs(2);
-/// How often the thread looks for the service stopping.
-const STOP_POLL: Duration = Duration::from_millis(250);
-/// How long the thread waits before connecting to the system bus again.
-const RETRY: Duration = Duration::from_secs(10);
 /// `Type` of a battery.
 const TYPE_BATTERY: u32 = 2;
 
@@ -46,26 +39,13 @@ pub(crate) fn run(send: impl Fn(StatusEvent), stop: &AtomicBool) {
             send(StatusEvent::Battery(battery));
         }
     };
-    zbus::block_on(async {
-        let mut warned = false;
-        while !stop.load(Ordering::Relaxed) {
-            match follow(&mut report, stop).await {
-                Ok(()) => return,
-                Err(error) => {
-                    if !warned {
-                        eprintln!("floaters-shell: battery status unavailable: {error}");
-                        warned = true;
-                    }
-                    report(None);
-                }
-            }
-            let mut waited = Duration::ZERO;
-            while waited < RETRY && !stop.load(Ordering::Relaxed) {
-                async_io::Timer::after(STOP_POLL).await;
-                waited += STOP_POLL;
-            }
+    zbus::block_on(bus::stay_connected("battery", stop, async || {
+        let result = follow(&mut report, stop).await;
+        if result.is_err() {
+            report(None);
         }
-    });
+        result
+    }));
 }
 
 /// What woke the loop in [`follow`].
@@ -114,9 +94,7 @@ async fn follow(report: &mut impl FnMut(Option<Battery>), stop: &AtomicBool) -> 
             Wake::Read => report(read(&connection).await),
             Wake::Tick => {}
             Wake::Closed => {
-                return Err(zbus::Error::Failure(
-                    "the system bus connection closed".to_owned(),
-                ));
+                return Err(bus::closed());
             }
         }
     }
@@ -129,8 +107,7 @@ async fn property_changes(
     service: &'static str,
     path: &'static str,
 ) -> zbus::Result<MessageStream> {
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
+    let rule = bus::signal_rule()
         .sender(service)?
         .path(path)?
         .interface(PROPERTIES)?

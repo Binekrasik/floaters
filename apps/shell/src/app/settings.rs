@@ -49,6 +49,8 @@ impl Shell {
             self.locale = Locale::resolve(&self.preferences.language);
         }
         self.theme = Theme::new(self.preferences.theme_options(self.locale.direction));
+        self.requests
+            .check_network(self.preferences.network_check.clone());
         self.wallpaper_generation = self.wallpaper_generation.saturating_add(1);
         if self.preferences.reduced_motion {
             for panel in self.panels.values_mut() {

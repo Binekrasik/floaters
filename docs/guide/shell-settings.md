@@ -45,6 +45,11 @@ fit = "fill"
 [wallpaper.outputs.DP-1]
 color = "#203040"
 
+[network]
+check_servers = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"]
+check_interval = 30
+check_timeout = 5
+
 [experimental]
 compact_taskbar = false
 ```
@@ -72,6 +77,9 @@ compact_taskbar = false
 | `wallpaper.image` | Absolute path | Static PNG or JPEG wallpaper. |
 | `wallpaper.fit` | `fill`, `fit` | Crop to cover the output (`fill`) or letterbox over `color` (`fit`). |
 | `wallpaper.outputs.<connector>` | Same keys as `wallpaper` | Per-output wallpaper override by connector name (`DP-1`, `HDMI-A-1`). |
+| `network.check_servers` | 1 to 32 IPv4 or IPv6 addresses | Servers the [network indicators](desktop.md#network-hotspot-and-bluetooth) ping to check for internet access, picked at random. Host names aren't accepted. Default: the five in the example. |
+| `network.check_interval` | `5`..`86400` | Seconds from the end of one check to the next. Default `30`. |
+| `network.check_timeout` | `1`..`60` | Seconds a check waits for an answer before it gives up. Default `5`. |
 | `experimental.compact_taskbar` | Boolean | 32 px taskbar with 22 px icons and single-line locale date/time. Also toggled via the taskbar context menu. |
 
 ## Notes

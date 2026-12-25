@@ -99,6 +99,21 @@ pub(crate) struct Strings {
     pub(crate) mute_microphone: String,
     pub(crate) unmute_microphone: String,
     pub(crate) a11y_sound: String,
+    /// The names of the network media.
+    pub(crate) network_wired: String,
+    pub(crate) network_wifi: String,
+    pub(crate) network_none: String,
+    /// The internet access of a connection; `{network}` is its medium.
+    pub(crate) network_checking: String,
+    pub(crate) network_online: String,
+    pub(crate) network_offline: String,
+    pub(crate) network_portal: String,
+    pub(crate) hotspot_starting: String,
+    pub(crate) hotspot_active: String,
+    pub(crate) hotspot_failed: String,
+    pub(crate) bluetooth_off: String,
+    pub(crate) bluetooth_on: String,
+    pub(crate) bluetooth_connected: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

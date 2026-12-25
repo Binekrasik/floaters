@@ -738,7 +738,9 @@ mod tests {
                     event.serial,
                     event.adjusted,
                 ),
-                StatusEvent::Battery(_) => panic!("the worker reports sound only"),
+                StatusEvent::Battery(_) | StatusEvent::Network(_) | StatusEvent::Bluetooth(_) => {
+                    panic!("the worker reports sound only")
+                }
             })
             .collect();
         assert_eq!(

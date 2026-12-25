@@ -77,7 +77,7 @@ fn the_status_area_sits_between_the_tray_and_the_clock() {
     // Without indicators, or on a bar too narrow for them, the area stays out.
     assert_eq!(bar_layout(1920, 3, BarOptions::default()).status, None);
     let narrow = BarOptions {
-        status_width: 70,
+        status_width: 140,
         ..BarOptions::default()
     };
     assert_eq!(bar_layout(400, 3, narrow).status, None);

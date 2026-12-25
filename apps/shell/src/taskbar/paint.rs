@@ -148,6 +148,7 @@ pub(crate) fn paint(
     let start_open = shell.start.is_some();
     let drawer_open = shell.tray_drawer_open(display);
     let sound_open = shell.sound.panel_open(display);
+    let blink = shell.status.blink(now);
     let (density, animating) = {
         let Some(panel) = shell.panels.get_mut(&display) else {
             return PaintOutput::default();
@@ -433,6 +434,7 @@ pub(crate) fn paint(
             density,
             mark_slot(rect, visual),
             visual.press_scale,
+            blink,
         );
         let id = tree.alloc();
         let sound = shell.status.has_sound();
@@ -492,6 +494,9 @@ pub(crate) fn paint(
         blur: Some(blur),
         reduced_motion,
         animating,
+        repaint_at: blink
+            .filter(|_| bar.status.is_some())
+            .map(|blink| blink.next),
         a11y: Some(tree.finish()),
         ..PaintOutput::default()
     }

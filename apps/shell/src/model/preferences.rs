@@ -11,7 +11,10 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read as _, Write as _},
+    net::{IpAddr, Ipv4Addr},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use thornyui::{Accent, Direction, ThemeOptions, Transparency};
 
@@ -28,6 +31,11 @@ const MAX_ID_LENGTH: usize = 512;
 pub(crate) const MAX_NAME_LENGTH: usize = 128;
 const MAX_PATH_LENGTH: usize = 4096;
 const MAX_WALLPAPER_OUTPUTS: usize = 32;
+const MAX_CHECK_SERVERS: usize = 32;
+/// Seconds between two checks for internet access.
+const CHECK_INTERVALS: RangeInclusive<u32> = 5..=86_400;
+/// Seconds a check waits for an answer.
+const CHECK_TIMEOUTS: RangeInclusive<u32> = 1..=60;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +128,35 @@ pub(crate) struct TileGroup {
     pub(crate) tiles: Vec<Tile>,
 }
 
+/// How the network indicators check for internet access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NetworkCheck {
+    /// The servers to ping, at least one.
+    pub(crate) servers: Vec<IpAddr>,
+    /// From the end of one check to the next; whole seconds.
+    pub(crate) interval: Duration,
+    /// How long a check waits for an answer; whole seconds.
+    pub(crate) timeout: Duration,
+}
+
+impl Default for NetworkCheck {
+    /// Cloudflare, Google and Quad9.
+    fn default() -> Self {
+        let servers = [
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(1, 0, 0, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(8, 8, 4, 4),
+            Ipv4Addr::new(9, 9, 9, 9),
+        ];
+        Self {
+            servers: servers.map(IpAddr::V4).to_vec(),
+            interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
 /// Validated shell preferences, the shell's single source of truth for these settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
@@ -151,6 +188,7 @@ pub(crate) struct Preferences {
     pub(crate) wallpaper: WallpaperSpec,
     /// Per-output overrides keyed by connector name.
     pub(crate) wallpaper_outputs: BTreeMap<String, WallpaperSpec>,
+    pub(crate) network_check: NetworkCheck,
 }
 
 impl Default for Preferences {
@@ -173,6 +211,7 @@ impl Default for Preferences {
             compact_taskbar: false,
             wallpaper: WallpaperSpec::default(),
             wallpaper_outputs: BTreeMap::new(),
+            network_check: NetworkCheck::default(),
         }
     }
 }
@@ -214,7 +253,38 @@ struct Document {
     #[serde(default)]
     wallpaper: WallpaperSection,
     #[serde(default)]
+    network: NetworkSection,
+    #[serde(default)]
     experimental: ExperimentalSection,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NetworkSection {
+    #[serde(rename = "check_servers")]
+    servers: Vec<IpAddr>,
+    /// In seconds, as is the timeout.
+    #[serde(rename = "check_interval")]
+    interval: u32,
+    #[serde(rename = "check_timeout")]
+    timeout: u32,
+}
+
+impl Default for NetworkSection {
+    fn default() -> Self {
+        Self::from(&NetworkCheck::default())
+    }
+}
+
+impl From<&NetworkCheck> for NetworkSection {
+    fn from(check: &NetworkCheck) -> Self {
+        let seconds = |duration: Duration| u32::try_from(duration.as_secs()).unwrap_or(u32::MAX);
+        Self {
+            servers: check.servers.clone(),
+            interval: seconds(check.interval),
+            timeout: seconds(check.timeout),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -312,6 +382,7 @@ fn validate(document: Document) -> Result<Preferences> {
         appearance,
         clock,
         wallpaper,
+        network,
         experimental,
     } = document;
     let tray_pins = tray_keys(tray.pins)?;
@@ -367,6 +438,34 @@ fn validate(document: Document) -> Result<Preferences> {
         compact_taskbar: experimental.compact_taskbar,
         wallpaper: default_wallpaper,
         wallpaper_outputs,
+        network_check: network_check(network)?,
+    })
+}
+
+fn network_check(section: NetworkSection) -> Result<NetworkCheck> {
+    ensure!(
+        (1..=MAX_CHECK_SERVERS).contains(&section.servers.len()),
+        "network.check_servers must list 1 to {MAX_CHECK_SERVERS} addresses"
+    );
+    let mut servers = Vec::with_capacity(section.servers.len());
+    for server in section.servers {
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    let seconds = |name: &str, value: u32, range: RangeInclusive<u32>| {
+        ensure!(
+            range.contains(&value),
+            "network.{name} must be {} to {} seconds",
+            range.start(),
+            range.end()
+        );
+        Ok(Duration::from_secs(value.into()))
+    };
+    Ok(NetworkCheck {
+        servers,
+        interval: seconds("check_interval", section.interval, CHECK_INTERVALS)?,
+        timeout: seconds("check_timeout", section.timeout, CHECK_TIMEOUTS)?,
     })
 }
 
@@ -492,6 +591,7 @@ pub(crate) fn to_text(preferences: &Preferences) -> Result<String> {
             default: preferences.wallpaper.clone(),
             outputs: preferences.wallpaper_outputs.clone(),
         },
+        network: NetworkSection::from(&preferences.network_check),
         experimental: ExperimentalSection {
             compact_taskbar: preferences.compact_taskbar,
         },
@@ -607,6 +707,11 @@ fit = "fit"
 [wallpaper.outputs.DP-1]
 color = "#ffffff"
 
+[network]
+check_servers = ["9.9.9.9", "2620:fe::fe", "9.9.9.9"]
+check_interval = 60
+check_timeout = 3
+
 [experimental]
 compact_taskbar = true
 "##;
@@ -657,6 +762,9 @@ compact_taskbar = true
         assert!(parsed.compact_taskbar);
         assert_eq!(parsed.wallpaper.fit, WallpaperFit::Fit);
         assert_eq!(parsed.wallpaper_outputs["DP-1"].color, "#ffffff");
+        let check = &parsed.network_check;
+        assert_eq!(check.servers.len(), 2, "repeats collapse");
+        assert_eq!((check.interval.as_secs(), check.timeout.as_secs()), (60, 3));
         let text = to_text(&parsed).expect("serializes");
         assert_eq!(parse(&text).expect("round trip"), parsed);
     }
@@ -686,6 +794,11 @@ compact_taskbar = true
             "schema_version = 1\n[experimental]\nunknown = true\n",
             "schema_version = 1\n[tray]\npins = [\"\"]\n",
             "schema_version = 1\n[tray]\nhidden = []\n",
+            "schema_version = 1\n[network]\ncheck_servers = []\n",
+            "schema_version = 1\n[network]\ncheck_servers = [\"dns.example\"]\n",
+            "schema_version = 1\n[network]\ncheck_interval = 4\n",
+            "schema_version = 1\n[network]\ncheck_timeout = 0\n",
+            "schema_version = 1\n[network]\ncheck_timeout = 61\n",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }
