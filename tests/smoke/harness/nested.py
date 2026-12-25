@@ -5,7 +5,7 @@ import subprocess
 import time
 
 from . import ipc, logs, process
-from .bus import start_private_bus
+from .bus import start_private_bus, without_system_bus
 from .shell import app_x
 
 DISPLAY = "wayland-floaters-test"
@@ -46,6 +46,7 @@ class Session:
         self.env.pop("XDG_ACTIVATION_TOKEN", None)
         # Chromium and Electron name their windows after it, and an Electron terminal sets its own.
         self.env.pop("CHROME_DESKTOP", None)
+        without_system_bus(self.runtime, self.env)
         self.window_id = None
         if private_bus:
             self.services.append(start_private_bus(artifacts, self.runtime, self.env))

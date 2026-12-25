@@ -30,6 +30,12 @@ os.execve("/usr/bin/dbus-broker-launch",
 """
 
 
+def without_system_bus(runtime, env):
+    """Points `env` at a system bus that doesn't exist, unless a test brought its own, so the machine's
+    network, Bluetooth and battery neither show in the taskbar nor hear from it."""
+    env.setdefault("DBUS_SYSTEM_BUS_ADDRESS", f"unix:path={runtime}/no-system-bus")
+
+
 def start_private_bus(artifacts, runtime, env, timeout=10):
     """Start a session bus of the test's own and point `env` at it; returns the bus process.
 

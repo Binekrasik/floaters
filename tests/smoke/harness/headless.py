@@ -9,7 +9,7 @@ import time
 from PIL import Image
 
 from . import ipc, logs, process
-from .bus import start_private_bus
+from .bus import start_private_bus, without_system_bus
 from .keys import KEY_ENTER, KEY_LEFTMETA
 
 DISPLAY = "wl-smoke"
@@ -42,6 +42,7 @@ class Compositor:
             XDG_STATE_HOME=str(self.home / "state"),
             XDG_DATA_HOME=str(self.home / "data"),
         )
+        without_system_bus(self.runtime, self.env)
         self.env.update(env or {})
         self.clients = []
         self.services = [start_private_bus(artifacts, self.runtime, self.env)]

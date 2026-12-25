@@ -32,6 +32,9 @@ INTERVAL_MS = 1000 / HZ
 SPEED = 1200.0
 GPU_LOADS = {"game": ("2", "8", "64", "1"), "heavy": ("32", "32", "4096", "6")}
 SECOND_HZ = 72
+# The real system bus, where the compositor asks RealtimeKit for the priority it has in a session.
+REALTIMEKIT = {"DBUS_SYSTEM_BUS_ADDRESS": os.environ.get("DBUS_SYSTEM_BUS_ADDRESS",
+                                                        "unix:path=/run/dbus/system_bus_socket")}
 
 
 class Scenario(NamedTuple):
@@ -185,7 +188,7 @@ def run(floaters, artifacts, scenario, vrr, seconds):
     socket_path = Path(tempfile.mkdtemp(prefix="fc-", dir=f"/run/user/{os.getuid()}")) / "input"
     session = Compositor(floaters.parent, artifacts, ("--input-socket", str(socket_path), "--frame-trace"),
                          outputs=[f"1920x1080@{HZ};vrr;cursor-plane"]
-                         + [f"1920x1080@{SECOND_HZ};cursor-plane"] * second, env={"NO_COLOR": "1"})
+                         + [f"1920x1080@{SECOND_HZ};cursor-plane"] * second, env={"NO_COLOR": "1", **REALTIMEKIT})
     burners = []
     try:
         if vrr:
