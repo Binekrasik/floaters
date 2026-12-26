@@ -47,6 +47,14 @@ class Settings(ipc.Subscription):
                             edit=dict(kind="patch", fields={field: value}))
 
 
+def supervisor_pid(parent):
+    for task in Path(f"/proc/{parent}/task").iterdir():
+        for child in (task / "children").read_text().split():
+            if "--internal-config-supervisor" in Path(f"/proc/{child}/cmdline").read_bytes().decode(errors="replace"):
+                return int(child)
+    raise AssertionError("the configuration supervisor is not running")
+
+
 def percentiles(values):
     ordered = sorted(values)
     return {name: ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
@@ -156,6 +164,21 @@ def main():
             session.wait_for(lambda: session.request(dict(type="config.get"), version=2)["result"]["preview"] is None, "supervisor rollback request")
             recovered = session.request(dict(type="config.get"), version=2)["result"]
             assert recovered["effective"] == confirmed["effective"] and not recovered["safe_mode"], "a stall changed confirmed settings"
+            # Suspend freezes the whole session together, and the monotonic clock may run on
+            # meanwhile. Resuming the supervisor first gives it the first look, as after a thaw.
+            stalls = (artifacts / "compositor.log").read_text().count("the event loop stalled")
+            supervisor = supervisor_pid(pid)
+            os.kill(pid, signal.SIGSTOP)
+            os.kill(supervisor, signal.SIGSTOP)
+            time.sleep(6)
+            os.kill(supervisor, signal.SIGCONT)
+            time.sleep(0.3)
+            os.kill(pid, signal.SIGCONT)
+            time.sleep(0.5)
+            assert Path(f"/proc/{pid}").exists(), "the supervisor terminated a parent frozen together with it"
+            settings.snapshot()
+            assert (artifacts / "compositor.log").read_text().count("the event loop stalled") == stalls, \
+                "the supervisor took a freeze of the whole session for a stall"
             os.kill(pid, signal.SIGSTOP)
             session.processes[0].wait(timeout=7)
             assert not Path(f"/proc/{pid}").exists(), "supervisor did not terminate its stalled parent"

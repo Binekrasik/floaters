@@ -90,8 +90,7 @@ pub(crate) fn child(parent: u32) -> std::io::Result<()> {
     }
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
-    let mut last = Instant::now();
-    let mut requested = false;
+    let mut watch = Watch::new(Instant::now());
     loop {
         let mut fds = [rustix::event::PollFd::new(
             &input,
@@ -101,7 +100,7 @@ pub(crate) fn child(parent: u32) -> std::io::Result<()> {
             &mut fds,
             Some(&rustix::event::Timespec {
                 tv_sec: 0,
-                tv_nsec: 100_000_000,
+                tv_nsec: i64::try_from(CHECK_INTERVAL.as_nanos()).unwrap_or(i64::MAX),
             }),
         )?;
         if fds[0]
@@ -112,20 +111,137 @@ pub(crate) fn child(parent: u32) -> std::io::Result<()> {
             if input.read(&mut bytes)? == 0 {
                 return Ok(());
             }
-            last = Instant::now();
-            requested = false;
+            watch.heard(Instant::now());
         }
-        if last.elapsed() >= Duration::from_secs(2) && !requested {
-            output.write_all(&[1])?;
-            output.flush()?;
-            requested = true;
-        }
-        if last.elapsed() >= Duration::from_secs(5) {
-            rustix::process::kill_process(parent, rustix::process::Signal::KILL)?;
-            return Ok(());
+        match watch.check(Instant::now()) {
+            Verdict::Wait => {}
+            Verdict::RequestRecovery => {
+                output.write_all(&[1])?;
+                output.flush()?;
+            }
+            Verdict::Terminate => {
+                rustix::process::kill_process(parent, rustix::process::Signal::KILL)?;
+                return Ok(());
+            }
         }
         if rustix::process::getppid() != Some(parent) {
             return Ok(());
         }
+    }
+}
+
+/// How long the supervisor sleeps between checks.
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// Silence after which unconfirmed settings are rolled back.
+const RECOVERY_AFTER: Duration = Duration::from_secs(2);
+/// Silence after which the compositor is terminated.
+const TERMINATE_AFTER: Duration = Duration::from_secs(5);
+/// A gap between two checks this long means the supervisor itself was stopped, and so most
+/// likely the compositor with it: systemd freezes the whole session before suspend, and the
+/// monotonic clock keeps running for a while around it.
+const STOPPED_AFTER: Duration = Duration::from_secs(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Wait,
+    RequestRecovery,
+    Terminate,
+}
+
+/// Measures the compositor's silence, counting only time the supervisor itself was running.
+struct Watch {
+    /// When the compositor was last heard from, or when the supervisor last resumed.
+    heard: Instant,
+    /// When the supervisor last checked.
+    checked: Instant,
+    requested: bool,
+}
+
+impl Watch {
+    fn new(now: Instant) -> Self {
+        Self {
+            heard: now,
+            checked: now,
+            requested: false,
+        }
+    }
+
+    fn heard(&mut self, now: Instant) {
+        self.heard = now;
+        self.requested = false;
+    }
+
+    fn check(&mut self, now: Instant) -> Verdict {
+        if now.saturating_duration_since(self.checked) >= STOPPED_AFTER {
+            // The compositor may not have had a chance to run since it was resumed.
+            self.heard(now);
+        }
+        self.checked = now;
+        let silence = now.saturating_duration_since(self.heard);
+        if silence >= TERMINATE_AFTER {
+            Verdict::Terminate
+        } else if silence >= RECOVERY_AFTER && !self.requested {
+            self.requested = true;
+            Verdict::RequestRecovery
+        } else {
+            Verdict::Wait
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks every interval from `start` for `length`, and returns the first verdict that
+    /// isn't `Wait`, with when it came.
+    fn run(watch: &mut Watch, start: Instant, length: Duration) -> Option<(Duration, Verdict)> {
+        let mut elapsed = Duration::ZERO;
+        while elapsed <= length {
+            elapsed += CHECK_INTERVAL;
+            match watch.check(start + elapsed) {
+                Verdict::Wait => {}
+                verdict => return Some((elapsed, verdict)),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_silent_compositor_is_recovered_then_terminated() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        assert_eq!(
+            run(&mut watch, start, TERMINATE_AFTER),
+            Some((RECOVERY_AFTER, Verdict::RequestRecovery))
+        );
+        assert_eq!(
+            run(&mut watch, start + RECOVERY_AFTER, TERMINATE_AFTER),
+            Some((Duration::from_secs(3), Verdict::Terminate))
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_restarts_the_count() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        assert_eq!(run(&mut watch, start, Duration::from_millis(1500)), None);
+        let resumed = start + Duration::from_millis(1600);
+        watch.heard(resumed);
+        assert_eq!(run(&mut watch, resumed, Duration::from_millis(1800)), None);
+    }
+
+    #[test]
+    fn being_stopped_with_the_compositor_is_not_silence() {
+        let start = Instant::now();
+        let mut watch = Watch::new(start);
+        assert_eq!(run(&mut watch, start, Duration::from_millis(500)), None);
+        // Frozen for 14 seconds of monotonic time, as during the suspend that found this.
+        let thawed = start + Duration::from_secs(14);
+        assert_eq!(watch.check(thawed), Verdict::Wait);
+        assert_eq!(
+            run(&mut watch, thawed, TERMINATE_AFTER),
+            Some((RECOVERY_AFTER, Verdict::RequestRecovery))
+        );
     }
 }

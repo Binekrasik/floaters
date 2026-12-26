@@ -121,4 +121,6 @@ A small supervisor process starts before GPU initialization and tracks monotonic
 - **2 seconds** without event-loop progress (or missing required trial presentation): reverts an active trial or preview. Confirmed settings stay.
 - **5 seconds** without event-loop progress: terminates the compositor process.
 
+Both timers count only time the supervisor itself was running. When more than a second passes between two of its checks, it was stopped, most likely together with the compositor: systemd freezes the whole session before suspend, and the monotonic clock keeps running for a while around that. The count then starts over, since the compositor may not have run since it was resumed.
+
 The supervisor never issues concurrent DRM operations and never enters a restart loop.
