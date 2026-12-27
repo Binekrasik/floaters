@@ -38,8 +38,8 @@ use thornyui::{
     theme::{CONTROL_RADIUS, PANEL_RADIUS, Transparency},
 };
 use thornyui_widgets::{
-    Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollUnit, Size, Status,
-    Widget, WidgetExt,
+    Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollSource, ScrollUnit, Size,
+    Status, Widget, WidgetExt,
     widgets::{Align, Insets, container, hstack, slider, text, vstack},
 };
 
@@ -137,17 +137,25 @@ pub(crate) struct SoundState {
 #[derive(Default)]
 struct Scrolled {
     device: Option<Device>,
-    /// The part of a step left over, from -1 to 1; positive scrolls down.
+    /// The part of a step left over, from -1 to 1; positive turns the volume down.
     rest: f32,
 }
 
 impl Scrolled {
     /// Adds `scroll` over `device` and returns the whole steps it completes and whether they go
     /// up. Another device, the other direction or the end of a gesture starts over.
+    ///
+    /// Touchpads scroll naturally, so their deltas follow the content and point down when the
+    /// fingers move up. The volume follows the fingers instead.
     fn steps(&mut self, device: Device, scroll: &Scroll) -> (u8, bool) {
         let delta = match scroll.unit {
             ScrollUnit::Lines => scroll.delta_y,
             ScrollUnit::Pixels => scroll.delta_y / STEP_PIXELS,
+        };
+        let delta = if scroll.source == ScrollSource::Finger {
+            -delta
+        } else {
+            delta
         };
         if self.device != Some(device) || self.rest * delta < 0.0 {
             self.rest = 0.0;
@@ -966,14 +974,14 @@ mod tests {
         status
     }
 
-    fn scroll(unit: ScrollUnit, delta_y: f32, stop_y: bool) -> Scroll {
+    fn scroll(source: ScrollSource, unit: ScrollUnit, delta_y: f32, stop_y: bool) -> Scroll {
         Scroll {
             x: 0.0,
             y: 0.0,
             delta_x: 0.0,
             delta_y,
             unit,
-            source: thornyui_widgets::ScrollSource::Wheel,
+            source,
             stop_x: false,
             stop_y,
             time_ms: 0,
@@ -983,8 +991,12 @@ mod tests {
     #[test]
     fn scrolling_adds_up_to_whole_steps() {
         let mut scrolled = Scrolled::default();
-        let mut lines =
-            |device, delta| scrolled.steps(device, &scroll(ScrollUnit::Lines, delta, false));
+        let mut lines = |device, delta| {
+            scrolled.steps(
+                device,
+                &scroll(ScrollSource::Wheel, ScrollUnit::Lines, delta, false),
+            )
+        };
         assert_eq!(lines(Device::Sink, -1.0), (1, true));
         assert_eq!(lines(Device::Sink, 2.0), (2, false));
         assert_eq!(lines(Device::Sink, 0.75).0, 0);
@@ -999,15 +1011,29 @@ mod tests {
     fn a_touchpad_steps_by_distance_until_the_fingers_lift() {
         let mut scrolled = Scrolled::default();
         let mut pixels = |delta, stop| {
-            scrolled
-                .steps(Device::Sink, &scroll(ScrollUnit::Pixels, delta, stop))
-                .0
+            scrolled.steps(
+                Device::Sink,
+                &scroll(ScrollSource::Finger, ScrollUnit::Pixels, delta, stop),
+            )
         };
-        assert_eq!(pixels(-10.0, false), 0);
-        assert_eq!(pixels(-10.0, false), 1);
-        assert_eq!(pixels(-9.0, false), 0);
-        assert_eq!(pixels(0.0, true), 0);
-        assert_eq!(pixels(-10.0, false), 0);
+        assert_eq!(pixels(10.0, false).0, 0);
+        assert_eq!(pixels(10.0, false), (1, true), "fingers moving up");
+        assert_eq!(pixels(9.0, false).0, 0);
+        assert_eq!(pixels(0.0, true).0, 0);
+        assert_eq!(pixels(10.0, false).0, 0);
+        assert_eq!(pixels(-20.0, false), (1, false), "fingers moving down");
+    }
+
+    #[test]
+    fn a_wheel_without_notches_keeps_its_direction() {
+        let pixels = |delta| {
+            Scrolled::default().steps(
+                Device::Sink,
+                &scroll(ScrollSource::Wheel, ScrollUnit::Pixels, delta, false),
+            )
+        };
+        assert_eq!(pixels(-15.0), (1, true));
+        assert_eq!(pixels(15.0), (1, false));
     }
 
     #[test]
