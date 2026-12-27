@@ -7,7 +7,8 @@ goes where they were heading when they lift; the same for the overview; that thr
 touchscreen do what they do on a touchpad and take their touches back from the client beneath; and
 that the overview's cards, workspace strip and add button work with pointer, wheel and keys; that
 its windows cover everything else in it, cards sink under a press
-and can be carried to workspaces by pointer and finger, its outlines follow the accent in shell.toml, and
+and can be carried to workspaces by pointer and finger, workspaces can be carried to another place in
+the strip and new ones out of the add button, which stays where it is, its outlines follow the accent in shell.toml, and
 that switching, creating and rearranging workspaces leaves it open.
 Positions are measured in captures. `--scale` runs the first output scaled.
 
@@ -481,6 +482,101 @@ class Test:
         self.expect(1, 3)
         print("pushing and carrying cards: ok")
 
+    def order(self):
+        return self.compositor.snapshot()["workspaces"]
+
+    def test_carried_workspaces(self):
+        """Starts and ends on the second of three workspaces with one window each."""
+        send = self.compositor.test_input
+        self.toggle_overview()
+        self.expect(1, 3, True)
+        first, second, third = self.order()
+        step = self.miniature(1, 3)[0] - self.miniature(0, 3)[0]
+        above = (self.width / 2, self.height * 0.4)
+
+        def grab(at, to, steps=8):
+            send({"type": "motion", "x": at[0], "y": at[1]})
+            send({"type": "button", "code": BTN_LEFT, "pressed": True})
+            for part in range(1, steps + 1):
+                send({"type": "motion", "x": at[0] + (to[0] - at[0]) * part / steps,
+                      "y": at[1] + (to[1] - at[1]) * part / steps})
+                time.sleep(0.01)
+
+        def drop():
+            send({"type": "button", "code": BTN_LEFT, "pressed": False})
+
+        def add_button_pixels(name, count):
+            time.sleep(0.4)
+            (x, y), reach = self.add_button(count), self.strip()[0] / 2 - 2
+            image = self.compositor.capture("Headless-1", f"{name}.png")
+            return image.crop([round(edge * self.scale) for edge in (x - reach, y - reach, x + reach, y + reach)])
+
+        def middle(name, colour):
+            """The middle of the miniature window of `colour` along the strip."""
+            top = round((self.height - self.strip()[0] - 38) * self.scale)
+            image = self.compositor.capture("Headless-1", f"{name}.png")
+            box = bounds(image.crop((0, top, image.width, image.height)), colour)
+            return (box[0] + box[2]) / 2 / self.scale
+        send({"type": "motion", "x": above[0], "y": 5})
+        button = add_button_pixels("strip-rest", 3)
+        colour = next(colour for colour in (RED, GREEN, BLUE) if self.workspace_of(colour) == 1)
+        rest = middle("strip-rest", colour)
+        beyond = (self.miniature(1, 3)[0] + 10, self.miniature(1, 3)[1])
+        grab(self.miniature(0, 3), beyond)
+        assert add_button_pixels("workspace-held", 3).tobytes() == button.tobytes(), "the add button moved"
+        assert self.order() == [first, second, third], "nothing changes before the drop"
+        drop()
+        self.expect(0, 3, True, "a workspace carried past its neighbour")
+        assert self.order() == [second, first, third]
+        moved = rest - middle("strip-moved", colour)
+        assert abs(moved - step) < 3, f"the neighbour moved by {moved} instead of {step}"
+
+        grab(self.miniature(2, 3), above)
+        self.keys(KEY_ESC)
+        self.expect(0, 3, True, "Escape to put the workspace back and keep the overview")
+        drop()
+        grab(self.miniature(2, 3), above)
+        drop()
+        self.expect(0, 3, True, "a drop outside the strip to put the workspace back")
+        assert self.order() == [second, first, third]
+
+        send({"type": "motion", "x": above[0], "y": 5})
+        button = add_button_pixels("strip-again", 3)
+        grab(self.add_button(3), above)
+        assert add_button_pixels("new-held", 3).tobytes() == button.tobytes(), "the add button left its place"
+        drop()
+        self.expect(0, 3, True, "a new workspace dropped outside the strip to go back")
+        # Coming from the button, the others have already moved over by one place.
+        between = (self.miniature(0, 3)[0] - step / 2, self.add_button(3)[1])
+        grab(self.add_button(3), between)
+        assert add_button_pixels("new-between", 3).tobytes() == button.tobytes(), "the add button made room"
+        drop()
+        self.expect(1, 4, True, "a new workspace dropped between two others")
+        new = self.order()[1]
+        assert self.order() == [second, new, first, third]
+        grab(self.add_button(4), (self.miniature(1, 4)[0] - step / 2, between[1]))
+        drop()
+        self.expect(1, 4, True, "no second empty workspace beside the first")
+        assert self.order()[1] == new
+        self.compositor.click(*self.miniature(2, 4))
+        self.expect(1, 3, True, "the empty workspace to disappear when left")
+        assert self.order() == [second, first, third]
+
+        start, end = self.miniature(0, 3), (self.miniature(1, 3)[0] + 10, self.miniature(1, 3)[1])
+        send({"type": "touch_down", "slot": 0, "x": start[0], "y": start[1]})
+        for part in range(1, 9):
+            send({"type": "touch_motion", "slot": 0, "x": start[0] + (end[0] - start[0]) * part / 8, "y": start[1]})
+            time.sleep(0.01)
+        send({"type": "touch_up", "slot": 0})
+        send({"type": "touch_frame"})
+        self.expect(0, 3, True, "a workspace carried by a finger")
+        assert self.order() == [first, second, third]
+        self.compositor.click(*self.miniature(1, 3))
+        self.expect(1, 3, True)
+        self.keys(KEY_ESC)
+        self.expect(1, 3)
+        print("carrying workspaces: ok")
+
     def test_strip_scrolls(self):
         self.step(KEY_RIGHT)
         self.expect(2, 3)
@@ -531,6 +627,7 @@ class Test:
         self.test_overview()
         self.test_overview_look()
         self.test_cards()
+        self.test_carried_workspaces()
         self.test_strip_scrolls()
 
 

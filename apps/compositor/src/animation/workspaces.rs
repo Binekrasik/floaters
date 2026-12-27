@@ -68,14 +68,7 @@ impl WorkspaceSlide {
         if self.current == current && self.remaining == order {
             return;
         }
-        for id in order {
-            if !self.row.contains(id) {
-                // Workspaces only ever join at an end of the row.
-                let at_left = order.len() > 1 && order.first() == Some(id);
-                let place = if at_left { 0 } else { self.row.len() };
-                self.row.insert(place, *id);
-            }
-        }
+        self.row = with_removed(order, &self.row);
         if self.current != current {
             let view = self.offset.sample(now) + self.place(self.current);
             self.offset.set(view - self.place(current));
@@ -140,6 +133,20 @@ impl WorkspaceSlide {
         self.offset.set(0.0);
         self.row.clone_from(&self.remaining);
     }
+}
+
+/// `order` with the workspaces of `row` that it lacks, each right of what it was right of.
+fn with_removed(order: &[WorkspaceId], row: &[WorkspaceId]) -> Vec<WorkspaceId> {
+    let mut merged = order.to_vec();
+    let mut left = None;
+    for id in row {
+        if !order.contains(id) {
+            let place = left.and_then(|left| merged.iter().position(|id| *id == left));
+            merged.insert(place.map_or(0, |place| place + 1), *id);
+        }
+        left = Some(*id);
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -262,6 +269,31 @@ mod tests {
         desk.sync();
         desk.now += WORKSPACE_SWITCH_DURATION / 4;
         assert!(desk.at(row[0]).unwrap() > 0.0, "the old one leaves right");
+    }
+
+    #[test]
+    fn a_workspace_inserted_between_two_slides_in_from_its_place() {
+        let (mut desk, row, _) = Desk::new(3);
+        let new = desk.policy.insert_workspace(1).unwrap();
+        desk.sync();
+        assert_eq!(desk.at(row[0]), Some(0.0));
+        desk.now += WORKSPACE_SWITCH_DURATION / 4;
+        let (old, inserted) = (desk.at(row[0]).unwrap(), desk.at(new).unwrap());
+        assert!((inserted - old - 1.0).abs() < 1e-9, "they are neighbours");
+        assert_eq!(desk.at(row[1]), None);
+    }
+
+    #[test]
+    fn reordering_moves_the_neighbours_but_not_the_view() {
+        let (mut desk, row, _) = Desk::new(3);
+        assert!(desk.policy.move_workspace(row[0], 1));
+        desk.sync();
+        assert_eq!(desk.at(row[0]), Some(0.0));
+        assert!(!desk.slide.is_displaced(desk.now));
+        desk.slide.grab(desk.now);
+        desk.slide.drag(-0.5);
+        assert_eq!(desk.at(row[1]), Some(-0.5), "it is on the left now");
+        assert_eq!(desk.at(row[2]), None);
     }
 
     #[test]

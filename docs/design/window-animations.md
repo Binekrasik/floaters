@@ -21,6 +21,9 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Overview press | 110 ms, then a spring | Shrink a card or workspace by 4%, shared with Alt+Tab in `floaters_ui::press` |
 | Overview card picked up / flying back / landing | 150 / 250 / 200 ms | Shrink the card to its window at the size of a miniature under the pointer; its position follows the pointer directly |
 | Overview cards rearranging | 200 ms | Shared curve for card geometry |
+| Overview workspace jumping in / out | 350 / 250 ms | Rise from half size below its place, past full size and back, while fading in; the reverse on the way out. Both have curves of their own instead of the shared one |
+| Overview workspace carried / flying back or landing | 150 / 250 ms | Shrink to 90% under the pointer; the others make room in 200 ms along the shared curve |
+| Overview button turning into a workspace | 200 ms | Widen from the button to a miniature while fading over; back in 250 ms when nothing takes it |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |
 
 Wayland popups, X11 menus, tooltips, notifications, shell layers, and recovery prompts do not use window animations. Animation timers stop when no transitions are active.

@@ -13,11 +13,15 @@
 //! A card can be carried to a workspace in the strip, which moves its window there. While it is
 //! carried it is only its window, in front of everything on every output.
 //!
+//! A workspace can be carried along the strip to another place in the row, and the button for a new
+//! one gives one to carry. See [`strip`].
+//!
 //! Whether the overview is *open* is separate from its progress. An open overview takes all
 //! input. A swipe that opens it, or the glide that closes it, leaves input to the desktop.
 mod hand;
 mod layout;
 mod material;
+mod strip;
 mod visuals;
 
 use crate::{
@@ -29,8 +33,8 @@ use crate::{
 };
 use floaters_core::{OutputId, Rect, Side, WindowId, WindowManager, WorkspaceId};
 use floaters_ui::{appearance::Appearance, press::Press as Push};
-use hand::{Hand, Pose};
-use layout::{HEADER_HEIGHT, Slot, Strip, contains};
+use hand::{Carried, Hand, Pose};
+use layout::{HEADER_HEIGHT, Slot, contains};
 use smithay::{
     backend::input::{ButtonState, TouchSlot},
     input::keyboard::keysyms,
@@ -40,25 +44,23 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+use strip::StripView;
 use thornyui::Rgba;
 pub(crate) use visuals::View;
 
 /// How long the overview takes to open or close, before `animations.duration_scale`.
 pub(crate) const OVERVIEW_DURATION: Duration = Duration::from_millis(300);
-/// How long cards and miniatures take to make room for each other, before the same scale.
+/// How long cards take to make room for each other, before the same scale.
 const REARRANGE_DURATION: Duration = Duration::from_millis(200);
 /// How far the overview is open when the shell's panels have faded, so little of the strip rises
 /// behind the taskbar.
 const PANELS_GONE: f64 = 0.35;
-/// How far a press moves before it drags the strip or a card instead of clicking.
+/// How far a press moves before it drags the strip, a workspace or a card instead of clicking.
 const DRAG_THRESHOLD: f64 = 8.0;
 /// Size of a carried window relative to a miniature.
 const CARRIED_SIZE: f64 = 0.8;
 /// How long a dropped window takes to settle in its miniature, before the same scale.
 const LANDING_DURATION: Duration = Duration::from_millis(200);
-/// How close to an end of the strip a carried window scrolls it, and how fast, per second.
-const SCROLL_EDGE: f64 = 64.0;
-const EDGE_SCROLL_SPEED: f64 = 900.0;
 /// Size of a minimized window's image as its card fades in, relative to the final one.
 const MINIMIZED_SCALE: f64 = 0.9;
 
@@ -84,9 +86,6 @@ impl Hit {
             Self::Close(_) | Self::Strip | Self::Outside => None,
         }
     }
-    fn is_on_strip(self) -> bool {
-        matches!(self, Self::Workspace(_) | Self::NewWorkspace | Self::Strip)
-    }
 }
 
 /// One window's card, which glides to a new slot when others come or go.
@@ -102,28 +101,6 @@ struct Card {
 impl Card {
     fn slot(&self, now: Instant) -> Slot {
         self.from.toward(self.slot, self.moved.sample(now))
-    }
-}
-
-/// One output's workspace strip.
-struct StripView {
-    strip: Strip,
-    /// Left edge of each miniature from the output's, before scrolling, in the order of the row.
-    miniatures: Vec<(WorkspaceId, Glide)>,
-    button: Glide,
-    scroll: Glide,
-}
-impl StripView {
-    fn scroll_limit(&self) -> f64 {
-        self.strip.scroll_limit(self.miniatures.len())
-    }
-    fn miniature(&self, place: &Glide, progress: f64, now: Instant) -> VisualRect {
-        self.strip
-            .card(place.sample(now) - self.scroll.sample(now), progress)
-    }
-    fn button(&self, progress: f64, now: Instant) -> VisualRect {
-        self.strip
-            .button(self.button.sample(now) - self.scroll.sample(now), progress)
     }
 }
 
@@ -165,8 +142,10 @@ pub(crate) struct Overview {
     press: Option<Press>,
     /// What sinks under the press, or comes back up after one.
     push: Option<Push<Hit>>,
-    /// The card being carried, or flying back.
+    /// The card or workspace being carried, or flying back.
     hand: Option<Hand>,
+    /// Where in the row, among the other workspaces, the carried one would be dropped.
+    gap: Option<usize>,
     landing: Option<Landing>,
     /// The finger aiming at the overview and where it is. The pointer aims while this is `None`.
     touch: Option<(TouchSlot, Point<f64, Logical>)>,
@@ -249,12 +228,16 @@ impl Overview {
                 self.order.push(window.id());
             }
         }
-        if self.hand.is_some_and(|hand| {
-            policy
-                .window(hand.window)
-                .is_none_or(|window| window.workspace() != policy.workspace())
-        }) {
+        let in_view = self.hand.is_none_or(|hand| match hand.carried {
+            Carried::Window(id) => policy
+                .window(id)
+                .is_some_and(|window| window.workspace() == policy.workspace()),
+            Carried::Workspace(id) => policy.workspaces().contains(&id),
+            Carried::NewWorkspace => true,
+        });
+        if !in_view {
             self.hand = None;
+            self.gap = None;
         }
         self.sync_cards(policy, settings, now);
         self.sync_strips(policy, settings, now);
@@ -311,68 +294,6 @@ impl Overview {
         self.cards = cards;
     }
 
-    fn sync_strips(&mut self, policy: &WindowManager, settings: &Animations, now: Instant) {
-        let workspaces = policy.workspaces();
-        let moved = self
-            .shown_workspace
-            .replace(policy.workspace())
-            .is_some_and(|shown| shown != policy.workspace());
-        self.strips
-            .retain(|output, _| policy.output_bounds(*output).is_some());
-        for output in policy.outputs() {
-            let Some(bounds) = policy.output_bounds(output) else {
-                continue;
-            };
-            let strip = Strip::new(bounds.into());
-            let (places, button) = strip.places(workspaces.len());
-            let revealed = places
-                .get(policy.workspace_index())
-                .map_or(0.0, |place| strip.scroll_to(*place, workspaces.len()));
-            let old = self
-                .strips
-                .remove(&output)
-                .filter(|view| view.strip == strip);
-            let view = if let Some(mut view) = old {
-                let glide = |glide: &mut Glide, target: f64| {
-                    if (glide.target() - target).abs() > f64::EPSILON {
-                        glide.glide(target, REARRANGE_DURATION, settings, now);
-                    }
-                };
-                let miniatures = workspaces
-                    .iter()
-                    .zip(places)
-                    .map(|(id, place)| {
-                        let known = view.miniatures.iter().find(|(known, _)| known == id);
-                        let mut moving = known.map_or(Glide::at(place), |(_, moving)| *moving);
-                        glide(&mut moving, place);
-                        (*id, moving)
-                    })
-                    .collect();
-                view.miniatures = miniatures;
-                glide(&mut view.button, button);
-                let scroll = if moved {
-                    revealed
-                } else {
-                    view.scroll.target().clamp(0.0, view.scroll_limit())
-                };
-                glide(&mut view.scroll, scroll);
-                view
-            } else {
-                StripView {
-                    strip,
-                    miniatures: workspaces
-                        .iter()
-                        .copied()
-                        .zip(places.into_iter().map(Glide::at))
-                        .collect(),
-                    button: Glide::at(button),
-                    scroll: Glide::at(revealed),
-                }
-            };
-            self.strips.insert(output, view);
-        }
-    }
-
     /// Whether something moves on its own at `now`.
     fn is_gliding(&self, now: Instant) -> bool {
         self.progress.is_gliding(now)
@@ -386,14 +307,7 @@ impl Overview {
                 .as_ref()
                 .is_some_and(|landing| landing.landed.is_gliding(now))
             || self.cards.values().any(|card| card.moved.is_gliding(now))
-            || self.strips.values().any(|view| {
-                view.scroll.is_gliding(now)
-                    || view.button.is_gliding(now)
-                    || view
-                        .miniatures
-                        .iter()
-                        .any(|(_, place)| place.is_gliding(now))
-            })
+            || self.strips.values().any(|view| view.is_gliding(now))
     }
 
     /// Where a window whose place on the desktop is `rest`, and which the desktop draws at
@@ -450,17 +364,22 @@ impl Overview {
     fn pose(&self, window: WindowId, frame: VisualRect, now: Instant) -> Pose {
         let push = self.pushed(Hit::Window(window), frame, now);
         match &self.hand {
-            Some(hand) if hand.window == window => hand.pose(frame, now).after(push),
+            Some(hand) if hand.carried == Carried::Window(window) => {
+                hand.pose(frame, now).after(push)
+            }
             _ => push,
         }
     }
 
     /// The window that is carried or flies back, which is in front of everything else.
     pub(crate) fn in_hand(&self) -> Option<WindowId> {
-        self.hand.map(|hand| hand.window)
+        match self.hand?.carried {
+            Carried::Window(id) => Some(id),
+            Carried::Workspace(_) | Carried::NewWorkspace => None,
+        }
     }
 
-    /// Whether a pointer or finger carries a card.
+    /// Whether a pointer or finger carries a card or a workspace.
     pub(crate) fn is_carrying(&self) -> bool {
         self.hand.is_some_and(|hand| hand.is_held())
     }
@@ -495,7 +414,8 @@ impl Overview {
         let (w, h) = view.strip.miniature;
         let scale = (CARRIED_SIZE * (w / shown.w).min(h / shown.h)).min(1.0);
         self.hand = Some(Hand::take(
-            window.id(),
+            Carried::Window(window.id()),
+            card.output,
             slot.frame,
             at,
             scale,
@@ -513,7 +433,7 @@ impl Overview {
         point: Point<f64, Logical>,
         now: Instant,
     ) -> Option<(Hit, OutputId)> {
-        let window = policy.window(self.hand.filter(Hand::is_held)?.window)?;
+        let window = policy.window(self.in_hand().filter(|_| self.is_carrying())?)?;
         let output = output_at(policy, point)?;
         let hit = self.hit(policy, point, now)?;
         let moves = match hit {
@@ -522,39 +442,6 @@ impl Overview {
             Hit::Window(_) | Hit::Close(_) | Hit::Strip | Hit::Outside => false,
         };
         moves.then_some((hit, output))
-    }
-
-    /// Scrolls a strip on its own while a carried window is near one of its ends, so workspaces
-    /// out of view can be reached.
-    fn scroll_at_edges(
-        &mut self,
-        policy: &WindowManager,
-        point: Point<f64, Logical>,
-        settings: &Animations,
-        now: Instant,
-    ) {
-        let progress = self.progress(now);
-        for (output, view) in &mut self.strips {
-            let area = view.strip.area(progress);
-            let position = view.scroll.sample(now);
-            let end = if output_at(policy, point) != Some(*output) || !contains(area, point) {
-                None
-            } else if point.x < area.x + SCROLL_EDGE {
-                Some(0.0)
-            } else if point.x > area.x + area.w - SCROLL_EDGE {
-                Some(view.scroll_limit())
-            } else {
-                None
-            };
-            match end {
-                Some(end) if (view.scroll.target() - end).abs() > f64::EPSILON => {
-                    let time = Duration::from_secs_f64((end - position).abs() / EDGE_SCROLL_SPEED);
-                    view.scroll.glide(end, time, settings, now);
-                }
-                Some(_) => {}
-                None => view.scroll.set(position),
-            }
-        }
     }
 
     fn hit(&self, policy: &WindowManager, point: Point<f64, Logical>, now: Instant) -> Option<Hit> {
@@ -569,8 +456,9 @@ impl Overview {
             return Some(
                 view.miniatures
                     .iter()
-                    .find(|(_, place)| contains(view.miniature(place, progress, now), point))
-                    .map_or(Hit::Strip, |(id, _)| Hit::Workspace(*id)),
+                    .filter(|miniature| !miniature.leaves)
+                    .find(|miniature| contains(view.place(miniature, progress, now), point))
+                    .map_or(Hit::Strip, |miniature| Hit::Workspace(miniature.workspace)),
             );
         }
         let card = self.cards.iter().find(|(_, card)| {
@@ -585,14 +473,6 @@ impl Overview {
                 Hit::Window(*id)
             }
         }))
-    }
-
-    /// Moves the strip of `output` by `distance`, following a finger or a wheel at once.
-    fn scroll(&mut self, output: OutputId, distance: f64, now: Instant) {
-        if let Some(view) = self.strips.get_mut(&output) {
-            let scroll = (view.scroll.sample(now) + distance).clamp(0.0, view.scroll_limit());
-            view.scroll.set(scroll);
-        }
     }
 
     /// The card next to the selected one in the direction (`dx`, `dy`), on any output.
@@ -696,9 +576,7 @@ impl State {
         self.overview.hover = None;
         self.overview.press = None;
         self.overview.touch = None;
-        if let Some(hand) = &mut self.overview.hand {
-            hand.let_go(settings, now);
-        }
+        self.overview.let_go(&self.policy, settings, now);
         self.overview.follow_press(settings, now);
         self.overview
             .progress
@@ -771,6 +649,9 @@ impl State {
         overview
             .landing
             .take_if(|landing| !landing.landed.is_gliding(now));
+        for view in overview.strips.values_mut() {
+            view.drop_gone(now);
+        }
         if overview.is_carrying() {
             // The strip can scroll under a resting hand.
             self.follow_overview_aim(now);
@@ -858,48 +739,83 @@ impl State {
         self.run_animations(now);
     }
 
-    /// Moves what the press at `point` holds: the strip, or a card that it takes along once it
-    /// has moved far enough not to be a click.
+    /// Moves what the press at `point` holds: the strip, or a card or workspace that it takes along
+    /// once it has moved far enough not to be a click.
     fn drag_in_overview(&mut self, point: Point<f64, Logical>, now: Instant) {
         if self.overview.is_carrying() {
-            let settings = self.animations.settings();
-            self.overview
-                .scroll_at_edges(&self.policy, point, settings, now);
             if let Some(hand) = &mut self.overview.hand {
                 hand.carry(point);
             }
             self.request_redraw();
             return;
         }
+        let by_finger = self.overview.touch.is_some();
         let Some(press) = &mut self.overview.press else {
             return;
         };
         let (dx, dy) = (point.x - press.start.x, point.y - press.start.y);
-        if press.hit.is_on_strip() {
-            press.scrolls |= dx.abs() >= DRAG_THRESHOLD;
-            if press.scrolls {
-                let (output, distance) = (press.output, press.last.x - point.x);
-                press.last = point;
-                self.overview.scroll(output, distance, now);
-                self.request_redraw();
+        let moved = dx.hypot(dy) >= DRAG_THRESHOLD;
+        press.scrolls |= match press.hit {
+            Hit::Strip => dx.abs() >= DRAG_THRESHOLD,
+            // A finger has no wheel, so sideways it scrolls a long strip, and it pulls a
+            // workspace out of the strip to carry it.
+            Hit::Workspace(_) | Hit::NewWorkspace => {
+                moved
+                    && by_finger
+                    && dx.abs() > dy.abs()
+                    && self
+                        .overview
+                        .strips
+                        .get(&press.output)
+                        .is_some_and(StripView::overflows)
             }
-        } else if let Hit::Window(id) = press.hit
-            && dx.hypot(dy) >= DRAG_THRESHOLD
-            && let Some(window) = self.policy.window(id)
-        {
-            let (start, settings) = (press.start, self.animations.settings());
-            self.overview.pick_up(window, start, settings, now);
-            if let Some(hand) = &mut self.overview.hand {
-                hand.carry(point);
-            }
-            self.update_pointer_cursor();
+            Hit::Window(_) | Hit::Close(_) | Hit::Outside => false,
+        };
+        let (hit, output, start) = (press.hit, press.output, press.start);
+        if press.scrolls {
+            let distance = press.last.x - point.x;
+            press.last = point;
+            self.overview.scroll(output, distance, now);
             self.request_redraw();
+            return;
         }
+        if !moved {
+            return;
+        }
+        let settings = self.animations.settings();
+        match hit {
+            Hit::Window(id) => {
+                if let Some(window) = self.policy.window(id) {
+                    self.overview.pick_up(window, start, settings, now);
+                }
+            }
+            Hit::Workspace(_) | Hit::NewWorkspace => {
+                self.overview
+                    .pick_up_workspace(&self.policy, (hit, output), start, settings, now);
+            }
+            Hit::Close(_) | Hit::Strip | Hit::Outside => return,
+        }
+        if let Some(hand) = &mut self.overview.hand {
+            hand.carry(point);
+        }
+        self.update_pointer_cursor();
+        self.request_redraw();
     }
 
-    /// Highlights what the pointer or finger is over, or where it would drop what it carries.
+    /// Highlights what the pointer or finger is over, or where it would drop the window it
+    /// carries. For a workspace the others make room there.
     fn follow_overview_aim(&mut self, now: Instant) {
         let hit = if self.overview.is_carrying() {
+            let aim = self.overview_aim();
+            let settings = self.animations.settings();
+            let rearranged = self.overview.make_room(&self.policy, aim, settings, now);
+            if let Some(point) = aim {
+                self.overview
+                    .scroll_at_edges(&self.policy, point, settings, now);
+            }
+            if rearranged {
+                self.request_redraw();
+            }
             self.overview_drop_target(now).map(|(hit, _)| hit)
         } else {
             self.overview_target(now)
@@ -915,14 +831,53 @@ impl State {
             .drop_target(&self.policy, self.overview_aim()?, now)
     }
 
-    /// Drops the carried card. Its window moves to the workspace under it, or the card flies back
-    /// where there is none. The overview stays open for the next one.
+    /// Drops what is carried where it is. The overview stays open for the next one.
     fn drop_in_overview(&mut self, now: Instant) {
-        let target = self.overview_drop_target(now);
-        let settings = self.animations.settings();
-        let Some(id) = self.overview.in_hand() else {
+        // The pointer can have come here without a motion that made room.
+        self.follow_overview_aim(now);
+        match self.overview.hand.map(|hand| hand.carried) {
+            Some(Carried::Window(id)) => self.drop_window_in_overview(id, now),
+            Some(Carried::Workspace(_) | Carried::NewWorkspace) => {
+                self.drop_workspace_in_overview(now);
+            }
+            None => {}
+        }
+        self.follow_overview_aim(now);
+        self.update_pointer_cursor();
+        self.run_animations(now);
+        self.request_redraw();
+    }
+
+    /// Puts the carried workspace into the gap in the row and shows it if it is new, or lets it
+    /// fly back where there is no gap.
+    fn drop_workspace_in_overview(&mut self, now: Instant) {
+        let gap = self.overview.gap.take();
+        let Some(hand) = &mut self.overview.hand else {
             return;
         };
+        let changed = match (hand.carried, gap) {
+            (Carried::Workspace(id), Some(index)) => self.policy.move_workspace(id, index),
+            (Carried::NewWorkspace, Some(index)) => match self.policy.insert_workspace(index) {
+                Some(id) => {
+                    hand.carried = Carried::Workspace(id);
+                    true
+                }
+                None => false,
+            },
+            (Carried::Window(_), _) | (_, None) => false,
+        };
+        self.overview
+            .let_go(&self.policy, self.animations.settings(), now);
+        if changed {
+            self.configure_windows();
+        }
+    }
+
+    /// Moves the carried window to the workspace under it, or lets its card fly back where there
+    /// is none.
+    fn drop_window_in_overview(&mut self, id: WindowId, now: Instant) {
+        let target = self.overview_drop_target(now);
+        let settings = self.animations.settings();
         let from = self.policy.window(id).map(|window| {
             let rest = window.geometry();
             let progress = self.overview.progress(now);
@@ -962,10 +917,6 @@ impl State {
                 }
             }
         }
-        self.follow_overview_aim(now);
-        self.update_pointer_cursor();
-        self.run_animations(now);
-        self.request_redraw();
     }
 
     /// Handles a pointer button, including a stylus tip that acts as one. Returns whether the
@@ -1038,9 +989,8 @@ impl State {
         {
             self.overview.press = None;
             self.overview.touch = None;
-            if let Some(hand) = &mut self.overview.hand {
-                hand.let_go(self.animations.settings(), Instant::now());
-            }
+            self.overview
+                .let_go(&self.policy, self.animations.settings(), Instant::now());
             self.update_pointer_cursor();
             self.overview_motion();
             self.request_redraw();
@@ -1113,7 +1063,7 @@ mod tests {
 
     /// An open overview of two windows on the first of two workspaces and one on the second, all
     /// on one output.
-    fn open_overview() -> (WindowManager, Overview, [WindowId; 2], Instant) {
+    pub(super) fn open_overview() -> (WindowManager, Overview, [WindowId; 2], Instant) {
         const OUTPUT: OutputId = OutputId(1);
         let mut policy = WindowManager::new(32);
         let area = Rect::new(0, 0, 1920, 1080).unwrap();
@@ -1138,7 +1088,7 @@ mod tests {
         (policy, overview, windows, now)
     }
 
-    fn centre(rect: VisualRect) -> Point<f64, Logical> {
+    pub(super) fn centre(rect: VisualRect) -> Point<f64, Logical> {
         (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).into()
     }
 
@@ -1153,8 +1103,7 @@ mod tests {
             overview.pick_up(window, centre(slot.preview), &settings, now);
             assert!(overview.is_carrying());
             let view = &overview.strips[&OutputId(1)];
-            let miniature =
-                |index: usize| centre(view.miniature(&view.miniatures[index].1, 1.0, now));
+            let miniature = |index: usize| centre(view.place(&view.miniatures[index], 1.0, now));
             let (own, other) = (miniature(0), miniature(1));
             let button = centre(view.button(1.0, now));
             let target = |point| {
@@ -1175,33 +1124,6 @@ mod tests {
             overview.sync(&policy, &settings, now);
             assert_eq!(overview.cards[&id].workspace, workspace);
         }
-    }
-
-    #[test]
-    fn a_long_strip_scrolls_while_a_card_is_near_its_end() {
-        let settings = Animations::default();
-        let (mut policy, mut overview, _, now) = open_overview();
-        let place = Rect::new(0, 0, 300, 200).unwrap();
-        while overview.strips[&OutputId(1)].scroll_limit() < EDGE_SCROLL_SPEED {
-            policy.switch_workspace(*policy.workspaces().last().unwrap());
-            policy.create_workspace(Side::Right);
-            policy
-                .create_window(OutputId(1), policy.workspace(), place)
-                .unwrap_or_else(|error| panic!("{error:?}"));
-            policy.switch_workspace(policy.workspaces()[0]);
-            overview.sync(&policy, &settings, now);
-        }
-        let now = now + Duration::from_secs(1);
-        let scroll = |overview: &Overview, now| overview.strips[&OutputId(1)].scroll.sample(now);
-        overview.scroll_at_edges(&policy, (1900.0, 1000.0).into(), &settings, now);
-        let soon = now + Duration::from_millis(400);
-        let scrolled = scroll(&overview, soon);
-        assert!(scrolled > 0.0);
-        overview.scroll_at_edges(&policy, (1910.0, 1000.0).into(), &settings, soon);
-        assert!(scroll(&overview, soon + Duration::from_millis(100)) > scrolled);
-        // Leaving the end stops it where it is.
-        overview.scroll_at_edges(&policy, (960.0, 1000.0).into(), &settings, soon);
-        assert!((scroll(&overview, soon + Duration::from_secs(1)) - scrolled).abs() < 1e-9);
     }
 
     #[test]

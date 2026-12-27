@@ -40,15 +40,19 @@ impl Workspaces {
             vacated: false,
         }
     }
-    /// Adds a workspace at `side` with an identity of its own.
-    fn add(&mut self, side: Side) -> WorkspaceId {
+    /// Adds a workspace with an identity of its own at `index`, at most the row's length.
+    fn add(&mut self, index: usize) -> WorkspaceId {
         let id = WorkspaceId(self.next);
         self.next += 1;
-        match side {
-            Side::Left => self.order.insert(0, id),
-            Side::Right => self.order.push(id),
-        }
+        self.order.insert(index, id);
         id
+    }
+    /// Where a workspace added at `side` goes.
+    fn end(&self, side: Side) -> usize {
+        match side {
+            Side::Left => 0,
+            Side::Right => self.order.len(),
+        }
     }
     /// Adds `id` at the right end unless it is in the row already.
     pub(crate) fn admit(&mut self, id: WorkspaceId) {
@@ -75,11 +79,20 @@ impl WindowManager {
     /// Whether [`Self::create_workspace`] would add one at `side`: only next to a workspace with
     /// windows, since an empty one there already serves as the new workspace.
     pub fn can_create_workspace(&self, side: Side) -> bool {
-        let end = match side {
-            Side::Left => self.workspaces.order.first(),
-            Side::Right => self.workspaces.order.last(),
-        };
-        self.workspaces.next < u32::MAX && end.is_some_and(|end| !self.workspace_is_empty(*end))
+        self.can_insert_workspace(self.workspaces.end(side))
+    }
+    /// Whether [`Self::insert_workspace`] would add one at `index`: only between workspaces with
+    /// windows, since an empty one beside it already serves as the new workspace.
+    pub fn can_insert_workspace(&self, index: usize) -> bool {
+        let order = &self.workspaces.order;
+        let beside = [index.checked_sub(1), Some(index)];
+        self.workspaces.next < u32::MAX
+            && index <= order.len()
+            && beside
+                .into_iter()
+                .flatten()
+                .filter_map(|index| order.get(index))
+                .all(|neighbour| !self.workspace_is_empty(*neighbour))
     }
     /// Switches workspace and selects its topmost visible window. A workspace that isn't in the
     /// row is added at its right end.
@@ -91,12 +104,31 @@ impl WindowManager {
     /// Adds an empty workspace at `side` and switches to it. Returns whether it did, which
     /// [`Self::can_create_workspace`] decides.
     pub fn create_workspace(&mut self, side: Side) -> bool {
-        if !self.can_create_workspace(side) {
-            return false;
+        self.insert_workspace(self.workspaces.end(side)).is_some()
+    }
+    /// Adds an empty workspace at `index` of [`Self::workspaces`], before the one that is there,
+    /// and switches to it. Returns it, or `None` where [`Self::can_insert_workspace`] forbids it.
+    /// An empty workspace that this leaves disappears, which can move the new one to the left.
+    pub fn insert_workspace(&mut self, index: usize) -> Option<WorkspaceId> {
+        if !self.can_insert_workspace(index) {
+            return None;
         }
-        let id = self.workspaces.add(side);
+        let id = self.workspaces.add(index);
         self.switch_workspace(id);
-        true
+        Some(id)
+    }
+    /// Moves `workspace` to `index` of [`Self::workspaces`], or to the right end when the row is
+    /// shorter. The others keep their order, and the current workspace stays current. Returns
+    /// whether the row changed.
+    pub fn move_workspace(&mut self, workspace: WorkspaceId, index: usize) -> bool {
+        let order = &mut self.workspaces.order;
+        let Some(from) = order.iter().position(|id| *id == workspace) else {
+            return false;
+        };
+        let to = index.min(order.len() - 1);
+        order.remove(from);
+        order.insert(to, workspace);
+        from != to
     }
     /// Moves a window, with the window it belongs to and all their dialogs, to the top of
     /// `workspace` on `output`. The current workspace stays; when it loses its last window it is
@@ -154,7 +186,7 @@ impl WindowManager {
             return Ok(false);
         }
         let was_vacated = self.workspaces.vacated;
-        let workspace = self.workspaces.add(Side::Right);
+        let workspace = self.workspaces.add(self.workspaces.end(Side::Right));
         self.move_to_workspace(id, workspace, output)?;
         self.workspaces.vacated = was_vacated;
         Ok(true)
@@ -309,6 +341,52 @@ mod tests {
         assert!(desktop.can_create_workspace(Side::Left));
         assert!(!desktop.step_workspace(1));
         assert_eq!(desktop.workspaces().len(), 2);
+    }
+
+    /// `count` workspaces with one window each, showing the last.
+    fn used_workspaces(count: usize) -> (WindowManager, Vec<WorkspaceId>) {
+        let mut desktop = desktop();
+        open(&mut desktop);
+        for _ in 1..count {
+            assert!(desktop.create_workspace(Side::Right));
+            open(&mut desktop);
+        }
+        let row = desktop.workspaces().to_vec();
+        (desktop, row)
+    }
+
+    #[test]
+    fn a_workspace_can_be_inserted_between_used_ones() {
+        let (mut desktop, row) = used_workspaces(3);
+        let new = desktop.insert_workspace(1).unwrap();
+        assert_eq!(desktop.workspaces(), [row[0], new, row[1], row[2]]);
+        assert_eq!(desktop.workspace(), new);
+        assert!(
+            desktop.insert_workspace(1).is_none() && desktop.insert_workspace(2).is_none(),
+            "the empty one is there already"
+        );
+        assert!(desktop.insert_workspace(5).is_none(), "past the row");
+        let next = desktop.insert_workspace(4).unwrap();
+        assert_eq!(
+            desktop.workspaces(),
+            [row[0], row[1], row[2], next],
+            "the empty one it left is gone"
+        );
+    }
+
+    #[test]
+    fn a_moved_workspace_keeps_its_windows_and_the_view() {
+        let (mut desktop, row) = used_workspaces(3);
+        let focused = desktop.focused();
+        assert!(desktop.move_workspace(row[2], 0));
+        assert_eq!(desktop.workspaces(), [row[2], row[0], row[1]]);
+        assert_eq!(desktop.workspace(), row[2]);
+        assert_eq!(desktop.focused(), focused);
+        assert!(!desktop.move_workspace(row[0], 1), "it is there already");
+        assert!(desktop.move_workspace(row[2], 9), "past the end is the end");
+        assert_eq!(desktop.workspaces(), row);
+        assert!(!desktop.move_workspace(WorkspaceId(99), 0));
+        assert_eq!(desktop.workspaces(), row);
     }
 
     #[test]

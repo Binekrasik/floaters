@@ -52,6 +52,18 @@ impl Glide {
         settings: &Animations,
         now: Instant,
     ) {
+        self.glide_along(settings.curve, target, duration, settings, now);
+    }
+    /// [Glides](Self::glide) along `curve` instead of the configured one. A curve whose second or
+    /// last number is outside 0 to 1 takes the value past its ends on the way.
+    pub(crate) fn glide_along(
+        &mut self,
+        curve: [f64; 4],
+        target: f64,
+        duration: Duration,
+        settings: &Animations,
+        now: Instant,
+    ) {
         let from = self.sample(now);
         let duration = duration.mul_f64(settings.duration_scale.max(0.0));
         let still = (from - target).abs() < f64::EPSILON;
@@ -65,7 +77,7 @@ impl Glide {
             run: Some(Run {
                 started: now,
                 duration,
-                curve: settings.curve,
+                curve,
             }),
         };
     }

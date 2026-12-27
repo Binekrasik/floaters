@@ -215,20 +215,28 @@ impl Strip {
     pub(super) fn button_width(&self) -> f64 {
         self.miniature.1.min(self.miniature.0)
     }
-    /// Left edges of `workspaces` miniatures and then the button, relative to the output's,
-    /// before scrolling. They are centred while they fit.
-    pub(super) fn places(&self, workspaces: usize) -> (Vec<f64>, f64) {
-        let step = self.miniature.0 + GAP;
+    /// Left edges of `slots` miniatures and then the button, relative to the output's, before
+    /// scrolling. The button is where it belongs beside `workspaces` miniatures, which are centred
+    /// with it while they fit, and the slots end there.
+    pub(super) fn places(&self, workspaces: usize, slots: usize) -> (Vec<f64>, f64) {
+        let along = |count: usize| {
+            (self.miniature.0 + GAP) * f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+        };
         let start = ((self.output.w - self.length(workspaces)) / 2.0).max(MARGIN);
-        let mut places: Vec<f64> = (0..=workspaces)
-            .map(|index| start + step * f64::from(u32::try_from(index).unwrap_or(u32::MAX)))
+        let button = start + along(workspaces);
+        let places = (0..slots)
+            .map(|slot| button - along(slots - slot))
             .collect();
-        let button = places.pop().unwrap_or(start);
         (places, button)
     }
     fn length(&self, workspaces: usize) -> f64 {
         let count = f64::from(u32::try_from(workspaces).unwrap_or(u32::MAX));
         count * (self.miniature.0 + GAP) + self.button_width()
+    }
+    /// The scroll position that shows a row from its start at `first`; zero while that fits, and
+    /// negative otherwise.
+    pub(super) fn scroll_start(first: f64) -> f64 {
+        (first - MARGIN).min(0.0)
     }
     /// How far the strip scrolls until its end shows; zero while everything fits.
     pub(super) fn scroll_limit(&self, workspaces: usize) -> f64 {
@@ -305,13 +313,13 @@ mod tests {
     fn a_short_strip_is_centred_and_a_long_one_scrolls_to_its_button() {
         let area = VisualRect::from(output(1920, 1080));
         let strip = Strip::new(area);
-        let (places, button) = strip.places(2);
+        let (places, button) = strip.places(2, 2);
         let left = places[0];
         let right = area.w - (button + strip.button_width());
         assert!((left - right).abs() < 1e-6);
         assert_eq!(strip.scroll_limit(2), 0.0);
 
-        let (places, button) = strip.places(30);
+        let (places, button) = strip.places(30, 30);
         let limit = strip.scroll_limit(30);
         assert!(limit > 0.0);
         let end = strip.button(button - limit, 1.0);
@@ -320,6 +328,20 @@ mod tests {
         assert_eq!(strip.scroll_to(places[29], 30), limit);
         let middle = strip.card(places[15] - strip.scroll_to(places[15], 30), 1.0);
         assert!((middle.x + middle.w / 2.0 - (area.x + area.w / 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_button_stays_while_workspaces_make_room() {
+        let strip = Strip::new(output(1920, 1080).into());
+        for count in [1, 3, 30] {
+            let (rest, button) = strip.places(count, count);
+            let (closed, same) = strip.places(count, count - 1);
+            assert_eq!((closed.as_slice(), same), (&rest[1..], button));
+            let (open, same) = strip.places(count, count + 1);
+            assert_eq!((&open[1..], same), (rest.as_slice(), button));
+            let first = strip.card(open[0] - Strip::scroll_start(open[0]), 1.0);
+            assert!(inside(first, strip.area(1.0)));
+        }
     }
 
     #[test]

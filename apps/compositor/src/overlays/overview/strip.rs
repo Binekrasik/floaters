@@ -1,0 +1,707 @@
+//! The workspaces in the strip: where each one is, how it jumps in and out, and the space the
+//! others make for one that is carried over them.
+//!
+//! While a workspace is carried, the others close up towards the button for a new one, which stays
+//! where it is. Over the strip they leave a gap where the workspace would be dropped. Every
+//! output shows the same row, so all strips do this, but only the one that the workspace was taken
+//! from takes it back.
+use super::{
+    Hit, Overview,
+    hand::{Carried, Hand},
+    layout::{Strip, contains},
+    output_at,
+};
+use crate::{
+    animation::{Glide, VisualRect},
+    config::schema::Animations,
+};
+use floaters_core::{OutputId, WindowManager, WorkspaceId};
+use smithay::utils::{Logical, Point};
+use std::time::{Duration, Instant};
+
+/// How long workspaces take to make room for each other, before `animations.duration_scale`.
+const REARRANGE_DURATION: Duration = Duration::from_millis(200);
+/// How long a workspace takes to jump in or out, before the same scale, and along which curve. In,
+/// it goes past its size and settles; out, it gathers itself first.
+const JUMP_IN: (Duration, [f64; 4]) = (Duration::from_millis(350), [0.34, 1.56, 0.64, 1.0]);
+const JUMP_OUT: (Duration, [f64; 4]) = (Duration::from_millis(250), [0.36, 0.0, 0.66, -0.56]);
+/// Size of a workspace at the bottom of its jump relative to its place, and how far below that it
+/// is, as a share of its height.
+const JUMP_SIZE: f64 = 0.5;
+const JUMP_DEPTH: f64 = 0.35;
+/// Size of a carried workspace relative to its place, which leaves some of the gap visible.
+const CARRIED_SIZE: f64 = 0.9;
+/// How close to an end of the strip something carried scrolls it, and how fast, per second.
+const SCROLL_EDGE: f64 = 64.0;
+const EDGE_SCROLL_SPEED: f64 = 900.0;
+/// Share of the way back to the button over which a refused new workspace fades into it.
+const FADE_INTO_BUTTON: f64 = 0.25;
+
+/// One workspace in the strip of one output.
+pub(super) struct Miniature {
+    pub(super) workspace: WorkspaceId,
+    /// Its place in the row, counted from 1.
+    pub(super) number: usize,
+    /// Its left edge from the output's, before scrolling.
+    place: Glide,
+    /// From 0, gone, to 1, in its place.
+    presence: Glide,
+    /// Whether the workspace is gone and only its jump out still shows.
+    pub(super) leaves: bool,
+}
+
+/// One output's workspace strip.
+pub(super) struct StripView {
+    pub(super) strip: Strip,
+    /// In the order of the row, then the ones that leave.
+    pub(super) miniatures: Vec<Miniature>,
+    button: Glide,
+    pub(super) scroll: Glide,
+    /// The lowest and the highest scroll position.
+    scroll_range: (f64, f64),
+    /// Whether something carried near an end scrolls it.
+    edge_scrolls: bool,
+}
+impl StripView {
+    fn new(strip: Strip) -> Self {
+        Self {
+            strip,
+            miniatures: Vec::new(),
+            button: Glide::default(),
+            scroll: Glide::default(),
+            scroll_range: (0.0, 0.0),
+            edge_scrolls: false,
+        }
+    }
+    /// Whether the row is longer than the strip.
+    pub(super) fn overflows(&self) -> bool {
+        self.scroll_range.0 < self.scroll_range.1
+    }
+    /// The place of `miniature`, whether it is there or not.
+    pub(super) fn place(&self, miniature: &Miniature, progress: f64, now: Instant) -> VisualRect {
+        self.strip.card(
+            miniature.place.sample(now) - self.scroll.sample(now),
+            progress,
+        )
+    }
+    /// Where `miniature` is on its jump, with its opacity.
+    pub(super) fn shown(&self, miniature: &Miniature, progress: f64, now: Instant) -> VisualRect {
+        jumping(
+            self.place(miniature, progress, now),
+            miniature.presence.sample(now),
+        )
+    }
+    pub(super) fn button(&self, progress: f64, now: Instant) -> VisualRect {
+        self.strip
+            .button(self.button.sample(now) - self.scroll.sample(now), progress)
+    }
+    pub(super) fn miniature_of(&self, workspace: WorkspaceId) -> Option<&Miniature> {
+        self.miniatures
+            .iter()
+            .find(|miniature| miniature.workspace == workspace && !miniature.leaves)
+    }
+    pub(super) fn is_gliding(&self, now: Instant) -> bool {
+        self.scroll.is_gliding(now)
+            || self.button.is_gliding(now)
+            || self.miniatures.iter().any(|miniature| {
+                miniature.place.is_gliding(now) || miniature.presence.is_gliding(now)
+            })
+    }
+    /// Forgets workspaces that have finished jumping out.
+    pub(super) fn drop_gone(&mut self, now: Instant) {
+        self.miniatures
+            .retain(|miniature| !miniature.leaves || miniature.presence.is_gliding(now));
+    }
+    fn scroll_to(&mut self, position: f64) {
+        let (lowest, highest) = self.scroll_range;
+        self.scroll.set(position.clamp(lowest, highest));
+    }
+    /// How many workspaces but `carried` have their middle left of `x`. It looks at where they
+    /// come to rest, and they only ever move away from `x`, so the answer doesn't flicker.
+    fn workspaces_left_of(&self, x: f64, carried: Option<WorkspaceId>, now: Instant) -> usize {
+        let scroll = self.scroll.sample(now);
+        self.miniatures
+            .iter()
+            .filter(|miniature| !miniature.leaves && Some(miniature.workspace) != carried)
+            .filter(|miniature| {
+                let rest = self.strip.card(miniature.place.target() - scroll, 1.0);
+                rest.x + rest.w / 2.0 < x
+            })
+            .count()
+    }
+
+    /// Moves everything to where `row` has it, at once when the strip has just appeared.
+    fn arrange(&mut self, row: &Row<'_>, output: OutputId, motion: &Motion<'_>) {
+        let count = row.workspaces.len();
+        let slots = row.slots();
+        let (places, button) = self.strip.places(count, slots.len());
+        let (rest_places, _) = self.strip.places(count, count);
+        let mut old = std::mem::take(&mut self.miniatures);
+        for (index, &workspace) in row.workspaces.iter().enumerate() {
+            let slot = if row.held() == Some(workspace) {
+                row.gap
+            } else {
+                slots.iter().position(|slot| *slot == Some(workspace))
+            };
+            let place = slot
+                .and_then(|slot| places.get(slot))
+                .or_else(|| rest_places.get(index))
+                .copied()
+                .unwrap_or(button);
+            let known = old
+                .iter()
+                .position(|miniature| miniature.workspace == workspace);
+            let mut miniature = match known {
+                Some(known) => old.swap_remove(known),
+                None => Miniature {
+                    workspace,
+                    number: 0,
+                    place: Glide::at(place),
+                    presence: Glide::at(f64::from(u8::from(row.flies_to(workspace, output)))),
+                    leaves: false,
+                },
+            };
+            // Without a gap the numbers stay, as a workspace dropped there returns to its place.
+            miniature.number = 1 + row.gap.and(slot).unwrap_or(index);
+            motion.rearrange(&mut miniature.place, place);
+            motion.jump(&mut miniature.presence, row.shows(workspace, output));
+            self.miniatures.push(miniature);
+        }
+        for mut miniature in old {
+            miniature.leaves = true;
+            motion.jump(&mut miniature.presence, false);
+            self.miniatures.push(miniature);
+        }
+        self.drop_gone(motion.now);
+        motion.rearrange(&mut self.button, button);
+        let first = places.first().copied().unwrap_or(button);
+        self.scroll_range = (Strip::scroll_start(first), self.strip.scroll_limit(count));
+    }
+}
+
+/// `place` while the workspace there is `presence` of the way in, which can go past 1.
+fn jumping(place: VisualRect, presence: f64) -> VisualRect {
+    let size = JUMP_SIZE + (1.0 - JUMP_SIZE) * presence;
+    #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
+    let opacity = presence.clamp(0.0, 1.0) as f32;
+    VisualRect {
+        x: place.x + place.w * (1.0 - size) / 2.0,
+        y: place.y + place.h * ((1.0 - size) / 2.0 + JUMP_DEPTH * (1.0 - presence)),
+        w: place.w * size,
+        h: place.h * size,
+        opacity,
+    }
+}
+
+/// How a strip moves to a new arrangement.
+struct Motion<'a> {
+    /// Whether the strip has just appeared, so nothing in it moves.
+    appears: bool,
+    settings: &'a Animations,
+    now: Instant,
+}
+impl Motion<'_> {
+    fn rearrange(&self, glide: &mut Glide, target: f64) {
+        if self.appears {
+            glide.set(target);
+        } else if (glide.target() - target).abs() > f64::EPSILON {
+            glide.glide(target, REARRANGE_DURATION, self.settings, self.now);
+        }
+    }
+    fn jump(&self, presence: &mut Glide, shows: bool) {
+        let target = f64::from(u8::from(shows));
+        if self.appears {
+            presence.set(target);
+        } else if (presence.target() - target).abs() > f64::EPSILON {
+            let (duration, curve) = if shows { JUMP_IN } else { JUMP_OUT };
+            presence.glide_along(curve, target, duration, self.settings, self.now);
+        }
+    }
+}
+
+/// The row of workspaces around the one in hand.
+struct Row<'a> {
+    workspaces: &'a [WorkspaceId],
+    /// The hand, if it carries a workspace or one flies back from it.
+    hand: Option<Hand>,
+    /// Where among the other workspaces the one in hand would be dropped.
+    gap: Option<usize>,
+}
+impl Row<'_> {
+    fn in_hand(&self) -> Option<WorkspaceId> {
+        self.hand.and_then(|hand| hand.workspace())
+    }
+    /// The workspace that is carried, if it is in the row already.
+    fn held(&self) -> Option<WorkspaceId> {
+        self.hand
+            .filter(Hand::is_held)
+            .and_then(|hand| hand.workspace())
+    }
+    /// The workspaces that aren't carried, and `None` for the gap.
+    fn slots(&self) -> Vec<Option<WorkspaceId>> {
+        let held = self.held();
+        let mut slots: Vec<_> = self
+            .workspaces
+            .iter()
+            .filter(|id| Some(**id) != held)
+            .map(|id| Some(*id))
+            .collect();
+        if let Some(gap) = self.gap {
+            slots.insert(gap.min(slots.len()), None);
+        }
+        slots
+    }
+    /// Whether the hand brings `workspace` to the strip of `output`, so it doesn't jump in there.
+    fn flies_to(&self, workspace: WorkspaceId, output: OutputId) -> bool {
+        self.in_hand() == Some(workspace) && self.hand.is_some_and(|hand| hand.output == output)
+    }
+    /// Whether the strip of `output` shows `workspace`, in its place or in the hand.
+    fn shows(&self, workspace: WorkspaceId, output: OutputId) -> bool {
+        self.held() != Some(workspace) || self.flies_to(workspace, output)
+    }
+}
+
+/// The workspace that is carried or flies back, as one frame shows it.
+pub(super) struct CarriedMiniature {
+    /// `None` for a new one, which isn't in the row yet.
+    pub(super) workspace: Option<WorkspaceId>,
+    pub(super) number: usize,
+    /// The output it was taken from, whose windows it shows.
+    pub(super) output: OutputId,
+    pub(super) rect: VisualRect,
+    /// How far the button has turned into a workspace, from 0 to 1.
+    pub(super) shape: f64,
+    /// How far it is lifted out of the strip, from 0 to 1.
+    pub(super) lift: f64,
+}
+
+impl Overview {
+    /// Follows the workspaces and outputs of `policy`, and what is carried over the strips.
+    pub(super) fn sync_strips(
+        &mut self,
+        policy: &WindowManager,
+        settings: &Animations,
+        now: Instant,
+    ) {
+        let switched = self
+            .shown_workspace
+            .replace(policy.workspace())
+            .is_some_and(|shown| shown != policy.workspace());
+        self.strips
+            .retain(|output, _| policy.output_bounds(*output).is_some());
+        let row = Row {
+            workspaces: policy.workspaces(),
+            hand: self.hand,
+            gap: self.gap,
+        };
+        for output in policy.outputs() {
+            let Some(bounds) = policy.output_bounds(output) else {
+                continue;
+            };
+            let strip = Strip::new(bounds.into());
+            let known = self
+                .strips
+                .remove(&output)
+                .filter(|view| view.strip == strip);
+            let motion = Motion {
+                appears: known.is_none(),
+                settings,
+                now,
+            };
+            let mut view = known.unwrap_or_else(|| StripView::new(strip));
+            view.arrange(&row, output, &motion);
+            let revealed = view
+                .miniature_of(policy.workspace())
+                .filter(|_| switched || motion.appears)
+                .map(|current| strip.scroll_to(current.place.target(), row.workspaces.len()));
+            let (lowest, highest) = view.scroll_range;
+            let scroll = revealed.unwrap_or_else(|| view.scroll.target());
+            motion.rearrange(&mut view.scroll, scroll.clamp(lowest, highest));
+            self.strips.insert(output, view);
+        }
+    }
+
+    /// Takes the workspace `hit` in the strip of `output`, or a new one from the button, from its
+    /// place at the point `at`.
+    pub(super) fn pick_up_workspace(
+        &mut self,
+        policy: &WindowManager,
+        (hit, output): (Hit, OutputId),
+        at: Point<f64, Logical>,
+        settings: &Animations,
+        now: Instant,
+    ) {
+        let progress = self.progress(now);
+        let Some(view) = self.strips.get(&output) else {
+            return;
+        };
+        let (carried, frame) = match hit {
+            Hit::NewWorkspace => (Carried::NewWorkspace, view.button(progress, now)),
+            Hit::Workspace(id) => {
+                let Some(miniature) = view.miniature_of(id) else {
+                    return;
+                };
+                let frame = view.place(miniature, progress, now);
+                (Carried::Workspace(id), frame)
+            }
+            Hit::Window(_) | Hit::Close(_) | Hit::Strip | Hit::Outside => return,
+        };
+        self.hand = Some(Hand::take(
+            carried,
+            output,
+            frame,
+            at,
+            CARRIED_SIZE,
+            settings,
+            now,
+        ));
+        self.press = None;
+        // Its own place is the first gap, so nothing moves until it is carried elsewhere.
+        self.gap = policy
+            .workspaces()
+            .iter()
+            .position(|id| hit == Hit::Workspace(*id));
+        self.sync_strips(policy, settings, now);
+    }
+
+    /// Opens a gap in the strips where the carried workspace would be dropped at `aim`, and
+    /// closes the one it left. Returns whether that changed anything.
+    pub(super) fn make_room(
+        &mut self,
+        policy: &WindowManager,
+        aim: Option<Point<f64, Logical>>,
+        settings: &Animations,
+        now: Instant,
+    ) -> bool {
+        let gap = aim.and_then(|point| self.gap_at(policy, point, now));
+        if self.gap == gap {
+            return false;
+        }
+        self.gap = gap;
+        self.sync_strips(policy, settings, now);
+        true
+    }
+
+    fn gap_at(
+        &self,
+        policy: &WindowManager,
+        point: Point<f64, Logical>,
+        now: Instant,
+    ) -> Option<usize> {
+        let hand = self.hand.filter(Hand::is_held)?;
+        let view = self.strips.get(&hand.output)?;
+        let progress = self.progress(now);
+        if output_at(policy, point) != Some(hand.output)
+            || !contains(view.strip.area(progress), point)
+        {
+            return None;
+        }
+        let gap = view.workspaces_left_of(point.x, hand.workspace(), now);
+        match hand.carried {
+            Carried::Window(_) => None,
+            Carried::Workspace(_) => Some(gap),
+            Carried::NewWorkspace => (!contains(view.button(progress, now), point)
+                && policy.can_insert_workspace(gap))
+            .then_some(gap),
+        }
+    }
+
+    /// Lets go of what is carried, which flies back to its place.
+    pub(super) fn let_go(&mut self, policy: &WindowManager, settings: &Animations, now: Instant) {
+        if let Some(hand) = &mut self.hand {
+            hand.let_go(settings, now);
+        }
+        if self.is_showing() {
+            self.gap = None;
+            self.sync_strips(policy, settings, now);
+        }
+    }
+
+    /// The workspace in hand, or `None` while there is a window or nothing in it.
+    pub(super) fn carried_miniature(&self, now: Instant) -> Option<CarriedMiniature> {
+        let hand = self.hand?;
+        let view = self.strips.get(&hand.output)?;
+        let progress = self.progress(now);
+        let (hit, number, home) = match hand.carried {
+            Carried::Window(_) => return None,
+            Carried::Workspace(id) => {
+                let miniature = view.miniature_of(id)?;
+                let home = view.place(miniature, progress, now);
+                (Hit::Workspace(id), miniature.number, home)
+            }
+            Carried::NewWorkspace => (Hit::NewWorkspace, 0, view.button(progress, now)),
+        };
+        let shape = hand.shape(now);
+        let button_width = view.strip.button_width();
+        let frame = VisualRect {
+            w: button_width + (view.strip.miniature.0 - button_width) * shape,
+            ..home
+        };
+        let pose = hand.pose(frame, now).after(self.pushed(hit, home, now));
+        #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
+        let opacity = match hand.carried {
+            Carried::NewWorkspace => (hand.reach(now) / FADE_INTO_BUTTON).clamp(0.0, 1.0) as f32,
+            Carried::Window(_) | Carried::Workspace(_) => 1.0,
+        };
+        Some(CarriedMiniature {
+            workspace: hand.workspace(),
+            number,
+            output: hand.output,
+            rect: VisualRect {
+                opacity,
+                ..pose.apply(frame)
+            },
+            shape,
+            lift: hand.lift(now),
+        })
+    }
+
+    /// Scrolls a strip on its own while something carried is near one of its ends, so workspaces
+    /// out of view can be reached.
+    pub(super) fn scroll_at_edges(
+        &mut self,
+        policy: &WindowManager,
+        point: Point<f64, Logical>,
+        settings: &Animations,
+        now: Instant,
+    ) {
+        let progress = self.progress(now);
+        for (output, view) in &mut self.strips {
+            let area = view.strip.area(progress);
+            let position = view.scroll.sample(now);
+            let (lowest, highest) = view.scroll_range;
+            let end = if output_at(policy, point) != Some(*output) || !contains(area, point) {
+                None
+            } else if point.x < area.x + SCROLL_EDGE {
+                Some(lowest)
+            } else if point.x > area.x + area.w - SCROLL_EDGE {
+                Some(highest)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                view.edge_scrolls = true;
+                if (view.scroll.target() - end).abs() > f64::EPSILON {
+                    let time = Duration::from_secs_f64((end - position).abs() / EDGE_SCROLL_SPEED);
+                    view.scroll.glide(end, time, settings, now);
+                }
+            } else if std::mem::take(&mut view.edge_scrolls)
+                && (lowest..=highest).contains(&position)
+            {
+                view.scroll.set(position);
+            }
+        }
+    }
+
+    /// Moves the strip of `output` by `distance`, following a finger or a wheel at once.
+    pub(super) fn scroll(&mut self, output: OutputId, distance: f64, now: Instant) {
+        if let Some(view) = self.strips.get_mut(&output) {
+            view.scroll_to(view.scroll.sample(now) + distance);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{centre, open_overview};
+    use super::*;
+    use floaters_core::{Rect, Side};
+
+    const OUTPUT: OutputId = OutputId(1);
+    const SETTLED: Duration = Duration::from_secs(1);
+
+    /// An overview of `count` workspaces with one window each, showing the first.
+    fn overview(count: usize) -> (WindowManager, Overview, Vec<WorkspaceId>, Instant) {
+        let (mut policy, mut overview, _, now) = open_overview();
+        let place = Rect::new(0, 0, 300, 200).unwrap();
+        while policy.workspaces().len() < count {
+            policy.switch_workspace(*policy.workspaces().last().unwrap());
+            assert!(policy.create_workspace(Side::Right));
+            policy
+                .create_window(OUTPUT, policy.workspace(), place)
+                .unwrap();
+        }
+        policy.switch_workspace(policy.workspaces()[0]);
+        overview.sync(&policy, &Animations::default(), now);
+        let row = policy.workspaces().to_vec();
+        (policy, overview, row, now + SETTLED)
+    }
+    fn place_of(overview: &Overview, id: WorkspaceId, now: Instant) -> Point<f64, Logical> {
+        let view = &overview.strips[&OUTPUT];
+        centre(view.place(view.miniature_of(id).unwrap(), 1.0, now))
+    }
+    fn button(overview: &Overview, now: Instant) -> Point<f64, Logical> {
+        centre(overview.strips[&OUTPUT].button(1.0, now))
+    }
+
+    #[test]
+    fn a_carried_workspace_opens_a_gap_where_it_would_be_dropped() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, row, now) = overview(3);
+        let start: Vec<_> = row.iter().map(|id| place_of(&overview, *id, now)).collect();
+        let taken = (Hit::Workspace(row[0]), OUTPUT);
+        overview.pick_up_workspace(&policy, taken, start[0], &settings, now);
+        assert!(!overview.make_room(&policy, Some(start[0]), &settings, now));
+        let later = now + SETTLED;
+        assert_eq!(place_of(&overview, row[1], later), start[1]);
+
+        let past_second = (start[1].x + 5.0, start[1].y).into();
+        assert!(overview.make_room(&policy, Some(past_second), &settings, now));
+        assert_eq!(overview.gap, Some(1));
+        assert_eq!(place_of(&overview, row[1], later), start[0], "it gave way");
+        assert_eq!(place_of(&overview, row[2], later), start[2]);
+
+        // Away from the strip the others close up, and the button stays.
+        let resting_button = button(&overview, now);
+        let away = (start[1].x, 300.0).into();
+        assert!(overview.make_room(&policy, Some(away), &settings, later));
+        let later = later + SETTLED;
+        assert_eq!(place_of(&overview, row[1], later), start[1]);
+        assert_eq!(button(&overview, later), resting_button);
+
+        overview.let_go(&policy, &settings, later);
+        assert!(policy.move_workspace(row[0], 1));
+        overview.sync(&policy, &settings, later);
+        let numbers: Vec<_> = overview.strips[&OUTPUT]
+            .miniatures
+            .iter()
+            .map(|miniature| (miniature.workspace, miniature.number))
+            .collect();
+        assert_eq!(numbers, [(row[1], 1), (row[0], 2), (row[2], 3)]);
+    }
+
+    #[test]
+    fn a_resting_pointer_never_makes_the_gap_flicker() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, row, now) = overview(4);
+        let y = button(&overview, now).y;
+        for (hit, beside_empty) in [
+            (Hit::NewWorkspace, false),
+            (Hit::Workspace(row[2]), false),
+            (Hit::NewWorkspace, true),
+        ] {
+            if beside_empty {
+                policy.insert_workspace(2).unwrap();
+                overview.sync(&policy, &settings, now);
+            }
+            overview.pick_up_workspace(&policy, (hit, OUTPUT), (0.0, y).into(), &settings, now);
+            for step in (0..1920_u32).chain((0..1920).rev()) {
+                let point = Some((f64::from(step), y).into());
+                overview.make_room(&policy, point, &settings, now);
+                assert!(
+                    !overview.make_room(&policy, point, &settings, now),
+                    "{step}"
+                );
+            }
+            overview.let_go(&policy, &settings, now);
+        }
+    }
+
+    #[test]
+    fn a_new_workspace_comes_out_of_a_button_that_stays() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, row, now) = overview(3);
+        let rest = button(&overview, now);
+        overview.pick_up_workspace(&policy, (Hit::NewWorkspace, OUTPUT), rest, &settings, now);
+        assert!(!overview.make_room(&policy, Some(rest), &settings, now));
+        assert_eq!(overview.gap, None, "dropped on the button it goes back");
+        let between = (place_of(&overview, row[1], now).x - 140.0, rest.y).into();
+        assert!(overview.make_room(&policy, Some(between), &settings, now));
+        assert_eq!(overview.gap, Some(1));
+        for time in [0, 50, 100, 1000] {
+            assert_eq!(button(&overview, now + Duration::from_millis(time)), rest);
+        }
+
+        let new = policy.insert_workspace(1).unwrap();
+        let hand = overview.hand.as_mut().unwrap();
+        hand.carried = Carried::Workspace(new);
+        overview.let_go(&policy, &settings, now);
+        let view = &overview.strips[&OUTPUT];
+        let miniature = view.miniature_of(new).unwrap();
+        assert_eq!(miniature.presence.sample(now), 1.0, "the hand brings it");
+
+        // The empty workspace beside it already is the new one.
+        let place = place_of(&overview, new, now + SETTLED);
+        let taken = (Hit::NewWorkspace, OUTPUT);
+        overview.pick_up_workspace(&policy, taken, rest, &settings, now);
+        for x in [place.x - 20.0, place.x + 20.0] {
+            overview.make_room(&policy, Some((x, place.y).into()), &settings, now);
+            assert_eq!(overview.gap, None);
+        }
+    }
+
+    #[test]
+    fn workspaces_jump_in_and_out() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, row, now) = overview(2);
+        let new = policy.insert_workspace(1).unwrap();
+        overview.sync(&policy, &settings, now);
+        let shown = |overview: &Overview, id, now| {
+            let view = &overview.strips[&OUTPUT];
+            view.miniatures
+                .iter()
+                .find(|miniature| miniature.workspace == id)
+                .map(|miniature| view.shown(miniature, 1.0, now))
+        };
+        let full = overview.strips[&OUTPUT].strip.miniature.0;
+        let start = shown(&overview, new, now).unwrap();
+        assert!(start.opacity <= 0.0 && start.w < full);
+        let peak = (0..350)
+            .map(|time| now + Duration::from_millis(time))
+            .filter_map(|time| shown(&overview, new, time))
+            .map(|shown| shown.w)
+            .fold(0.0, f64::max);
+        assert!(
+            peak > full * 1.02,
+            "it goes past its size: {peak} of {full}"
+        );
+
+        let later = now + SETTLED;
+        policy.switch_workspace(row[0]);
+        overview.sync(&policy, &settings, later);
+        assert!(overview.strips[&OUTPUT].miniature_of(new).is_none());
+        let middle = shown(&overview, new, later + JUMP_OUT.0.mul_f64(0.8)).unwrap();
+        assert!(middle.w < full && middle.opacity < 1.0);
+        let view = overview.strips.get_mut(&OUTPUT).unwrap();
+        view.drop_gone(later + JUMP_OUT.0);
+        assert_eq!(view.miniatures.len(), 2);
+
+        let off = Animations {
+            enabled: false,
+            ..settings
+        };
+        policy.insert_workspace(1).unwrap();
+        overview.sync(&policy, &off, later);
+        assert!(!overview.strips[&OUTPUT].is_gliding(later));
+        policy.switch_workspace(row[0]);
+        overview.sync(&policy, &off, later);
+        assert_eq!(overview.strips[&OUTPUT].miniatures.len(), 2);
+    }
+
+    #[test]
+    fn a_long_strip_scrolls_while_a_card_is_near_its_end() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, _, now) = open_overview();
+        let place = Rect::new(0, 0, 300, 200).unwrap();
+        while overview.strips[&OUTPUT].scroll_range.1 < EDGE_SCROLL_SPEED {
+            policy.switch_workspace(*policy.workspaces().last().unwrap());
+            policy.create_workspace(Side::Right);
+            policy
+                .create_window(OUTPUT, policy.workspace(), place)
+                .unwrap_or_else(|error| panic!("{error:?}"));
+            policy.switch_workspace(policy.workspaces()[0]);
+            overview.sync(&policy, &settings, now);
+        }
+        let now = now + Duration::from_secs(1);
+        let scroll = |overview: &Overview, now| overview.strips[&OUTPUT].scroll.sample(now);
+        overview.scroll_at_edges(&policy, (1900.0, 1000.0).into(), &settings, now);
+        let soon = now + Duration::from_millis(400);
+        let scrolled = scroll(&overview, soon);
+        assert!(scrolled > 0.0);
+        overview.scroll_at_edges(&policy, (1910.0, 1000.0).into(), &settings, soon);
+        assert!(scroll(&overview, soon + Duration::from_millis(100)) > scrolled);
+        // Leaving the end stops it where it is.
+        overview.scroll_at_edges(&policy, (960.0, 1000.0).into(), &settings, soon);
+        assert!((scroll(&overview, soon + Duration::from_secs(1)) - scrolled).abs() < 1e-9);
+    }
+}

@@ -477,6 +477,7 @@ impl Scene<'_> {
             retain_buffers(&popup.surface, &mut guards);
             surfaces.push(popup.surface.clone());
         }
+        let in_front_of_windows = elements.len();
         let covered = if let Some((window_elements, window_surfaces, window_guards)) = early_windows
         {
             elements.extend(window_elements);
@@ -498,11 +499,17 @@ impl Scene<'_> {
         };
         if overview > 0.0 {
             let (overview, mut view) = scene.overview_view(output_id, placement, now);
-            let (behind, behind_surfaces, behind_guards) =
-                overview.elements(renderer, &mut view, backdrops);
-            elements.extend(behind);
-            surfaces.extend(behind_surfaces);
-            guards.extend(behind_guards);
+            let layers = overview.elements(renderer, &mut view, backdrops);
+            for (shown, buffers) in [
+                (layers.behind.1, layers.behind.2),
+                (layers.in_hand.1, layers.in_hand.2),
+            ] {
+                surfaces.extend(shown);
+                guards.extend(buffers);
+            }
+            elements.extend(layers.behind.0);
+            // Made after the windows, as it shows their latest pictures, but drawn over them.
+            elements.splice(in_front_of_windows..in_front_of_windows, layers.in_hand.0);
         }
         scene.layer_elements(
             renderer,
