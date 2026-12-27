@@ -492,6 +492,22 @@ impl OutputVisuals {
     }
 }
 
+fn overlap(a: VisualRect, b: VisualRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// The smallest rectangle around `rect` and `card`, at the card's opacity.
+fn around(rect: VisualRect, card: VisualRect) -> VisualRect {
+    let (x, y) = (rect.x.min(card.x), rect.y.min(card.y));
+    VisualRect {
+        x,
+        y,
+        w: (rect.x + rect.w).max(card.x + card.w) - x,
+        h: (rect.y + rect.h).max(card.y + card.h) - y,
+        opacity: card.opacity,
+    }
+}
+
 /// `rect` on the desktop area `from`, scaled into `card`.
 fn scaled_into(card: VisualRect, from: Rect, rect: Rect) -> VisualRect {
     let (from, rect) = (VisualRect::from(from), VisualRect::from(rect));
@@ -675,7 +691,6 @@ impl Overview {
         let progress = self.progress(now);
         let area = strip.strip.area(progress);
         let output = VisualRect::from(bounds);
-        let shows = |card: VisualRect| card.x < output.x + output.w && card.x + card.w > output.x;
         let pushed = |hit, rect| self.pushed(hit, rect, now);
         let carried = carried.filter(|carried| carried.output == view.output);
         let in_hand = carried.and_then(|carried| carried.workspace);
@@ -687,8 +702,8 @@ impl Overview {
                 let card = match carried {
                     Some(carried) if in_hand == Some(id) => carried.rect,
                     _ => {
-                        let jumping = strip.shown(miniature, progress, now);
-                        pushed(Hit::Workspace(id), jumping).apply(jumping)
+                        let sliding = strip.shown(miniature, progress, now);
+                        pushed(Hit::Workspace(id), sliding).apply(sliding)
                     }
                 };
                 (miniature, card)
@@ -711,7 +726,7 @@ impl Overview {
             layers.behind.0.extend(outline);
         }
         let layered = &mut layers.behind;
-        if shows(button) {
+        if overlap(button, output) {
             let pointed = self.hover == Some(Hit::NewWorkspace);
             let picture = Picture::Button {
                 pointed,
@@ -729,7 +744,7 @@ impl Overview {
         }
         for (miniature, card) in cards {
             let workspace = miniature.workspace;
-            if in_hand == Some(workspace) || card.opacity <= 0.0 || !shows(card) {
+            if in_hand == Some(workspace) || !overlap(card, output) {
                 continue;
             }
             layered.0.extend(visuals.label(
@@ -737,7 +752,7 @@ impl Overview {
                 view,
                 (Some(workspace), miniature.number),
                 card,
-                f64::from(card.opacity),
+                1.0,
             ));
             if self.hover == Some(Hit::Workspace(workspace)) && !miniature.leaves {
                 layered.0.extend(visuals.picture(
@@ -747,7 +762,7 @@ impl Overview {
                     Picture::Pointed { drop },
                     card,
                     (miniature_width, miniature_height),
-                    f64::from(card.opacity),
+                    1.0,
                 ));
             }
             push_workspace(
@@ -759,7 +774,8 @@ impl Overview {
                 (view.output, bounds),
                 self.landing
                     .as_ref()
-                    .filter(|landing| landing.output == view.output),
+                    .filter(|landing| landing.output == view.output)
+                    .map(|landing| (landing, strip.place(miniature, progress, now))),
                 layered,
             );
         }
@@ -800,7 +816,7 @@ impl Overview {
             },
             outline,
             (outline.w, outline.h),
-            f64::from(current.opacity),
+            1.0,
         )
     }
 }
@@ -859,12 +875,7 @@ fn push_carried(
         return;
     };
     let card = carried.rect;
-    let output = VisualRect::from(bounds);
-    if card.x >= output.x + output.w
-        || card.x + card.w <= output.x
-        || card.y >= output.y + output.h
-        || card.y + card.h <= output.y
-    {
+    if !overlap(card, bounds.into()) {
         return;
     }
     let opacity = f64::from(card.opacity);
@@ -920,8 +931,8 @@ fn push_carried(
 }
 
 /// Appends the miniature of `workspace`, or of an empty one, as it shows on `output` with its
-/// `bounds`, front to back: its windows, of which `landing` is still on its way, the wallpaper and
-/// a plain fill. They fill the height of `card`, and one that is too narrow crops their sides.
+/// `bounds`, front to back: its windows, the wallpaper and
+/// a plain fill. A `landing` window is still on its way to the resting place given with it. They fill the height of `card`, and one that is too narrow crops their sides.
 #[expect(
     clippy::too_many_arguments,
     reason = "one miniature's content and place, and the lists it is added to"
@@ -933,7 +944,7 @@ fn push_workspace(
     workspace: Option<WorkspaceId>,
     card: VisualRect,
     (output, bounds): (OutputId, Rect),
-    landing: Option<&Landing>,
+    landing: Option<(&Landing, VisualRect)>,
     (elements, surfaces, guards): &mut Layered,
 ) {
     let width = card.h * f64::from(bounds.width()) / f64::from(bounds.height());
@@ -965,19 +976,22 @@ fn push_workspace(
         guards.extend(snapshot.buffers.iter().cloned());
         let shown: Vec<_> = snapshot.elements.iter().map(Rc::clone).collect();
         surfaces.push(managed.surface.wl_surface().clone());
-        let place = scaled_into(whole, bounds, source);
-        let place = landing
-            .filter(|landing| landing.window == window.id())
-            .map_or(place, |landing| {
-                between(landing.from, place, landing.landed.sample(view.now))
-            });
+        // A window that lands stays in view while its workspace slides in beneath it.
+        let (place, clip) = match landing {
+            Some((landing, rest)) if landing.window == window.id() => {
+                let landed = landing.landed.sample(view.now);
+                let place = between(landing.from, scaled_into(rest, bounds, source), landed);
+                (place, around(place, card))
+            }
+            _ => (scaled_into(whole, bounds, source), card),
+        };
         visuals.push_miniature(
             view,
             Owner::Window(window.id()),
             shown.iter(),
             source,
             place,
-            card,
+            clip,
             elements,
         );
     }

@@ -898,7 +898,12 @@ impl State {
         match (moved, from) {
             (Ok(Some(output)), Some(from)) => {
                 let mut landed = Glide::at(0.0);
-                landed.glide(1.0, LANDING_DURATION, settings, now);
+                // In a new workspace it settles together with that.
+                let duration = match target {
+                    Some((Hit::NewWorkspace, _)) => strip::SLIDE_IN_DURATION,
+                    _ => LANDING_DURATION,
+                };
+                landed.glide(1.0, duration, settings, now);
                 self.overview.hand = None;
                 self.overview.landing = Some(Landing {
                     window: id,

@@ -1,4 +1,4 @@
-//! The workspaces in the strip: where each one is, how it jumps in and out, and the space the
+//! The workspaces in the strip: where each one is, how it slides in and out, and the space the
 //! others make for one that is carried over them.
 //!
 //! While a workspace is carried, the others close up towards the button for a new one, which stays
@@ -21,14 +21,15 @@ use std::time::{Duration, Instant};
 
 /// How long workspaces take to make room for each other, before `animations.duration_scale`.
 const REARRANGE_DURATION: Duration = Duration::from_millis(200);
-/// How long a workspace takes to jump in or out, before the same scale, and along which curve. In,
-/// it goes past its size and settles; out, it gathers itself first.
-const JUMP_IN: (Duration, [f64; 4]) = (Duration::from_millis(350), [0.34, 1.56, 0.64, 1.0]);
-const JUMP_OUT: (Duration, [f64; 4]) = (Duration::from_millis(250), [0.36, 0.0, 0.66, -0.56]);
-/// Size of a workspace at the bottom of its jump relative to its place, and how far below that it
-/// is, as a share of its height.
-const JUMP_SIZE: f64 = 0.5;
-const JUMP_DEPTH: f64 = 0.35;
+/// How long a workspace takes from below the output to its place, before the same scale.
+pub(super) const SLIDE_IN_DURATION: Duration = Duration::from_millis(350);
+const SLIDE_OUT_DURATION: Duration = Duration::from_millis(250);
+/// The curves of that. In, it goes past its place by 3% of the way and settles; more would take it
+/// over the top of the strip. Out, it leaves at once, as the others close up over its place.
+const SLIDE_IN_CURVE: [f64; 4] = [0.34, 1.3, 0.64, 1.0];
+const SLIDE_OUT_CURVE: [f64; 4] = [0.3, 0.2, 0.7, 0.7];
+/// How far below the output a workspace starts and ends, so that its outline is out of view too.
+const BELOW_OUTPUT: f64 = 4.0;
 /// Size of a carried workspace relative to its place, which leaves some of the gap visible.
 const CARRIED_SIZE: f64 = 0.9;
 /// How close to an end of the strip something carried scrolls it, and how fast, per second.
@@ -44,9 +45,9 @@ pub(super) struct Miniature {
     pub(super) number: usize,
     /// Its left edge from the output's, before scrolling.
     place: Glide,
-    /// From 0, gone, to 1, in its place.
+    /// From 0, below the output, to 1, in its place.
     presence: Glide,
-    /// Whether the workspace is gone and only its jump out still shows.
+    /// Whether the workspace is gone and only its way out still shows.
     pub(super) leaves: bool,
 }
 
@@ -84,12 +85,15 @@ impl StripView {
             progress,
         )
     }
-    /// Where `miniature` is on its jump, with its opacity.
+    /// Where `miniature` is on its way between its place and below the output.
     pub(super) fn shown(&self, miniature: &Miniature, progress: f64, now: Instant) -> VisualRect {
-        jumping(
-            self.place(miniature, progress, now),
-            miniature.presence.sample(now),
-        )
+        let place = self.place(miniature, progress, now);
+        let area = self.strip.area(progress);
+        let gone = area.y + area.h + BELOW_OUTPUT;
+        VisualRect {
+            y: gone + (place.y - gone) * miniature.presence.sample(now),
+            ..place
+        }
     }
     pub(super) fn button(&self, progress: f64, now: Instant) -> VisualRect {
         self.strip
@@ -107,7 +111,7 @@ impl StripView {
                 miniature.place.is_gliding(now) || miniature.presence.is_gliding(now)
             })
     }
-    /// Forgets workspaces that have finished jumping out.
+    /// Forgets workspaces that have finished sliding out.
     pub(super) fn drop_gone(&mut self, now: Instant) {
         self.miniatures
             .retain(|miniature| !miniature.leaves || miniature.presence.is_gliding(now));
@@ -164,32 +168,18 @@ impl StripView {
             // Without a gap the numbers stay, as a workspace dropped there returns to its place.
             miniature.number = 1 + row.gap.and(slot).unwrap_or(index);
             motion.rearrange(&mut miniature.place, place);
-            motion.jump(&mut miniature.presence, row.shows(workspace, output));
+            motion.slide(&mut miniature.presence, row.shows(workspace, output));
             self.miniatures.push(miniature);
         }
         for mut miniature in old {
             miniature.leaves = true;
-            motion.jump(&mut miniature.presence, false);
+            motion.slide(&mut miniature.presence, false);
             self.miniatures.push(miniature);
         }
         self.drop_gone(motion.now);
         motion.rearrange(&mut self.button, button);
         let first = places.first().copied().unwrap_or(button);
         self.scroll_range = (Strip::scroll_start(first), self.strip.scroll_limit(count));
-    }
-}
-
-/// `place` while the workspace there is `presence` of the way in, which can go past 1.
-fn jumping(place: VisualRect, presence: f64) -> VisualRect {
-    let size = JUMP_SIZE + (1.0 - JUMP_SIZE) * presence;
-    #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
-    let opacity = presence.clamp(0.0, 1.0) as f32;
-    VisualRect {
-        x: place.x + place.w * (1.0 - size) / 2.0,
-        y: place.y + place.h * ((1.0 - size) / 2.0 + JUMP_DEPTH * (1.0 - presence)),
-        w: place.w * size,
-        h: place.h * size,
-        opacity,
     }
 }
 
@@ -208,12 +198,16 @@ impl Motion<'_> {
             glide.glide(target, REARRANGE_DURATION, self.settings, self.now);
         }
     }
-    fn jump(&self, presence: &mut Glide, shows: bool) {
+    fn slide(&self, presence: &mut Glide, shows: bool) {
         let target = f64::from(u8::from(shows));
         if self.appears {
             presence.set(target);
         } else if (presence.target() - target).abs() > f64::EPSILON {
-            let (duration, curve) = if shows { JUMP_IN } else { JUMP_OUT };
+            let (duration, curve) = if shows {
+                (SLIDE_IN_DURATION, SLIDE_IN_CURVE)
+            } else {
+                (SLIDE_OUT_DURATION, SLIDE_OUT_CURVE)
+            };
             presence.glide_along(curve, target, duration, self.settings, self.now);
         }
     }
@@ -251,7 +245,7 @@ impl Row<'_> {
         }
         slots
     }
-    /// Whether the hand brings `workspace` to the strip of `output`, so it doesn't jump in there.
+    /// Whether the hand brings `workspace` to the strip of `output`, so it doesn't slide in there.
     fn flies_to(&self, workspace: WorkspaceId, output: OutputId) -> bool {
         self.in_hand() == Some(workspace) && self.hand.is_some_and(|hand| hand.output == output)
     }
@@ -631,39 +625,39 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_jump_in_and_out() {
+    fn workspaces_slide_in_from_below_the_output_and_back_out() {
         let settings = Animations::default();
         let (mut policy, mut overview, row, now) = overview(2);
         let new = policy.insert_workspace(1).unwrap();
         overview.sync(&policy, &settings, now);
-        let shown = |overview: &Overview, id, now| {
+        let shown = |overview: &Overview, now| {
             let view = &overview.strips[&OUTPUT];
             view.miniatures
                 .iter()
-                .find(|miniature| miniature.workspace == id)
+                .find(|miniature| miniature.workspace == new)
                 .map(|miniature| view.shown(miniature, 1.0, now))
         };
-        let full = overview.strips[&OUTPUT].strip.miniature.0;
-        let start = shown(&overview, new, now).unwrap();
-        assert!(start.opacity <= 0.0 && start.w < full);
-        let peak = (0..350)
-            .map(|time| now + Duration::from_millis(time))
-            .filter_map(|time| shown(&overview, new, time))
-            .map(|shown| shown.w)
-            .fold(0.0, f64::max);
-        assert!(
-            peak > full * 1.02,
-            "it goes past its size: {peak} of {full}"
-        );
+        let strip = overview.strips[&OUTPUT].strip;
+        let area = strip.area(1.0);
+        let start = shown(&overview, now).unwrap();
+        assert!(start.y > area.y + area.h, "it starts below the output");
+        for time in 0..350 {
+            let shown = shown(&overview, now + Duration::from_millis(time)).unwrap();
+            assert!(shown.y > area.y, "it stays in the strip");
+            assert_eq!((shown.w, shown.h), strip.miniature);
+            assert!(shown.opacity >= 1.0, "it doesn't fade");
+        }
 
         let later = now + SETTLED;
+        let place = shown(&overview, later).unwrap();
         policy.switch_workspace(row[0]);
         overview.sync(&policy, &settings, later);
         assert!(overview.strips[&OUTPUT].miniature_of(new).is_none());
-        let middle = shown(&overview, new, later + JUMP_OUT.0.mul_f64(0.8)).unwrap();
-        assert!(middle.w < full && middle.opacity < 1.0);
+        assert_eq!(shown(&overview, later).unwrap().y, place.y);
+        let nearly_gone = later + SLIDE_OUT_DURATION.mul_f64(0.99);
+        assert!(shown(&overview, nearly_gone).unwrap().y > area.y + area.h - 10.0);
         let view = overview.strips.get_mut(&OUTPUT).unwrap();
-        view.drop_gone(later + JUMP_OUT.0);
+        view.drop_gone(later + SLIDE_OUT_DURATION);
         assert_eq!(view.miniatures.len(), 2);
 
         let off = Animations {
