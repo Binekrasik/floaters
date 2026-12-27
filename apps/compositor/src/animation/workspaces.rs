@@ -136,7 +136,7 @@ impl WorkspaceSlide {
 }
 
 /// `order` with the workspaces of `row` that it lacks, each right of what it was right of.
-fn with_removed(order: &[WorkspaceId], row: &[WorkspaceId]) -> Vec<WorkspaceId> {
+pub(crate) fn with_removed(order: &[WorkspaceId], row: &[WorkspaceId]) -> Vec<WorkspaceId> {
     let mut merged = order.to_vec();
     let mut left = None;
     for id in row {

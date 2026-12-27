@@ -21,7 +21,7 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Overview press | 110 ms, then a spring | Shrink a card or workspace by 4%, shared with Alt+Tab in `floaters_ui::press` |
 | Overview card picked up / flying back / landing | 150 / 250 / 200 ms | Shrink the card to its window at the size of a miniature under the pointer; its position follows the pointer directly |
 | Overview cards rearranging | 200 ms | Shared curve for card geometry |
-| Overview workspace appearing / disappearing | 350 / 250 ms | Slide up from below the bottom edge at full size and opacity, 3% past its place and back; straight down again on the way out. Both have curves of their own instead of the shared one. A window dropped on the add button settles over the same 350 ms |
+| Overview workspace appearing / disappearing | 350 / 250 ms | Slide up from below the bottom edge at full size and opacity, 3% past its place and back; the same backwards on the way out. The outline of the current workspace moves to a new one only after that has settled, and a workspace leaves only after the outline has; the others close up when it is nearly gone. Both have curves of their own instead of the shared one. A window dropped on the add button settles over the same 350 ms |
 | Overview workspace carried / flying back or landing | 150 / 250 ms | Shrink to 90% under the pointer; the others make room in 200 ms along the shared curve |
 | Overview button turning into a workspace | 200 ms | Widen from the button to a miniature while fading over; back in 250 ms when nothing takes it |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |

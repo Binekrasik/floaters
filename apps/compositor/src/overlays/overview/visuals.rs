@@ -9,7 +9,7 @@ use super::{
     hand::Pose,
     layout::{LABEL_HEIGHT, Slot, Strip, between},
     material::{Area, Material},
-    strip::CarriedMiniature,
+    strip::{CarriedMiniature, StripView},
 };
 use crate::{
     animation::{MotionElement, VisualRect, WorkspaceSlide},
@@ -709,18 +709,15 @@ impl Overview {
                 (miniature, card)
             })
             .collect();
-        let row: Vec<_> = cards
-            .iter()
-            .filter(|(miniature, _)| !miniature.leaves)
-            .map(|(miniature, card)| (miniature.workspace, *card))
-            .collect();
         let button = strip.button(progress, now);
         let button = pushed(Hit::NewWorkspace, button).apply(button);
         let (miniature_width, miniature_height) = strip.strip.miniature;
         let drop = self.is_carrying().then_some(self.accent.0);
 
-        let outline = self.current_outline(renderer, visuals, view, &row, button);
-        if in_hand == Some(view.policy.workspace()) {
+        let places = self.outline_places(strip, carried, now);
+        let offset = self.outline.offset(view.slide.offset(now), now);
+        let outline = self.current_outline(renderer, visuals, view, &places, button, offset);
+        if in_hand == Some(view.policy.workspace()) && offset.abs() < f64::EPSILON {
             layers.in_hand.0.extend(outline);
         } else {
             layers.behind.0.extend(outline);
@@ -784,8 +781,38 @@ impl Overview {
         }
     }
 
-    /// The outline around the miniature of the current workspace in `cards`. It follows the view over
-    /// the workspaces, onto the `button` for a new one while a swipe heads there.
+    /// Where the outline can be: around each place in the row, whether its workspace has arrived there
+    /// or not, or around the workspace in hand.
+    fn outline_places(
+        &self,
+        strip: &StripView,
+        carried: Option<&CarriedMiniature>,
+        now: Instant,
+    ) -> Vec<(WorkspaceId, VisualRect)> {
+        let progress = self.progress(now);
+        let in_hand = self.hand.and_then(|hand| hand.workspace());
+        strip
+            .miniatures
+            .iter()
+            .filter(|miniature| !miniature.leaves)
+            .map(|miniature| {
+                let id = miniature.workspace;
+                let place = match carried {
+                    Some(carried) if carried.workspace == Some(id) => carried.rect,
+                    // The other outputs' strips take it out for as long as it is carried.
+                    None if in_hand == Some(id) => strip.shown(miniature, progress, now),
+                    _ => {
+                        let place = strip.place(miniature, progress, now);
+                        self.pushed(Hit::Workspace(id), place, now).apply(place)
+                    }
+                };
+                (id, place)
+            })
+            .collect()
+    }
+
+    /// The outline around the current workspace in `cards`, or `offset` workspaces to the right of
+    /// it, which is the `button` for a new one while a swipe heads there.
     fn current_outline(
         &self,
         renderer: &mut VulkanRenderer,
@@ -793,11 +820,12 @@ impl Overview {
         view: &View<'_>,
         cards: &[(WorkspaceId, VisualRect)],
         button: VisualRect,
+        offset: f64,
     ) -> Option<SceneElement> {
         let index = cards
             .iter()
             .position(|(id, _)| *id == view.policy.workspace())?;
-        let place = f64::from(u32::try_from(index).ok()?) + view.slide.offset(view.now);
+        let place = f64::from(u32::try_from(index).ok()?) + offset;
         let current = along(cards, button, place)?;
         let around = f64::from(OUTLINE);
         let outline = VisualRect {

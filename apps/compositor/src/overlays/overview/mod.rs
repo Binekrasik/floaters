@@ -21,6 +21,7 @@
 mod hand;
 mod layout;
 mod material;
+mod outline;
 mod strip;
 mod visuals;
 
@@ -35,6 +36,7 @@ use floaters_core::{OutputId, Rect, Side, WindowId, WindowManager, WorkspaceId};
 use floaters_ui::{appearance::Appearance, press::Press as Push};
 use hand::{Carried, Hand, Pose};
 use layout::{HEADER_HEIGHT, Slot, contains};
+use outline::Outline;
 use smithay::{
     backend::input::{ButtonState, TouchSlot},
     input::keyboard::keysyms,
@@ -134,6 +136,10 @@ pub(crate) struct Overview {
     order: Vec<WindowId>,
     cards: HashMap<WindowId, Card>,
     strips: HashMap<OutputId, StripView>,
+    /// The workspaces that have a place in the strips, left to right: all there are, and gone ones
+    /// that haven't left yet.
+    row: Vec<WorkspaceId>,
+    outline: Outline,
     /// The workspace the strips last scrolled to.
     shown_workspace: Option<WorkspaceId>,
     /// The window the keyboard would activate.
@@ -196,6 +202,7 @@ impl Overview {
                 .map(floaters_core::Window::id)
                 .collect();
             self.selected = policy.focused();
+            self.outline = Outline::around(policy.workspace());
             self.sync(policy, settings, now);
         }
     }
@@ -307,6 +314,7 @@ impl Overview {
                 .as_ref()
                 .is_some_and(|landing| landing.landed.is_gliding(now))
             || self.cards.values().any(|card| card.moved.is_gliding(now))
+            || self.outline.is_gliding(now)
             || self.strips.values().any(|view| view.is_gliding(now))
     }
 
@@ -456,7 +464,7 @@ impl Overview {
             return Some(
                 view.miniatures
                     .iter()
-                    .filter(|miniature| !miniature.leaves)
+                    .filter(|miniature| policy.workspaces().contains(&miniature.workspace))
                     .find(|miniature| contains(view.place(miniature, progress, now), point))
                     .map_or(Hit::Strip, |miniature| Hit::Workspace(miniature.workspace)),
             );
@@ -634,6 +642,12 @@ impl State {
         let now = Instant::now();
         self.overview
             .sync(&self.policy, self.animations.settings(), now);
+        self.overview.sync_outline(
+            &self.policy,
+            self.animations.slide.offset(now),
+            self.animations.settings(),
+            now,
+        );
         self.overview_motion();
         self.run_animations(now);
         self.request_redraw();
@@ -649,9 +663,13 @@ impl State {
         overview
             .landing
             .take_if(|landing| !landing.landed.is_gliding(now));
-        for view in overview.strips.values_mut() {
-            view.drop_gone(now);
-        }
+        overview.sequence_outline(
+            &self.policy,
+            self.animations.slide.offset(now),
+            self.animations.settings(),
+            now,
+        );
+        overview.drop_gone_workspaces(&self.policy, self.animations.settings(), now);
         if overview.is_carrying() {
             // The strip can scroll under a resting hand.
             self.follow_overview_aim(now);

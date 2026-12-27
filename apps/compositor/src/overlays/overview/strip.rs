@@ -12,7 +12,7 @@ use super::{
     output_at,
 };
 use crate::{
-    animation::{Glide, VisualRect},
+    animation::{Glide, VisualRect, with_removed},
     config::schema::Animations,
 };
 use floaters_core::{OutputId, WindowManager, WorkspaceId};
@@ -25,9 +25,11 @@ const REARRANGE_DURATION: Duration = Duration::from_millis(200);
 pub(super) const SLIDE_IN_DURATION: Duration = Duration::from_millis(350);
 const SLIDE_OUT_DURATION: Duration = Duration::from_millis(250);
 /// The curves of that. In, it goes past its place by 3% of the way and settles; more would take it
-/// over the top of the strip. Out, it leaves at once, as the others close up over its place.
+/// over the top of the strip. Out is the same backwards.
 const SLIDE_IN_CURVE: [f64; 4] = [0.34, 1.3, 0.64, 1.0];
-const SLIDE_OUT_CURVE: [f64; 4] = [0.3, 0.2, 0.7, 0.7];
+const SLIDE_OUT_CURVE: [f64; 4] = [0.36, 0.0, 0.66, -0.3];
+/// How much of its way out a workspace still has ahead when the others close up over its place.
+const NEARLY_GONE: f64 = 0.3;
 /// How far below the output a workspace starts and ends, so that its outline is out of view too.
 const BELOW_OUTPUT: f64 = 4.0;
 /// Size of a carried workspace relative to its place, which leaves some of the gap visible.
@@ -47,7 +49,7 @@ pub(super) struct Miniature {
     place: Glide,
     /// From 0, below the output, to 1, in its place.
     presence: Glide,
-    /// Whether the workspace is gone and only its way out still shows.
+    /// Whether the workspace is gone and it is on its way out.
     pub(super) leaves: bool,
 }
 
@@ -168,7 +170,8 @@ impl StripView {
             // Without a gap the numbers stay, as a workspace dropped there returns to its place.
             miniature.number = 1 + row.gap.and(slot).unwrap_or(index);
             motion.rearrange(&mut miniature.place, place);
-            motion.slide(&mut miniature.presence, row.shows(workspace, output));
+            let shows = !miniature.leaves && row.shows(workspace, output);
+            motion.slide(&mut miniature.presence, shows);
             self.miniatures.push(miniature);
         }
         for mut miniature in old {
@@ -176,7 +179,6 @@ impl StripView {
             motion.slide(&mut miniature.presence, false);
             self.miniatures.push(miniature);
         }
-        self.drop_gone(motion.now);
         motion.rearrange(&mut self.button, button);
         let first = places.first().copied().unwrap_or(button);
         self.scroll_range = (Strip::scroll_start(first), self.strip.scroll_limit(count));
@@ -283,8 +285,15 @@ impl Overview {
             .is_some_and(|shown| shown != policy.workspace());
         self.strips
             .retain(|output, _| policy.output_bounds(*output).is_some());
+        let order = policy.workspaces();
+        self.row = if self.hand.is_some_and(|hand| hand.is_held()) && self.in_hand().is_none() {
+            // Places in the row have to mean the same as in the policy while one is dropped there.
+            order.to_vec()
+        } else {
+            with_removed(order, &self.row)
+        };
         let row = Row {
-            workspaces: policy.workspaces(),
+            workspaces: &self.row,
             hand: self.hand,
             gap: self.gap,
         };
@@ -312,6 +321,81 @@ impl Overview {
             let scroll = revealed.unwrap_or_else(|| view.scroll.target());
             motion.rearrange(&mut view.scroll, scroll.clamp(lowest, highest));
             self.strips.insert(output, view);
+        }
+    }
+
+    /// The place in the row of `workspace`, unless it is on its way out.
+    pub(super) fn place_in_row(&self, workspace: WorkspaceId) -> Option<f64> {
+        let view = self.strips.values().next()?;
+        let index = view
+            .miniatures
+            .iter()
+            .filter(|miniature| !miniature.leaves)
+            .position(|miniature| miniature.workspace == workspace)?;
+        u32::try_from(index).ok().map(f64::from)
+    }
+
+    /// Whether `workspace` is still on its way into the strips, by itself or from the hand.
+    pub(super) fn is_settling(&self, workspace: WorkspaceId, now: Instant) -> bool {
+        let flies = self.hand.is_some_and(|hand| {
+            hand.workspace() == Some(workspace) && !hand.is_held() && hand.is_gliding(now)
+        });
+        flies
+            || self
+                .strips
+                .values()
+                .filter_map(|view| view.miniature_of(workspace))
+                .any(|miniature| miniature.presence.is_gliding(now))
+    }
+
+    /// Starts the way out of workspaces that `policy` no longer has.
+    pub(super) fn let_gone_workspaces_leave(
+        &mut self,
+        policy: &WindowManager,
+        settings: &Animations,
+        now: Instant,
+    ) {
+        let motion = Motion {
+            appears: false,
+            settings,
+            now,
+        };
+        for miniature in self
+            .strips
+            .values_mut()
+            .flat_map(|view| &mut view.miniatures)
+            .filter(|miniature| !policy.workspaces().contains(&miniature.workspace))
+        {
+            miniature.leaves = true;
+            motion.slide(&mut miniature.presence, false);
+        }
+    }
+
+    /// Closes the row up over workspaces that are nearly out, and forgets the ones that are.
+    pub(super) fn drop_gone_workspaces(
+        &mut self,
+        policy: &WindowManager,
+        settings: &Animations,
+        now: Instant,
+    ) {
+        let keeps_place = |workspace: &WorkspaceId| {
+            !self
+                .strips
+                .values()
+                .flat_map(|view| &view.miniatures)
+                .any(|miniature| {
+                    miniature.workspace == *workspace
+                        && miniature.leaves
+                        && miniature.presence.sample(now) <= NEARLY_GONE
+                })
+        };
+        let before = self.row.len();
+        self.row.retain(keeps_place);
+        if self.row.len() < before {
+            self.sync_strips(policy, settings, now);
+        }
+        for view in self.strips.values_mut() {
+            view.drop_gone(now);
         }
     }
 
@@ -652,13 +736,30 @@ mod tests {
         let place = shown(&overview, later).unwrap();
         policy.switch_workspace(row[0]);
         overview.sync(&policy, &settings, later);
-        assert!(overview.strips[&OUTPUT].miniature_of(new).is_none());
+        let second = place_of(&overview, row[1], later);
+        overview.let_gone_workspaces_leave(&policy, &settings, later);
         assert_eq!(shown(&overview, later).unwrap().y, place.y);
-        let nearly_gone = later + SLIDE_OUT_DURATION.mul_f64(0.99);
-        assert!(shown(&overview, nearly_gone).unwrap().y > area.y + area.h - 10.0);
-        let view = overview.strips.get_mut(&OUTPUT).unwrap();
-        view.drop_gone(later + SLIDE_OUT_DURATION);
-        assert_eq!(view.miniatures.len(), 2);
+        // Every step out is one of the steps in, backwards.
+        for share in [0.1, 0.5, 0.9] {
+            let leaving = shown(&overview, later + SLIDE_OUT_DURATION.mul_f64(share));
+            let entering = {
+                let mut presence = Glide::at(0.0);
+                let duration = SLIDE_OUT_DURATION;
+                presence.glide_along(SLIDE_IN_CURVE, 1.0, duration, &settings, now);
+                presence.sample(now + duration.mul_f64(1.0 - share))
+            };
+            let gone = area.y + area.h + BELOW_OUTPUT;
+            let expected = gone + (place.y - gone) * entering;
+            assert!((leaving.unwrap().y - expected).abs() < 0.01);
+        }
+        let halfway = later + SLIDE_OUT_DURATION / 2;
+        overview.drop_gone_workspaces(&policy, &settings, halfway);
+        let settled = halfway + SETTLED;
+        assert_eq!(place_of(&overview, row[1], settled), second, "not yet");
+        let gone = later + SLIDE_OUT_DURATION;
+        overview.drop_gone_workspaces(&policy, &settings, gone);
+        assert_eq!(overview.strips[&OUTPUT].miniatures.len(), 2);
+        assert!(place_of(&overview, row[1], gone + SETTLED).x < second.x);
 
         let off = Animations {
             enabled: false,
@@ -669,7 +770,57 @@ mod tests {
         assert!(!overview.strips[&OUTPUT].is_gliding(later));
         policy.switch_workspace(row[0]);
         overview.sync(&policy, &off, later);
+        overview.let_gone_workspaces_leave(&policy, &off, later);
+        overview.drop_gone_workspaces(&policy, &off, later);
         assert_eq!(overview.strips[&OUTPUT].miniatures.len(), 2);
+    }
+
+    #[test]
+    fn the_outline_waits_for_a_new_workspace_and_a_gone_one_for_the_outline() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, row, mut now) = overview(2);
+        let ms = Duration::from_millis;
+        let new = policy.insert_workspace(1).unwrap();
+        overview.sync(&policy, &settings, now);
+        // The view starts one workspace to the left of the new one and glides there.
+        overview.sync_outline(&policy, -1.0, &settings, now);
+        now += SLIDE_IN_DURATION.saturating_sub(ms(1));
+        overview.sequence_outline(&policy, 0.0, &settings, now);
+        assert_eq!(overview.outline.offset(0.0, now), -1.0, "it waits");
+        now += ms(1);
+        overview.sequence_outline(&policy, 0.0, &settings, now);
+        assert_eq!(overview.outline.offset(0.0, now), -1.0);
+        assert!(overview.outline.offset(0.0, now + ms(50)) > -1.0, "it goes");
+        now += SETTLED;
+        assert_eq!(overview.outline.offset(0.0, now), 0.0);
+
+        policy.switch_workspace(row[0]);
+        overview.sync(&policy, &settings, now);
+        overview.sync_outline(&policy, 1.0, &settings, now);
+        let leaves = |overview: &Overview| {
+            let view = &overview.strips[&OUTPUT];
+            let gone = view.miniatures.iter().find(|one| one.workspace == new);
+            gone.unwrap().leaves
+        };
+        overview.sequence_outline(&policy, 0.4, &settings, now);
+        assert!(!leaves(&overview), "the outline is still on its way");
+        assert_eq!(overview.row, [row[0], new, row[1]]);
+        overview.sequence_outline(&policy, 0.0, &settings, now);
+        assert!(leaves(&overview));
+    }
+
+    #[test]
+    fn an_outline_that_waits_starts_from_there_when_the_view_turns_back() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, row, now) = overview(2);
+        policy.insert_workspace(1).unwrap();
+        overview.sync(&policy, &settings, now);
+        overview.sync_outline(&policy, -1.0, &settings, now);
+        policy.switch_workspace(row[1]);
+        overview.sync(&policy, &settings, now);
+        overview.sync_outline(&policy, -1.5, &settings, now);
+        assert_eq!(overview.outline.offset(-1.5, now), -2.0);
+        assert_eq!(overview.outline.offset(0.0, now + SETTLED), 0.0);
     }
 
     #[test]
