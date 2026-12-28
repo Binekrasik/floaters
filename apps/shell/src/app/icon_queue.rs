@@ -57,9 +57,9 @@ impl Shell {
     /// windows' for Alt+Tab at every display's scale, and every taskbar's groups and tray items.
     fn icons_in_use(&self) -> Vec<(String, u32)> {
         let window_sizes: BTreeSet<u32> = self
-            .panels
+            .switcher_overlays
             .values()
-            .map(|panel| physical_icon_size(switcher::ICON_SIZE, panel.scale))
+            .map(|overlay| physical_icon_size(switcher::ICON_SIZE, overlay.scale))
             .collect();
         let mut icons: Vec<_> = self
             .snapshot

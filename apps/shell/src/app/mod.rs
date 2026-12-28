@@ -534,7 +534,7 @@ impl Shell {
         }
     }
 
-    /// Records a surface's configured size and scale, updating panels when relevant.
+    /// Records a surface's configured size and scale, updating what depends on them.
     pub(crate) fn surface_configured(
         &mut self,
         surface: SurfaceId,
@@ -543,22 +543,33 @@ impl Shell {
         scale: f32,
         cx: &mut ShellContext<'_>,
     ) {
-        if let Some(SurfaceRole::Taskbar(display)) = self.surface_roles.get(&surface).copied() {
-            let preferred = self.bar_density();
-            let density = layout::BarDensity::from_height(height).unwrap_or(preferred);
-            let clock_width = self.measure_clock_width(density, cx);
-            if let Some(panel) = self.panels.get_mut(&display)
-                && (panel.width != width
-                    || panel.height != height
-                    || !same_scale(panel.scale, scale)
-                    || panel.clock_width != clock_width)
-            {
-                panel.width = width;
-                panel.height = height;
-                panel.scale = scale;
-                panel.clock_width = clock_width;
-                self.refresh_panels(cx);
+        match self.surface_roles.get(&surface).copied() {
+            Some(SurfaceRole::Taskbar(display)) => {
+                let preferred = self.bar_density();
+                let density = layout::BarDensity::from_height(height).unwrap_or(preferred);
+                let clock_width = self.measure_clock_width(density, cx);
+                if let Some(panel) = self.panels.get_mut(&display)
+                    && (panel.width != width
+                        || panel.height != height
+                        || !same_scale(panel.scale, scale)
+                        || panel.clock_width != clock_width)
+                {
+                    panel.width = width;
+                    panel.height = height;
+                    panel.scale = scale;
+                    panel.clock_width = clock_width;
+                    self.refresh_panels(cx);
+                }
             }
+            Some(SurfaceRole::Switcher(display, slot)) => {
+                if let Some(overlay) = self.switcher_overlays.get_mut(&(display, slot))
+                    && !same_scale(overlay.scale, scale)
+                {
+                    overlay.scale = scale;
+                    self.queue_icons_in_use(cx);
+                }
+            }
+            _ => {}
         }
     }
 

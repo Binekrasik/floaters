@@ -20,6 +20,7 @@ const PRERENDER_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) struct SwitcherSurface {
     pub(crate) surface: SurfaceId,
+    pub(crate) scale: f32,
     pub(crate) model: Option<switcher::Model>,
     /// The press shrinking a card, while one does.
     pub(crate) press: Option<switcher::CardPress>,
@@ -135,6 +136,7 @@ impl Shell {
             (display, slot),
             SwitcherSurface {
                 surface,
+                scale: 1.0,
                 model,
                 press: None,
             },
