@@ -42,8 +42,8 @@ use thornyui_widgets::{
     Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollSource, ScrollUnit, Size,
     Status, Widget, WidgetExt,
     widgets::{
-        Align, Insets, Layer, Placement, SLIDER_REACH, container, hstack, layers, slider, text,
-        vstack,
+        Align, Insets, Layer, Placement, Rebound, SLIDER_REACH, SliderEnd, container, hstack,
+        layers, slider, text, vstack,
     },
 };
 
@@ -73,6 +73,12 @@ const A11Y_STEP: u8 = 2;
 const STEP_PIXELS: f32 = 15.0;
 /// The most steps one scroll event takes, enough to cross the whole range.
 const MAX_STEPS: u8 = 50;
+/// How long scrolling past an end of the range has to pause before more of it counts as a new
+/// push, which makes the slider's handle spring back off that end again.
+const PUSH_PAUSE: Duration = Duration::from_millis(300);
+/// How long the compositor slides a new popup in. Its handle springs back after that, where the
+/// user can see it.
+const SLIDE_IN: Duration = Duration::from_millis(160);
 
 /// What the widgets send.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +184,60 @@ pub(crate) struct SoundState {
     /// causes.
     stepped: Option<(Device, DisplayId)>,
     scrolled: Scrolled,
+    overshoot: Overshoot,
+}
+
+/// The last push past an end of a device's range by scrolling, for its slider's handle to spring
+/// back off that end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Overshoot {
+    push: Option<(Device, Rebound)>,
+    /// When the push is over, unless more scrolling prolongs it.
+    until: Option<Instant>,
+}
+
+impl Overshoot {
+    /// Notes scrolling that turned `device` from `level` at `now`, up or down. A push shows once
+    /// however long it goes on, or it would keep the handle off the end.
+    fn scrolled(&mut self, device: Device, level: Level, up: bool, now: Instant) {
+        let end = match (up, level.percent) {
+            (true, 100..) => SliderEnd::Finish,
+            (false, 0) => SliderEnd::Start,
+            _ => {
+                self.until = None;
+                return;
+            }
+        };
+        let goes_on = self.until.is_some_and(|until| now < until)
+            && self
+                .push
+                .is_some_and(|(pushed, rebound)| (pushed, rebound.end) == (device, end));
+        if !goes_on {
+            self.push = Some((device, Rebound { end, at: now }));
+        }
+        self.until = Some(now + PUSH_PAUSE);
+    }
+
+    /// The fingers lifted, so whatever they do next is a new push.
+    const fn lifted(&mut self) {
+        self.until = None;
+    }
+
+    /// Puts off a push on `device` that a popup opened at `now` for, until that has slid in.
+    fn wait_for_popup(&mut self, device: Device, now: Instant) {
+        if let Some((pushed, rebound)) = &mut self.push
+            && *pushed == device
+            && now.saturating_duration_since(rebound.at) < PUSH_PAUSE
+        {
+            rebound.at = now + SLIDE_IN;
+        }
+    }
+
+    fn of(&self, device: Device) -> Option<Rebound> {
+        self.push
+            .filter(|&(pushed, _)| pushed == device)
+            .map(|(_, rebound)| rebound)
+    }
 }
 
 /// Scrolling over a sound icon that hasn't added up to a whole step yet.
@@ -430,12 +490,19 @@ fn percentage(strings: &Strings, percent: u16) -> Element<SoundMessage> {
         .key("percent")
 }
 
+/// What the user's changes leave on the sliders besides the levels.
+#[derive(Clone, Copy, Default)]
+struct Traces {
+    previous: Previous,
+    overshoot: Overshoot,
+}
+
 /// The popup's widgets on a `size` surface: per row an icon, a slider and the percentage. The
 /// panel's icons are buttons.
 fn view(
     kind: Kind,
     rows: &[(Device, Level)],
-    previous: Previous,
+    traces: Traces,
     theme: &Theme,
     strings: &Strings,
     size: (u32, u32),
@@ -454,7 +521,8 @@ fn view(
         };
         let slider = slider(0.0..=100.0, f32::from(level.percent))
             .on_change(move |percent| SoundMessage::Volume(device, whole_percent(percent)))
-            .previous(previous.get(device).map(f32::from))
+            .previous(traces.previous.get(device).map(f32::from))
+            .rebound(traces.overshoot.of(device))
             .muted(level.muted)
             .name(slider_name(device));
         let slider = hstack([slider, percentage(strings, level.percent)])
@@ -533,6 +601,7 @@ impl Shell {
             _ => {
                 self.open_sound_popup(kind, display, cx);
                 self.mark_previous(device, before);
+                self.sound.overshoot.wait_for_popup(device, Instant::now());
             }
         }
         self.schedule_volume_hide(cx);
@@ -572,6 +641,15 @@ impl Shell {
             return;
         };
         let (steps, up) = self.sound.scrolled.steps(device, scroll);
+        if steps > 0
+            && let Some(level) = self.status.level(device)
+        {
+            let now = Instant::now();
+            self.sound.overshoot.scrolled(device, level, up, now);
+        }
+        if scroll.stop_y {
+            self.sound.overshoot.lifted();
+        }
         for _ in 0..steps {
             self.step_volume(device, up, Some(display));
         }
@@ -919,7 +997,10 @@ impl Shell {
         let root = view(
             popup.kind,
             &rows(popup.kind, &self.status),
-            popup.previous,
+            Traces {
+                previous: popup.previous,
+                overshoot: self.sound.overshoot,
+            },
             &theme,
             self.strings(),
             popup.size,
@@ -1089,6 +1170,58 @@ mod tests {
     }
 
     #[test]
+    fn each_push_past_an_end_makes_the_handle_spring_back_once() {
+        let mut overshoot = Overshoot::default();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let rebound = |end, millis| {
+            Some(Rebound {
+                end,
+                at: at(millis),
+            })
+        };
+        let (full, empty) = (level(100), level(0));
+        overshoot.scrolled(Device::Sink, level(98), true, at(0));
+        assert_eq!(overshoot.of(Device::Sink), None, "it only gets there");
+        for millis in [100, 350, 600] {
+            overshoot.scrolled(Device::Sink, full, true, at(millis));
+            let once = rebound(SliderEnd::Finish, 100);
+            assert_eq!(overshoot.of(Device::Sink), once, "the same push");
+        }
+        assert_eq!(overshoot.of(Device::Source), None);
+        overshoot.scrolled(Device::Sink, full, true, at(900));
+        let paused = rebound(SliderEnd::Finish, 900);
+        assert_eq!(overshoot.of(Device::Sink), paused);
+        overshoot.lifted();
+        overshoot.scrolled(Device::Sink, full, true, at(950));
+        let lifted = rebound(SliderEnd::Finish, 950);
+        assert_eq!(overshoot.of(Device::Sink), lifted);
+        overshoot.scrolled(Device::Sink, full, false, at(960));
+        assert_eq!(overshoot.of(Device::Sink), lifted, "turning back is fine");
+        overshoot.scrolled(Device::Source, empty, false, at(970));
+        let other = rebound(SliderEnd::Start, 970);
+        assert_eq!(overshoot.of(Device::Source), other);
+        overshoot.scrolled(Device::Source, level(140), true, at(980));
+        let above = rebound(SliderEnd::Finish, 980);
+        assert_eq!(overshoot.of(Device::Source), above, "set by a program");
+    }
+
+    #[test]
+    fn a_new_popup_slides_in_before_its_handle_springs_back() {
+        let mut overshoot = Overshoot::default();
+        let start = Instant::now();
+        overshoot.scrolled(Device::Sink, level(100), true, start);
+        let pushed = overshoot;
+        let opened = start + Duration::from_millis(10);
+        overshoot.wait_for_popup(Device::Source, opened);
+        overshoot.wait_for_popup(Device::Sink, start + Duration::from_secs(2));
+        assert_eq!(overshoot, pushed, "another device, or long over");
+        overshoot.wait_for_popup(Device::Sink, opened);
+        let at = overshoot.of(Device::Sink).map(|rebound| rebound.at);
+        assert_eq!(at, Some(opened + SLIDE_IN));
+    }
+
+    #[test]
     fn a_touchpad_steps_by_distance_until_the_fingers_lift() {
         let mut scrolled = Scrolled::default();
         let mut pixels = |delta, stop| {
@@ -1156,7 +1289,7 @@ mod tests {
         let root = view(
             Kind::Panel,
             &rows,
-            Previous::default(),
+            Traces::default(),
             &theme,
             &strings,
             size,
