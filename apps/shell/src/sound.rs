@@ -42,8 +42,8 @@ use thornyui_widgets::{
     Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollSource, ScrollUnit, Size,
     Status, Widget, WidgetExt,
     widgets::{
-        Align, Insets, Layer, Placement, SLIDER_REACH, SliderEnd, container, hstack, layers,
-        slider, text, vstack,
+        Align, Insets, Layer, Placement, SLIDER_PUSH_TIME, SLIDER_REACH, SliderEnd, container,
+        hstack, layers, slider, text, vstack,
     },
 };
 
@@ -73,10 +73,9 @@ const A11Y_STEP: u8 = 2;
 const STEP_PIXELS: f32 = 15.0;
 /// The most steps one scroll event takes, enough to cross the whole range.
 const MAX_STEPS: u8 = 50;
-/// How long scrolling past an end of the range has to pause for the slider's handle to come back.
-const PUSH_PAUSE: Duration = Duration::from_millis(300);
-/// How long a push keeps the handle out at least, which is as long as it takes to get there.
-const SHORTEST_PUSH: Duration = Duration::from_millis(120);
+/// How long scrolling that went on past an end of the range has to pause for the slider's handle to
+/// come back. The notches of a wheel turned steadily are closer together.
+const PUSH_PAUSE: Duration = Duration::from_millis(150);
 /// How long the compositor slides a new popup in. A push moves its handle after that, where the user
 /// can see it.
 const SLIDE_IN: Duration = Duration::from_millis(160);
@@ -196,8 +195,11 @@ struct Push {
     end: SliderEnd,
     /// When the handle leaves the end.
     from: Instant,
-    /// When it comes back, unless more scrolling prolongs the push.
+    /// When it comes back, unless more scrolling prolongs the push. Without any, that is as soon as
+    /// it got there.
     until: Instant,
+    /// Until when more scrolling belongs to the push. The handle may already be on its way back.
+    prolonged_by: Instant,
 }
 
 /// The last push, which may be over.
@@ -213,19 +215,23 @@ impl Overshoot {
         } else {
             (SliderEnd::Start, level.percent == 0)
         };
-        let until = now + PUSH_PAUSE;
+        let prolonged_by = now + PUSH_PAUSE;
         match &mut self.0 {
             Some(push)
-                if at_end && (push.device, push.end) == (device, end) && now < push.until =>
+                if at_end
+                    && (push.device, push.end) == (device, end)
+                    && now < push.prolonged_by =>
             {
-                push.until = until.max(push.until);
+                push.until = push.until.max(prolonged_by);
+                push.prolonged_by = push.until;
             }
             _ if steps > 0 => {
                 self.0 = at_end.then_some(Push {
                     device,
                     end,
                     from: now,
-                    until,
+                    until: now + SLIDER_PUSH_TIME,
+                    prolonged_by,
                 });
             }
             _ => {}
@@ -235,7 +241,8 @@ impl Overshoot {
     /// The fingers lifted, so the handle comes back at once.
     fn lifted(&mut self, now: Instant) {
         if let Some(push) = &mut self.0 {
-            push.until = push.until.min(now.max(push.from + SHORTEST_PUSH));
+            push.until = push.until.min(now.max(push.from + SLIDER_PUSH_TIME));
+            push.prolonged_by = push.until;
         }
     }
 
@@ -246,7 +253,8 @@ impl Overshoot {
             && now < push.until
         {
             push.from = now + SLIDE_IN;
-            push.until = push.until.max(push.from + SHORTEST_PUSH);
+            push.until = push.until.max(push.from + SLIDER_PUSH_TIME);
+            push.prolonged_by = push.prolonged_by.max(push.until);
         }
     }
 
@@ -1220,14 +1228,23 @@ mod tests {
         assert_eq!(overshoot.at(at(0)), None, "it only gets there");
         overshoot.scrolled(Device::Sink, full, 0, true, at(10));
         assert_eq!(overshoot.at(at(10)), None, "not a whole step yet");
-        for (millis, steps) in [(100, 1), (350, 0), (600, 2)] {
+        let there = 100 + u64::try_from(SLIDER_PUSH_TIME.as_millis()).expect("short");
+        // One notch, then more, the first of them just after the handle turned back.
+        for (millis, steps, back) in [
+            (100, 1, there),
+            (there + 20, 1, there + 170),
+            (300, 0, 450),
+            (440, 2, 590),
+        ] {
             overshoot.scrolled(Device::Sink, full, steps, true, at(millis));
             assert_eq!(overshoot.at(at(millis)), output);
-            assert_eq!(overshoot.at(at(millis + 299)), output);
-            assert_eq!(overshoot.next_change(at(millis)), Some(at(millis + 300)));
+            assert_eq!(overshoot.at(at(back - 1)), output);
+            assert_eq!(overshoot.next_change(at(millis)), Some(at(back)));
         }
-        assert_eq!(overshoot.at(at(900)), None, "the scrolling paused");
-        assert_eq!(overshoot.next_change(at(900)), None);
+        assert_eq!(overshoot.at(at(590)), None, "the scrolling paused");
+        assert_eq!(overshoot.next_change(at(590)), None);
+        overshoot.scrolled(Device::Sink, full, 0, true, at(600));
+        assert_eq!(overshoot.at(at(600)), None, "less than a step starts none");
 
         overshoot.scrolled(Device::Sink, full, 1, true, at(1000));
         overshoot.scrolled(Device::Sink, full, 0, false, at(1010));
@@ -1248,15 +1265,16 @@ mod tests {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
         overshoot.scrolled(Device::Sink, level(100), 1, true, at(0));
-        overshoot.scrolled(Device::Sink, level(100), 1, true, at(200));
-        overshoot.lifted(at(250));
-        assert_eq!(overshoot.at(at(250)), None);
-        overshoot.lifted(at(400));
-        assert_eq!(overshoot.at(at(400)), None, "it stays over");
+        overshoot.scrolled(Device::Sink, level(100), 1, true, at(140));
+        overshoot.lifted(at(200));
+        assert_eq!(overshoot.at(at(200)), None);
+        overshoot.scrolled(Device::Sink, level(100), 0, true, at(210));
+        overshoot.lifted(at(220));
+        assert_eq!(overshoot.at(at(220)), None, "it stays over");
         overshoot.scrolled(Device::Sink, level(100), 1, true, at(500));
         overshoot.lifted(at(510));
         let shows = |millis| overshoot.at(at(millis)).is_some();
-        assert!(shows(510) && shows(619) && !shows(620), "a flick shows too");
+        assert!(shows(510) && shows(609) && !shows(610), "a flick shows too");
     }
 
     #[test]
@@ -1275,7 +1293,7 @@ mod tests {
         let there = opened + SLIDE_IN;
         assert_eq!(overshoot.next_change(opened), Some(there));
         assert!(overshoot.at(there).is_some());
-        assert_eq!(overshoot.next_change(there), Some(there + SHORTEST_PUSH));
+        assert_eq!(overshoot.next_change(there), Some(there + SLIDER_PUSH_TIME));
     }
 
     #[test]
