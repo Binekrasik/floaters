@@ -81,6 +81,11 @@ incremental = false
 [profile.dev.package."*"]
 debug = false
 
+# It draws the secure prompt and the compositor's dialogs on the CPU. Unoptimized, one frame of the
+# prompt takes half a second, in which it reads no input and misses a quick drag.
+[profile.dev.package.thornyui]
+opt-level = 3
+
 [profile.release]
 debug = "line-tables-only"
 lto = "thin"
