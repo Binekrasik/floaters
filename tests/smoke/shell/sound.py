@@ -26,9 +26,10 @@ from harness.sound import PROGRAMS, Sound
 
 # The panel's measures in the shell's sound.rs, at the default text size.
 MARGIN = 24
-PADDING = 8
-ROW_GAP = 2
-ROW = 28
+PADDING = 6
+ROW_PADDING = 6
+ROW = 40
+BUTTON = 28
 # From the screen's right edge to the status area, past the clock and the show-desktop button.
 STATUS_END = 96
 
@@ -147,6 +148,35 @@ def check_scrolling(compositor, sound):
     print("scrolling: ok")
 
 
+def check_touch(compositor, sound, slider, row):
+    """A finger takes the output's handle along from above the track, and a tap brings it over."""
+
+    def touch(kind, **fields):
+        compositor.test_input({"type": f"touch_{kind}", **fields})
+        compositor.test_input({"type": "touch_frame"})
+
+    # The slider starts 6 px after the button and is 180 px wide.
+    middle = slider + 6 + 90
+    sound.pactl("set-sink-volume", "out", "50%")
+    time.sleep(0.5)
+    edge = row - ROW / 2 + 1
+    touch("down", slot=0, x=middle + 5, y=edge)
+    time.sleep(0.4)
+    assert sound.volume("sink", "out") == 50, "taking hold of the handle leaves the volume alone"
+    for step in range(1, 11):
+        touch("motion", slot=0, x=middle + 5 + step * 5, y=edge)
+    compositor.wait_for(lambda: 75 < sound.volume("sink", "out") < 85, "a finger drags the handle")
+    time.sleep(0.3)
+    compositor.capture("Headless-1", "panel-touch-held.png")
+    touch("up", slot=0)
+    touch("down", slot=0, x=middle - 45, y=row)
+    touch("up", slot=0)
+    compositor.wait_for(lambda: 20 < sound.volume("sink", "out") < 30, "a tap on the track")
+    time.sleep(0.5)
+    compositor.capture("Headless-1", "panel-touch-released.png")
+    print("touch: ok")
+
+
 def check_panel(compositor, sound):
     """Clicking the status area opens both sliders with their mute buttons."""
     screen_width, screen_height = compositor.capture("Headless-1", "before-panel.png").size
@@ -164,11 +194,11 @@ def check_panel(compositor, sound):
     compositor.capture("Headless-1", "panel.png")
     # The shadow margin is the same on the left, right and top.
     left, top = x + MARGIN, y + MARGIN
-    rows = [("sink", "out", top + PADDING + ROW / 2), ("source", "mic", top + PADDING + ROW * 1.5 + ROW_GAP)]
+    rows = [("sink", "out", top + ROW_PADDING + ROW / 2), ("source", "mic", top + ROW_PADDING + ROW * 1.5)]
     for kind, name, row in rows:
         before = sound.muted(kind, name)
         for expected in (not before, before):
-            compositor.click(left + PADDING + ROW / 2, row)
+            compositor.click(left + PADDING + BUTTON / 2, row)
             compositor.wait_for(lambda: sound.muted(kind, name) == expected, f"{name} mute button")
             time.sleep(0.3)
             compositor.capture("Headless-1", f"panel-{name}-{'muted' if expected else 'on'}.png")
@@ -176,12 +206,13 @@ def check_panel(compositor, sound):
         # A drag with many steps ends where the pointer does, with no reading pulling it back.
         sound.pactl(f"set-{kind}-mute", name, "1")
         time.sleep(0.3)
-        start = left + PADDING + ROW + 24
+        start = left + PADDING + BUTTON + 24
         compositor.test_input({"type": "motion", "x": start, "y": row})
         compositor.test_input({"type": "button", "code": 0x110, "pressed": True})
         for step in range(40):
-            compositor.test_input({"type": "motion", "x": start + step * 2, "y": row})
+            compositor.test_input({"type": "motion", "x": start + step * 3, "y": row})
         time.sleep(0.5)
+        compositor.capture("Headless-1", f"panel-{name}-held.png")
         held = sound.volume(kind, name)
         assert 50 < held < 100, f"{name} dragged to {held} %"
         compositor.test_input({"type": "motion", "x": start - 400, "y": row})
@@ -194,6 +225,7 @@ def check_panel(compositor, sound):
         assert popup(compositor, "floaters-volume") is None, "the panel already shows the change"
     time.sleep(0.5)
     compositor.capture("Headless-1", "panel-dragged.png")
+    check_touch(compositor, sound, left + PADDING + BUTTON, rows[0][2])
 
     compositor.key(KEY_ESC)
     compositor.wait_for(lambda: panel() is None, "Escape closes the panel")

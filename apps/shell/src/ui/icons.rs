@@ -7,14 +7,17 @@
 //! The status area's icons are Material Symbols Rounded (Apache License 2.0,
 //! `assets/icons/LICENSE-material-symbols.txt`), instances of the variable font at optical size 20.
 //! Each has the weight that makes its strokes about 1.3 units wide at the size it is drawn: 350
-//! for the speaker, 400 for the microphone, 325 for the battery, 100 for Wi-Fi, 400 for the
+//! for the speaker, 325 for the battery, 100 for Wi-Fi, 400 for the
 //! hotspot and 450 for the other network and Bluetooth icons. The view boxes make the icons about as tall as the
-//! microphone, or as wide as the speaker with both waves.
+//! microphone, or as wide as the speaker with both waves. The two microphones are redrawn after
+//! Material's with a larger capsule, which makes it as heavy as the speaker's cone beside it.
 //!
 //! Path ids tell [`crate::ui::symbol`], which keeps the icons sharp at any scale in the taskbar and
 //! the sound popups, what a path is for:
 //!
 //! - The speaker has the same cone at every volume, with the waves and the cross as `badge`s.
+//! - The muted microphone has the whole one, transparent, to take its place on the pixel grid from,
+//!   so muting doesn't move it, and what the slash leaves of it as the `cut`.
 //! - A battery is 17.6 by 9 units with its paths split into the body, `level` and `badge`. The
 //!   performance badge is `keyboard_double_arrow_up` at weight 700, reduced to fit the end of a
 //!   shortened battery.

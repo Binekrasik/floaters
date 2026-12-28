@@ -95,7 +95,7 @@ fn icon_mask(shapes: &[Shape], side: u32) -> Option<Image> {
             }
             .apply(&shape.path)?,
             Part::Sign => own().apply(&shape.path)?,
-            Part::Body | Part::Level | Part::Dot => body.apply(&shape.path)?,
+            Part::Body | Part::Level | Part::Dot | Part::Cut => body.apply(&shape.path)?,
         };
         if shape.part == Part::Sign {
             clear_around(&mut mask, &path, SIGN_MARGIN * scale)?;
@@ -201,7 +201,7 @@ fn battery_mask(shapes: &[Shape], percent: u8, target_height: f32, scale: f32) -
         .iter()
         .map(|shape| match shape.part {
             Part::Badge => badge.apply(&shape.path),
-            Part::Body | Part::Level | Part::Dot | Part::Sign => fit.apply(&shape.path),
+            Part::Body | Part::Level | Part::Dot | Part::Sign | Part::Cut => fit.apply(&shape.path),
         })
         .collect::<Option<Vec<Path>>>()?;
     let width = paths
@@ -303,6 +303,9 @@ enum Part {
     /// `sign`: a mark over the body's corner, such as an exclamation mark, with
     /// [`SIGN_MARGIN`] of empty space around it.
     Sign,
+    /// `cut`: what is left of the body once something crosses it out. It goes where the whole body,
+    /// itself transparent, would be.
+    Cut,
 }
 
 impl Part {
@@ -310,7 +313,7 @@ impl Part {
     fn shapes_body(self) -> bool {
         match self {
             Self::Body | Self::Level | Self::Dot => true,
-            Self::Badge | Self::Sign => false,
+            Self::Badge | Self::Sign | Self::Cut => false,
         }
     }
 }
@@ -350,6 +353,7 @@ fn collect(group: &usvg::Group, shapes: &mut Vec<Shape>) -> Option<()> {
                         "badge" | "badge-outer" => Part::Badge,
                         "dot" => Part::Dot,
                         "sign" => Part::Sign,
+                        "cut" => Part::Cut,
                         _ => Part::Body,
                     },
                     opacity: fill.opacity().get(),
@@ -694,6 +698,25 @@ mod tests {
         assert!((1.1..1.4).contains(&weight(1.0)), "{}", weight(1.0));
         assert!((1.4..1.7).contains(&weight(1.2)), "{}", weight(1.2));
         assert!((2.4..2.8).contains(&weight(2.0)), "{}", weight(2.0));
+    }
+
+    #[test]
+    fn muting_the_microphone_leaves_it_in_place() {
+        for side in [15, 16, 18, 19, 20, 23, 24, 26, 28, 30, 32] {
+            let on = icon(icons::MICROPHONE, side).expect("a bundled symbol");
+            let muted = icon(icons::MICROPHONE_MUTED, side).expect("a bundled symbol");
+            // The slash leaves the right of the capsule's top alone, and the left of the cradle.
+            // Their curves are split elsewhere, which shades a pixel slightly differently.
+            for (columns, row) in [(side / 2..side, side / 4), (0..side / 2, side * 5 / 8)] {
+                for x in columns.take_while(|&x| x < side / 4 || row < side / 2) {
+                    let (on, muted) = (alpha(&on, x, row), alpha(&muted, x, row));
+                    assert!(
+                        on.abs_diff(muted) <= 48,
+                        "{side}: {on} and {muted} at {x}, {row}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

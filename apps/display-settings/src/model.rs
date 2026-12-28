@@ -153,6 +153,26 @@ impl Display {
         nearest(&self.scales(), self.staged.scale)
     }
 
+    /// The position of the applied scale among [`Self::scales`], or of the nearest one.
+    pub fn applied_scale_index(&self) -> usize {
+        nearest(&self.scales(), self.description.current.scale)
+    }
+
+    /// The position of the applied refresh rate among [`Self::refresh_modes`], if the staged
+    /// resolution has it.
+    pub fn applied_refresh_index(&self) -> Option<usize> {
+        let applied = self.description.current.mode.as_ref()?;
+        let rate = self
+            .description
+            .modes
+            .iter()
+            .find(|mode| &mode.id == applied)?
+            .refresh_mhz;
+        self.refresh_modes()
+            .iter()
+            .position(|mode| mode.refresh_mhz == rate)
+    }
+
     /// Moves the staged scale to the nearest of [`Self::scales`].
     fn fit_scale(&mut self) {
         let scales = self.scales();
@@ -831,6 +851,22 @@ pub(crate) mod tests {
             model.displays()[0].scales()[model.displays()[0].scale_index()],
             model.displays()[0].staged.scale
         );
+    }
+
+    #[test]
+    fn the_applied_scale_and_rate_stay_where_they_were_while_others_are_staged() {
+        let mut model = Model::new(topology());
+        let applied = |model: &Model| {
+            let display = &model.displays()[0];
+            let scale = display.scales()[display.applied_scale_index()];
+            let rate = display.applied_refresh_index();
+            (scale, rate.map(|at| display.refresh_modes()[at].id.clone()))
+        };
+        model.set_scale(0, 1.6);
+        model.set_mode(0, "dp1-b");
+        assert_eq!(applied(&model), (1.0, Some("dp1-a".into())));
+        model.set_mode(0, "dp1-d");
+        assert_eq!(applied(&model), (1.0, None), "1080p has no 165 Hz");
     }
 
     #[test]

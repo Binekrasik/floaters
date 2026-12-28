@@ -507,12 +507,16 @@ impl Shell {
             Event::Preferences(preferences) => self.replace_preferences(*preferences, cx),
             Event::Tray(event) => self.handle_tray_event(event, cx),
             Event::Status(event) => {
+                let before = match event {
+                    crate::status::StatusEvent::Audio(event) => self.status.level(event.device),
+                    _ => None,
+                };
                 if self.status.apply(event) {
                     self.refresh_panels(cx);
                     self.refresh_status_tooltip(cx);
                 }
                 if let crate::status::StatusEvent::Audio(event) = event {
-                    self.sound_changed(event, cx);
+                    self.sound_changed(event, before, cx);
                 }
             }
             Event::Fatal(error) => cx.quit(Some(error)),

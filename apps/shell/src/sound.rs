@@ -35,12 +35,16 @@ use thornyui::{
     anim::{Curve, Easing, Transition},
     controls::{Levels, Tone, button_surface},
     geometry::coordinate,
+    rgba,
     theme::{CONTROL_RADIUS, PANEL_RADIUS, Transparency},
 };
 use thornyui_widgets::{
     Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollSource, ScrollUnit, Size,
     Status, Widget, WidgetExt,
-    widgets::{Align, Insets, container, hstack, slider, text, vstack},
+    widgets::{
+        Align, Insets, Layer, Placement, SLIDER_REACH, container, hstack, layers, slider, text,
+        vstack,
+    },
 };
 
 /// Namespace of the volume slider. The compositor slides it in as it does window previews.
@@ -49,18 +53,20 @@ const VOLUME_NAMESPACE: &str = "floaters-volume";
 const PANEL_NAMESPACE: &str = "floaters-sound";
 /// How long the volume slider stays after the last change.
 const VOLUME_SHOWN: Duration = Duration::from_millis(1500);
-/// Width of both popups at the default text size.
-const WIDTH: u32 = 220;
-/// Space between a popup's edge and its rows.
-const PADDING: u32 = 8;
-/// Space between rows.
-const ROW_GAP: u32 = 2;
-/// Space between the controls in a row.
-const GAP: u32 = 4;
+/// Width of the volume slider at the default text size. Any wider and the screen's edge would keep
+/// it from centring above its icon, and from gliding between the two icons.
+const VOLUME_WIDTH: u32 = 220;
+/// Width of the panel at the default text size.
+const PANEL_WIDTH: u32 = 280;
+/// Space between a popup's edge and what it shows, and between the icon, the slider, the percentage
+/// and the next row.
+const SPACE: u32 = 12;
+/// Space between a popup's edge and its rows, which reach past their sliders as drawn.
+const ROW_PADDING: u32 = SPACE - SLIDER_REACH;
+/// How far a mute button reaches past its icon, into the space around it.
+const BUTTON_REACH: u32 = 6;
 /// Side of the sound popup's icon, matching the regular taskbar's status icons.
 const ICON: f32 = 16.0;
-/// Width of the percentage at the default text size; fits "100 %".
-const PERCENT_WIDTH: u32 = 40;
 /// How far assistive technology moves a slider at a time, in percent.
 const A11Y_STEP: u8 = 2;
 /// How far a touchpad scrolls per volume step, in logical pixels: what one wheel notch sends.
@@ -71,7 +77,7 @@ const MAX_STEPS: u8 = 50;
 /// What the widgets send.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SoundMessage {
-    Volume(Device, f32),
+    Volume(Device, u8),
     ToggleMute(Device),
 }
 
@@ -91,11 +97,52 @@ impl Kind {
             Self::Panel => PANEL_NAMESPACE,
         }
     }
+
+    const fn width(self) -> u32 {
+        match self {
+            Self::Volume(_) => VOLUME_WIDTH,
+            Self::Panel => PANEL_WIDTH,
+        }
+    }
+}
+
+/// The levels in percent from before the user began changing them in a popup, for its sliders to
+/// mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Previous {
+    output: Option<u16>,
+    microphone: Option<u16>,
+}
+
+impl Previous {
+    fn of(status: &status::Status) -> Self {
+        let mut previous = Self::default();
+        for device in [Device::Sink, Device::Source] {
+            previous.set(device, status.level(device));
+        }
+        previous
+    }
+
+    const fn get(self, device: Device) -> Option<u16> {
+        match device {
+            Device::Sink => self.output,
+            Device::Source => self.microphone,
+        }
+    }
+
+    fn set(&mut self, device: Device, level: Option<Level>) {
+        let percent = level.map(|level| level.percent);
+        match device {
+            Device::Sink => self.output = percent,
+            Device::Source => self.microphone = percent,
+        }
+    }
 }
 
 struct SoundPopup {
     id: u64,
     kind: Kind,
+    previous: Previous,
     display: DisplayId,
     surface: SurfaceId,
     placement: PopupSurface,
@@ -204,22 +251,19 @@ impl SoundState {
 
 /// The devices `kind` shows, with their levels.
 fn rows(kind: Kind, status: &status::Status) -> Vec<(Device, Level)> {
-    [
-        (Device::Sink, status.volume),
-        (Device::Source, status.microphone),
-    ]
-    .into_iter()
-    .filter(|(device, _)| kind == Kind::Panel || kind == Kind::Volume(*device))
-    .filter_map(|(device, level)| Some((device, level?)))
-    .collect()
+    [Device::Sink, Device::Source]
+        .into_iter()
+        .filter(|&device| kind == Kind::Panel || kind == Kind::Volume(device))
+        .filter_map(|device| Some((device, status.level(device)?)))
+        .collect()
 }
 
-/// The size of a popup with `rows` rows.
-fn panel_size(theme: &Theme, rows: usize) -> (u32, u32) {
+/// The size of `kind`'s popup with `rows` rows.
+fn panel_size(kind: Kind, theme: &Theme, rows: usize) -> (u32, u32) {
     let rows = u32::try_from(rows).unwrap_or(1).max(1);
     (
-        theme.scaled_width(WIDTH),
-        rows * theme.compact_control_height() + (rows - 1) * ROW_GAP + 2 * PADDING,
+        theme.scaled_width(kind.width()),
+        rows * (theme.compact_control_height() + 2 * SLIDER_REACH) + 2 * ROW_PADDING,
     )
 }
 
@@ -247,18 +291,8 @@ fn button_label(strings: &Strings, device: Device, muted: bool) -> &str {
     }
 }
 
-/// A slider's value as a whole percentage.
-fn whole_percent(value: f32) -> u8 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to 0..=100 first"
-    )]
-    let percent = value.round().clamp(0.0, 100.0) as u8;
-    percent
-}
-
-/// A grid-fitted symbol in a compact control square, optionally acting as a plain mute button.
+/// A grid-fitted symbol in a square as tall as a slider's track, optionally acting as a plain mute
+/// button that takes presses as far above and below as the slider does.
 struct SymbolControl {
     icon: Icon,
     on_press: Option<SoundMessage>,
@@ -280,8 +314,11 @@ impl SymbolControl {
 
 impl Widget<SoundMessage> for SymbolControl {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
-        let height = coordinate(cx.theme().compact_control_height());
-        Size::new(height.min(available.width), height)
+        let side = cx.theme().compact_control_height();
+        Size::new(
+            coordinate(side).min(available.width),
+            coordinate(side + 2 * SLIDER_REACH),
+        )
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
@@ -298,7 +335,7 @@ impl Widget<SoundMessage> for SymbolControl {
             let theme = cx.theme();
             button_surface(
                 cx.scene(),
-                bounds,
+                bounds.inset(0.0, coordinate(SLIDER_REACH)),
                 theme,
                 Tone::Plain,
                 coordinate(CONTROL_RADIUS),
@@ -373,11 +410,32 @@ impl Widget<SoundMessage> for SymbolControl {
     }
 }
 
+/// A slider's value, from 0 to 100, as a whole number.
+fn whole_percent(value: f32) -> u8 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=100 first"
+    )]
+    let percent = value.round().clamp(0.0, 100.0) as u8;
+    percent
+}
+
+/// `percent` in a column that fits "100%", so the slider keeps its width.
+fn percentage(strings: &Strings, percent: u16) -> Element<SoundMessage> {
+    let widest = text(status::percent(strings, percent.max(100))).color(rgba(0));
+    let shown = text(status::percent(strings, percent)).align(TextAlign::End);
+    layers(widest)
+        .layer(Layer::new(shown, Placement::Fill))
+        .key("percent")
+}
+
 /// The popup's widgets on a `size` surface: per row an icon, a slider and the percentage. The
 /// panel's icons are buttons.
 fn view(
     kind: Kind,
     rows: &[(Device, Level)],
+    previous: Previous,
     theme: &Theme,
     strings: &Strings,
     size: (u32, u32),
@@ -394,40 +452,54 @@ fn view(
                 .on_press(SoundMessage::ToggleMute(device))
                 .name(button_name(device)),
         };
-        let level_slider = slider(0.0..=100.0, f32::from(level.percent))
-            .step(1.0)
-            .compact()
-            .on_change(move |value| SoundMessage::Volume(device, value))
+        let slider = slider(0.0..=100.0, f32::from(level.percent))
+            .on_change(move |percent| SoundMessage::Volume(device, whole_percent(percent)))
+            .previous(previous.get(device).map(f32::from))
+            .muted(level.muted)
             .name(slider_name(device));
-        let percent =
-            container(text(status::percent(strings, level.percent)).align(TextAlign::End))
-                .width(coordinate(theme.scaled_width(PERCENT_WIDTH)))
-                .key("percent");
-        hstack([mark, level_slider, percent])
-            .spacing(coordinate(GAP))
+        let slider = hstack([slider, percentage(strings, level.percent)])
+            .spacing(coordinate(SPACE))
+            .align(Align::Center);
+        hstack([mark, container(slider).flex(1.0).into()])
+            .spacing(coordinate(SPACE - BUTTON_REACH))
             .align(Align::Center)
             .key(slider_name(device))
     });
-    let inset = |edge: u32| coordinate(edge + PADDING);
-    container(
-        vstack(lines)
-            .spacing(coordinate(ROW_GAP))
-            .align(Align::Stretch),
-    )
-    .padding(Insets {
-        top: inset(panel.y),
-        right: inset(size.0.saturating_sub(panel.right())),
-        bottom: inset(size.1.saturating_sub(panel.bottom())),
-        left: inset(panel.x),
-    })
-    .into()
+    let (start, end) = (SPACE - BUTTON_REACH, SPACE);
+    let (left, right) = if theme.is_rtl() {
+        (end, start)
+    } else {
+        (start, end)
+    };
+    container(vstack(lines).spacing(0.0).align(Align::Stretch))
+        .padding(Insets {
+            top: coordinate(panel.y + ROW_PADDING),
+            right: coordinate(size.0.saturating_sub(panel.right()) + right),
+            bottom: coordinate(size.1.saturating_sub(panel.bottom()) + ROW_PADDING),
+            left: coordinate(panel.x + left),
+        })
+        .into()
 }
 
 impl Shell {
     /// Shows what a new reading of a device changed, sliding the volume in when something
     /// adjusted the output or the wheel turned the microphone. Programs that adjust the
-    /// microphone, as calls do all the time, don't bring it up.
-    pub(crate) fn sound_changed(&mut self, event: AudioEvent, cx: &mut ShellContext<'_>) {
+    /// microphone, as calls do all the time, don't bring it up. `before` is the level the device
+    /// showed until now.
+    pub(crate) fn sound_changed(
+        &mut self,
+        event: AudioEvent,
+        before: Option<Level>,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let level = self.status.level(event.device);
+        if !event.adjusted
+            && level != before
+            && let Some(popup) = &mut self.sound.popup
+        {
+            // Another device took this one's place, so the old one's level means nothing on it.
+            popup.previous.set(event.device, level);
+        }
         self.refresh_sound_popup(cx);
         if !event.adjusted || event.level.is_none() {
             return;
@@ -455,11 +527,22 @@ impl Shell {
                         return;
                     }
                     self.glide_volume(kind, display, cx);
+                    self.mark_previous(device, before);
                 }
             }
-            _ => self.open_sound_popup(kind, display, cx),
+            _ => {
+                self.open_sound_popup(kind, display, cx);
+                self.mark_previous(device, before);
+            }
         }
         self.schedule_volume_hide(cx);
+    }
+
+    /// Has the open popup mark `level` as the one `device` had before.
+    fn mark_previous(&mut self, device: Device, level: Option<Level>) {
+        if let Some(popup) = &mut self.sound.popup {
+            popup.previous.set(device, level);
+        }
     }
 
     /// Asks for one step of `device`'s volume because of a key or the wheel on `display`.
@@ -559,6 +642,7 @@ impl Shell {
         self.sound.popup = Some(SoundPopup {
             id,
             kind,
+            previous: Previous::of(&self.status),
             display,
             surface,
             placement,
@@ -692,7 +776,7 @@ impl Shell {
             || if rtl { 0 } else { work_area.right() },
             |slot| status::icon_centre(&self.status, device, density, slot, rtl),
         );
-        let (width, height) = panel_size(&self.theme, rows);
+        let (width, height) = panel_size(kind, &self.theme, rows);
         let panel = layout::menu_above(work_area, centre.saturating_sub(width / 2), width, height);
         let shaped = self.shaped_panels() && self.theme.transparency != Transparency::Opaque;
         let margin = if shaped { SHADOW_MARGIN } else { 0 };
@@ -779,8 +863,8 @@ impl Shell {
         }
         for message in messages {
             match message {
-                SoundMessage::Volume(device, value) => {
-                    self.set_volume(device, whole_percent(value), cx);
+                SoundMessage::Volume(device, percent) => {
+                    self.set_volume(device, percent, cx);
                 }
                 SoundMessage::ToggleMute(device) => {
                     self.requests.audio(AudioRequest::ToggleMute(device));
@@ -808,11 +892,7 @@ impl Shell {
         action: Action,
         cx: &mut ShellContext<'_>,
     ) {
-        let level = match device {
-            Device::Sink => self.status.volume,
-            Device::Source => self.status.microphone,
-        };
-        let Some(level) = level else {
+        let Some(level) = self.status.level(device) else {
             return;
         };
         let percent = u8::try_from(level.percent.min(100)).unwrap_or(100);
@@ -839,6 +919,7 @@ impl Shell {
         let root = view(
             popup.kind,
             &rows(popup.kind, &self.status),
+            popup.previous,
             &theme,
             self.strings(),
             popup.size,
@@ -1068,11 +1149,19 @@ mod tests {
         let strings = Locale::resolve("en").strings;
         let mut text = TextSystem::bundled_only();
         let rows = rows(Kind::Panel, &status());
-        let (width, height) = panel_size(&theme, rows.len());
+        let (width, height) = panel_size(Kind::Panel, &theme, rows.len());
         let panel = Rect::new(20, 12, width, height);
         let size = (width + 40, height + 30);
         let mut host = WidgetHost::new(theme.clone(), true);
-        let root = view(Kind::Panel, &rows, &theme, &strings, size, panel);
+        let root = view(
+            Kind::Panel,
+            &rows,
+            Previous::default(),
+            &theme,
+            &strings,
+            size,
+            panel,
+        );
         host.view(root, &theme, size, 1.0, true);
         host.paint(&mut Scene::new(1.0), &mut text);
         let mut click = |name: &str, at: f32| {
@@ -1092,7 +1181,7 @@ mod tests {
             );
             assert_eq!(
                 click(slider_name(device), 0.5),
-                [SoundMessage::Volume(device, 50.0)]
+                [SoundMessage::Volume(device, 50)]
             );
         }
     }

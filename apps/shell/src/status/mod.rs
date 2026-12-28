@@ -181,6 +181,14 @@ impl Status {
         }
     }
 
+    /// How loud `device` is, as shown.
+    pub(crate) const fn level(&self, device: Device) -> Option<Level> {
+        match device {
+            Device::Sink => self.volume,
+            Device::Source => self.microphone,
+        }
+    }
+
     /// Shows `device` at `percent` until a reading that includes request `serial` arrives.
     pub(crate) fn expect_volume(&mut self, device: Device, percent: u8, serial: u64) {
         let (shown, expected) = self.device(device);

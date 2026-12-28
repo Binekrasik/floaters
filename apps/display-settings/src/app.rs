@@ -737,7 +737,8 @@ impl DisplaySettings {
             0.0..=index_f32(scales.len().saturating_sub(1).max(1)),
             index_f32(display.scale_index()),
         )
-        .step(1.0);
+        .step(1.0)
+        .previous(Some(index_f32(display.applied_scale_index())));
         if editable && scales.len() > 1 && supported(&supports.scale) {
             scale = scale.on_change(Message::Scale);
         }
@@ -746,7 +747,8 @@ impl DisplaySettings {
             0.0..=f32::from(overscan_max.max(1)),
             f32::from(display.staged.overscan),
         )
-        .step(1.0);
+        .step(1.0)
+        .previous(Some(f32::from(display.description.current.overscan)));
         if editable && overscan_max > 0 && supported(&supports.overscan) {
             overscan = overscan.on_change(Message::Overscan);
         }
@@ -799,7 +801,9 @@ impl DisplaySettings {
             .and_then(|mode| modes.iter().position(|m| m.refresh_mhz == mode.refresh_mhz))
             .unwrap_or(0);
         let last = rates.len().saturating_sub(1);
-        let mut rate = slider(0.0..=index_f32(last.max(1)), index_f32(current)).step(1.0);
+        let mut rate = slider(0.0..=index_f32(last.max(1)), index_f32(current))
+            .step(1.0)
+            .previous(display.applied_refresh_index().map(index_f32));
         if editable && rates.len() > 1 && supported(&supports.mode) {
             rate = rate.on_change(Message::Refresh);
         }
