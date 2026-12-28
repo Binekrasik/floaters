@@ -17,7 +17,7 @@ use thornyui_app::{
         Bounds, FontFamily, FontWeight, Quad, TextAlign, TextStyle, TextWrap,
         anim::{Curve, Easing, Transition},
         controls::{Levels, field_surface},
-        geometry::coordinate,
+        geometry::{coordinate, whole_pixels},
         theme::{CONTROL_RADIUS, LINE_HEIGHT, TEXT_CONTROL},
     },
 };
@@ -303,17 +303,18 @@ impl<M: Clone + 'static> Widget<M> for PasswordField<M> {
             scene.text_layout(&layout, content.x - offset, line_top, theme.text_primary);
             width - offset
         } else {
+            // Whole physical pixels, so every dot is the same distance from the last.
+            let advance = whole_pixels(DOT_ADVANCE, scene.scale());
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "secrets are far shorter than f32's exact integer range"
             )]
-            let total = count as f32 * DOT_ADVANCE;
+            let total = count as f32 * advance;
             let offset = (total + CARET_WIDTH - content.width).max(0.0);
             let top = line_top + (line_height - DOT) / 2.0;
             for index in 0..count {
                 #[expect(clippy::cast_precision_loss, reason = "as above")]
-                let left =
-                    content.x - offset + index as f32 * DOT_ADVANCE + (DOT_ADVANCE - DOT) / 2.0;
+                let left = content.x - offset + index as f32 * advance + (advance - DOT) / 2.0;
                 if left + DOT < content.x || left > content.right() {
                     continue;
                 }

@@ -4,8 +4,8 @@
 //! They follow `ThornyUI`'s client-drawn window frame. A floating window has corners of
 //! [`WINDOW_RADIUS`] logical pixels: the title bar's texture is transparent outside its top
 //! corners, and [`ClippedElement`] cuts the client's content to the same shape at the bottom.
-//! Floating and snapped windows draw a hairline outline over their outermost pixels, one
-//! logical pixel wide rounded down to whole physical pixels, so it stays sharp and never
+//! Floating and snapped windows draw a hairline outline over their outermost pixels, as wide as
+//! `ThornyUI` draws one logical pixel: in whole physical pixels, so it stays sharp. It never
 //! reaches past the window onto a neighbouring output. Maximized and fullscreen windows have
 //! square corners and no outline.
 //!
@@ -16,6 +16,7 @@ use super::SceneElement;
 use crate::{
     config::schema::{Decorations, Scale as OutputScale},
     input::actions::Action,
+    outputs::layout::line_width,
     window::title_bar::{self, WINDOW_RADIUS},
 };
 use floaters_core::{Placement, Rect};
@@ -32,6 +33,7 @@ use smithay::{
     utils::{Buffer, Logical, Physical, Rectangle, Scale, Transform},
 };
 use std::{rc::Rc, sync::Arc};
+use thornyui::shape::{RoundedBox, SMOOTH_REACH};
 
 /// How far the drop shadow reaches past a window, in logical pixels.
 pub(crate) const SHADOW_REACH: i32 = 20;
@@ -432,15 +434,6 @@ impl Decoration {
     }
 }
 
-/// Coverage of the pixel centered at `point` by `rect` `[x0, y0, x1, y1)` with circular corners
-/// of `radius`, the shape the renderer's rounded clip uses.
-fn rounded_coverage(point: (f64, f64), rect: [f64; 4], radius: f64) -> f64 {
-    let half = ((rect[2] - rect[0]) / 2.0)
-        .min((rect[3] - rect[1]) / 2.0)
-        .max(0.0);
-    (0.5 - rounded_distance(point, rect, radius.clamp(0.0, half))).clamp(0.0, 1.0)
-}
-
 /// Premultiplied BGRA pixels of `color`, `alpha` covered.
 #[expect(
     clippy::cast_possible_truncation,
@@ -458,10 +451,9 @@ fn premultiplied(color: [f32; 4], alpha: f64) -> [u8; 4] {
     ]
 }
 
-/// The outline's line width in physical pixels at `factor`: one logical pixel, rounded down.
-#[expect(clippy::cast_possible_truncation, reason = "scales are at most 3")]
-fn line_width(factor: f64) -> i32 {
-    (factor.floor() as i32).max(1)
+/// The outline's line width in physical pixels at `factor`.
+fn outline_width(factor: f64) -> i32 {
+    line_width(1.0, factor)
 }
 
 /// A rounded outline ring as a nine-patch texture at `factor`: its pixels, its side, and the
@@ -469,28 +461,22 @@ fn line_width(factor: f64) -> i32 {
 /// straight edges.
 #[expect(
     clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     reason = "the radius of a window at most three times scaled is a small positive length"
 )]
 fn outline_pixels(factor: f64, color: [f32; 4]) -> (Vec<u8>, i32, i32) {
-    let radius = f64::from(WINDOW_RADIUS) * factor;
-    let corner = radius.ceil() as i32;
+    let radius = WINDOW_RADIUS * factor as f32;
+    let corner = (radius * SMOOTH_REACH).ceil() as i32;
     let side = corner * 2 + 1;
-    let width = f64::from(line_width(factor));
-    let outer = [0.0, 0.0, f64::from(side), f64::from(side)];
-    let inner = [
-        width,
-        width,
-        f64::from(side) - width,
-        f64::from(side) - width,
-    ];
+    let width = outline_width(factor) as f32;
+    let window = RoundedBox::new(side as f32, side as f32, radius);
     let mut pixels = Vec::with_capacity((side * side * 4) as usize);
     for y in 0..side {
         for x in 0..side {
-            let point = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-            let ring = rounded_coverage(point, outer, radius)
-                - rounded_coverage(point, inner, (radius - width).max(0.0));
-            pixels.extend_from_slice(&premultiplied(color, ring.clamp(0.0, 1.0)));
+            let (outer, inner) = window.coverage_inside(x as f32 + 0.5, y as f32 + 0.5, width);
+            let line = (outer - inner).clamp(0.0, 1.0);
+            pixels.extend_from_slice(&premultiplied(color, line.into()));
         }
     }
     (pixels, side, corner)
@@ -498,30 +484,32 @@ fn outline_pixels(factor: f64, color: [f32; 4]) -> (Vec<u8>, i32, i32) {
 
 /// Side of the shadow texture: two corner patches and a two-pixel middle strip.
 const SHADOW_SIDE: i32 = SHADOW_CORNER * 2 + 2;
-/// Side of a shadow corner patch: the reach plus the window's corner radius.
+/// Side of a shadow corner patch: the reach plus the window's corner.
+const SHADOW_CORNER: i32 = SHADOW_REACH + WINDOW_CORNER;
+/// How far a window's rounded corner reaches along its edges, in whole logical pixels.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "the window radius is a small whole number"
+    reason = "a small positive length, rounded up"
 )]
-const SHADOW_CORNER: i32 = SHADOW_REACH + WINDOW_RADIUS as i32;
+const WINDOW_CORNER: i32 = (WINDOW_RADIUS * SMOOTH_REACH + 0.999) as i32;
 
 /// The drop shadow as a nine-patch texture at scale 1: ten 2-pixel rings of quadratically
 /// fading black around a window with rounded corners, which covers the shadow's middle.
 #[expect(
     clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
     clippy::cast_sign_loss,
-    reason = "ring alphas are clamped to 0..=1 before conversion to bytes"
+    reason = "ring alphas are clamped to 0..=1 before conversion to bytes, and sizes are small"
 )]
 fn shadow_pixels(focused: bool) -> Vec<u8> {
     let strength = if focused { 0.095 } else { 0.045 };
-    let side = f64::from(SHADOW_SIDE);
-    let reach = f64::from(SHADOW_REACH);
-    let window = [reach, reach, side - reach, side - reach];
+    let side = (SHADOW_SIDE - 2 * SHADOW_REACH) as f32;
+    let window = RoundedBox::new(side, side, WINDOW_RADIUS);
+    let from_window = |at: i32| (at - SHADOW_REACH) as f32 + 0.5;
     let mut pixels = Vec::with_capacity((SHADOW_SIDE * SHADOW_SIDE * 4) as usize);
     for y in 0..SHADOW_SIDE {
         for x in 0..SHADOW_SIDE {
-            let point = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-            let distance = rounded_distance(point, window, f64::from(WINDOW_RADIUS));
+            let distance = window.distance(from_window(x), from_window(y));
             let alpha = if distance <= 0.0 {
                 0.0
             } else {
@@ -534,22 +522,15 @@ fn shadow_pixels(focused: bool) -> Vec<u8> {
     pixels
 }
 
-/// Signed distance from `point` to `rect` with circular corners of `radius`, negative inside.
-fn rounded_distance(point: (f64, f64), rect: [f64; 4], radius: f64) -> f64 {
-    let half = ((rect[2] - rect[0]) / 2.0, (rect[3] - rect[1]) / 2.0);
-    let q = (
-        (point.0 - f64::midpoint(rect[0], rect[2])).abs() - half.0 + radius,
-        (point.1 - f64::midpoint(rect[1], rect[3])).abs() - half.1 + radius,
-    );
-    q.0.max(0.0).hypot(q.1.max(0.0)) + q.0.max(q.1).min(0.0) - radius
-}
-
 /// A patch of a nine-patch texture and where it lands, relative to the drawn rectangle.
 type Patch = (Rectangle<f64, Buffer>, Rectangle<i32, Physical>);
 
 /// The physical rectangles of a nine-patch drawn into `dst`: for each patch, its source in the
 /// texture and its target relative to `dst`. `corner` is the side of a corner patch in the
 /// texture, `drawn` its side in `dst`, and `middle` the width of the texture's middle strip.
+///
+/// Where `dst` has no room for whole corners, only their outer parts are drawn, so they meet in the
+/// middle at their usual size.
 fn nine_patches(
     dst: Rectangle<i32, Physical>,
     corner: i32,
@@ -562,27 +543,36 @@ fn nine_patches(
     );
     let (iw, ih) = ((dst.size.w - bw * 2).max(0), (dst.size.h - bh * 2).max(0));
     let c = f64::from(corner);
-    let far = c + f64::from(middle);
+    let shown = |length: i32, whole: i32| c * f64::from(length) / f64::from(whole.max(1));
+    let (cw, ch) = (shown(bw, drawn.0), shown(bh, drawn.1));
+    let side = c * 2.0 + f64::from(middle);
+    let (right, bottom) = (side - cw, side - ch);
     // The middle strip is sampled at its center, so stretching it repeats one column or row.
     let (mid, mid_len) = (c + f64::from(middle) / 2.0 - 0.25, 0.5);
     let source = |x: f64, y: f64, w: f64, h: f64| Rectangle::new((x, y).into(), (w, h).into());
     let target = |x: i32, y: i32, w: i32, h: i32| Rectangle::new((x, y).into(), (w, h).into());
     [
-        (source(0.0, 0.0, c, c), target(0, 0, bw, bh)),
-        (source(far, 0.0, c, c), target(dst.size.w - bw, 0, bw, bh)),
-        (source(0.0, far, c, c), target(0, dst.size.h - bh, bw, bh)),
+        (source(0.0, 0.0, cw, ch), target(0, 0, bw, bh)),
         (
-            source(far, far, c, c),
+            source(right, 0.0, cw, ch),
+            target(dst.size.w - bw, 0, bw, bh),
+        ),
+        (
+            source(0.0, bottom, cw, ch),
+            target(0, dst.size.h - bh, bw, bh),
+        ),
+        (
+            source(right, bottom, cw, ch),
             target(dst.size.w - bw, dst.size.h - bh, bw, bh),
         ),
-        (source(mid, 0.0, mid_len, c), target(bw, 0, iw, bh)),
+        (source(mid, 0.0, mid_len, ch), target(bw, 0, iw, bh)),
         (
-            source(mid, far, mid_len, c),
+            source(mid, bottom, mid_len, ch),
             target(bw, dst.size.h - bh, iw, bh),
         ),
-        (source(0.0, mid, c, mid_len), target(0, bh, bw, ih)),
+        (source(0.0, mid, cw, mid_len), target(0, bh, bw, ih)),
         (
-            source(far, mid, c, mid_len),
+            source(right, mid, cw, mid_len),
             target(dst.size.w - bw, bh, bw, ih),
         ),
     ]
@@ -725,7 +715,7 @@ impl RenderElement<VulkanRenderer> for OutlineElement {
             return draw_patches(frame, texture, dst, &patches, damage);
         }
         let (w, h) = (dst.size.w, dst.size.h);
-        let (tw, th) = (line_width(sx).min(w), line_width(sy).min(h));
+        let (tw, th) = (outline_width(sx).min(w), outline_width(sy).min(h));
         let strips = [
             Rectangle::new((0, 0).into(), (w, th).into()),
             Rectangle::new((0, h - th).into(), (w, th).into()),
@@ -823,11 +813,7 @@ impl ClippedElement {
     /// The parts of the window that the clip leaves whole: the window without its corner
     /// squares, as one rectangle across and one down, in logical pixels.
     fn solid(&self) -> [Rectangle<i32, Logical>; 2] {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the window radius is a small whole number"
-        )]
-        let r = (WINDOW_RADIUS as i32)
+        let r = WINDOW_CORNER
             .min(self.window.size.w / 2)
             .min(self.window.size.h / 2);
         let Rectangle { loc, size } = self.window;
@@ -942,7 +928,7 @@ mod tests {
         for factor in [1.0, 1.5, 2.0] {
             let (pixels, side, corner) = outline_pixels(factor, color);
             let alpha = |x: i32, y: i32| pixels[usize::try_from((y * side + x) * 4 + 3).unwrap()];
-            let width = line_width(factor);
+            let width = outline_width(factor);
             assert_eq!(side, corner * 2 + 1);
             // The middle column is the straight edge: solid for one line, clear inside.
             assert_eq!(alpha(corner, 0), 255, "at {factor}");
@@ -966,6 +952,25 @@ mod tests {
         assert!(alpha(SHADOW_REACH, SHADOW_REACH) > 0);
         // It fades out by the edge of the texture.
         assert_eq!(alpha(0, SHADOW_CORNER), 0);
+    }
+
+    #[test]
+    fn corners_without_room_are_cut_in_the_middle_and_not_squeezed() {
+        let patches = nine_patches(
+            Rectangle::new((0, 0).into(), (60, 200).into()),
+            36,
+            (36, 36),
+            2,
+        );
+        let (source, target) = patches[0];
+        assert_eq!(source, Rectangle::from_size((30.0, 36.0).into()));
+        assert_eq!(target, Rectangle::from_size((30, 36).into()));
+        let (source, target) = patches[3];
+        assert_eq!(
+            source,
+            Rectangle::new((44.0, 38.0).into(), (30.0, 36.0).into())
+        );
+        assert_eq!(target, Rectangle::new((30, 164).into(), (30, 36).into()));
     }
 
     #[test]

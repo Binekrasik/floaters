@@ -50,8 +50,16 @@ fn faded(mut color: Rgba, level: f32) -> Rgba {
     color
 }
 
-/// Hover, press, selection and keyboard focus, each fading on its own.
-fn paint_states(cx: &mut PaintCx<'_>, bounds: Bounds, radius: f32, selected: bool, focused: bool) {
+/// Hover, press, selection and keyboard focus, each fading on its own. `moves` tells whether
+/// `bounds` are on their way somewhere.
+fn paint_states(
+    cx: &mut PaintCx<'_>,
+    bounds: Bounds,
+    radius: f32,
+    selected: bool,
+    focused: bool,
+    moves: bool,
+) {
     let hovered = cx.is_hovered();
     let pressed = cx.is_pressed();
     let hover = cx.animate("hover", level(hovered || focused), &HOVER_FADE);
@@ -61,17 +69,19 @@ fn paint_states(cx: &mut PaintCx<'_>, bounds: Bounds, radius: f32, selected: boo
     let outline = cx.animate("focus", level(focused), &FOCUS_FADE);
     let theme = cx.theme();
     let scene = cx.scene();
-    if selection > 0.0 {
-        scene.quad(Quad::filled(bounds, faded(theme.selected, selection)).rounded(radius));
-    }
-    highlight(scene, bounds, theme, radius, Levels { hover, press });
-    if outline > 0.0 {
-        scene.quad(
-            Quad::filled(bounds, Rgba::TRANSPARENT)
-                .border(1.0, faded(theme.focus, outline))
-                .rounded(radius),
-        );
-    }
+    scene.gliding(moves, |scene| {
+        if selection > 0.0 {
+            scene.quad(Quad::filled(bounds, faded(theme.selected, selection)).rounded(radius));
+        }
+        highlight(scene, bounds, theme, radius, Levels { hover, press });
+        if outline > 0.0 {
+            scene.quad(
+                Quad::filled(bounds, Rgba::TRANSPARENT)
+                    .border(1.0, faded(theme.focus, outline))
+                    .rounded(radius),
+            );
+        }
+    });
 }
 
 /// Children placed at fixed bounds in the surface, such as Start's search field and columns.
@@ -138,6 +148,7 @@ impl Widget<StartMessage> for AppRow {
             coordinate(CONTROL_RADIUS),
             self.selected,
             self.selected && self.focused,
+            false,
         );
         let theme = cx.theme();
         let rtl = theme.is_rtl();
@@ -302,6 +313,8 @@ impl Widget<StartMessage> for Tile {
         let base = dragged.unwrap_or(laid);
         // A press sinks the tile toward its centre; a drag lifts it slightly above the others.
         let scale = 1.0 - TILE_PRESS * sink + 0.04 * lift;
+        let settled = |level: f32, on: f32| (level - on).abs() <= f32::EPSILON;
+        let moves = dragged.is_some() || !settled(sink, level(pressed)) || !settled(lift, 0.0);
         let card = Bounds::new(
             base.x + base.width * (1.0 - scale) / 2.0,
             base.y + base.height * (1.0 - scale) / 2.0,
@@ -317,12 +330,12 @@ impl Widget<StartMessage> for Tile {
         } else {
             theme.tile_fill
         };
-        cx.scene().quad(
-            Quad::filled(card, fill)
-                .border(1.0, theme.control_border)
-                .rounded(TILE_RADIUS),
-        );
-        paint_states(cx, card, TILE_RADIUS, false, self.selected && self.focused);
+        let tile = Quad::filled(card, fill)
+            .border(1.0, theme.control_border)
+            .rounded(TILE_RADIUS);
+        cx.scene().gliding(moves, |scene| scene.quad(tile));
+        let focused = self.selected && self.focused;
+        paint_states(cx, card, TILE_RADIUS, false, focused, moves);
         let theme = cx.theme();
         let small = self.size == TileSize::Small || laid.width <= coordinate(TILE_UNIT);
         let icon_size = coordinate(if small {
@@ -482,7 +495,7 @@ impl Widget<StartMessage> for GroupTitle {
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let bounds = cx.bounds();
-        paint_states(cx, bounds, coordinate(CONTROL_RADIUS), false, false);
+        paint_states(cx, bounds, coordinate(CONTROL_RADIUS), false, false, false);
         let theme = cx.theme();
         let (scene, text) = cx.scene_and_text();
         thornyui::controls::heading(

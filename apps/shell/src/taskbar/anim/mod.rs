@@ -600,6 +600,7 @@ impl TaskbarAnim {
             pill_width,
             pill_color,
             multi_alpha: f32::from(u8::from(group.windows.len() > 1)),
+            moves: false,
         }
     }
 

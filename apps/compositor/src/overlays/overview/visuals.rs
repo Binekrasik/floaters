@@ -20,7 +20,9 @@ use crate::{
     scene::{
         SceneElement, SurfaceBuffer,
         blur::{BackdropKey, Backdrops},
-        retain_buffers, surface_elements, window_snapshot,
+        retain_buffers,
+        scaled::in_pixels,
+        surface_elements, window_snapshot,
     },
     state::ManagedWindow,
     window::title_bar::{self, Painter},
@@ -38,7 +40,7 @@ use smithay::{
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Physical, Rectangle, Transform},
+    utils::{Physical, Rectangle, Size, Transform},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -68,14 +70,40 @@ pub(crate) struct View<'a> {
     pub(crate) now: Instant,
 }
 impl View<'_> {
-    /// `rect` relative to the output's corner, its edges on whole logical pixels.
-    fn local(&self, rect: VisualRect) -> Rectangle<i32, Physical> {
-        let (x, y) = (
-            rect.x - f64::from(self.placement.origin.0),
-            rect.y - f64::from(self.placement.origin.1),
-        );
-        Rectangle::<f64, Physical>::from_extremities((x, y), (x + rect.w, y + rect.h))
+    /// `rect` in the output's physical pixels, between them where it falls.
+    fn physical(&self, rect: VisualRect) -> VisualRect {
+        let placement = &self.placement;
+        let scale = placement.scale.factor();
+        let along = |at: f64, origin: i32, offset: i32| {
+            (at - f64::from(origin)) * scale + f64::from(offset)
+        };
+        VisualRect {
+            x: along(rect.x, placement.origin.0, placement.offset.0),
+            y: along(rect.y, placement.origin.1, placement.offset.1),
+            w: rect.w * scale,
+            h: rect.h * scale,
+            ..rect
+        }
+    }
+
+    /// The physical pixels that `rect` is drawn on. Its size is rounded by itself, so it stays the
+    /// same while `rect` moves, and pictures drawn for that size stay sharp.
+    fn pixels(&self, rect: VisualRect) -> Rectangle<i32, Physical> {
+        let VisualRect { x, y, w, h, .. } = self.physical(rect);
+        Rectangle::<f64, Physical>::new((x, y).into(), (w.max(1.0), h.max(1.0)).into())
             .to_i32_round()
+    }
+
+    /// The physical pixels of something `width` × `height` logical pixels large.
+    fn size(&self, (width, height): (f64, f64)) -> Size<i32, Physical> {
+        self.pixels(VisualRect {
+            x: 0.0,
+            y: 0.0,
+            w: width,
+            h: height,
+            opacity: 1.0,
+        })
+        .size
     }
 }
 
@@ -152,11 +180,9 @@ impl PartialEq for Icon {
 
 struct Painted {
     picture: Picture,
-    /// Logical size it was drawn for.
-    size: (u32, u32),
+    size: Size<i32, Physical>,
     scale: Scale,
     texture: TextureBuffer<VulkanTexture>,
-    pixels: (u32, u32),
 }
 
 /// What an element of a miniature belongs to.
@@ -188,23 +214,14 @@ pub(super) struct Visuals {
     outputs: HashMap<OutputId, OutputVisuals>,
 }
 
-/// A whole logical length of at least one pixel.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "lengths on an output are far below u32::MAX and clamped positive"
-)]
-fn whole(length: f64) -> u32 {
-    length.round().clamp(1.0, 16_384.0) as u32
-}
-
 #[expect(
     clippy::cast_precision_loss,
     reason = "picture sizes are far below f32's exact integer range"
 )]
-fn paint(picture: &Picture, (width, height): (u32, u32), painter: &mut Painter, scene: &mut Scene) {
+fn paint(picture: &Picture, pixels: Size<i32, Physical>, painter: &mut Painter, scene: &mut Scene) {
     let theme = painter.theme().clone();
-    let all = Bounds::new(0.0, 0.0, width as f32, height as f32);
+    let scale = scene.scale();
+    let all = Bounds::new(0.0, 0.0, pixels.w as f32 / scale, pixels.h as f32 / scale);
     match picture {
         Picture::Header { title, icon, close } => {
             let side = all.height;
@@ -257,11 +274,14 @@ fn paint(picture: &Picture, (width, height): (u32, u32), painter: &mut Painter, 
             true,
             theme.text_primary,
         ),
-        Picture::Current { outline } => scene.quad(
-            Quad::filled(all, Rgba::TRANSPARENT)
-                .rounded(MINIATURE_RADIUS + OUTLINE)
-                .border(OUTLINE, *outline),
-        ),
+        Picture::Current { outline } => {
+            let radius = MINIATURE_RADIUS + scene.line_width(OUTLINE);
+            scene.quad(
+                Quad::filled(all, Rgba::TRANSPARENT)
+                    .rounded(radius)
+                    .border(OUTLINE, *outline),
+            );
+        }
         Picture::Pointed { drop } => scene.quad(target(all, theme.selected, *drop)),
         Picture::Button { pointed, drop } => {
             let fill = if *pointed {
@@ -291,6 +311,7 @@ fn target(all: Bounds, fill: Rgba, drop: Option<Rgba>) -> Quad {
 
 impl OutputVisuals {
     /// Covers `region` of the output with the material at `opacity`, over the blurred desktop.
+    /// `region` and `radius` are in physical pixels.
     #[expect(
         clippy::too_many_arguments,
         reason = "one area of the material and the lists it is added to"
@@ -306,18 +327,8 @@ impl OutputVisuals {
         opacity: f32,
         elements: &mut Vec<SceneElement>,
     ) {
-        if let Some(material) =
-            Material::at_scale(&mut self.material, renderer, view.placement.scale)
-        {
-            material.cover(
-                renderer,
-                view.placement,
-                area,
-                region,
-                radius,
-                opacity,
-                elements,
-            );
+        if let Some(material) = Material::ready(&mut self.material, renderer) {
+            material.cover(renderer, area, region, radius, opacity, elements);
         }
         let key = match area {
             Area::Card(id) => BackdropKey::OverviewCard(id),
@@ -326,13 +337,13 @@ impl OutputVisuals {
         if let Some(settings) = view.blur {
             elements.extend(
                 backdrops
-                    .element(key, region, radius, settings, opacity)
+                    .element_in_pixels(key, region, radius, settings, opacity)
                     .map(SceneElement::from),
             );
         }
     }
 
-    /// Covers `area` with the strip's own background, edged along the top.
+    /// Covers `area`, in physical pixels, with the strip's own background, edged along the top.
     fn push_panel(
         &mut self,
         renderer: &mut VulkanRenderer,
@@ -341,9 +352,11 @@ impl OutputVisuals {
         area: Rectangle<i32, Physical>,
         elements: &mut Vec<SceneElement>,
     ) {
+        let line = view.placement.line(1.0);
         self.strip_edge
-            .update((area.size.w, 1), premultiplied(rgba(DARK_EDGE)));
-        elements.push(solid(&self.strip_edge, (area.loc.x, area.loc.y)));
+            .update((area.size.w, line), premultiplied(rgba(DARK_EDGE)));
+        let edge = solid(&self.strip_edge, (area.loc.x, area.loc.y));
+        elements.push(in_pixels(edge));
         self.push_material(
             renderer,
             view,
@@ -356,8 +369,8 @@ impl OutputVisuals {
         );
     }
 
-    /// `picture` stretched over `rect` at `opacity`, drawn again only when it, its scale or
-    /// `size`, the logical size to draw it for, changed.
+    /// `picture` stretched over `place` at `opacity`, drawn again only when it, its scale or
+    /// `size`, the physical size to draw it for, changed.
     #[expect(
         clippy::too_many_arguments,
         reason = "one picture's content and where and how it shows"
@@ -368,25 +381,24 @@ impl OutputVisuals {
         view: &View<'_>,
         part: Part,
         picture: Picture,
-        rect: VisualRect,
-        size: (f64, f64),
+        place: Rectangle<i32, Physical>,
+        size: Size<i32, Physical>,
         opacity: f64,
     ) -> Option<SceneElement> {
-        let size = (whole(size.0), whole(size.1));
         let scale = view.placement.scale;
         let current = self.pictures.get(&part).is_some_and(|painted| {
             painted.picture == picture && painted.size == size && painted.scale == scale
         });
         if !current {
-            let pixels = title_bar::physical_size(size.0, size.1, scale.factor());
-            let data = title_bar::paint(size.0, size.1, scale.factor(), |painter, scene| {
+            let pixels = (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?);
+            let data = title_bar::paint_pixels(pixels, scale.factor(), |painter, scene| {
                 paint(&picture, size, painter, scene);
             });
             match TextureBuffer::from_memory(
                 renderer,
                 &data,
                 Fourcc::Argb8888,
-                (i32::try_from(pixels.0).ok()?, i32::try_from(pixels.1).ok()?),
+                (size.w, size.h),
                 false,
                 1,
                 Transform::Normal,
@@ -398,7 +410,6 @@ impl OutputVisuals {
                         size,
                         scale,
                         texture,
-                        pixels,
                     };
                     self.pictures.insert(part, painted);
                 }
@@ -410,22 +421,19 @@ impl OutputVisuals {
         }
         self.drawn.insert(part);
         let painted = self.pictures.get(&part)?;
-        let local = view.local(rect);
         #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
         let opacity = opacity.clamp(0.0, 1.0) as f32;
-        Some(
-            TextureRenderElement::from_texture_buffer(
-                local.loc.to_f64(),
-                &painted.texture,
-                Some(opacity),
-                Some(Rectangle::from_size(
-                    (f64::from(painted.pixels.0), f64::from(painted.pixels.1)).into(),
-                )),
-                Some((local.size.w, local.size.h).into()),
-                Kind::Unspecified,
-            )
-            .into(),
-        )
+        let shown = TextureRenderElement::from_texture_buffer(
+            place.loc.to_f64(),
+            &painted.texture,
+            Some(opacity),
+            Some(Rectangle::from_size(
+                (f64::from(size.w), f64::from(size.h)).into(),
+            )),
+            Some((place.size.w, place.size.h).into()),
+            Kind::Unspecified,
+        );
+        Some(in_pixels(shown.into()))
     }
 
     /// The name below the miniature at `card` of a workspace with its place in the row.
@@ -449,8 +457,8 @@ impl OutputVisuals {
             view,
             Part::Label(workspace),
             Picture::Label { number },
-            place,
-            (width, LABEL_HEIGHT),
+            view.pixels(place),
+            view.size((width, LABEL_HEIGHT)),
             opacity,
         )
     }
@@ -472,21 +480,21 @@ impl OutputVisuals {
         out: &mut Vec<SceneElement>,
     ) {
         let opacity = card.opacity;
-        let card = view.local(card);
+        let card = view.pixels(card);
+        let target = view.physical(target);
         let clip = RoundedClip {
-            region: view.placement.rect(card),
-            #[expect(clippy::cast_possible_truncation, reason = "scales are at most 3")]
-            radius: MINIATURE_RADIUS * view.placement.scale.factor() as f32,
+            region: card,
+            radius: view.placement.length(MINIATURE_RADIUS),
         };
         for element in elements {
             let key = (owner, element.id().clone());
             let id = self.miniature_ids.remove(&key).unwrap_or_else(Id::new);
             self.next_miniature_ids.insert(key, id.clone());
             let element =
-                MotionElement::new(Rc::clone(element), source, target, view.placement.origin)
-                    .with_id(id);
+                MotionElement::new(Rc::clone(element), source, target, (0, 0)).with_id(id);
             if let Some(element) = RoundedPreview::new(element, card) {
-                out.push(element.clipped_to(clip).with_opacity(opacity).into());
+                let element = element.clipped_to(clip).with_opacity(opacity);
+                out.push(in_pixels(element.into()));
             }
         }
     }
@@ -634,35 +642,38 @@ impl Overview {
                 view,
                 Part::Header(id),
                 header,
-                card.pose.apply(card.slot.header()),
-                (card.settled.header().w, HEADER_HEIGHT),
+                view.pixels(card.pose.apply(card.slot.header())),
+                view.size((card.settled.header().w, HEADER_HEIGHT)),
                 card.opacity,
             ));
             let outline = Picture::Card {
                 selected: (self.selected == Some(id)).then_some(self.accent.0),
                 pointed: close.is_some(),
             };
-            let frame = card.pose.apply(card.slot.frame);
+            let frame = view.pixels(card.pose.apply(card.slot.frame));
             elements.extend(visuals.picture(
                 renderer,
                 view,
                 Part::Card(id),
                 outline,
                 frame,
-                (card.settled.frame.w, card.settled.frame.h),
+                view.size((card.settled.frame.w, card.settled.frame.h)),
                 card.opacity,
             ));
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "opacities and corner radii are f32"
             )]
-            let (radius, opacity) = (CARD_RADIUS * card.pose.scale() as f32, card.opacity as f32);
+            let (radius, opacity) = (
+                view.placement.length(CARD_RADIUS) * card.pose.scale() as f32,
+                card.opacity as f32,
+            );
             visuals.push_material(
                 renderer,
                 view,
                 backdrops,
                 Area::Card(id),
-                view.local(frame),
+                frame,
                 radius,
                 opacity,
                 elements,
@@ -734,8 +745,8 @@ impl Overview {
                 view,
                 Part::Button,
                 picture,
-                button,
-                (strip.strip.button_width(), miniature_height),
+                view.pixels(button),
+                view.size((strip.strip.button_width(), miniature_height)),
                 1.0,
             ));
         }
@@ -757,8 +768,8 @@ impl Overview {
                     view,
                     Part::Pointed,
                     Picture::Pointed { drop },
-                    card,
-                    (miniature_width, miniature_height),
+                    view.pixels(card),
+                    view.size((miniature_width, miniature_height)),
                     1.0,
                 ));
             }
@@ -776,7 +787,7 @@ impl Overview {
                 layered,
             );
         }
-        if let Some(area) = view.local(area).intersection(view.local(output)) {
+        if let Some(area) = view.pixels(area).intersection(view.pixels(output)) {
             visuals.push_panel(renderer, view, backdrops, area, &mut layered.0);
         }
     }
@@ -827,14 +838,11 @@ impl Overview {
             .position(|(id, _)| *id == view.policy.workspace())?;
         let place = f64::from(u32::try_from(index).ok()?) + offset;
         let current = along(cards, button, place)?;
-        let around = f64::from(OUTLINE);
-        let outline = VisualRect {
-            x: current.x - around,
-            y: current.y - around,
-            w: current.w + 2.0 * around,
-            h: current.h + 2.0 * around,
-            opacity: 1.0,
-        };
+        // Measured from the miniature's pixels, so it touches every side of it.
+        let around = view.placement.line(OUTLINE);
+        let mut outline = view.pixels(current);
+        outline.loc -= (around, around).into();
+        outline.size += (2 * around, 2 * around).into();
         visuals.picture(
             renderer,
             view,
@@ -843,7 +851,7 @@ impl Overview {
                 outline: self.accent.0,
             },
             outline,
-            (outline.w, outline.h),
+            outline.size,
             1.0,
         )
     }
@@ -907,14 +915,14 @@ fn push_carried(
         return;
     }
     let opacity = f64::from(card.opacity);
-    let size = (card.w, card.h);
+    let place = view.pixels(card);
     layered.0.extend(visuals.picture(
         renderer,
         view,
         Part::Carried,
         Picture::Carried,
-        card,
-        size,
+        place,
+        place.size,
         opacity * carried.lift * carried.shape,
     ));
     if carried.shape < 1.0 {
@@ -927,8 +935,8 @@ fn push_carried(
             view,
             Part::Morphing,
             button,
-            card,
-            size,
+            place,
+            place.size,
             opacity * (1.0 - carried.shape),
         ));
     }

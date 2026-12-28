@@ -308,16 +308,15 @@ fn render_backdrop_scene(
     (damaged, renderer.readback(target).unwrap())
 }
 /// The bytes of the suspended-backdrop test's region (20, 4, 24, 12) in a 64-pixel-wide image, without
-/// the 4-pixel corners, which show the live backdrop outside the rounded shape.
+/// the corner pixels that show the live backdrop outside the rounded shape.
 fn backdrop_region(pixels: &[u8]) -> Vec<u8> {
-    let corner = |x: usize, y: usize| !(24..40).contains(&x) && !(8..12).contains(&y);
-    (4..16)
-        .flat_map(|y| (20..44).map(move |x| (x, y)))
-        .filter(|&(x, y)| !corner(x, y))
+    let shape = thornyui::shape::RoundedBox::new(24.0, 12.0, 4.0);
+    (0..12_u8)
+        .flat_map(|y| (0..24_u8).map(move |x| (x, y)))
+        .filter(|&(x, y)| shape.coverage(f32::from(x) + 0.5, f32::from(y) + 0.5) >= 1.0)
         .flat_map(|(x, y)| {
-            pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4]
-                .iter()
-                .copied()
+            let at = ((usize::from(y) + 4) * 64 + usize::from(x) + 20) * 4;
+            pixels[at..at + 4].iter().copied()
         })
         .collect()
 }
@@ -488,7 +487,6 @@ fn scoped_backdrop_aborts_before_submission_on_partial_damage() {
 #[test]
 fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
     use crate::protocols::shell_surface::Blur;
-    let location = (10, -20).into();
     let size = (300, 200).into();
     let region = |x, y, width, height, radius| Blur::Region {
         x,
@@ -498,12 +496,8 @@ fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
         radius,
     };
     assert_eq!(
-        super::super::elements::blur_region(
-            region(290, 190, u32::MAX, u32::MAX, u32::MAX),
-            location,
-            size
-        ),
-        Some((rect(300, 170, 10, 10), 5.0))
+        super::super::elements::blur_region(region(290, 190, u32::MAX, u32::MAX, u32::MAX), size),
+        Some((rect(290, 190, 10, 10), 5.0))
     );
     for blur in [
         Blur::Disabled,
@@ -511,11 +505,8 @@ fn shell_blur_regions_clip_unsigned_requests_before_coordinate_arithmetic() {
         region(0, u32::MAX, 10, 10, 0),
         region(0, 0, 0, 10, 0),
     ] {
-        assert!(super::super::elements::blur_region(blur, location, size).is_none());
+        assert!(super::super::elements::blur_region(blur, size).is_none());
     }
-    assert!(
-        super::super::elements::blur_region(Blur::Surface, (i32::MAX, 0).into(), size).is_none()
-    );
 }
 
 #[derive(Clone, Copy)]

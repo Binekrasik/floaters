@@ -84,7 +84,13 @@ fn floating_shadow_pixels_fade_outward_without_gaps() {
             let right = pixel(&pixels, 41 + distance, 32);
             assert_eq!(top, bottom, "vertical shadow alignment at {distance}");
             assert_eq!(left, right, "horizontal shadow alignment at {distance}");
-            assert_eq!(top, left, "shadow strength on each edge at {distance}");
+            // The window is small enough that its corners reach the middle of each edge.
+            assert!(
+                top[0].abs_diff(left[0]) <= 1,
+                "shadow strength on each edge at {distance}: {} and {}",
+                top[0],
+                left[0]
+            );
             if distance == 2 {
                 assert!(top[0] < 255, "the shadow must meet the window border");
             }

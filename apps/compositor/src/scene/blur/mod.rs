@@ -56,7 +56,7 @@ use smithay::{
         LoopHandle,
         timer::{TimeoutAction, Timer},
     },
-    utils::{Physical, Rectangle, Scale, Size},
+    utils::{Physical, Point, Rectangle, Scale, Size},
 };
 use std::{
     rc::Rc,
@@ -229,6 +229,40 @@ impl Backdrops {
             Some(placement) => (placement.rect(region), placement.length(radius)),
             None => (region, radius),
         };
+        self.element_in_pixels(key, region, radius, settings, strength)
+    }
+
+    /// Like [`Self::element`] for a panel that `ThornyUI` drew at `area` of a surface or texture
+    /// whose top-left corner is at scene-local `picture`: the backdrop covers the panel's pixels
+    /// exactly.
+    pub(crate) fn element_drawn_in(
+        &mut self,
+        key: BackdropKey,
+        picture: Point<i32, Physical>,
+        area: Rectangle<i32, Physical>,
+        radius: f32,
+        settings: BlurSettings,
+        strength: f32,
+    ) -> Option<BackdropElement> {
+        let (region, radius) = match self.placement {
+            Some(placement) => (
+                placement.rect_drawn_in(picture, area, radius),
+                placement.length(radius),
+            ),
+            None => (Rectangle::new(picture + area.loc, area.size), radius),
+        };
+        self.element_in_pixels(key, region, radius, settings, strength)
+    }
+
+    /// Like [`Self::element`] for a `region` and `radius` in the output's physical pixels.
+    pub(crate) fn element_in_pixels(
+        &mut self,
+        key: BackdropKey,
+        region: Rectangle<i32, Physical>,
+        radius: f32,
+        settings: BlurSettings,
+        strength: f32,
+    ) -> Option<BackdropElement> {
         let frame = self.frame;
         let captured = self.suspended || key.is_captured();
         let now = self.now.unwrap_or_else(Instant::now);

@@ -891,7 +891,7 @@ impl VulkanFrame<'_, '_> {
         Ok(())
     }
 
-    /// Clips quads recorded by `draw` to `region`, in frame coordinates, with circular corners
+    /// Clips quads recorded by `draw` to `region`, in frame coordinates, with `ThornyUI`'s corners
     /// of `radius` pixels, clamped to half its shorter side. Edge pixels blend by their
     /// coverage, so the clipped quads are not opaque at the corners. A quad already clipped
     /// keeps its clip.
@@ -975,7 +975,7 @@ impl VulkanFrame<'_, '_> {
         self.push_blur(region, settings, None, None)
     }
     /// Blurs the already drawn backdrop inside `region` like [`Self::blur_backdrop`], and
-    /// limits the filtered result to `region` with circular corners of `radius` pixels.
+    /// limits the filtered result to `region` with `ThornyUI`'s corners of `radius` pixels.
     /// Pixels outside the rounded shape keep the unfiltered backdrop; edge pixels blend by
     /// their coverage. The radius is clamped to half the shorter side of `region`, and the
     /// corners follow `region` even where it extends beyond the frame.

@@ -7,7 +7,10 @@ use crate::{
     switcher::icons,
     ui::{icon_cache::IconKey, layout},
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 use thornyui::Image;
 
 /// Application icons kept in memory before the least recently used are forgotten.
@@ -51,14 +54,19 @@ impl Shell {
     }
 
     /// Names and physical sizes of the icons that stay in use while nothing changes: the
-    /// windows' for Alt+Tab, and every taskbar's groups and tray items.
+    /// windows' for Alt+Tab at every display's scale, and every taskbar's groups and tray items.
     fn icons_in_use(&self) -> Vec<(String, u32)> {
-        let window_size = physical_icon_size(switcher::ICON_SIZE, 1.0);
+        let window_sizes: BTreeSet<u32> = self
+            .panels
+            .values()
+            .map(|panel| physical_icon_size(switcher::ICON_SIZE, panel.scale))
+            .collect();
         let mut icons: Vec<_> = self
             .snapshot
             .windows
             .iter()
-            .map(|window| (icons::window_icon(window, None), window_size))
+            .map(|window| icons::window_icon(window, None))
+            .flat_map(|icon| window_sizes.iter().map(move |&size| (icon.clone(), size)))
             .collect();
         let preferred_density = self.bar_density();
         for panel in self.panels.values() {
@@ -135,11 +143,6 @@ impl Shell {
 /// The physical pixel size of an icon `logical` pixels wide at `scale`, so icons load at the size
 /// they're drawn at and the renderer never resamples them.
 fn physical_icon_size(logical: u32, scale: f32) -> u32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "icon sizes are small and positive"
-    )]
-    let physical = (thornyui::geometry::coordinate(logical) * scale.max(1.0)).ceil() as u32;
-    physical.clamp(1, thornyui::images::MAX_ICON_SIZE)
+    thornyui::geometry::physical_side(thornyui::geometry::coordinate(logical), scale.max(1.0))
+        .clamp(1, thornyui::images::MAX_ICON_SIZE)
 }

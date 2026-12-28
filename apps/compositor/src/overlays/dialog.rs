@@ -200,19 +200,17 @@ impl<M: Clone + 'static> Dialog<M> {
         let mut elements = Vec::new();
         let margin = whole_margin();
         let size = (self.width + 2 * margin, self.height() + 2 * margin);
+        let margin = i32::try_from(margin).unwrap_or(0);
+        let corner = Point::<i32, Physical>::from((
+            place.loc.x.saturating_sub(margin),
+            place.loc.y.saturating_sub(margin),
+        ));
         if let Some(picture) = self.picture(renderer, placement.scale, size)
-            && let (Ok(margin), Ok(width), Ok(height)) = (
-                i32::try_from(margin),
-                i32::try_from(size.0),
-                i32::try_from(size.1),
-            )
+            && let (Ok(width), Ok(height)) = (i32::try_from(size.0), i32::try_from(size.1))
         {
             elements.push(
                 texture_in(
-                    (
-                        f64::from(place.loc.x.saturating_sub(margin)),
-                        f64::from(place.loc.y.saturating_sub(margin)),
-                    ),
+                    corner.to_f64(),
                     &picture.texture,
                     picture.pixels,
                     (width, height),
@@ -224,7 +222,14 @@ impl<M: Clone + 'static> Dialog<M> {
         if let Some((key, settings)) = blur {
             elements.extend(
                 backdrops
-                    .element(key, place, coordinate(PANEL_RADIUS), settings, 1.0)
+                    .element_drawn_in(
+                        key,
+                        corner,
+                        Rectangle::new((margin, margin).into(), place.size),
+                        coordinate(PANEL_RADIUS),
+                        settings,
+                        1.0,
+                    )
                     .map(SceneElement::from),
             );
         }

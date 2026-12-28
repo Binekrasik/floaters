@@ -3,9 +3,13 @@
 //! The preview is a sharp translucent gray rectangle with a soft 1 px outline, drawn as
 //! five non-overlapping solid rectangles over a rectangular backdrop blur.
 use super::transition::{Transition, TransitionKind, VisualRect};
-use crate::scene::{
-    SceneElement,
-    blur::{BackdropKey, Backdrops},
+use crate::{
+    outputs::layout::ScenePlacement,
+    scene::{
+        SceneElement,
+        blur::{BackdropKey, Backdrops},
+        scaled::in_pixels,
+    },
 };
 use floaters_core::{OutputId, Rect, WindowId};
 use floaters_vulkan::BlurSettings;
@@ -102,12 +106,12 @@ impl TilingPreview {
     }
 
     /// Elements from front to back: outline, interior fill, then the backdrop blur from
-    /// `backdrops` when `blur` is set. A preview narrower than 3 px on either axis draws only
-    /// a solid tint.
+    /// `backdrops` when `blur` is set. A preview without room for the outline draws only a
+    /// solid tint.
     pub(crate) fn elements(
         &self,
         output: OutputId,
-        origin: (i32, i32),
+        placement: ScenePlacement,
         now: Instant,
         blur: Option<BlurSettings>,
         backdrops: &mut Backdrops,
@@ -115,12 +119,13 @@ impl TilingPreview {
         if self.output != output {
             return Vec::new();
         }
-        let Some(bounds) = self.bounds(origin, now) else {
+        let Some(bounds) = self.bounds(placement.origin, now) else {
             return Vec::new();
         };
+        let bounds = placement.rect(bounds);
         let tint = tint(blur.is_some());
         let mut elements: Vec<SceneElement> = Vec::with_capacity(6);
-        if let Some(rectangles) = frame_rects(bounds) {
+        if let Some(rectangles) = frame_rects(bounds, placement.line(1.0)) {
             for (index, (id, rect)) in self.element_ids.iter().zip(rectangles).enumerate() {
                 let color = if index < 4 { OUTLINE } else { tint };
                 elements.push(solid(id, rect, color));
@@ -131,7 +136,7 @@ impl TilingPreview {
         if let Some(settings) = blur {
             elements.extend(
                 backdrops
-                    .element(BackdropKey::TilingPreview, bounds, 0.0, settings, 1.0)
+                    .element_in_pixels(BackdropKey::TilingPreview, bounds, 0.0, settings, 1.0)
                     .map(SceneElement::from),
             );
         }
@@ -149,20 +154,25 @@ impl TilingPreview {
     }
 }
 
-/// The sharp rectangle's outline and interior in `TilingPreview::element_ids` order, or `None`
-/// when `bounds` is too small to hold a 1 px border on both sides plus a non-empty interior.
-fn frame_rects(bounds: Rectangle<i32, Physical>) -> Option<[Rectangle<i32, Physical>; 5]> {
+/// The sharp rectangle's outline, `line` pixels wide, and interior in
+/// `TilingPreview::element_ids` order, or `None` when `bounds` is too small to hold a border on
+/// both sides plus a non-empty interior.
+fn frame_rects(
+    bounds: Rectangle<i32, Physical>,
+    line: i32,
+) -> Option<[Rectangle<i32, Physical>; 5]> {
     let (x, y, w, h) = (bounds.loc.x, bounds.loc.y, bounds.size.w, bounds.size.h);
-    if w < 3 || h < 3 {
+    let (inner_w, inner_h) = (w - 2 * line, h - 2 * line);
+    if inner_w < 1 || inner_h < 1 {
         return None;
     }
     let rect = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
     Some([
-        rect(x, y, w, 1),
-        rect(x, y + h - 1, w, 1),
-        rect(x, y + 1, 1, h - 2),
-        rect(x + w - 1, y + 1, 1, h - 2),
-        rect(x + 1, y + 1, w - 2, h - 2),
+        rect(x, y, w, line),
+        rect(x, y + h - line, w, line),
+        rect(x, y + line, line, inner_h),
+        rect(x + w - line, y + line, line, inner_h),
+        rect(x + line, y + line, inner_w, inner_h),
     ])
 }
 
@@ -175,15 +185,16 @@ fn tint(blurred: bool) -> [f32; 4] {
     [TINT * alpha, TINT * alpha, TINT * alpha, alpha]
 }
 
+/// A `color` fill of `rect` in physical pixels.
 fn solid(id: &Id, rect: Rectangle<i32, Physical>, color: [f32; 4]) -> SceneElement {
-    SolidColorRenderElement::new(
+    let fill = SolidColorRenderElement::new(
         id.clone(),
         rect,
         CommitCounter::default(),
         color,
         Kind::Unspecified,
-    )
-    .into()
+    );
+    in_pixels(fill.into())
 }
 
 #[cfg(test)]
@@ -288,7 +299,7 @@ mod tests {
     #[test]
     fn frame_rects_tile_the_sharp_bounds_without_overlap() {
         let bounds = Rectangle::new((5, 7).into(), (40, 30).into());
-        let rectangles = frame_rects(bounds).unwrap();
+        let rectangles = frame_rects(bounds, 1).unwrap();
         let mut covered = vec![0u8; 40 * 30];
         for rect in &rectangles {
             assert!(rect.size.w > 0 && rect.size.h > 0);
@@ -299,8 +310,8 @@ mod tests {
             }
         }
         assert!(covered.iter().all(|count| *count == 1));
-        assert!(frame_rects(Rectangle::new((0, 0).into(), (2, 30).into())).is_none());
-        assert!(frame_rects(Rectangle::new((0, 0).into(), (30, 2).into())).is_none());
+        assert!(frame_rects(Rectangle::new((0, 0).into(), (2, 30).into()), 1).is_none());
+        assert!(frame_rects(Rectangle::new((0, 0).into(), (30, 2).into()), 1).is_none());
     }
 
     #[test]

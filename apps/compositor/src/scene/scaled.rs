@@ -13,8 +13,9 @@
 //! fills or stretched content, rounds its right and bottom edges too, so neighbours meet without
 //! gaps.
 //!
-//! Backdrops are created in physical pixels by [`super::blur::Backdrops`] and stay unwrapped,
-//! as do themed cursors, which [`crate::cursor::ThemedCursor::element`] places in physical
+//! What has to line up to the pixel, such as an outline around a picture, is placed in physical
+//! pixels from the start and goes through [`in_pixels`]. Backdrops are created in physical pixels
+//! by [`super::blur::Backdrops`] and stay unwrapped, as do themed cursors, which [`crate::cursor::ThemedCursor::element`] places in physical
 //! pixels so the theme's image lands 1:1.
 use super::SceneElement;
 use crate::outputs::layout::ScenePlacement;
@@ -53,7 +54,7 @@ pub(crate) fn wrap(elements: Vec<SceneElement>, placement: ScenePlacement) -> Ve
     elements
         .into_iter()
         .map(|element| match element {
-            SceneElement::Backdrop(_) => element,
+            SceneElement::Backdrop(_) | SceneElement::Scaled(_) => element,
             SceneElement::Cursor(ref cursor) if cursor.is_physical() => element,
             inner => SceneElement::Scaled(ScaledElement {
                 inner: Box::new(inner),
@@ -61,6 +62,14 @@ pub(crate) fn wrap(elements: Vec<SceneElement>, placement: ScenePlacement) -> Ve
             }),
         })
         .collect()
+}
+
+/// `element`, whose geometry already is in the output's physical pixels. [`wrap`] leaves it there.
+pub(crate) fn in_pixels(element: SceneElement) -> SceneElement {
+    SceneElement::Scaled(ScaledElement {
+        inner: Box::new(element),
+        placement: ScenePlacement::unscaled((0, 0)),
+    })
 }
 
 /// A logical scene element drawn at its output's scale; see the module documentation.
@@ -277,6 +286,68 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The first and one past the last covered pixel of `alphas`.
+    fn extent(alphas: impl Iterator<Item = u8>) -> (i32, i32) {
+        let covered: Vec<_> = (0..)
+            .zip(alphas)
+            .filter_map(|(at, alpha)| (alpha > 0).then_some(at))
+            .collect();
+        (covered[0], covered[covered.len() - 1] + 1)
+    }
+
+    #[test]
+    fn a_panels_backdrop_covers_exactly_what_the_client_drew() {
+        // A popup, and an odd-sized square one.
+        for size in [(90, 57), (51, 51)] {
+            let area = Rectangle::<i32, Physical>::new((13, 21).into(), size.into());
+            for units in (120..=360).step_by(6) {
+                let placement = placement(units, (0, 0));
+                let mut scene = thornyui::Scene::new(placement.length(1.0));
+                let panel = thornyui::Rect::new(
+                    area.loc.x.unsigned_abs(),
+                    area.loc.y.unsigned_abs(),
+                    area.size.w.unsigned_abs(),
+                    area.size.h.unsigned_abs(),
+                );
+                scene.quad(thornyui::Quad::filled(panel, thornyui::rgba(0xffff_ffff)).rounded(8.0));
+                let image = thornyui::software::render(&scene, 330, 330, thornyui::rgba(0))
+                    .expect("a frame");
+                let alpha = |x, y| image.pixel(x, y).expect("in the image")[3];
+                for surface in [(0, 0), (7, 3), (641, 902)] {
+                    let region = placement.rect_drawn_in(surface.into(), area, 8.0);
+                    let corner: Point<i32, Physical> = placement
+                        .rect(Rectangle::<i32, Physical>::new(
+                            surface.into(),
+                            (0, 0).into(),
+                        ))
+                        .loc;
+                    let middle = region.loc - corner + region.size.to_point().downscale(2);
+                    let (column, row) = (middle.x.unsigned_abs(), middle.y.unsigned_abs());
+                    let (left, right) = extent((0..330).map(|x| alpha(x, row)));
+                    let (top, bottom) = extent((0..330).map(|y| alpha(column, y)));
+                    let drawn = Rectangle::from_extremities((left, top), (right, bottom));
+                    assert_eq!(
+                        Rectangle::new(region.loc - corner, region.size),
+                        drawn,
+                        "a surface at {surface:?} at {units}/120"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn elements_placed_in_pixels_stay_where_they_are() {
+        let buffer = SolidColorBuffer::new((10, 20), [1.0, 1.0, 1.0, 1.0]);
+        let element =
+            SolidColorRenderElement::from_buffer(&buffer, (4, 6), 1.0, 1.0, Kind::Unspecified);
+        let wrapped = wrap(vec![in_pixels(element.into())], placement(150, (5, 7)));
+        assert_eq!(
+            wrapped[0].geometry(Scale::from(1.0)),
+            Rectangle::new((4, 6).into(), (10, 20).into())
+        );
     }
 
     #[test]

@@ -285,6 +285,7 @@ impl<M: 'static> Widget<M> for Arrangement<M> {
                 MOTION
             };
             let shown = cx.animate(place, target, &motion);
+            let moves = dragged == Some(index) || shown != target;
             let shown = Bounds::new(
                 shown.x + bounds.x,
                 shown.y + bounds.y,
@@ -296,7 +297,8 @@ impl<M: 'static> Widget<M> for Arrangement<M> {
                 f32::from(u8::from(index == self.selected)),
                 &MOTION,
             );
-            paint_item(cx, *item, shown, lift.clamp(0.0, 1.0), theme.accent);
+            let lift = lift.clamp(0.0, 1.0);
+            paint_item(cx, *item, shown, lift, theme.accent, moves);
         }
         cx.scene().pop_clip();
         if cx.focus_visible() {
@@ -416,8 +418,16 @@ impl<M: 'static> Widget<M> for Arrangement<M> {
     }
 }
 
-/// Paints one output at `shown`, lifted by `lift` from 0 to 1.
-fn paint_item(cx: &mut PaintCx<'_>, item: Item, shown: Bounds, lift: f32, accent: Rgba) {
+/// Paints one output at `shown`, lifted by `lift` from 0 to 1. `moves` tells whether it is on its
+/// way somewhere.
+fn paint_item(
+    cx: &mut PaintCx<'_>,
+    item: Item,
+    shown: Bounds,
+    lift: f32,
+    accent: Rgba,
+    moves: bool,
+) {
     let theme = cx.theme();
     let white = rgba(0xffff_ffff);
     let (fill, number_color) = if item.enabled {
@@ -434,22 +444,24 @@ fn paint_item(cx: &mut PaintCx<'_>, item: Item, shown: Bounds, lift: f32, accent
         (shown.height - 2.0).max(1.0),
     );
     let scene = cx.scene();
-    if lift > 0.0 && item.enabled {
-        scene.shadow(Shadow {
-            bounds: body,
-            corner_radius: RADIUS,
-            blur: 14.0 * lift,
-            color: rgba(0x0000_0070).with_alpha_scaled(lift),
-            hollow: true,
-        });
-    }
     let mut quad = Quad::filled(body, fill).rounded(RADIUS);
     if !item.enabled {
         quad = quad.border(1.5, lerp(theme.text_muted, theme.text_primary, lift));
     } else if lift > 0.0 {
         quad = quad.border(2.0, theme.text_primary.with_alpha_scaled(lift));
     }
-    scene.quad(quad);
+    scene.gliding(moves, |scene| {
+        if lift > 0.0 && item.enabled {
+            scene.shadow(Shadow {
+                bounds: body,
+                corner_radius: RADIUS,
+                blur: 14.0 * lift,
+                color: rgba(0x0000_0070).with_alpha_scaled(lift),
+                hollow: true,
+            });
+        }
+        scene.quad(quad);
+    });
     let size = (body.height * 0.42).clamp(11.0, 44.0);
     let label = item.number.to_string();
     let (scene, text) = cx.scene_and_text();

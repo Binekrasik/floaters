@@ -86,8 +86,10 @@ pub fn grain(scene: &mut Scene, bounds: Bounds, radius: f32) {
     if bounds.is_empty() {
         return;
     }
+    let radius = radius.max(0.0);
     let side = coordinate(GRAIN_SIZE) / scene.scale().max(0.1);
-    scene.push_rounded_clip(bounds, radius.max(0.0));
+    scene.push_rounded_clip(bounds, radius);
+    let bounds = scene.aligned(bounds, radius);
     let mut y = bounds.y;
     while y < bounds.bottom() {
         let mut x = bounds.x;
@@ -146,8 +148,8 @@ pub fn panel(scene: &mut Scene, bounds: impl Into<Bounds>, theme: &Theme, fill: 
         return;
     }
     let radius = coordinate(radius);
-    let inner = bounds.inset(1.0, 1.0);
-    let inner_radius = (radius - 1.0).max(0.0);
+    let inner = scene.inset(bounds, radius, 1.0);
+    let inner_radius = (radius - scene.line_width(1.0)).max(0.0);
     scene.quad(Quad::filled(inner, fill).rounded(inner_radius));
     if grained(theme) {
         grain(scene, inner, inner_radius);

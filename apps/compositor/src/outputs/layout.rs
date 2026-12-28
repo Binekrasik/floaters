@@ -219,6 +219,54 @@ impl ScenePlacement {
         )
     }
 
+    /// The physical pixels of a `radius`-cornered box at `area` on a picture whose top-left corner
+    /// is at scene-local `picture`, when `ThornyUI` drew the picture at the output's scale.
+    ///
+    /// The picture starts on a whole pixel and its boxes are aligned from there, so rounding the
+    /// box's scene-local edges could miss it by a pixel.
+    pub(crate) fn rect_drawn_in<K>(
+        &self,
+        picture: smithay::utils::Point<i32, K>,
+        area: smithay::utils::Rectangle<i32, K>,
+        radius: f32,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "positions within an output are far below 2^24"
+        )]
+        let physical = {
+            let scale = self.scale.factor() as f32;
+            let bounds = thornyui::Bounds::new(
+                area.loc.x as f32,
+                area.loc.y as f32,
+                area.size.w as f32,
+                area.size.h as f32,
+            );
+            let drawn = thornyui::shape::aligned(bounds, radius, scale);
+            [drawn.x, drawn.y, drawn.width, drawn.height]
+                .map(|length| (length * scale).round() as i32)
+        };
+        let [x, y, width, height] = physical;
+        smithay::utils::Rectangle::new(
+            (
+                self.convert(picture.x, Round::Nearest)
+                    .saturating_add(self.offset.0)
+                    .saturating_add(x),
+                self.convert(picture.y, Round::Nearest)
+                    .saturating_add(self.offset.1)
+                    .saturating_add(y),
+            )
+                .into(),
+            (width.max(0), height.max(0)).into(),
+        )
+    }
+
+    /// The physical pixels of a line `width` logical pixels wide.
+    pub(crate) fn line(&self, width: f32) -> i32 {
+        line_width(width, self.scale.factor())
+    }
+
     /// A length such as a corner radius, in physical pixels.
     pub(crate) fn length(&self, length: f32) -> f32 {
         #[expect(
@@ -228,6 +276,17 @@ impl ScenePlacement {
         let factor = self.scale.factor() as f32;
         length * factor
     }
+}
+
+/// The physical pixels of a line `width` logical pixels wide at `factor`, as many as `ThornyUI`
+/// draws it with.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "lines are a few pixels wide and scales at most 3"
+)]
+pub(crate) fn line_width(width: f32, factor: f64) -> i32 {
+    let factor = factor as f32;
+    (thornyui::geometry::whole_pixels(width, factor) * factor).round() as i32
 }
 
 #[derive(Clone, Copy)]

@@ -236,7 +236,7 @@ impl Shell {
             next_menu_id: 1,
             icon_cache: IconCache::new(MAX_ICONS),
             fallback_icon: thornyui::images::fallback_icon(),
-            close_buttons: switcher::CloseButtons::load(),
+            close_buttons: switcher::CloseButtons::default(),
             start_mark: crate::taskbar::StartMark::load(),
             icons_to_load: HashMap::new(),
             icon_loading: false,

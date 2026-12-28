@@ -16,6 +16,7 @@ use std::{
 use thornyui::{
     Bounds, FontWeight, Glyph, Glyphs, Image, Rgba, Scene, TextStyle, TextSystem, Theme,
     ThemeOptions, controls,
+    geometry::{coordinate, physical_side},
     software::{ChannelOrder, render_into},
     theme::{LINE_HEIGHT, TEXT_CONTROL},
 };
@@ -85,7 +86,16 @@ pub(crate) fn paint(
     scale: f64,
     build: impl FnOnce(&mut Painter, &mut Scene),
 ) -> Vec<u8> {
-    PAINTER.with_borrow_mut(|painter| painter.paint(width, height, scale, build))
+    paint_pixels(physical_size(width, height, scale), scale, build)
+}
+
+/// Like [`paint`] for a picture of `size` physical pixels.
+pub(crate) fn paint_pixels(
+    size: (u32, u32),
+    scale: f64,
+    build: impl FnOnce(&mut Painter, &mut Scene),
+) -> Vec<u8> {
+    PAINTER.with_borrow_mut(|painter| painter.paint(size, scale, build))
 }
 
 /// Runs `use_text` with the typeface and shaping caches of title bars, for laying out what
@@ -107,11 +117,10 @@ pub(crate) fn icon(spec: &str, physical: u32) -> Option<Arc<Image>> {
 pub(crate) fn icon_pixels(scale: f64) -> u32 {
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "scales are at most 3"
+        reason = "scales are at most 3, well inside f32"
     )]
-    let side = (f64::from(ICON) * scale).ceil().max(1.0) as u32;
-    side
+    let scale = scale as f32;
+    physical_side(coordinate(ICON), scale)
 }
 
 /// Starts the icon worker. Loaded icons are stored for [`icon`] and `loaded` runs on the event
@@ -250,12 +259,10 @@ impl Painter {
 
     fn paint(
         &mut self,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         scale: f64,
         build: impl FnOnce(&mut Self, &mut Scene),
     ) -> Vec<u8> {
-        let (width, height) = physical_size(width, height, scale);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "scales are at most 3, well inside f32"

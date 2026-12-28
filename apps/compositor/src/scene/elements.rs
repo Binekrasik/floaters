@@ -289,10 +289,10 @@ pub(super) fn transitioned_surface_elements(
     .collect()
 }
 
-/// The backdrop of a surface at `location`, clipped to its bounds, and the radius in pixels.
+/// The part of a surface of `size` that asks for `blur`, relative to the surface and clipped to
+/// it, and the radius of its corners, in scene pixels.
 pub(super) fn blur_region(
     blur: crate::protocols::shell_surface::Blur,
-    location: Point<i32, Logical>,
     size: smithay::utils::Size<i32, Logical>,
 ) -> Option<(Rectangle<i32, smithay::utils::Physical>, f32)> {
     use crate::protocols::shell_surface::Blur;
@@ -318,11 +318,8 @@ pub(super) fn blur_region(
     if width == 0 || height == 0 {
         return None;
     }
-    let x = location.x.checked_add(i32::try_from(x).ok()?)?;
-    let y = location.y.checked_add(i32::try_from(y).ok()?)?;
+    let (x, y) = (i32::try_from(x).ok()?, i32::try_from(y).ok()?);
     let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
-    x.checked_add(width)?;
-    y.checked_add(height)?;
     let region = Rectangle::new((x, y).into(), (width, height).into());
     let radius = i32::try_from(radius)
         .unwrap_or(i32::MAX)

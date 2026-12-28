@@ -415,6 +415,10 @@ fn expand<'a>(
     }
 }
 
+/// How far a rounded corner reaches along each edge, as a multiple of its radius, as in
+/// `rounded.glsl`.
+const SMOOTH_REACH: f32 = 1.6;
+
 /// The `[x0, y0, x1, y1)` pixel rectangles a rounded clip covers completely: its bounds without
 /// the corner squares, as one rectangle across and one down. Pixels outside the clip's
 /// integral bounds are never covered completely.
@@ -426,7 +430,7 @@ fn expand<'a>(
 fn solid_parts(mask: RoundedMask) -> Vec<[u32; 4]> {
     let [x0, y0, x1, y1] = mask.bounds;
     let half = ((x1 - x0).min(y1 - y0) / 2.0).max(0.0);
-    let radius = mask.radius.clamp(0.0, half);
+    let reach = (mask.radius.max(0.0) * SMOOTH_REACH).min(half);
     let pixel = |value: f32| value.clamp(0.0, f32::from(u16::MAX)) as u32;
     let (left, top, right, bottom) = (
         pixel(x0.ceil()),
@@ -434,8 +438,8 @@ fn solid_parts(mask: RoundedMask) -> Vec<[u32; 4]> {
         pixel(x1.floor()),
         pixel(y1.floor()),
     );
-    let (inner_left, inner_top) = (pixel((x0 + radius).ceil()), pixel((y0 + radius).ceil()));
-    let (inner_right, inner_bottom) = (pixel((x1 - radius).floor()), pixel((y1 - radius).floor()));
+    let (inner_left, inner_top) = (pixel((x0 + reach).ceil()), pixel((y0 + reach).ceil()));
+    let (inner_right, inner_bottom) = (pixel((x1 - reach).floor()), pixel((y1 - reach).floor()));
     [
         [inner_left, top, inner_right, bottom],
         [left, inner_top, right, inner_bottom],
@@ -835,7 +839,8 @@ mod tests {
             bounds: [10.0, 20.0, 50.0, 40.0],
             radius: 4.5,
         };
-        assert_eq!(solid_parts(mask), vec![[15, 20, 45, 40], [10, 25, 50, 35]]);
+        // The corners reach 7.2 pixels.
+        assert_eq!(solid_parts(mask), vec![[18, 20, 42, 40], [10, 28, 50, 32]]);
         let tiny = RoundedMask {
             bounds: [0.0, 0.0, 6.0, 4.0],
             radius: 9.0,

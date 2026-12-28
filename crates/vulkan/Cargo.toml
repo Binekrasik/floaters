@@ -15,5 +15,9 @@ winit.workspace = true
 ash-window = "=0.13.0"
 raw-window-handle.workspace = true
 
+[dev-dependencies]
+# The shape the rounded masks have to match.
+thornyui.workspace = true
+
 [lints]
 workspace = true

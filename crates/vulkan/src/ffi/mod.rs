@@ -42,7 +42,7 @@ use std::{
 
 const WAIT_NS: u64 = 5_000_000_000;
 
-/// A rectangle `[x0, y0, x1, y1)` in target pixels with circular corners of `radius`
+/// A rectangle `[x0, y0, x1, y1)` in target pixels with `ThornyUI`'s corners of `radius`
 /// pixels, which the shaders clamp to half the shorter side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RoundedMask {

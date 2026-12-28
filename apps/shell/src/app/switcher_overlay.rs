@@ -98,13 +98,13 @@ impl Shell {
         }
     }
 
-    /// The switcher card icon for `app_id`, or the fallback until it has loaded.
-    pub(crate) fn switcher_icon(&self, app_id: &str) -> Arc<Image> {
-        self.app_icon(app_id, switcher::ICON_SIZE, 1.0)
+    /// The switcher card icon for `app_id` at `scale`, or the fallback until it has loaded.
+    pub(crate) fn switcher_icon(&self, app_id: &str, scale: f32) -> Arc<Image> {
+        self.app_icon(app_id, switcher::ICON_SIZE, scale)
     }
 
-    pub(crate) fn switcher_close_button(&self, hovered: bool) -> Arc<Image> {
-        self.close_buttons.image(hovered)
+    pub(crate) fn switcher_close_button(&self, hovered: bool, scale: f32) -> Arc<Image> {
+        self.close_buttons.image(hovered, scale)
     }
 
     pub(super) fn open_switcher_overlay(

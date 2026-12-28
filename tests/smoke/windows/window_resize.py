@@ -191,7 +191,9 @@ def check_modifier_actions(session, name, fixed):
     print(f"{name}: modifier move, four locked resize corners and grabbing cursor passed", flush=True)
 
 
-CORNER = 10
+CORNER = 16
+# The plain margin the test client keeps at least on every side of its picture.
+MARGIN = 10
 
 
 def check_delayed_resize(session, process):
@@ -215,13 +217,13 @@ def check_delayed_resize(session, process):
                                 for offset in (-1, 0))
             original = image.convert("RGB").crop((x, y + title_height, x + width, y + height))
         # The outline covers the window's outermost pixels and the bottom corners are rounded.
-        # The client keeps a plain margin there, so rebuild those pixels from their neighbours.
-        original.paste(original.crop((1, 0, 2, original.height)), (0, 0))
-        original.paste(original.crop((original.width - 2, 0, original.width - 1, original.height)),
-                       (original.width - 1, 0))
-        margin_row = original.crop((0, original.height - CORNER - 1, original.width, original.height - CORNER))
-        for row in range(original.height - CORNER, original.height):
-            original.paste(margin_row, (0, row))
+        # The client keeps a plain margin there, so rebuild those pixels from its inner edge.
+        right, bottom = original.width - MARGIN, original.height - MARGIN
+        for inner, edge in ((MARGIN, 0), (right - 1, right)):
+            column = original.crop((inner, 0, inner + 1, original.height))
+            original.paste(column.resize((MARGIN, original.height)), (edge, 0))
+        row = original.crop((0, bottom - 1, original.width, bottom))
+        original.paste(row.resize((original.width, MARGIN)), (0, bottom))
         for index, (dw, dh) in enumerate([(80, 60), (-80, -60), (80, -60), (-80, 60)]):
             current = session.window()["geometry"]
             point = (x + current[2] - 2, y + current[3] - 2)

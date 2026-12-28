@@ -4,6 +4,7 @@ use thornyui_app::{
     thornyui::{
         Bounds, FontWeight, Glyph, Icon, Quad, Rgba,
         controls::{Levels, button_surface, highlight},
+        geometry::physical_side,
         rgba,
         text::fit_text,
         theme::{CONTROL_RADIUS, LINE_HEIGHT},
@@ -98,13 +99,8 @@ pub(crate) fn line(
 /// Draws `icon` `size` logical pixels square, centered in `bounds`, in `color`.
 pub(crate) fn draw_icon(cx: &mut PaintCx<'_>, icon: Icon, bounds: Bounds, size: f32, color: Rgba) {
     let (scene, glyphs) = cx.scene_and_glyphs();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "icon sizes are small and scale factors positive"
-    )]
-    let physical = (size * scene.scale()).ceil() as u32;
-    if let Some(mask) = glyphs.icon(icon, physical.max(1)) {
+    let physical = physical_side(size, scene.scale());
+    if let Some(mask) = glyphs.icon(icon, physical) {
         scene.mask(centered(bounds, size, size), &mask, color);
     }
 }

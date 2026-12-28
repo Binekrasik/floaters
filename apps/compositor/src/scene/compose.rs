@@ -660,7 +660,14 @@ impl Scene<'_> {
         {
             elements.extend(
                 backdrops
-                    .element(blur::BackdropKey::Switcher, bounds, radius, settings, 1.0)
+                    .element_drawn_in(
+                        blur::BackdropKey::Switcher,
+                        (0, 0).into(),
+                        bounds,
+                        radius,
+                        settings,
+                        1.0,
+                    )
                     .map(SceneElement::from),
             );
         }
@@ -828,7 +835,7 @@ impl Scene<'_> {
             {
                 elements.extend(preview.elements(
                     output_id,
-                    origin,
+                    placement,
                     now,
                     self.layer_blur.settings(),
                     backdrops,
@@ -934,23 +941,21 @@ impl Scene<'_> {
                 {
                     let surface_effects =
                         crate::protocols::shell_surface::effects(entry.surface.wl_surface());
-                    if surface_effects.blur != crate::protocols::shell_surface::Blur::Disabled {
-                        let bbox = entry.surface.bbox();
+                    let bbox = entry.surface.bbox();
+                    if let Some((region, radius)) = blur_region(surface_effects.blur, bbox.size) {
                         let local = location + bbox.loc - Point::from(origin);
-                        if let Some((region, radius)) =
-                            blur_region(surface_effects.blur, local, bbox.size)
-                        {
-                            let key = blur::BackdropKey::Layer(
-                                smithay::reexports::wayland_server::Resource::id(
-                                    entry.surface.wl_surface(),
-                                ),
-                            );
-                            elements.extend(
-                                backdrops
-                                    .element(key, region, radius, settings, visual.blur)
-                                    .map(SceneElement::from),
-                            );
-                        }
+                        let id = smithay::reexports::wayland_server::Resource::id(
+                            entry.surface.wl_surface(),
+                        );
+                        let backdrop = backdrops.element_drawn_in(
+                            blur::BackdropKey::Layer(id),
+                            local.to_physical(1),
+                            region,
+                            radius,
+                            settings,
+                            visual.blur,
+                        );
+                        elements.extend(backdrop.map(SceneElement::from));
                     }
                 }
                 retain_buffers(entry.surface.wl_surface(), guards);

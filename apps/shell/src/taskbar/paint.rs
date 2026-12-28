@@ -20,7 +20,7 @@ use image::{RgbaImage, imageops::FilterType};
 use std::{cell::RefCell, sync::Arc, time::Instant};
 use thornyui::{
     Bounds, FontWeight, Glyphs, Icon, Image, Quad, Rect, Rgba, Scene, TextSystem, Theme,
-    geometry::coordinate,
+    geometry::{coordinate, physical_side},
     theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
 };
 
@@ -68,7 +68,6 @@ impl StartMark {
 
     /// The mark `physical` pixels square, whose alpha is the shape.
     fn at(&self, physical: u32) -> Arc<Image> {
-        let physical = physical.max(1);
         let mut sized = self.sized.borrow_mut();
         if let Some((_, image)) = sized.iter().find(|(size, _)| *size == physical) {
             return Arc::clone(image);
@@ -88,12 +87,7 @@ impl StartMark {
     /// Draws the mark in `color`, `size` logical pixels square and centred in `slot`, with
     /// `press_scale` of that size left by a press.
     fn paint(&self, scene: &mut Scene, slot: Bounds, size: f32, press_scale: f32, color: Rgba) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the mark is small and scale factors positive"
-        )]
-        let physical = (size * scene.scale()).ceil() as u32;
+        let physical = physical_side(size, scene.scale());
         let bounds = Bounds::new(
             slot.x + (slot.width - size) / 2.0,
             slot.y + (slot.height - size) / 2.0,
@@ -611,13 +605,8 @@ fn paint_mark(
     press_scale: f32,
     color: Rgba,
 ) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "mark sizes are small and scale factors positive"
-    )]
-    let physical = (size * scene.scale()).ceil() as u32;
-    let Some(mask) = glyphs.icon(icon, physical.max(1)) else {
+    let physical = physical_side(size, scene.scale());
+    let Some(mask) = glyphs.icon(icon, physical) else {
         return;
     };
     let bounds = Bounds::new(
@@ -642,17 +631,19 @@ fn paint_app_slot(
         return;
     }
     let tile = tile_bounds(visual.x, slot_width, density);
-    paint_tile(
-        scene,
-        tile,
-        theme,
-        density.tile_radius(),
-        visual.selected,
-        visual.hover,
-        visual.press,
-        focused,
-        visual.opacity,
-    );
+    scene.gliding(visual.moves, |scene| {
+        paint_tile(
+            scene,
+            tile,
+            theme,
+            density.tile_radius(),
+            visual.selected,
+            visual.hover,
+            visual.press,
+            focused,
+            visual.opacity,
+        );
+    });
     // Squash and stretch pivot low in the icon, so it lands on its base rather than its middle.
     let size = coordinate(density.app_icon());
     let (width, height) = (size * visual.scale_x, size * visual.scale_y);
@@ -668,7 +659,9 @@ fn paint_app_slot(
         &squished(icon, visual.press_scale),
         visual.opacity,
     );
-    paint_pill(scene, density, tile, visual);
+    scene.gliding(visual.moves, |scene| {
+        paint_pill(scene, density, tile, visual);
+    });
 }
 
 fn paint_pill(scene: &mut Scene, density: BarDensity, tile: Bounds, visual: AppVisual) {

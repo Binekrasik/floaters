@@ -2,6 +2,8 @@
 // region, applies saturation, contrast and additive bias, computes the rounded mask's
 // coverage, and passes each pixel to write(), which the including shader defines.
 
+#include "rounded.glsl"
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D low;
@@ -20,22 +22,13 @@ layout(push_constant) uniform Push {
 
 void write(ivec2 pixel, vec3 rgb, float coverage);
 
-// Coverage of the pixel centered at `point` by `rect` [x0, y0, x1, y1) with circular corners.
-float rounded_coverage(vec2 point, vec4 rect, float radius) {
-    vec2 half_size = max((rect.zw - rect.xy) * 0.5, vec2(0.0));
-    float r = min(radius, min(half_size.x, half_size.y));
-    vec2 q = abs(point - (rect.xy + rect.zw) * 0.5) - half_size + r;
-    float distance = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-    return clamp(0.5 - distance, 0.0, 1.0);
-}
-
 void main() {
     ivec2 pixel = p.region.xy + ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(pixel, p.region.zw))) {
         return;
     }
     vec2 point = vec2(pixel) + 0.5;
-    float coverage = p.bias.w < 0.0 ? 1.0 : rounded_coverage(point, p.mask, p.bias.w);
+    float coverage = rounded_coverage(point, p.mask, p.bias.w);
     if (coverage <= 0.0) {
         write(pixel, vec3(0.0), 0.0);
         return;

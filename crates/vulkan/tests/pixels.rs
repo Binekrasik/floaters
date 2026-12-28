@@ -883,21 +883,12 @@ fn rounded_backdrop_blur_keeps_the_scene_outside_its_corners() -> TestResult {
     })
 }
 
-/// The shaders' coverage of pixel (`x`, `y`) by `region` `[x, y, w, h]` with rounded corners.
+/// How much of pixel (`x`, `y`) `ThornyUI` covers with a box at `region` `[x, y, w, h]` with
+/// rounded corners, which the shaders' masks have to match.
 fn rounded_coverage(x: i32, y: i32, region: [i32; 4], radius: f32) -> f32 {
-    let [rx, ry, rw, rh] = region.map(|value| f32::from(i16::try_from(value).expect("small")));
-    let point = [
-        f32::from(i16::try_from(x).expect("small")) + 0.5,
-        f32::from(i16::try_from(y).expect("small")) + 0.5,
-    ];
-    let half = [rw / 2.0, rh / 2.0];
-    let r = radius.min(half[0]).min(half[1]);
-    let q = [
-        (point[0] - rx - half[0]).abs() - half[0] + r,
-        (point[1] - ry - half[1]).abs() - half[1] + r,
-    ];
-    let distance = q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) - r;
-    (0.5 - distance).clamp(0.0, 1.0)
+    let [left, top, width, height] = region.map(float);
+    thornyui::shape::RoundedBox::new(width, height, radius)
+        .coverage(float(x) + 0.5 - left, float(y) + 0.5 - top)
 }
 
 fn texture_size(size: (i32, i32)) -> smithay::utils::Size<f64, smithay::utils::Buffer> {

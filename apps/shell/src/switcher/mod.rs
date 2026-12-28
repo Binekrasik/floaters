@@ -18,11 +18,11 @@ use crate::{
 };
 use floaters_ipc::{Snapshot, Switcher, SwitcherCard, Window as DesktopWindow};
 use floaters_ui::{acrylic, press::Press};
-use std::{sync::Arc, time::Instant};
+use std::{cell::RefCell, sync::Arc, time::Instant};
 use thornyui::{
     Bounds, FontWeight, Image, Quad, Scene, TextSystem,
     controls::drop_shadow,
-    geometry::coordinate,
+    geometry::{coordinate, physical_side},
     rgba,
     text::{fit_text, single_line},
     theme::LINE_HEIGHT,
@@ -47,6 +47,8 @@ const TITLE_WIDTH: u32 = 195;
 /// Clearance between a title and the card's close button.
 const CLOSE_CLEARANCE: u32 = 8;
 const CLOSE_SIZE: u32 = 32;
+/// Distinct pixel sizes of the close button kept at once, one per output scale in use.
+const CLOSE_SIZES: usize = 4;
 const PAGE_WIDTH: u32 = 100;
 const PAGE_HEIGHT: u32 = 32;
 const PADDING: u32 = 5;
@@ -254,7 +256,12 @@ pub(crate) fn paint(
                 .rounded(PANEL_RADIUS),
         );
         for card in &model.cards {
-            paint_card(card, Placement::new(card, shrunk), shell, scene, text);
+            let placement = Placement::new(card, shrunk);
+            let shrinks =
+                press.is_some_and(|press| press.target() == card.window && press.is_animating(now));
+            scene.gliding(shrinks, |scene| {
+                paint_card(card, placement, shell, scene, text);
+            });
         }
         for card in &model.cards {
             drop_shadow(
@@ -301,20 +308,17 @@ fn paint_card(
         );
     }
     if card.selected {
-        let bounds = rect_bounds(card.geometry);
-        let outline = Bounds::new(
-            bounds.x - OUTLINE_WIDTH,
-            bounds.y - OUTLINE_WIDTH,
-            bounds.width + OUTLINE_WIDTH * 2.0,
-            bounds.height + OUTLINE_WIDTH * 2.0,
-        );
+        let width = scene.line_width(OUTLINE_WIDTH);
+        let bounds = scene
+            .aligned(placement.rect(card.geometry), CARD_RADIUS)
+            .inset(-width, -width);
         scene.quad(
-            Quad::filled(placement.place(outline), rgba(0))
+            Quad::filled(bounds, rgba(0))
                 .border(OUTLINE_WIDTH, shell.accent())
-                .rounded(CARD_RADIUS + OUTLINE_WIDTH),
+                .rounded(CARD_RADIUS + width),
         );
     }
-    let icon = shell.switcher_icon(&card.icon);
+    let icon = shell.switcher_icon(&card.icon, scene.scale());
     scene.image(
         placement.rect([
             x + CARD_PADDING + ICON_INSET,
@@ -336,7 +340,7 @@ fn paint_card(
         TEXT_SIZE * placement.scale,
         false,
     );
-    let close = shell.switcher_close_button(card.close_hovered);
+    let close = shell.switcher_close_button(card.close_hovered, scene.scale());
     scene.image(
         placement.rect([close_x, close_y, CLOSE_SIZE, CLOSE_SIZE]),
         &close,
@@ -376,34 +380,52 @@ fn rect_bounds([x, y, width, height]: [u32; 4]) -> Bounds {
     )
 }
 
-/// The bundled close-button images.
-pub(crate) struct CloseButtons {
+/// The close button at one pixel size.
+struct SizedClose {
+    side: u32,
     normal: Arc<Image>,
     hovered: Arc<Image>,
 }
 
-impl CloseButtons {
-    pub(crate) fn load() -> Self {
+impl SizedClose {
+    fn new(side: u32) -> Self {
+        let draw = |svg: &[u8]| {
+            let image = thornyui::images::svg_image(svg, side).expect("bundled close SVG parses");
+            Arc::new(image)
+        };
         Self {
-            normal: Arc::new(
-                thornyui::images::svg_image(
-                    include_bytes!("../../assets/switcher/close.svg"),
-                    CLOSE_SIZE,
-                )
-                .expect("bundled close SVG parses"),
-            ),
-            hovered: Arc::new(
-                thornyui::images::svg_image(
-                    include_bytes!("../../assets/switcher/close-hovered.svg"),
-                    CLOSE_SIZE,
-                )
-                .expect("bundled close-hovered SVG parses"),
-            ),
+            side,
+            normal: draw(include_bytes!("../../assets/switcher/close.svg")),
+            hovered: draw(include_bytes!("../../assets/switcher/close-hovered.svg")),
         }
     }
+}
 
-    pub(crate) fn image(&self, hovered: bool) -> Arc<Image> {
-        Arc::clone(if hovered { &self.hovered } else { &self.normal })
+/// The bundled close-button images, drawn once for each scale in use.
+#[derive(Default)]
+pub(crate) struct CloseButtons {
+    sized: RefCell<Vec<SizedClose>>,
+}
+
+impl CloseButtons {
+    pub(crate) fn image(&self, hovered: bool, scale: f32) -> Arc<Image> {
+        let side = physical_side(coordinate(CLOSE_SIZE), scale);
+        let mut sized = self.sized.borrow_mut();
+        let index = if let Some(index) = sized.iter().position(|close| close.side == side) {
+            index
+        } else {
+            if sized.len() == CLOSE_SIZES {
+                sized.remove(0);
+            }
+            sized.push(SizedClose::new(side));
+            sized.len() - 1
+        };
+        let close = &sized[index];
+        Arc::clone(if hovered {
+            &close.hovered
+        } else {
+            &close.normal
+        })
     }
 }
 
@@ -541,9 +563,12 @@ mod tests {
     }
 
     #[test]
-    fn close_buttons_match_their_fixed_size() {
-        let buttons = CloseButtons::load();
-        let image = buttons.image(false);
-        assert_eq!((image.width(), image.height()), (32, 32));
+    fn close_buttons_have_the_pixels_they_are_drawn_with() {
+        let buttons = CloseButtons::default();
+        for (scale, side) in [(1.0, 32), (1.2, 38), (1.5, 48)] {
+            let image = buttons.image(false, scale);
+            assert_eq!((image.width(), image.height()), (side, side));
+            assert!(Arc::ptr_eq(&image, &buttons.image(false, scale)));
+        }
     }
 }

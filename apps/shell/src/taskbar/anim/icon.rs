@@ -43,6 +43,8 @@ pub(crate) struct AppVisual {
     pub(crate) pill_width: f32,
     pub(crate) pill_color: Rgba,
     pub(crate) multi_alpha: f32,
+    /// Whether the button slides along the bar or its pill changes width.
+    pub(crate) moves: bool,
 }
 
 /// Sampled animation state for a non-application chrome button.
@@ -319,6 +321,9 @@ impl AppAnim {
 
         let mut pill_width = self.pill_width.value(now).max(0.0);
         let mut pill_color = self.pill_color.value(now);
+        let mut moves = self.x.is_animating(now)
+            || self.pill_width.is_animating(now)
+            || self.multi_alpha.is_animating(now);
         if let Some(since) = self.pending_since {
             let wave = if reduced_motion {
                 0.5
@@ -331,6 +336,7 @@ impl AppAnim {
                 let min_w = coordinate(density.pill_inactive_width());
                 let max_w = coordinate(density.pill_active_width()) * 0.85;
                 pill_width = min_w + (max_w - min_w) * wave;
+                moves |= !reduced_motion;
                 pill_color = theme.accent;
                 pill_color.alpha *= 0.45 + 0.55 * wave;
             }
@@ -349,6 +355,7 @@ impl AppAnim {
             pill_width,
             pill_color,
             multi_alpha: self.multi_alpha.value(now).clamp(0.0, 1.0),
+            moves,
         }
     }
 }
