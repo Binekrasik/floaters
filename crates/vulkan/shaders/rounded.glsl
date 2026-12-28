@@ -3,7 +3,6 @@
 // compare the two.
 const float SMOOTH_REACH = 1.6;
 const float SMOOTH_EXPONENT = 3.0;
-const float CURVE_SOFTNESS = 0.5;
 
 // Coverage of the pixel centered at `point` by `rect` [x0, y0, x1, y1) with corners of `radius`,
 // clamped to half the shorter side; a negative radius means no mask.
@@ -41,7 +40,5 @@ float rounded_coverage(vec2 point, vec4 rect, float radius) {
         float left = half_span - away;
         outside = away <= (a - b) * 0.5 ? 0.5 - away / a : left * left / (2.0 * a * b);
     }
-    float area = distance > 0.0 ? outside : 1.0 - outside;
-    float sharp = clamp(0.5 - distance / CURVE_SOFTNESS, 0.0, 1.0);
-    return mix(area, sharp, smoothing);
+    return distance > 0.0 ? outside : 1.0 - outside;
 }

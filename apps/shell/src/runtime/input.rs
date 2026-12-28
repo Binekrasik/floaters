@@ -40,17 +40,18 @@ pub(crate) struct KeyEvent {
     /// Printable UTF-8 text typed by this key, when any.
     pub(crate) text: Option<String>,
     pub(crate) modifiers: Modifiers,
-    /// The same press as `thornyui-widgets` controls, such as text fields, take it.
+    /// The same press or release as `thornyui-widgets` controls, such as text fields, take it.
     pub(crate) widget: widgets::KeyEvent,
 }
 
 /// Translates an `sctk` keyboard event into the shell's [`KeyEvent`].
 pub(crate) fn from_sctk(
     event: &keyboard::KeyEvent,
+    pressed: bool,
     repeat: bool,
     modifiers: Modifiers,
 ) -> KeyEvent {
-    let widget = keys::key_event(event, true, repeat, modifiers);
+    let widget = keys::key_event(event, pressed, repeat, modifiers);
     KeyEvent {
         key: named_key(event.keysym),
         text: widget.text.clone(),

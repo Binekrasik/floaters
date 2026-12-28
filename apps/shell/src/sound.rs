@@ -42,8 +42,8 @@ use thornyui_widgets::{
     Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollSource, ScrollUnit, Size,
     Status, Widget, WidgetExt,
     widgets::{
-        Align, Insets, Layer, Placement, Rebound, SLIDER_REACH, SliderEnd, container, hstack,
-        layers, slider, text, vstack,
+        Align, Insets, Layer, Placement, SLIDER_REACH, SliderEnd, container, hstack, layers,
+        slider, text, vstack,
     },
 };
 
@@ -73,11 +73,12 @@ const A11Y_STEP: u8 = 2;
 const STEP_PIXELS: f32 = 15.0;
 /// The most steps one scroll event takes, enough to cross the whole range.
 const MAX_STEPS: u8 = 50;
-/// How long scrolling past an end of the range has to pause before more of it counts as a new
-/// push, which makes the slider's handle spring back off that end again.
+/// How long scrolling past an end of the range has to pause for the slider's handle to come back.
 const PUSH_PAUSE: Duration = Duration::from_millis(300);
-/// How long the compositor slides a new popup in. Its handle springs back after that, where the
-/// user can see it.
+/// How long a push keeps the handle out at least, which is as long as it takes to get there.
+const SHORTEST_PUSH: Duration = Duration::from_millis(120);
+/// How long the compositor slides a new popup in. A push moves its handle after that, where the user
+/// can see it.
 const SLIDE_IN: Duration = Duration::from_millis(160);
 
 /// What the widgets send.
@@ -187,56 +188,79 @@ pub(crate) struct SoundState {
     overshoot: Overshoot,
 }
 
-/// The last push past an end of a device's range by scrolling, for its slider's handle to spring
-/// back off that end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Overshoot {
-    push: Option<(Device, Rebound)>,
-    /// When the push is over, unless more scrolling prolongs it.
-    until: Option<Instant>,
+/// Scrolling that tries to turn a device past an end of its range, which holds its slider's handle a
+/// little past that end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Push {
+    device: Device,
+    end: SliderEnd,
+    /// When the handle leaves the end.
+    from: Instant,
+    /// When it comes back, unless more scrolling prolongs the push.
+    until: Instant,
 }
 
+/// The last push, which may be over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Overshoot(Option<Push>);
+
 impl Overshoot {
-    /// Notes scrolling that turned `device` from `level` at `now`, up or down. A push shows once
-    /// however long it goes on, or it would keep the handle off the end.
-    fn scrolled(&mut self, device: Device, level: Level, up: bool, now: Instant) {
-        let end = match (up, level.percent) {
-            (true, 100..) => SliderEnd::Finish,
-            (false, 0) => SliderEnd::Start,
-            _ => {
-                self.until = None;
-                return;
-            }
+    /// Notes scrolling on `device` at `level`, up or down, that adds up to `steps` whole steps with
+    /// what came before. Less than one prolongs a push but doesn't start or end one.
+    fn scrolled(&mut self, device: Device, level: Level, steps: u8, up: bool, now: Instant) {
+        let (end, at_end) = if up {
+            (SliderEnd::Finish, level.percent >= 100)
+        } else {
+            (SliderEnd::Start, level.percent == 0)
         };
-        let goes_on = self.until.is_some_and(|until| now < until)
-            && self
-                .push
-                .is_some_and(|(pushed, rebound)| (pushed, rebound.end) == (device, end));
-        if !goes_on {
-            self.push = Some((device, Rebound { end, at: now }));
+        let until = now + PUSH_PAUSE;
+        match &mut self.0 {
+            Some(push)
+                if at_end && (push.device, push.end) == (device, end) && now < push.until =>
+            {
+                push.until = until.max(push.until);
+            }
+            _ if steps > 0 => {
+                self.0 = at_end.then_some(Push {
+                    device,
+                    end,
+                    from: now,
+                    until,
+                });
+            }
+            _ => {}
         }
-        self.until = Some(now + PUSH_PAUSE);
     }
 
-    /// The fingers lifted, so whatever they do next is a new push.
-    const fn lifted(&mut self) {
-        self.until = None;
+    /// The fingers lifted, so the handle comes back at once.
+    fn lifted(&mut self, now: Instant) {
+        if let Some(push) = &mut self.0 {
+            push.until = push.until.min(now.max(push.from + SHORTEST_PUSH));
+        }
     }
 
     /// Puts off a push on `device` that a popup opened at `now` for, until that has slid in.
     fn wait_for_popup(&mut self, device: Device, now: Instant) {
-        if let Some((pushed, rebound)) = &mut self.push
-            && *pushed == device
-            && now.saturating_duration_since(rebound.at) < PUSH_PAUSE
+        if let Some(push) = &mut self.0
+            && push.device == device
+            && now < push.until
         {
-            rebound.at = now + SLIDE_IN;
+            push.from = now + SLIDE_IN;
+            push.until = push.until.max(push.from + SHORTEST_PUSH);
         }
     }
 
-    fn of(&self, device: Device) -> Option<Rebound> {
-        self.push
-            .filter(|&(pushed, _)| pushed == device)
-            .map(|(_, rebound)| rebound)
+    /// The device whose handle is past an end at `now`, and that end.
+    fn at(&self, now: Instant) -> Option<(Device, SliderEnd)> {
+        self.0
+            .filter(|push| (push.from..push.until).contains(&now))
+            .map(|push| (push.device, push.end))
+    }
+
+    /// When a handle next leaves an end or comes back.
+    fn next_change(&self, now: Instant) -> Option<Instant> {
+        let push = self.0?;
+        [push.from, push.until].into_iter().find(|&at| now < at)
     }
 }
 
@@ -494,7 +518,8 @@ fn percentage(strings: &Strings, percent: u16) -> Element<SoundMessage> {
 #[derive(Clone, Copy, Default)]
 struct Traces {
     previous: Previous,
-    overshoot: Overshoot,
+    /// The device whose handle is pushed past an end, and that end.
+    pushed: Option<(Device, SliderEnd)>,
 }
 
 /// The popup's widgets on a `size` surface: per row an icon, a slider and the percentage. The
@@ -519,10 +544,11 @@ fn view(
                 .on_press(SoundMessage::ToggleMute(device))
                 .name(button_name(device)),
         };
+        let pushed = traces.pushed.filter(|&(pushed, _)| pushed == device);
         let slider = slider(0.0..=100.0, f32::from(level.percent))
             .on_change(move |percent| SoundMessage::Volume(device, whole_percent(percent)))
             .previous(traces.previous.get(device).map(f32::from))
-            .rebound(traces.overshoot.of(device))
+            .overshoot(pushed.map(|(_, end)| end))
             .muted(level.muted)
             .name(slider_name(device));
         let slider = hstack([slider, percentage(strings, level.percent)])
@@ -628,7 +654,13 @@ impl Shell {
     }
 
     /// Turns the device whose icon is under the pointer in `display`'s sound section, at `slot`.
-    pub(crate) fn sound_scrolled(&mut self, display: DisplayId, slot: Rect, scroll: &Scroll) {
+    pub(crate) fn sound_scrolled(
+        &mut self,
+        display: DisplayId,
+        slot: Rect,
+        scroll: &Scroll,
+        cx: &mut ShellContext<'_>,
+    ) {
         let Some(density) = self
             .panels
             .get(&display)
@@ -641,14 +673,16 @@ impl Shell {
             return;
         };
         let (steps, up) = self.sound.scrolled.steps(device, scroll);
-        if steps > 0
-            && let Some(level) = self.status.level(device)
-        {
-            let now = Instant::now();
-            self.sound.overshoot.scrolled(device, level, up, now);
+        let now = Instant::now();
+        if let Some(level) = self.status.level(device) {
+            let overshoot = &mut self.sound.overshoot;
+            overshoot.scrolled(device, level, steps, up, now);
         }
         if scroll.stop_y {
-            self.sound.overshoot.lifted();
+            self.sound.overshoot.lifted(now);
+        }
+        if let Some(popup) = &self.sound.popup {
+            cx.mark_dirty(popup.surface);
         }
         for _ in 0..steps {
             self.step_volume(device, up, Some(display));
@@ -915,7 +949,7 @@ impl Shell {
     }
 
     pub(crate) fn sound_key(&mut self, id: u64, event: &KeyEvent, cx: &mut ShellContext<'_>) {
-        if event.key == "escape" {
+        if event.key == "escape" && event.widget.pressed {
             self.close_sound_popup(cx);
             return;
         }
@@ -999,7 +1033,7 @@ impl Shell {
             &rows(popup.kind, &self.status),
             Traces {
                 previous: popup.previous,
-                overshoot: self.sound.overshoot,
+                pushed: self.sound.overshoot.at(now),
             },
             &theme,
             self.strings(),
@@ -1056,7 +1090,13 @@ impl Shell {
             blur: Some(blur),
             reduced_motion: self.preferences.reduced_motion,
             animating: frame.animating || gliding,
-            repaint_at: frame.repaint_at,
+            repaint_at: self
+                .sound
+                .overshoot
+                .next_change(now)
+                .into_iter()
+                .chain(frame.repaint_at)
+                .min(),
             input_region: InputRegionUpdate::Set(Some(rounded_rect_region(panel, radius))),
             a11y: tree,
             ..PaintOutput::default()
@@ -1170,55 +1210,72 @@ mod tests {
     }
 
     #[test]
-    fn each_push_past_an_end_makes_the_handle_spring_back_once() {
+    fn scrolling_past_an_end_keeps_the_handle_out_until_it_pauses() {
         let mut overshoot = Overshoot::default();
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
-        let rebound = |end, millis| {
-            Some(Rebound {
-                end,
-                at: at(millis),
-            })
-        };
         let (full, empty) = (level(100), level(0));
-        overshoot.scrolled(Device::Sink, level(98), true, at(0));
-        assert_eq!(overshoot.of(Device::Sink), None, "it only gets there");
-        for millis in [100, 350, 600] {
-            overshoot.scrolled(Device::Sink, full, true, at(millis));
-            let once = rebound(SliderEnd::Finish, 100);
-            assert_eq!(overshoot.of(Device::Sink), once, "the same push");
+        let output = Some((Device::Sink, SliderEnd::Finish));
+        overshoot.scrolled(Device::Sink, level(98), 1, true, at(0));
+        assert_eq!(overshoot.at(at(0)), None, "it only gets there");
+        overshoot.scrolled(Device::Sink, full, 0, true, at(10));
+        assert_eq!(overshoot.at(at(10)), None, "not a whole step yet");
+        for (millis, steps) in [(100, 1), (350, 0), (600, 2)] {
+            overshoot.scrolled(Device::Sink, full, steps, true, at(millis));
+            assert_eq!(overshoot.at(at(millis)), output);
+            assert_eq!(overshoot.at(at(millis + 299)), output);
+            assert_eq!(overshoot.next_change(at(millis)), Some(at(millis + 300)));
         }
-        assert_eq!(overshoot.of(Device::Source), None);
-        overshoot.scrolled(Device::Sink, full, true, at(900));
-        let paused = rebound(SliderEnd::Finish, 900);
-        assert_eq!(overshoot.of(Device::Sink), paused);
-        overshoot.lifted();
-        overshoot.scrolled(Device::Sink, full, true, at(950));
-        let lifted = rebound(SliderEnd::Finish, 950);
-        assert_eq!(overshoot.of(Device::Sink), lifted);
-        overshoot.scrolled(Device::Sink, full, false, at(960));
-        assert_eq!(overshoot.of(Device::Sink), lifted, "turning back is fine");
-        overshoot.scrolled(Device::Source, empty, false, at(970));
-        let other = rebound(SliderEnd::Start, 970);
-        assert_eq!(overshoot.of(Device::Source), other);
-        overshoot.scrolled(Device::Source, level(140), true, at(980));
-        let above = rebound(SliderEnd::Finish, 980);
-        assert_eq!(overshoot.of(Device::Source), above, "set by a program");
+        assert_eq!(overshoot.at(at(900)), None, "the scrolling paused");
+        assert_eq!(overshoot.next_change(at(900)), None);
+
+        overshoot.scrolled(Device::Sink, full, 1, true, at(1000));
+        overshoot.scrolled(Device::Sink, full, 0, false, at(1010));
+        assert_eq!(overshoot.at(at(1010)), output, "a finger trembles");
+        overshoot.scrolled(Device::Sink, full, 1, false, at(1020));
+        assert_eq!(overshoot.at(at(1020)), None, "turning back is fine");
+        overshoot.scrolled(Device::Source, empty, 1, false, at(1030));
+        let other = Some((Device::Source, SliderEnd::Start));
+        assert_eq!(overshoot.at(at(1030)), other);
+        overshoot.scrolled(Device::Source, level(140), 1, true, at(1040));
+        let above = Some((Device::Source, SliderEnd::Finish));
+        assert_eq!(overshoot.at(at(1040)), above, "set by a program");
     }
 
     #[test]
-    fn a_new_popup_slides_in_before_its_handle_springs_back() {
+    fn the_handle_comes_back_once_the_fingers_lift() {
         let mut overshoot = Overshoot::default();
         let start = Instant::now();
-        overshoot.scrolled(Device::Sink, level(100), true, start);
+        let at = |millis| start + Duration::from_millis(millis);
+        overshoot.scrolled(Device::Sink, level(100), 1, true, at(0));
+        overshoot.scrolled(Device::Sink, level(100), 1, true, at(200));
+        overshoot.lifted(at(250));
+        assert_eq!(overshoot.at(at(250)), None);
+        overshoot.lifted(at(400));
+        assert_eq!(overshoot.at(at(400)), None, "it stays over");
+        overshoot.scrolled(Device::Sink, level(100), 1, true, at(500));
+        overshoot.lifted(at(510));
+        let shows = |millis| overshoot.at(at(millis)).is_some();
+        assert!(shows(510) && shows(619) && !shows(620), "a flick shows too");
+    }
+
+    #[test]
+    fn a_new_popup_slides_in_before_its_handle_moves() {
+        let mut overshoot = Overshoot::default();
+        let start = Instant::now();
+        overshoot.scrolled(Device::Sink, level(100), 1, true, start);
         let pushed = overshoot;
         let opened = start + Duration::from_millis(10);
         overshoot.wait_for_popup(Device::Source, opened);
         overshoot.wait_for_popup(Device::Sink, start + Duration::from_secs(2));
         assert_eq!(overshoot, pushed, "another device, or long over");
+        overshoot.lifted(opened);
         overshoot.wait_for_popup(Device::Sink, opened);
-        let at = overshoot.of(Device::Sink).map(|rebound| rebound.at);
-        assert_eq!(at, Some(opened + SLIDE_IN));
+        assert_eq!(overshoot.at(opened), None);
+        let there = opened + SLIDE_IN;
+        assert_eq!(overshoot.next_change(opened), Some(there));
+        assert!(overshoot.at(there).is_some());
+        assert_eq!(overshoot.next_change(there), Some(there + SHORTEST_PUSH));
     }
 
     #[test]

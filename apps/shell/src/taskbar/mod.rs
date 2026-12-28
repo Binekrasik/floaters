@@ -182,7 +182,7 @@ impl Shell {
                     }
                 }
                 Some((BarHit::Status(Section::Sound), slot)) => {
-                    self.sound_scrolled(display, slot, &scroll);
+                    self.sound_scrolled(display, slot, &scroll, cx);
                 }
                 _ => {}
             },

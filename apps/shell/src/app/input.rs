@@ -51,6 +51,9 @@ impl Shell {
             return;
         };
         match role {
+            SurfaceRole::Sound(id) => self.sound_key(id, event, cx),
+            // The other surfaces act on presses alone.
+            _ if !event.widget.pressed => {}
             SurfaceRole::Taskbar(display) => self.taskbar_key_down(display, event, cx),
             SurfaceRole::Start(session) => {
                 if self.start.as_ref().is_some_and(|s| s.id == session) {
@@ -76,7 +79,6 @@ impl Shell {
             {
                 self.tray_drawer_key(event, cx);
             }
-            SurfaceRole::Sound(id) => self.sound_key(id, event, cx),
             _ => {}
         }
     }

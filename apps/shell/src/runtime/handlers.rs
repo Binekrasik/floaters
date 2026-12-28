@@ -3,7 +3,7 @@ use super::{
     DisplayId, DisplayInfo, RuntimeState, SurfaceId,
     context::{ShellContext, TRAY_DRAG_MIME},
     input,
-    input::{DragEvent, KeyEvent, PointerButton, PointerEvent},
+    input::{DragEvent, PointerButton, PointerEvent},
     surface::Scale,
 };
 use smithay_client_toolkit::{
@@ -217,20 +217,7 @@ impl SeatHandler for RuntimeState {
                     None,
                     self.loop_handle.clone(),
                     Box::new(|state, keyboard, event| {
-                        let Some(seat_idx) = state.keyboard_seat(keyboard) else {
-                            return;
-                        };
-                        let Some(entry) = state.inner.seats.get(seat_idx) else {
-                            return;
-                        };
-                        let Some(focused) = entry.keyboard_focus else {
-                            return;
-                        };
-                        let key_event = input::from_sctk(&event, true, entry.modifiers);
-                        let mut cx = ShellContext {
-                            inner: &mut state.inner,
-                        };
-                        state.shell.handle_key(focused, &key_event, &mut cx);
+                        state.key(keyboard, &event, true, true);
                     }),
                 ) {
                     Ok(keyboard) => self.inner.seats[index].keyboard = Some(keyboard),
@@ -331,6 +318,24 @@ impl SeatHandler for RuntimeState {
     }
 }
 
+impl RuntimeState {
+    /// Sends a key's press, repeat or release to the surface with the keyboard.
+    fn key(&mut self, keyboard: &WlKeyboard, event: &SctkKeyEvent, pressed: bool, repeat: bool) {
+        let Some(seat) = self.keyboard_seat(keyboard) else {
+            return;
+        };
+        let Some(focused) = self.inner.seats[seat].keyboard_focus else {
+            return;
+        };
+        let modifiers = self.inner.seats[seat].modifiers;
+        let event = input::from_sctk(event, pressed, repeat, modifiers);
+        let mut cx = ShellContext {
+            inner: &mut self.inner,
+        };
+        self.shell.handle_key(focused, &event, &mut cx);
+    }
+}
+
 impl KeyboardHandler for RuntimeState {
     fn enter(
         &mut self,
@@ -386,17 +391,7 @@ impl KeyboardHandler for RuntimeState {
         _: u32,
         event: SctkKeyEvent,
     ) {
-        let Some(seat) = self.keyboard_seat(keyboard) else {
-            return;
-        };
-        let Some(focused) = self.inner.seats[seat].keyboard_focus else {
-            return;
-        };
-        let key_event: KeyEvent = input::from_sctk(&event, false, self.inner.seats[seat].modifiers);
-        let mut cx = ShellContext {
-            inner: &mut self.inner,
-        };
-        self.shell.handle_key(focused, &key_event, &mut cx);
+        self.key(keyboard, &event, true, false);
     }
 
     fn repeat_key(
@@ -407,27 +402,18 @@ impl KeyboardHandler for RuntimeState {
         _: u32,
         event: SctkKeyEvent,
     ) {
-        let Some(seat) = self.keyboard_seat(keyboard) else {
-            return;
-        };
-        let Some(focused) = self.inner.seats[seat].keyboard_focus else {
-            return;
-        };
-        let key_event: KeyEvent = input::from_sctk(&event, true, self.inner.seats[seat].modifiers);
-        let mut cx = ShellContext {
-            inner: &mut self.inner,
-        };
-        self.shell.handle_key(focused, &key_event, &mut cx);
+        self.key(keyboard, &event, true, true);
     }
 
     fn release_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         _: u32,
-        _: SctkKeyEvent,
+        event: SctkKeyEvent,
     ) {
+        self.key(keyboard, &event, false, false);
     }
 
     fn update_modifiers(
