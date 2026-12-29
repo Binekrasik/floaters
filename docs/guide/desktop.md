@@ -140,7 +140,7 @@ Between the notification area and the clock, the status area shows two controls,
 
 Each lights up by itself under the pointer, and hovering describes what is in it ("Microphone muted · Volume 40%" or "Wi-Fi connected · Charging, 85%"). Right-clicking either opens the taskbar menu. Together they take at most a third of the taskbar and hide on narrower ones.
 
-The clock and the battery's percentage keep room for their widest text, so passing time and a changing charge move nothing. When an icon comes or goes, here or among the tray icons, its neighbours glide aside or close the gap over 250 ms while it fades in or out. With reduced motion they change at once.
+Digits differ in width, so the clock only gets wider or narrower once its text has changed by more than 8 px, about a digit. The battery's percentage has room for its number of digits. When an icon comes or goes, here or among the tray icons, its neighbours glide aside or close the gap over 250 ms while it fades in or out. With reduced motion they change at once.
 
 The indicators in detail:
 

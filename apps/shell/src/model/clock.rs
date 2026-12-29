@@ -3,8 +3,8 @@
 //! Formatting is pure over a captured local time, so callers fetch that time on a background
 //! thread (reading the system time zone can touch the disk) and format on the UI thread.
 use crate::model::preferences::HourCycle;
-use chrono::{DateTime, Local, TimeZone, Timelike as _, Utc};
-use std::{collections::BTreeSet, time::Duration};
+use chrono::{DateTime, Local, TimeZone, Timelike as _};
+use std::time::Duration;
 
 /// How long until the display next changes after `now`, plus a small margin past the boundary.
 pub(crate) fn until_next_tick(now: DateTime<Local>, seconds: bool) -> Duration {
@@ -52,43 +52,15 @@ pub(crate) struct Format {
     pub(crate) locale: chrono::Locale,
 }
 
-/// The compact taskbar's label.
-pub(crate) fn inline(date: &str, time: &str) -> String {
-    format!("{date}, {time}")
+/// How `locale` writes dates: its `LC_TIME` format, less the `E` and `O` modifiers. They ask for the
+/// locale's own eras and digits, which chrono doesn't have and refuses to format.
+fn date_format(locale: chrono::Locale) -> String {
+    pure_rust_locales::locale_match!(locale => LC_TIME::D_FMT)
+        .replace("%E", "%")
+        .replace("%O", "%")
 }
 
-/// Every label a clock shows over time, with `digit` in place of each digit.
-pub(crate) struct Labels {
-    pub(crate) times: BTreeSet<String>,
-    pub(crate) dates: BTreeSet<String>,
-}
-
-impl Labels {
-    pub(crate) fn of(format: Format, digit: char) -> Self {
-        let with_digit =
-            |label: String| label.replace(|c: char| c.is_ascii_digit(), &digit.to_string());
-        let at = |month, day, hour| {
-            let moment = Utc
-                .with_ymd_and_hms(2026, month, day, hour, 0, 0)
-                .single()
-                .expect("days up to the 16th and whole hours exist in UTC");
-            display(&moment, format)
-        };
-        // Any seven days in a row hold every weekday, here with one and with two digits.
-        let days = || (1..=7).chain(10..=16);
-        Self {
-            times: (0..24)
-                .map(|hour| with_digit(at(1, 1, hour).time))
-                .collect(),
-            dates: (1..=12)
-                .flat_map(|month| days().map(move |day| (month, day)))
-                .map(|(month, day)| with_digit(at(month, day, 0).date))
-                .collect(),
-        }
-    }
-}
-
-/// The labels at `now`. The date is the locale's own `d_fmt` representation.
+/// The labels at `now`.
 pub(crate) fn display<Zone: TimeZone>(now: &DateTime<Zone>, format: Format) -> Display
 where
     Zone::Offset: std::fmt::Display,
@@ -113,8 +85,10 @@ where
             .format_localized("%-I:%M:%S %p", meridiem_locale(locale))
             .to_string(),
     };
-    let date = now.format_localized("%x", locale).to_string();
-    let inline = inline(&date, &time);
+    let date = now
+        .format_localized(&date_format(locale), locale)
+        .to_string();
+    let inline = format!("{date}, {time}");
     Display { time, date, inline }
 }
 
@@ -146,25 +120,15 @@ mod tests {
     }
 
     #[test]
-    fn labels_cover_every_hour_and_day() {
-        use chrono::Locale::{cs_CZ, en_US, ja_JP, sq_MK};
-        for locale in [cs_CZ, en_US, ja_JP, sq_MK] {
-            let format = Format {
-                cycle: HourCycle::Twelve,
-                seconds: true,
-                locale,
-            };
-            let labels = Labels::of(format, '0');
-            let start = Utc
-                .with_ymd_and_hms(2027, 1, 1, 0, 59, 48)
-                .single()
-                .expect("a UTC time");
-            for hours in (0..24 * 365 * 3).step_by(5) {
-                let shown = display(&(start + chrono::Duration::hours(hours)), format);
-                let zeroed = |label: &str| label.replace(|c: char| c.is_ascii_digit(), "0");
-                assert!(labels.times.contains(&zeroed(&shown.time)), "{shown:?}");
-                assert!(labels.dates.contains(&zeroed(&shown.date)), "{shown:?}");
-            }
+    fn dates_with_eras_or_digits_of_their_own_use_ordinary_ones() {
+        use chrono::Locale::{fa_IR, lzh_TW, my_MM, or_IN, th_TH};
+        let date = |locale| format(moment(), HourCycle::Locale, false, locale).date;
+        assert_eq!(date(fa_IR), "26/03/07");
+        assert_eq!(date(th_TH), "07/03/26");
+        assert_eq!(date(or_IN), "07-03-26");
+        for locale in [lzh_TW, my_MM] {
+            let date = date(locale);
+            assert!(date.contains("2026") && date.contains("07"), "{date}");
         }
     }
 

@@ -213,15 +213,14 @@ impl Shell {
         self.refresh_panels(cx);
     }
 
-    /// The width the clock takes at `density`, whatever the time.
-    pub(super) fn clock_width(
+    /// The width the clock takes at `density`.
+    pub(super) fn follow_clock_width(
         &mut self,
         density: layout::BarDensity,
         cx: &mut ShellContext<'_>,
     ) -> u32 {
-        let format = self.clock_format();
         self.clock_width
-            .get(&self.theme, format, density, cx.text_mut())
+            .follow(&self.theme, &self.clock, density, cx.text_mut())
     }
 
     /// Recomputes every panel's groups and layout from the current state and republishes.
@@ -240,7 +239,7 @@ impl Shell {
                 .panels
                 .get(&display)
                 .map_or(preferred_density, |panel| panel.density(preferred_density));
-            let clock_width = self.clock_width(density, cx);
+            let clock_width = self.follow_clock_width(density, cx);
             let mut arrange = |section| {
                 crate::status::arrange(
                     &self.theme,

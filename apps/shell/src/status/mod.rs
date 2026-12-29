@@ -15,7 +15,7 @@ pub(crate) mod power;
 
 use crate::{
     model::locale::Strings,
-    ui::{digits::widest_digit, icons, layout::BarDensity, squish::squished},
+    ui::{icons, layout::BarDensity, squish::squished},
 };
 use audio::{AudioEvent, Device, Level};
 use bluetooth::Bluetooth;
@@ -553,25 +553,29 @@ pub(crate) struct ArrangedMark {
     pub(crate) width: f32,
 }
 
-/// The width of the battery's percentage at its widest, so a changing charge moves nothing.
-fn percentage_width(
-    theme: &Theme,
-    strings: &Strings,
-    metrics: &Metrics,
-    text: &mut TextSystem,
-) -> f32 {
-    let size = (metrics.text)(theme);
-    let digit = widest_digit(text, size, FontWeight::MEDIUM);
-    let widest_two_digits =
-        Strings::fill(&strings.percent, &[("value", &format!("{digit}{digit}"))]);
-    [percent(strings, 100), widest_two_digits]
-        .iter()
-        .map(|label| text.measure(label, size, FontWeight::MEDIUM))
-        .fold(0.0, f32::max)
+/// The digit that takes the most room in `size` text.
+fn widest_digit(text: &mut TextSystem, size: f32) -> char {
+    let mut width = |digit: char| text.measure(&digit.to_string(), size, FontWeight::MEDIUM);
+    ('0'..='9')
+        .map(|digit| (digit, width(digit)))
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or('0', |(digit, _)| digit)
 }
 
-/// Lines up what `section` shows at `density`. The widths depend on which marks there are, never
-/// on what they read.
+/// The room for a battery at `value` percent: the same for all values with as many digits.
+fn percentage_width(strings: &Strings, value: u8, size: f32, text: &mut TextSystem) -> f32 {
+    let widest = match value {
+        // The only value with three digits takes just what it needs.
+        100.. => value.to_string(),
+        10..100 => widest_digit(text, size).to_string().repeat(2),
+        0..10 => widest_digit(text, size).to_string(),
+    };
+    let label = Strings::fill(&strings.percent, &[("value", &widest)]);
+    text.measure(&label, size, FontWeight::MEDIUM)
+}
+
+/// Lines up what `section` shows at `density`. The widths depend on which marks there are and how
+/// many digits the battery's charge has, not on anything else they read.
 pub(crate) fn arrange(
     theme: &Theme,
     strings: &Strings,
@@ -602,7 +606,7 @@ pub(crate) fn arrange(
         push(indicator.key, Mark::Icon(indicator), metrics.icon);
     }
     if let Some(battery) = status.battery_in(section) {
-        let label = percentage_width(theme, strings, &metrics, text);
+        let label = percentage_width(strings, battery.percent, (metrics.text)(theme), text);
         let width = metrics.mark.0 + metrics.spacing + label;
         push(MarkKey::Battery, Mark::Battery(battery), width);
     }
@@ -1073,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn readings_change_no_widths() {
+    fn only_the_number_of_digits_changes_a_width() {
         let theme = Theme::new(thornyui::ThemeOptions::default());
         let mut text = TextSystem::bundled_only();
         for language in ["en", "cs", "ar"] {
@@ -1094,10 +1098,12 @@ mod tests {
                         arrange(&theme, &strings, &status, section, density, &mut text).width
                     })
                 };
-                let full = widths(100, Signal::Good);
-                for percent in 0..100 {
-                    assert_eq!(widths(percent, Signal::Weak), full, "{language} {percent}%");
+                let half = widths(50, Signal::Good);
+                for percent in 10..100 {
+                    assert_eq!(widths(percent, Signal::Weak), half, "{language} {percent}%");
                 }
+                assert!(widths(9, Signal::Good)[1] < half[1]);
+                assert!(widths(100, Signal::Good)[1] > half[1]);
             }
         }
     }
