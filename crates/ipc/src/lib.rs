@@ -393,6 +393,8 @@ pub enum ShellShortcut {
     VolumeUp,
     /// The volume down key, as for [`ShellShortcut::VolumeUp`].
     VolumeDown,
+    /// A volume key was let go of.
+    VolumeReleased,
 }
 /// Window metadata without buffer contents or compositor internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -226,10 +226,11 @@ impl Shell {
             }
             return;
         }
-        if let ShellShortcut::VolumeUp | ShellShortcut::VolumeDown = shortcut {
-            let up = shortcut == ShellShortcut::VolumeUp;
-            self.step_volume(crate::status::audio::Device::Sink, up, exact);
-            return;
+        match shortcut {
+            ShellShortcut::VolumeUp => return self.volume_key_pressed(true, exact, cx),
+            ShellShortcut::VolumeDown => return self.volume_key_pressed(false, exact, cx),
+            ShellShortcut::VolumeReleased => return self.volume_key_released(cx),
+            _ => {}
         }
         let Some(display) = exact.or_else(|| self.panels.keys().next().copied()) else {
             return;
@@ -249,7 +250,8 @@ impl Shell {
             }
             ShellShortcut::WindowMenu { .. }
             | ShellShortcut::VolumeUp
-            | ShellShortcut::VolumeDown => {}
+            | ShellShortcut::VolumeDown
+            | ShellShortcut::VolumeReleased => {}
         }
     }
 

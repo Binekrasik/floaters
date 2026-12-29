@@ -76,6 +76,9 @@ const MAX_STEPS: u8 = 50;
 /// How long scrolling that went on past an end of the range has to pause for the slider's handle to
 /// come back. The notches of a wheel turned steadily are closer together.
 const PUSH_PAUSE: Duration = Duration::from_millis(150);
+/// How long a volume key that is down keeps the slider's handle out until it repeats, which takes
+/// the compositor 400 ms at first. The handle comes back sooner once it says the key was let go of.
+const KEY_REPEATS_WITHIN: Duration = Duration::from_millis(550);
 /// How long the compositor slides a new popup in. A push moves its handle after that, where the user
 /// can see it.
 const SLIDE_IN: Duration = Duration::from_millis(160);
@@ -187,8 +190,8 @@ pub(crate) struct SoundState {
     overshoot: Overshoot,
 }
 
-/// Scrolling that tries to turn a device past an end of its range, which holds its slider's handle a
-/// little past that end.
+/// Scrolling or a volume key that tries to turn a device past an end of its range, which holds its
+/// slider's handle a little past that end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Push {
     device: Device,
@@ -200,6 +203,25 @@ struct Push {
     until: Instant,
     /// Until when more scrolling belongs to the push. The handle may already be on its way back.
     prolonged_by: Instant,
+    /// Until when a volume key that is still down keeps the handle out, whatever `until` says.
+    key_down_until: Option<Instant>,
+}
+
+impl Push {
+    /// When the handle comes back as things stand.
+    fn ends(&self) -> Instant {
+        self.key_down_until
+            .map_or(self.until, |until| until.max(self.until))
+    }
+}
+
+/// The end of the range that turning a device up or down leads to, if it is there at `level`.
+fn end_reached(level: Level, up: bool) -> Option<SliderEnd> {
+    if up {
+        (level.percent >= 100).then_some(SliderEnd::Finish)
+    } else {
+        (level.percent == 0).then_some(SliderEnd::Start)
+    }
 }
 
 /// The last push, which may be over.
@@ -210,31 +232,49 @@ impl Overshoot {
     /// Notes scrolling on `device` at `level`, up or down, that adds up to `steps` whole steps with
     /// what came before. Less than one prolongs a push but doesn't start or end one.
     fn scrolled(&mut self, device: Device, level: Level, steps: u8, up: bool, now: Instant) {
-        let (end, at_end) = if up {
-            (SliderEnd::Finish, level.percent >= 100)
-        } else {
-            (SliderEnd::Start, level.percent == 0)
-        };
+        let end = end_reached(level, up);
         let prolonged_by = now + PUSH_PAUSE;
         match &mut self.0 {
             Some(push)
-                if at_end
-                    && (push.device, push.end) == (device, end)
-                    && now < push.prolonged_by =>
+                if push.device == device && Some(push.end) == end && now < push.prolonged_by =>
             {
                 push.until = push.until.max(prolonged_by);
                 push.prolonged_by = push.until;
             }
             _ if steps > 0 => {
-                self.0 = at_end.then_some(Push {
+                self.0 = end.map(|end| Push {
                     device,
                     end,
                     from: now,
                     until: now + SLIDER_PUSH_TIME,
                     prolonged_by,
+                    key_down_until: None,
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Notes that a volume key was pressed or repeated for `device` at `level`. Tapping it, as
+    /// headphone wheels do, counts like a notch of a mouse wheel; holding it holds the handle.
+    fn key_pressed(&mut self, device: Device, level: Level, up: bool, now: Instant) {
+        let repeats = self.0.is_some_and(|push| {
+            push.device == device
+                && Some(push.end) == end_reached(level, up)
+                && push.key_down_until.is_some_and(|until| now < until)
+        });
+        if !repeats {
+            self.scrolled(device, level, 1, up, now);
+        }
+        if let Some(push) = &mut self.0 {
+            push.key_down_until = Some(now + KEY_REPEATS_WITHIN);
+        }
+    }
+
+    /// The volume key is up again.
+    fn key_released(&mut self) {
+        if let Some(push) = &mut self.0 {
+            push.key_down_until = None;
         }
     }
 
@@ -250,7 +290,7 @@ impl Overshoot {
     fn wait_for_popup(&mut self, device: Device, now: Instant) {
         if let Some(push) = &mut self.0
             && push.device == device
-            && now < push.until
+            && now < push.ends()
         {
             push.from = now + SLIDE_IN;
             push.until = push.until.max(push.from + SLIDER_PUSH_TIME);
@@ -261,14 +301,14 @@ impl Overshoot {
     /// The device whose handle is past an end at `now`, and that end.
     fn at(&self, now: Instant) -> Option<(Device, SliderEnd)> {
         self.0
-            .filter(|push| (push.from..push.until).contains(&now))
+            .filter(|push| (push.from..push.ends()).contains(&now))
             .map(|push| (push.device, push.end))
     }
 
     /// When a handle next leaves an end or comes back.
     fn next_change(&self, now: Instant) -> Option<Instant> {
         let push = self.0?;
-        [push.from, push.until].into_iter().find(|&at| now < at)
+        [push.from, push.ends()].into_iter().find(|&at| now < at)
     }
 }
 
@@ -689,11 +729,38 @@ impl Shell {
         if scroll.stop_y {
             self.sound.overshoot.lifted(now);
         }
-        if let Some(popup) = &self.sound.popup {
-            cx.mark_dirty(popup.surface);
-        }
+        self.repaint_sound_popup(cx);
         for _ in 0..steps {
             self.step_volume(device, up, Some(display));
+        }
+    }
+
+    /// Turns the output one step because a volume key was pressed or repeats on `display`.
+    pub(crate) fn volume_key_pressed(
+        &mut self,
+        up: bool,
+        display: Option<DisplayId>,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let device = Device::Sink;
+        if let Some(level) = self.status.level(device) {
+            let now = Instant::now();
+            self.sound.overshoot.key_pressed(device, level, up, now);
+        }
+        self.repaint_sound_popup(cx);
+        self.step_volume(device, up, display);
+    }
+
+    /// Lets go of the slider's handle, which a held volume key may keep past an end.
+    pub(crate) fn volume_key_released(&mut self, cx: &mut ShellContext<'_>) {
+        self.sound.overshoot.key_released();
+        self.repaint_sound_popup(cx);
+    }
+
+    /// Draws the open popup again, to show a change of the overshoot.
+    fn repaint_sound_popup(&self, cx: &mut ShellContext<'_>) {
+        if let Some(popup) = &self.sound.popup {
+            cx.mark_dirty(popup.surface);
         }
     }
 
@@ -1275,6 +1342,48 @@ mod tests {
         overshoot.lifted(at(510));
         let shows = |millis| overshoot.at(at(millis)).is_some();
         assert!(shows(510) && shows(609) && !shows(610), "a flick shows too");
+    }
+
+    #[test]
+    fn a_held_volume_key_keeps_the_handle_out_until_it_is_let_go_of() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let press = |overshoot: &mut Overshoot, percent, up, millis| {
+            overshoot.key_pressed(Device::Sink, level(percent), up, at(millis));
+        };
+        let mut overshoot = Overshoot::default();
+        press(&mut overshoot, 98, true, 0);
+        assert_eq!(overshoot.at(at(0)), None, "it only gets there");
+        // The compositor repeats a held key after 400 ms and then every 80.
+        for millis in [100, 500, 580, 660] {
+            press(&mut overshoot, 100, true, millis);
+            let output = Some((Device::Sink, SliderEnd::Finish));
+            assert!((millis..millis + 450).all(|time| overshoot.at(at(time)) == output));
+        }
+        overshoot.key_released();
+        assert_eq!(overshoot.at(at(670)), None, "back at once");
+
+        // A tap, and quick ones as from a headphone's wheel.
+        press(&mut overshoot, 0, false, 1000);
+        overshoot.key_released();
+        let there = Some((Device::Sink, SliderEnd::Start));
+        assert_eq!(overshoot.at(at(1000)), there);
+        assert_eq!(
+            overshoot.next_change(at(1000)),
+            Some(at(1000) + SLIDER_PUSH_TIME)
+        );
+        for millis in [1100, 1220, 1340] {
+            press(&mut overshoot, 0, false, millis);
+            overshoot.key_released();
+            assert!((millis..millis + 149).all(|time| overshoot.at(at(time)) == there));
+        }
+        assert_eq!(overshoot.at(at(1490)), None);
+
+        press(&mut overshoot, 100, true, 2000);
+        press(&mut overshoot, 100, false, 2010);
+        assert_eq!(overshoot.at(at(2010)), None, "the other key turns it back");
+        press(&mut overshoot, 100, true, 3000);
+        assert_eq!(overshoot.at(at(3550)), None, "a release that never came");
     }
 
     #[test]

@@ -102,6 +102,11 @@ impl State {
         })
     }
 
+    /// Tells the shell that a volume key it got was let go of.
+    pub(crate) fn publish_volume_release(&mut self) {
+        publish_shell_shortcut(self, floaters_ipc::ShellShortcut::VolumeReleased);
+    }
+
     pub(crate) fn publish_super_tap(&mut self) {
         publish_shell_shortcut(self, floaters_ipc::ShellShortcut::Start);
     }

@@ -296,6 +296,15 @@ impl State {
         if tapped_super && self.taskbar_mapped() {
             self.publish_super_tap();
         }
+        // XKB keycodes are evdev codes offset by 8.
+        let evdev = keycode.raw().checked_sub(8);
+        if suppressed
+            && evdev
+                .and_then(crate::input::actions::volume_shortcut)
+                .is_some()
+        {
+            self.publish_volume_release();
+        }
         if turns_caps_off {
             self.keyboard_input(keycode, KeyState::Released, time);
             self.early_releases.insert(keycode);

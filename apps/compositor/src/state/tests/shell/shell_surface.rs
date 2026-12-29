@@ -411,7 +411,7 @@ fn start_brings_the_taskbar_back_over_a_fullscreen_window() -> anyhow::Result<()
 
 #[test]
 fn volume_keys_go_to_the_shell_only_while_it_has_a_taskbar() -> anyhow::Result<()> {
-    use floaters_ipc::ShellShortcut::{VolumeDown, VolumeUp};
+    use floaters_ipc::ShellShortcut::{VolumeDown, VolumeReleased, VolumeUp};
     use smithay::backend::input::KeyState;
 
     let mut display = Display::<State>::new()?;
@@ -440,21 +440,22 @@ fn volume_keys_go_to_the_shell_only_while_it_has_a_taskbar() -> anyhow::Result<(
             .map(|event| event.shortcut)
             .collect()
     };
-    assert_eq!(sent(&state), [VolumeUp, VolumeDown]);
+    assert_eq!(sent(&state), [VolumeUp, VolumeReleased, VolumeDown]);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while state.shell_shortcuts.len() < 4 && std::time::Instant::now() < deadline {
+    while state.shell_shortcuts.len() < 5 && std::time::Instant::now() < deadline {
         event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state)?;
     }
     assert_eq!(
         sent(&state),
-        [VolumeUp, VolumeDown, VolumeDown, VolumeDown],
+        [VolumeUp, VolumeReleased, VolumeDown, VolumeDown, VolumeDown],
         "a held key repeats"
     );
     release(&mut state, 122);
     while state.key_repeat.is_some() && std::time::Instant::now() < deadline {
         event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state)?;
     }
-    assert_eq!(state.shell_shortcuts.len(), 4, "release ends the repeats");
+    assert_eq!(state.shell_shortcuts.len(), 6, "release ends the repeats");
+    assert_eq!(sent(&state).last(), Some(&VolumeReleased));
     Ok(())
 }
