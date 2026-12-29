@@ -3,6 +3,7 @@ pub(crate) mod activation;
 pub(crate) mod cpu_priority;
 pub(crate) mod fd_limit;
 pub(crate) mod lifecycle;
+mod realtime;
 
 use std::{
     fs::File,
@@ -189,7 +190,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register Wayland dispatch readiness")?;
-    let _cpu_priority = cpu_priority::schedule_event_loop(options.realtime);
+    let _cpu_priority = cpu_priority::schedule_event_loop(&handle, options.realtime);
     run_native_loop(&mut event_loop, &mut display, &mut state)
 }
 

@@ -443,7 +443,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
-    let _cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(options.realtime);
+    let _cpu_priority =
+        crate::runtime::cpu_priority::schedule_event_loop(&handle, options.realtime);
 
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
