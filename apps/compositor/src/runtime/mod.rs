@@ -190,8 +190,8 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register Wayland dispatch readiness")?;
-    let _cpu_priority = cpu_priority::schedule_event_loop(&handle, options.realtime);
-    run_native_loop(&mut event_loop, &mut display, &mut state)
+    let cpu_priority = cpu_priority::schedule_event_loop(&handle, options.realtime);
+    run_native_loop(&mut event_loop, &mut display, &mut state, &cpu_priority)
 }
 
 /// Starts Xwayland, the shell and the warden, and tells D-Bus activation where the session is.
@@ -219,11 +219,18 @@ fn run_native_loop(
     event_loop: &mut EventLoop<'_, State>,
     display: &mut Display<State>,
     state: &mut State,
+    cpu_priority: &cpu_priority::EventLoopSchedule<State>,
 ) -> Result<()> {
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
     let mut input_paused = false;
     while state.running {
+        if let Some(backend) = &mut state.backend {
+            let realtime = cpu_priority.is_realtime();
+            for output in &mut backend.outputs {
+                output.schedule.set_realtime(realtime);
+            }
+        }
         state.drag_motion_only = false;
         state.non_drag_event = false;
         event_loop
@@ -716,7 +723,8 @@ mod dispatch_tests {
                 .expect("register shutdown watchdog");
         });
 
-        run_native_loop(&mut event_loop, &mut display, &mut state)?;
+        let cpu_priority = cpu_priority::schedule_event_loop(&event_loop.handle(), false);
+        run_native_loop(&mut event_loop, &mut display, &mut state, &cpu_priority)?;
         assert!(
             !dispatched_after_exit.get(),
             "shutdown must return before waiting for another native event"

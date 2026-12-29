@@ -18,8 +18,15 @@ const XWAYLAND_SLICE: Duration = Duration::from_micros(150);
 
 /// Keeps the event loop's CPU scheduling until it exits. Real-time scheduling ends first.
 pub(crate) struct EventLoopSchedule<Data: 'static> {
-    _realtime: Option<Realtime<Data>>,
+    realtime: Option<Realtime<Data>>,
     _priority: Option<CpuPriority>,
+}
+
+impl<Data: 'static> EventLoopSchedule<Data> {
+    /// Whether the event loop is currently running under real-time scheduling.
+    pub(crate) fn is_realtime(&self) -> bool {
+        self.realtime.as_ref().is_some_and(Realtime::is_realtime)
+    }
 }
 
 /// Raises the calling thread, which runs the loop of `handle`, above ordinary ones. With
@@ -38,7 +45,7 @@ pub(crate) fn schedule_event_loop<Data>(
                 .ok()
         });
     EventLoopSchedule {
-        _realtime: realtime,
+        realtime,
         _priority: priority,
     }
 }

@@ -731,6 +731,7 @@ impl HeadlessOutput {
             (states, sync, empty)
         };
         self.direct = direct;
+        self.schedule.set_direct_scanout(self.direct.is_some());
         self.schedule.set_waits_for_flip(self.direct.is_some());
         let submitted = Instant::now();
         update_surface_outputs(&surfaces, &self.output, &states);

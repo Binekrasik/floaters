@@ -100,6 +100,8 @@ impl Pace {
 struct Signals {
     /// The guard sleeps until the event loop wakes.
     guard_sleeps: AtomicBool,
+    /// Whether the event loop is currently scheduled in real time.
+    realtime: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -209,7 +211,10 @@ impl<Data> Realtime<Data> {
             std::thread::Builder::new()
                 .name("realtime guard".into())
                 .spawn(move || match promote_both(&subject) {
-                    Ok(limit) => guard(&subject, &signals, limit),
+                    Ok(limit) => {
+                        signals.realtime.store(true, Ordering::Relaxed);
+                        guard(&subject, &signals, limit);
+                    }
                     Err(error) => {
                         tracing::info!(
                             error = format!("{error:#}"),
@@ -237,6 +242,11 @@ impl<Data> Realtime<Data> {
             .context("watch the event loop wake")?;
         realtime.wake = Some((handle.clone(), token));
         Ok(realtime)
+    }
+
+    /// Whether the event loop is currently scheduled in real time.
+    pub(super) fn is_realtime(&self) -> bool {
+        self.signals.realtime.load(Ordering::Relaxed)
     }
 }
 
@@ -288,6 +298,7 @@ fn promote_both(subject: &Subject) -> Result<Option<Duration>> {
 fn guard(subject: &Subject, signals: &Signals, limit: Option<Duration>) {
     let result = watch(subject, signals, Pace::new(limit, Instant::now()), limit);
     if let Err(error) = result {
+        signals.realtime.store(false, Ordering::Relaxed);
         let demoted = subject.demote();
         tracing::error!(
             error = format!("{error:#}"),
@@ -318,6 +329,7 @@ fn watch(
         match pace.judge(now, elapsed, used_now.saturating_sub(used_before)) {
             Action::Keep => {}
             Action::Demote => {
+                signals.realtime.store(false, Ordering::Relaxed);
                 subject
                     .demote()
                     .context("take the event loop out of real time")?;
@@ -325,7 +337,10 @@ fn watch(
                     "the event loop computed without a pause and left real-time scheduling"
                 );
             }
-            Action::Promote => promote_again(subject, limit)?,
+            Action::Promote => {
+                promote_again(subject, limit)?;
+                signals.realtime.store(true, Ordering::Relaxed);
+            }
         }
         if used_now == used_before {
             signals.sleep(|| used().is_ok_and(|used| used == used_now));

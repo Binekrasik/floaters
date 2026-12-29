@@ -40,10 +40,17 @@ impl State {
         reason = "admission, cursor updates and the scene of every output share one pass"
     )]
     pub(crate) fn render(&mut self) -> Result<bool> {
-        if !self.deferred_acquires.is_empty() && !self.has_pending_flip() {
+        let now = Duration::from(self.clock.now());
+        let any_desktop_due = self.backend.as_ref().is_some_and(|backend| {
+            backend.active
+                && backend
+                    .outputs
+                    .iter()
+                    .any(|output| output.schedule.desktop_due(now))
+        });
+        if !self.deferred_acquires.is_empty() && (any_desktop_due || !self.has_pending_flip()) {
             self.service_deferred_acquires();
         }
-        let now = Duration::from(self.clock.now());
         self.service_commit_timing_and_fifo(now);
         let Some(backend) = &mut self.backend else {
             return Ok(false);
@@ -449,8 +456,14 @@ impl crate::backend::drm::NativeBackend {
         {
             self.renderer.set_refresh_interval(interval);
         }
+        let lane_before = self.renderer.active_composition();
         if !self.renderer.is_idle() {
             self.renderer.reap().context("retire Vulkan submissions")?;
+        }
+        if self.renderer.active_composition() != lane_before {
+            for output in &mut self.outputs {
+                output.schedule.composition_lane_changed();
+            }
         }
         if self.renderer.has_submission_capacity() {
             for output in &mut self.outputs {
@@ -994,6 +1007,8 @@ impl NativeOutput {
         }
         self.plane_tests
             .frame_drawn(self.scanout.postponed_plane_test(), now);
+        self.schedule
+            .set_direct_scanout(self.scanout_status == scanout::Scanout::Direct);
         self.schedule.set_waits_for_flip(
             self.scanout_status == scanout::Scanout::Direct || self.plane_tests.overdue(now),
         );
