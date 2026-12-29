@@ -1,7 +1,7 @@
 //! Parses bounded command-line settings before opening the session or GPU.
 use crate::outputs::modes::ModeSelection;
 use anyhow::{Result, bail};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BackendKind {
@@ -32,6 +32,9 @@ pub(crate) struct HeadlessOutputSpec {
     /// The output shows a client buffer that covers it on a simulated primary plane, without
     /// composition.
     pub(crate) direct_scanout: bool,
+    /// How long before a fixed refresh a commit must arrive to show on it, as display hardware
+    /// needs; a later one waits for the next refresh.
+    pub(crate) commit_deadline: Duration,
     /// Make, model and serial of the simulated EDID.
     pub(crate) edid: Option<(String, String, Option<String>)>,
 }
@@ -44,6 +47,7 @@ impl HeadlessOutputSpec {
             cursor_plane: false,
             connector: None,
             direct_scanout: false,
+            commit_deadline: Duration::ZERO,
             edid: None,
         }
     }
@@ -54,6 +58,8 @@ impl HeadlessOutputSpec {
 }
 /// Most modes one simulated output lists.
 pub(crate) const MAX_HEADLESS_MODES: usize = 16;
+/// Longest simulated time between a commit and the refresh that shows it, in microseconds.
+const MAX_COMMIT_DEADLINE_US: u16 = 10_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PointerSettings {
@@ -130,7 +136,7 @@ impl Options {
             match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr, ;cursor-plane, ;direct-scanout, ;connector=NAME or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--realtime         Ask rtkit to schedule the event loop in real time; the kernel ends a session whose event loop then stays busy too long\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n--warden           Start floaters-warden in headless mode\n--logind           Follow logind's Lock and Unlock signals and the laptop lid in headless mode\n\nCtrl+Alt+Delete or Ctrl+Alt+Escape asks to exit; five presses within two seconds exit at once. Super+L locks the session. Ctrl+Alt+Shift+Backspace reverts previews and resets policy preferences."
+                        "Floaters Wayland compositor\n\nUsage: floaters [--backend drm|wayland|headless] [--socket NAME] [--device PATH] [--max-refresh-rate] [--check]\n\n--backend drm      Use DRM/KMS, GBM, libseat, and libinput on a local VT\n--backend wayland  Run as a Vulkan Wayland client in the current desktop\n--backend headless Run simulated Vulkan outputs on a DRM render node without KMS\n--wayland          Alias for --backend wayland\n--headless-output  Add a simulated output in headless mode (repeatable, up to 16): WxH@HZ, optionally more modes after commas and ;vrr, ;hdr, ;cursor-plane, ;direct-scanout, ;commit-deadline=MICROSECONDS, ;connector=NAME or ;edid=MAKE:MODEL[:SERIAL]\n--input-socket P   Bind an event-driven private simulated-input socket in headless mode\n--socket NAME      Bind a named Wayland socket\n--device PATH      Select a DRM primary or render device for native/headless backends\n--max-refresh-rate Use each native output's highest refresh at its preferred resolution\n--composition Q    Composite native or headless outputs adaptively (default), or only on a compute or graphics queue\n--check            Probe DRM connectors and Vulkan capabilities without modesetting\n--pointer-accel    Select flat or adaptive libinput acceleration\n--pointer-speed    Set libinput speed between -1 and 1\n--config PATH     Read and watch this TOML source\n--safe-mode       Use compiled safe preferences and ignore launch preference overrides\n--latency-trace    Report bounded timing samples every five seconds\n--frame-trace      Log every completed native or headless flip with per-stage timings\n--realtime         Ask rtkit to schedule the event loop in real time; the kernel ends a session whose event loop then stays busy too long\n--perf-overlay     Show frame rate, frame times and GPU engine use in the primary output's top-left corner\n--shell            Start the Floaters taskbar and application launcher; without it, a switcher-only shell draws Alt+Tab\n--no-xwayland      Disable X11 application support\n--test-input       Enable isolated input injection through IPC in Wayland or headless mode\n--test-prompt      Have floaters-warden show a test prompt at startup\n--warden           Start floaters-warden in headless mode\n--logind           Follow logind's Lock and Unlock signals and the laptop lid in headless mode\n\nCtrl+Alt+Delete or Ctrl+Alt+Escape asks to exit; five presses within two seconds exit at once. Super+L locks the session. Ctrl+Alt+Shift+Backspace reverts previews and resets policy preferences."
                     );
                     return Ok(None);
                 }
@@ -272,7 +278,7 @@ impl Options {
     }
 }
 
-const HEADLESS_OUTPUT_USAGE: &str = "--headless-output takes WxH@HZ[,WxH@HZ...][;vrr][;hdr][;cursor-plane][;direct-scanout][;connector=NAME][;edid=MAKE:MODEL[:SERIAL]]";
+const HEADLESS_OUTPUT_USAGE: &str = "--headless-output takes WxH@HZ[,WxH@HZ...][;vrr][;hdr][;cursor-plane][;direct-scanout][;commit-deadline=MICROSECONDS][;connector=NAME][;edid=MAKE:MODEL[:SERIAL]]";
 
 fn parse_headless_mode(raw: &str) -> Result<(u32, u32, u32)> {
     let usage = || anyhow::anyhow!("{HEADLESS_OUTPUT_USAGE}, got {raw:?}");
@@ -324,6 +330,7 @@ fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
         cursor_plane: false,
         connector: None,
         direct_scanout: false,
+        commit_deadline: Duration::ZERO,
         edid: None,
     };
     for flag in parts {
@@ -338,6 +345,18 @@ fn parse_headless_output(value: Option<&str>) -> Result<HeadlessOutputSpec> {
                     .transpose()?;
             }
             "direct-scanout" => spec.direct_scanout = true,
+            _ if flag.starts_with("commit-deadline=") => {
+                let micros = flag
+                    .strip_prefix("commit-deadline=")
+                    .and_then(|micros| micros.parse::<u16>().ok())
+                    .filter(|micros| *micros <= MAX_COMMIT_DEADLINE_US)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--headless-output commit-deadline must be 0 to {MAX_COMMIT_DEADLINE_US} microseconds"
+                        )
+                    })?;
+                spec.commit_deadline = Duration::from_micros(micros.into());
+            }
             _ => {
                 let identity = flag
                     .strip_prefix("edid=")
@@ -438,12 +457,13 @@ mod tests {
     #[test]
     fn headless_outputs_take_mode_lists_and_simulated_edid_flags() {
         let spec = parse_headless_output(Some(
-            "2560x1440@165,1920x1080@60;vrr;hdr;cursor-plane;direct-scanout;connector=eDP-1;edid=MSI:G2712:SN-1",
+            "2560x1440@165,1920x1080@60;vrr;hdr;cursor-plane;direct-scanout;commit-deadline=850;connector=eDP-1;edid=MSI:G2712:SN-1",
         ))
         .unwrap();
         assert_eq!(spec.modes, [(2560, 1440, 165), (1920, 1080, 60)]);
         assert_eq!(spec.preferred(), (2560, 1440, 165));
         assert!(spec.vrr && spec.hdr && spec.cursor_plane && spec.direct_scanout);
+        assert_eq!(spec.commit_deadline, std::time::Duration::from_micros(850));
         assert_eq!(spec.connector.as_deref(), Some("eDP-1"));
         assert_eq!(
             spec.edid,
@@ -454,6 +474,9 @@ mod tests {
         assert!(!plain.vrr && !plain.hdr && !plain.cursor_plane && !plain.direct_scanout);
         for bad in [
             "1280x1024@75;bogus",
+            "1280x1024@75;commit-deadline=",
+            "1280x1024@75;commit-deadline=-1",
+            "1280x1024@75;commit-deadline=10001",
             "1280x1024@75;edid=MSI",
             "1280x1024@75;edid=MSI::",
             "1280x1024@75;edid=a:b:c:d",

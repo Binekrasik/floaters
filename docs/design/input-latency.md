@@ -94,6 +94,6 @@ cargo build --release --locked --workspace --bins
   --pointer-accel flat --pointer-speed 0
 ```
 
-For cursor evenness without a display, [cursor_cadence.py](../testing/README.md#latency-and-benchmark-scripts) compares builds on a headless output with a simulated cursor plane.
+Without a display, [cursor_cadence.py](../testing/README.md#latency-and-benchmark-scripts) compares how evenly builds show the cursor on a headless output with a simulated cursor plane, and [steady_frames.py](../testing/README.md#latency-and-benchmark-scripts) how evenly they show a game that draws faster than the display.
 
 Separate idle desktop, window dragging, CPU load, GPU load, and mixed-refresh runs. See [testing](../testing/README.md) for unit and GPU regression tests covering scheduling, occlusion, and Vulkan composition.
