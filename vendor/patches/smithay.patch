@@ -170,7 +170,60 @@
  mod frame_result;
  
  use elements::*;
-@@ -749,10 +752,24 @@
+@@ -566,6 +569,28 @@
+ #[derive(Debug)]
+ struct FrameState<B: Buffer, F: Framebuffer> {
+     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
++    plane_tests: PlaneTests,
++}
++
++/// Whether a frame may test plane configurations.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum PlaneTests {
++    Allowed,
++    /// `needed` once a test was left out.
++    Postponed { needed: bool },
++}
++
++impl PlaneTests {
++    /// Asks to test a configuration. Remembers a refusal.
++    fn request(&mut self) -> bool {
++        match self {
++            Self::Allowed => true,
++            Self::Postponed { needed } => {
++                *needed = true;
++                false
++            }
++        }
++    }
+ }
+ 
+ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+@@ -642,7 +667,10 @@
+                 .map(|info| (info.handle, PlaneState::default())),
+         );
+ 
+-        FrameState { planes: tmp }
++        FrameState {
++            planes: tmp,
++            plane_tests: PlaneTests::Allowed,
++        }
+     }
+ }
+ 
+@@ -712,6 +740,11 @@
+             return Ok(());
+         }
+ 
++        // The state of a modeset can't be postponed, and it has no pending flip to wait for.
++        if allow_partial_update && !self.plane_tests.request() {
++            return Err(DrmError::TestFailed(surface.crtc()));
++        }
++
+         let res = surface.test_state(
+             self.build_planes(surface, supports_fencing, allow_partial_update),
+             allow_modeset,
+@@ -749,10 +782,24 @@
          allow_partial_update: bool,
          event: bool,
      ) -> Result<(), crate::backend::drm::error::Error> {
@@ -196,7 +249,7 @@
          )
      }
  
-@@ -850,6 +867,101 @@
+@@ -850,6 +897,101 @@
      pixman_renderer: Option<PixmanRenderer>,
  }
  
@@ -298,7 +351,7 @@
  #[derive(Debug, thiserror::Error, Copy, Clone)]
  enum ExportBufferError {
      #[error("the buffer has no underlying storage")]
-@@ -963,6 +1075,7 @@
+@@ -963,6 +1105,7 @@
  struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      prepared_frame: PreparedFrame<A, F>,
      user_data: U,
@@ -306,7 +359,7 @@
  }
  
  impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
-@@ -1016,6 +1129,39 @@
+@@ -1016,6 +1159,39 @@
      }
  }
  
@@ -346,7 +399,28 @@
  bitflags::bitflags! {
      /// Possible flags for a DMA buffer
      #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-@@ -1073,6 +1219,7 @@
+@@ -1032,6 +1208,12 @@
+         const ALLOW_CURSOR_PLANE_SCANOUT = 8;
+         /// Return `EmptyFrame`, if only the cursor plane would have been updated
+         const SKIP_CURSOR_ONLY_UPDATES = 16;
++        /// Keep elements only on planes that already show something compatible, and render the others.
++        ///
++        /// Testing a new plane configuration can block until pending page flips complete, on amdgpu
++        /// those of every output. [`DrmCompositor::postponed_plane_test`] tells whether a test was
++        /// left out. A left out test is not remembered as a failed one.
++        const POSTPONE_PLANE_TESTS = 32;
+         /// Allow to realize the frame by assigning elements on any plane
+         const ALLOW_SCANOUT = Self::ALLOW_PRIMARY_PLANE_SCANOUT.bits() | Self::ALLOW_OVERLAY_PLANE_SCANOUT.bits() | Self::ALLOW_CURSOR_PLANE_SCANOUT.bits();
+         /// Safe default set of flags
+@@ -1060,6 +1242,7 @@
+     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
+     supports_fencing: bool,
+     reset_pending: bool,
++    postponed_plane_test: bool,
+     signaled_fence: Option<Arc<OwnedFd>>,
+ 
+     framebuffer_exporter: F,
+@@ -1073,6 +1256,7 @@
  
      cursor_size: Size<i32, Physical>,
      cursor_state: Option<CursorState<G>>,
@@ -354,7 +428,15 @@
  
      element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
      previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
-@@ -1255,6 +1402,7 @@
+@@ -1246,6 +1430,7 @@
+                         primary_plane_damage_bag: DamageBag::new(4),
+                         primary_is_opaque: is_opaque,
+                         reset_pending: true,
++                        postponed_plane_test: false,
+                         signaled_fence,
+                         current_frame,
+                         pending_frame: None,
+@@ -1255,6 +1440,7 @@
                          framebuffer_exporter,
                          cursor_size,
                          cursor_state,
@@ -362,7 +444,15 @@
                          surface,
                          damage_tracker,
                          output_mode_source,
-@@ -1437,6 +1585,7 @@
+@@ -1428,6 +1614,7 @@
+             primary_plane_damage_bag: DamageBag::new(4),
+             primary_is_opaque: is_opaque,
+             reset_pending: true,
++            postponed_plane_test: false,
+             signaled_fence,
+             current_frame,
+             pending_frame: None,
+@@ -1437,6 +1624,7 @@
              framebuffer_exporter,
              cursor_size,
              cursor_state,
@@ -370,7 +460,25 @@
              surface,
              damage_tracker,
              output_mode_source,
-@@ -2413,6 +2562,179 @@
+@@ -1787,6 +1975,9 @@
+ 
+             // This will create an empty frame state, all planes are skipped by default
+             let mut next_frame_state = FrameState::from_planes(self.surface.plane(), &self.planes);
++            if frame_flags.contains(FrameFlags::POSTPONE_PLANE_TESTS) {
++                next_frame_state.plane_tests = PlaneTests::Postponed { needed: false };
++            }
+ 
+             // We want to set skip to false on all planes that previously had something assigned so that
+             // they get cleared when they are not longer used
+@@ -2385,6 +2576,7 @@
+             }
+         }
+ 
++        self.postponed_plane_test = next_frame_state.plane_tests == PlaneTests::Postponed { needed: true };
+         let next_frame = PreparedFrame {
+             kind: if allow_partial_update {
+                 PreparedFrameKind::Partial
+@@ -2413,6 +2605,180 @@
          Ok(frame_reference)
      }
  
@@ -495,6 +603,7 @@
 +                state.needs_test = false;
 +                (*plane, state)
 +            }).collect(),
++            plane_tests: PlaneTests::Allowed,
 +        };
 +        let state = frame.plane_state_mut(update.plane).expect("cursor plane was copied");
 +        state.skip = false;
@@ -550,7 +659,7 @@
      /// Queues the current frame for scan-out.
      ///
      /// If `render_frame` has not been called prior to this function or returned no damage
-@@ -2431,6 +2753,16 @@
+@@ -2431,6 +2797,16 @@
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
@@ -567,7 +676,7 @@
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2456,11 +2788,13 @@
+@@ -2456,11 +2832,13 @@
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
@@ -583,7 +692,7 @@
      }
  
      /// Commits the current frame for scan-out.
-@@ -2527,24 +2861,36 @@
+@@ -2527,24 +2905,36 @@
      }
  
      #[profiling::function]
@@ -629,7 +738,7 @@
      }
  
      fn handle_flip(
-@@ -2752,6 +3098,12 @@
+@@ -2752,6 +3142,18 @@
          &self.surface
      }
  
@@ -639,10 +748,16 @@
 +        self.supports_fencing
 +    }
 +
++    /// Whether the latest rendered frame left out a plane test because of
++    /// [`FrameFlags::POSTPONE_PLANE_TESTS`]
++    pub fn postponed_plane_test(&self) -> bool {
++        self.postponed_plane_test
++    }
++
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -3116,9 +3468,12 @@
+@@ -3116,9 +3518,12 @@
  
          // this calculates the location of the cursor plane taking the simulated transform
          // into consideration
@@ -658,7 +773,7 @@
  
          let previous_state = self
              .pending_frame
-@@ -3201,156 +3556,137 @@
+@@ -3201,156 +3606,137 @@
              plane_info.handle
          );
  
@@ -727,7 +842,7 @@
 -        };
 -
 -        let cursor_buffer_size = cursor_plane_size.to_logical(1).to_buffer(1, Transform::Normal);
--
+ 
 -        #[cfg(not(feature = "renderer_pixman"))]
 -        if !copy_element_to_cursor_bo(
 -            renderer,
@@ -740,7 +855,7 @@
 -            tracing::trace!("failed to copy element to cursor bo, skipping element on cursor plane");
 -            return None;
 -        }
- 
+-
 -        #[cfg(feature = "renderer_pixman")]
 -        if !copy_element_to_cursor_bo(
 -            renderer,
@@ -933,7 +1048,7 @@
          };
  
          let src = Rectangle::from_size(cursor_buffer_size).to_f64();
-@@ -3362,12 +3698,9 @@
+@@ -3362,12 +3748,9 @@
                  dst,
                  alpha: 1.0,
                  transform: Transform::Normal,
@@ -948,7 +1063,25 @@
              damage_clips: None,
              plane_claim,
              sync: None,
-@@ -4193,13 +4526,13 @@
+@@ -3411,6 +3794,8 @@
+         let res = if is_compatible {
+             frame_state.set_state(plane_info.handle, plane_state);
+             true
++        } else if !frame_state.plane_tests.request() {
++            return None;
+         } else {
+             frame_state
+                 .test_state(
+@@ -4026,6 +4411,8 @@
+             );
+             frame_state.set_state(plane.handle, plane_state);
+             true
++        } else if !frame_state.plane_tests.request() {
++            return Err(None);
+         } else {
+             frame_state
+                 .test_state(
+@@ -4193,13 +4580,13 @@
      };
  
      let element_src = element.src();
@@ -964,7 +1097,7 @@
      {
          return false;
      }
-@@ -4207,24 +4540,13 @@
+@@ -4207,24 +4594,13 @@
      let bo_format = bo.format().code;
      let bo_stride = bo.stride();
  
@@ -996,7 +1129,7 @@
      };
  
      match underlying_storage {
-@@ -4262,6 +4584,56 @@
+@@ -4262,6 +4638,56 @@
      }
  }
  
@@ -1698,6 +1831,32 @@
                      constraint.deactivate();
                  }
              });
+--- a/src/wayland/selection/data_device/dnd_grab.rs
++++ b/src/wayland/selection/data_device/dnd_grab.rs
+@@ -193,7 +193,9 @@
+                             for mime_type in meta.mime_types.iter().cloned() {
+                                 offer.offer(mime_type);
+                             }
+-                            offer.source_actions(meta.dnd_action);
++                            if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
++                                offer.source_actions(meta.dnd_action);
++                            }
+                         })
+                         .unwrap();
+                         device.enter(serial.into(), &surface, x, y, Some(&offer));
+--- a/src/wayland/selection/data_device/server_dnd_grab.rs
++++ b/src/wayland/selection/data_device/server_dnd_grab.rs
+@@ -180,7 +180,9 @@
+                     for mime_type in self.metadata.mime_types.iter().cloned() {
+                         offer.offer(mime_type);
+                     }
+-                    offer.source_actions(self.metadata.dnd_action);
++                    if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
++                        offer.source_actions(self.metadata.dnd_action);
++                    }
+                     device.enter(serial.into(), &surface, x, y, Some(&offer));
+                     self.pending_offers.push(offer);
+                 }
 --- a/src/wayland/shm/mod.rs
 +++ b/src/wayland/shm/mod.rs
 @@ -493,7 +493,7 @@
@@ -1981,29 +2140,3 @@
      /// Get the client PID associated with the X11 window.
      pub fn get_client_pid(&self) -> Result<u32, Box<dyn std::error::Error>> {
          if let Some(connection) = self.conn.upgrade() {
---- a/src/wayland/selection/data_device/dnd_grab.rs
-+++ b/src/wayland/selection/data_device/dnd_grab.rs
-@@ -193,7 +193,9 @@
-                             for mime_type in meta.mime_types.iter().cloned() {
-                                 offer.offer(mime_type);
-                             }
--                            offer.source_actions(meta.dnd_action);
-+                            if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
-+                                offer.source_actions(meta.dnd_action);
-+                            }
-                         })
-                         .unwrap();
-                         device.enter(serial.into(), &surface, x, y, Some(&offer));
---- a/src/wayland/selection/data_device/server_dnd_grab.rs
-+++ b/src/wayland/selection/data_device/server_dnd_grab.rs
-@@ -180,7 +180,9 @@
-                     for mime_type in self.metadata.mime_types.iter().cloned() {
-                         offer.offer(mime_type);
-                     }
--                    offer.source_actions(self.metadata.dnd_action);
-+                    if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
-+                        offer.source_actions(self.metadata.dnd_action);
-+                    }
-                     device.enter(serial.into(), &surface, x, y, Some(&offer));
-                     self.pending_offers.push(offer);
-                 }

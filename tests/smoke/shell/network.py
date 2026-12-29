@@ -338,7 +338,8 @@ class Taskbar:
         changes, hidden, state = [], None, None
         deadline = time.monotonic() + 5
         while state is None and time.monotonic() < deadline:
-            state = True if same([self.icons()[index]], [lit]) else None
+            # There is no icon for a moment while one connection takes over from another.
+            state = True if same(self.icons()[index:index + 1], [lit]) else None
         assert state, f"{name}: the icon never showed its dots"
         # Each change happened between the start of the capture before it and the end of its own.
         earlier = time.monotonic()
@@ -472,6 +473,9 @@ def check_hotspot(taskbar, services):
     services.activated(WIFI)
     active = taskbar.expect("hotspot", 2)
     assert not is_grey(active[0]), "the hotspot is on"
+    # Its icon fades out first, or that would pass for a part of the blinking.
+    services.disconnect(WIFI)
+    taskbar.expect("hotspot, stopped", 1, like="wired")
     services.connect(WIFI, state=ACTIVATING, profile="hotspot", primary=False)
     taskbar.expect_blinking("hotspot, starting", 0, active[0])
     # Starting the access point's DHCP server fails.

@@ -134,8 +134,8 @@ class Runner:
             "--config", str(home / "config.toml"),
             "--latency-trace",
         ]
-        if self.args.realtime:
-            cmd.append("--realtime")
+        if self.args.no_realtime:
+            cmd.append("--no-realtime")
         if self.args.no_xwayland:
             cmd.append("--no-xwayland")
         session.launch(
@@ -473,7 +473,7 @@ def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=400, help="Events per 1 kHz stream phase")
     parser.add_argument("--windows", type=int, default=6, help="Idle background windows")
-    parser.add_argument("--realtime", action="store_true", help="Pass --realtime to floaters")
+    parser.add_argument("--no-realtime", action="store_true", help="Pass --no-realtime to floaters")
     parser.add_argument("--no-xwayland", action="store_true", help="Skip XWayland phases")
     parser.add_argument("--floaters", type=Path, help="Alternate floaters binary path")
     parser.add_argument("--artifacts", type=Path, help="Output directory for artifacts")

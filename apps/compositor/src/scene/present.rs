@@ -3,6 +3,7 @@ use super::{
     RenderedScene,
     compose::Scene,
     elements::{cursor_elements, partition_buffers},
+    plane_tests::OutputState,
     scanout, update_surface_outputs,
 };
 use crate::{
@@ -39,10 +40,17 @@ impl State {
         reason = "admission, cursor updates and the scene of every output share one pass"
     )]
     pub(crate) fn render(&mut self) -> Result<bool> {
-        if !self.deferred_acquires.is_empty() && !self.has_pending_flip() {
+        let now = Duration::from(self.clock.now());
+        let any_desktop_due = self.backend.as_ref().is_some_and(|backend| {
+            backend.active
+                && backend
+                    .outputs
+                    .iter()
+                    .any(|output| output.schedule.desktop_due(now))
+        });
+        if !self.deferred_acquires.is_empty() && (any_desktop_due || !self.has_pending_flip()) {
             self.service_deferred_acquires();
         }
-        let now = Duration::from(self.clock.now());
         self.service_commit_timing_and_fifo(now);
         let Some(backend) = &mut self.backend else {
             return Ok(false);
@@ -129,6 +137,11 @@ impl State {
             let primary = crate::overlays::performance::primary(
                 backend.outputs.iter().map(|output| output.origin),
             );
+            let other_flips = backend
+                .outputs
+                .iter()
+                .enumerate()
+                .any(|(other, output)| other != index && output.schedule.pending());
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
@@ -211,6 +224,7 @@ impl State {
                 &self.clock,
                 &self.handle,
                 allow_tearing,
+                other_flips,
                 capture_active,
             );
             let scene = match rendered {
@@ -442,8 +456,14 @@ impl crate::backend::drm::NativeBackend {
         {
             self.renderer.set_refresh_interval(interval);
         }
+        let lane_before = self.renderer.active_composition();
         if !self.renderer.is_idle() {
             self.renderer.reap().context("retire Vulkan submissions")?;
+        }
+        if self.renderer.active_composition() != lane_before {
+            for output in &mut self.outputs {
+                output.schedule.composition_lane_changed();
+            }
         }
         if self.renderer.has_submission_capacity() {
             for output in &mut self.outputs {
@@ -829,6 +849,7 @@ impl NativeOutput {
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
         allow_tearing: bool,
+        other_flips: bool,
         capture_active: bool,
     ) -> Result<RenderedScene> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
@@ -861,8 +882,17 @@ impl NativeOutput {
                 }
             }
         }
-        let flags = output_frame_flags(self.cursor_plane_disabled, has_drag_icon, self.transform);
+        let mut flags =
+            output_frame_flags(self.cursor_plane_disabled, has_drag_icon, self.transform);
         let overlap = self.schedule.pending();
+        let state = OutputState {
+            own_flip: overlap,
+            other_flips,
+            scanned_out: self.scanout_status == scanout::Scanout::Direct,
+        };
+        if !self.plane_tests.allowed(state, now) {
+            flags |= FrameFlags::POSTPONE_PLANE_TESTS;
+        }
         let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
         let mut retried = false;
         let result = loop {
@@ -975,6 +1005,13 @@ impl NativeOutput {
             );
             self.scanout_status = scanout;
         }
+        self.plane_tests
+            .frame_drawn(self.scanout.postponed_plane_test(), now);
+        self.schedule
+            .set_direct_scanout(self.scanout_status == scanout::Scanout::Direct);
+        self.schedule.set_waits_for_flip(
+            self.scanout_status == scanout::Scanout::Direct || self.plane_tests.overdue(now),
+        );
         if empty {
             self.schedule.empty(now);
             feedback.discarded();

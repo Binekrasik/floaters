@@ -221,10 +221,16 @@ impl HeadlessBackend {
         {
             self.renderer.set_refresh_interval(interval);
         }
+        let lane_before = self.renderer.active_composition();
         if !self.renderer.is_idle() {
             self.renderer
                 .reap()
                 .context("retire headless Vulkan submissions")?;
+        }
+        if self.renderer.active_composition() != lane_before {
+            for output in &mut self.outputs {
+                output.schedule.composition_lane_changed();
+            }
         }
         if self.renderer.has_submission_capacity() {
             for output in &mut self.outputs {
@@ -443,12 +449,18 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
-    let _cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(options.realtime);
+    let cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(&handle, options.realtime);
 
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
     let mut input_paused = false;
     while state.running {
+        if let Some(headless) = &mut state.headless {
+            let realtime = cpu_priority.is_realtime();
+            for output in &mut headless.outputs {
+                output.schedule.set_realtime(realtime);
+            }
+        }
         state.drag_motion_only = false;
         state.non_drag_event = false;
         event_loop
@@ -582,7 +594,15 @@ impl State {
             output.advance_prepared((self.pointer_location, self.pointer_sample), now);
             did_work |= output.update_cursor((self.pointer_location, self.pointer_sample), now);
         }
-        if !self.deferred_acquires.is_empty() && (did_work || !self.has_pending_flip()) {
+        let any_desktop_due = self.headless.as_ref().is_some_and(|backend| {
+            backend
+                .outputs
+                .iter()
+                .any(|output| output.enabled && output.schedule.desktop_due(now))
+        });
+        if !self.deferred_acquires.is_empty()
+            && (did_work || any_desktop_due || !self.has_pending_flip())
+        {
             self.service_deferred_acquires();
         }
         let Some(backend) = &mut self.headless else {

@@ -613,6 +613,39 @@ fn overlap_render_preserves_pending_frame_aim_and_damage_time() {
     );
 }
 
+/// A flip that misses its refresh must not make the next frame take its content early as well.
+#[test]
+fn frames_without_rendering_wait_for_a_late_flip_and_show_the_newest_content() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(200));
+    let interval = schedule.interval();
+    schedule.set_waits_for_flip(true);
+    damage(&mut schedule, vblank);
+    let latch = schedule.deadline(vblank).unwrap();
+    schedule.render_started(latch);
+    schedule.submitted();
+    schedule.flip_started(latch, false);
+    let missed = vblank + interval;
+    damage(&mut schedule, missed);
+    for late in [Duration::ZERO, interval / 2, interval * 3] {
+        assert_eq!(schedule.deadline(missed + late), None, "the flip is late");
+    }
+    schedule.completed(Some(missed + interval), Some(interval));
+    let next = schedule.deadline(missed + interval).unwrap();
+    let refresh = missed + interval * 2;
+    assert_eq!(
+        next,
+        refresh.saturating_sub(schedule.latch_lead()),
+        "latched as usual"
+    );
+
+    schedule.set_waits_for_flip(false);
+    schedule.render_started(next);
+    schedule.submitted();
+    schedule.flip_started(next, false);
+    damage(&mut schedule, next);
+    assert_eq!(schedule.deadline(next), Some(next + interval));
+}
+
 #[test]
 fn slow_frames_and_idle_outputs_render_at_once() {
     let (mut slow, vblank) = latched(Duration::from_millis(5));
@@ -831,4 +864,109 @@ fn missing_or_repeated_display_timestamps_do_not_block_completion() {
         assert!(schedule.can_render(Duration::from_millis(40)));
         assert_eq!(schedule.presentation, Some(Duration::from_millis(16)));
     }
+}
+
+#[test]
+fn late_arriving_commits_do_not_poison_commit_penalty_and_defer_past_missed_floor() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(50));
+    let interval = schedule.interval();
+    let initial_lead = schedule.commit_lead();
+    // Damage arrives only 400 us before vblank, well past the scheduled commit point.
+    let refresh = vblank + interval;
+    let late = refresh.saturating_sub(Duration::from_micros(400));
+    damage(&mut schedule, late);
+    schedule.render_started(late);
+    schedule.submitted();
+    schedule.flip_started(late, false);
+    // The driver misses `refresh` and flips at `refresh + interval`.
+    let presented = refresh + interval;
+    schedule.completed(Some(presented), None);
+    assert_eq!(
+        schedule.commit_lead(),
+        initial_lead,
+        "a late-arriving commit must not lengthen commit_penalty"
+    );
+    // On a later refresh, damage arriving even closer (300 us before) defers to the next
+    // refresh's latch point instead of locking out fresher frames for a whole refresh.
+    let next_refresh = presented + interval;
+    let too_late = next_refresh.saturating_sub(Duration::from_micros(300));
+    damage(&mut schedule, too_late);
+    let expected = (next_refresh + interval).saturating_sub(schedule.latch_lead());
+    assert_eq!(schedule.deadline(too_late), Some(expected));
+    assert!(!schedule.desktop_due(too_late));
+    // Damage with more margin than the missed floor still tries to make the imminent refresh.
+    let maybe_ok = next_refresh.saturating_sub(Duration::from_micros(600));
+    assert!(schedule.desktop_due(maybe_ok));
+}
+
+#[test]
+fn entering_direct_scanout_clears_composited_cost_and_latch_penalty() {
+    let (mut schedule, mut vblank) = latched(Duration::from_millis(4));
+    present_frame(&mut schedule, &mut vblank, 1);
+    assert!(schedule.latch_lead() > Duration::from_millis(5));
+    schedule.set_direct_scanout(true);
+    assert_eq!(schedule.latch_lead(), LATCH_MARGIN);
+    // Staying on direct scanout preserves direct cost samples.
+    schedule.observe_frame_cost(Duration::from_micros(100));
+    schedule.set_direct_scanout(true);
+    assert!(schedule.latch_lead() > LATCH_MARGIN);
+}
+
+#[test]
+fn realtime_scheduling_tightens_commit_and_latch_margin() {
+    let (mut schedule, _) = latched(Duration::from_micros(100));
+    let ordinary_commit = schedule.commit_lead();
+    let ordinary_latch = schedule.latch_lead();
+    schedule.set_realtime(true);
+    assert_eq!(schedule.commit_lead(), REALTIME_COMMIT_LEAD);
+    assert!(schedule.commit_lead() < ordinary_commit);
+    assert!(schedule.latch_lead() < ordinary_latch);
+    schedule.set_realtime(false);
+    assert_eq!(schedule.commit_lead(), ordinary_commit);
+    assert_eq!(schedule.latch_lead(), ordinary_latch);
+}
+
+#[test]
+fn overlapping_frames_late_latch_for_the_refresh_after_the_pending_flip() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(5200));
+    let interval = schedule.interval();
+    for _ in 0..SLOW_WAITS {
+        schedule.observe_render_wait(Duration::from_micros(5200));
+    }
+    assert!(schedule.overlapping());
+    // Pending flip committed right after `vblank` for `vblank + interval`.
+    let since = vblank + Duration::from_micros(50);
+    damage(&mut schedule, since);
+    schedule.render_started(since);
+    schedule.submitted();
+    schedule.flip_started(since, true);
+    damage(&mut schedule, since);
+    let next_refresh = vblank + interval * 2;
+    let expected = next_refresh.saturating_sub(schedule.latch_lead());
+    assert!(
+        expected > since,
+        "a 5.2 ms overlapping frame does not need to start 12 ms early"
+    );
+    assert_eq!(schedule.deadline(since), Some(expected));
+    assert!(!schedule.desktop_due(since));
+    assert!(schedule.desktop_due(expected));
+}
+
+#[test]
+fn composition_lane_switch_remeasures_composited_cost_without_touching_direct_scanout() {
+    let (mut schedule, mut vblank) = latched(Duration::from_millis(4));
+    present_frame(&mut schedule, &mut vblank, 1);
+    assert!(schedule.latch_lead() > Duration::from_millis(5));
+    schedule.composition_lane_changed();
+    assert_eq!(schedule.covered_cost, Duration::ZERO);
+    assert_eq!(schedule.cost_samples, 0);
+    assert_eq!(schedule.latch_penalty, Penalty::default());
+    // Direct scanout does not use the Vulkan composition lane, so switches leave it untouched.
+    let (mut direct, _) = latched(Duration::from_micros(100));
+    direct.set_direct_scanout(true);
+    direct.observe_frame_cost(Duration::from_micros(100));
+    let lead = direct.latch_lead();
+    direct.composition_lane_changed();
+    assert_eq!(direct.latch_lead(), lead);
+    assert_eq!(direct.cost_samples, LATCH_COSTS);
 }

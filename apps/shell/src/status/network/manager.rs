@@ -370,6 +370,7 @@ fn reading(
         access_point: access_point.map(str::to_owned),
         hotspot: hotspots.first().and_then(|hotspot| {
             Some(Running {
+                connection: hotspot.path.to_owned(),
                 device: hotspot.device?.0.to_owned(),
                 active: hotspot.connected,
             })

@@ -111,3 +111,8 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
   ```sh
   systemd-run --user --scope --quiet --collect --slice=session.slice python3 -I tests/bench/cursor_cadence.py
   ```
+- `tests/bench/steady_frames.py`: How evenly a game that draws faster than the display is shown, and how evenly it gets its input, next to GPU and CPU load. `latency-game` covers a simulated output with an unlocked frame rate while a 1000 Hz mouse moves. `late` counts refreshes that showed an older frame although a newer one had been finished in time, `age` is how old the shown content is, and `input` how long each motion took to arrive, all in milliseconds. The output refuses commits less than 0.85 ms before a refresh, as a laptop panel on amdgpu did. Repeat `--floaters PATH` to compare builds, and start it in the session slice too:
+
+  ```sh
+  systemd-run --user --scope --quiet --collect --slice=session.slice python3 tests/bench/steady_frames.py --hz 60
+  ```

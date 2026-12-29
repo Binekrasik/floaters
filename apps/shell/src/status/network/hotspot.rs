@@ -38,6 +38,8 @@ pub(crate) enum Hotspot {
 /// A hotspot `NetworkManager` runs or starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Running {
+    /// The active connection's object path, which every start has a new one of.
+    pub(super) connection: String,
     /// The device's object path.
     pub(super) device: String,
     pub(super) active: bool,
@@ -57,11 +59,10 @@ enum State {
     Off,
     Running(Running),
     /// It no longer runs, and the change that ended it hasn't been seen.
-    Ended {
-        device: String,
-    },
+    Ended(Running),
     Failed {
-        device: String,
+        /// The run that failed.
+        last: Running,
         since: Instant,
     },
 }
@@ -76,20 +77,26 @@ impl Tracker {
         now: Instant,
     ) {
         self.0 = match (running, std::mem::take(&mut self.0)) {
+            // `NetworkManager` reports a failure while it still lists the connection.
+            (Some(running), State::Failed { last, since })
+                if running.connection == last.connection =>
+            {
+                State::Failed { last, since }
+            }
             (Some(running), _) => State::Running(running),
-            (None, State::Running(Running { device, .. })) => {
-                if devices.contains_key(&device) {
-                    State::Ended { device }
+            (None, State::Running(last)) => {
+                if devices.contains_key(&last.device) {
+                    State::Ended(last)
                 } else {
-                    State::Failed { device, since: now }
+                    State::Failed { last, since: now }
                 }
             }
-            (None, State::Failed { device, since }) => {
+            (None, State::Failed { last, since }) => {
                 let blocked = devices
-                    .get(&device)
+                    .get(&last.device)
                     .is_some_and(|&state| state < DISCONNECTED);
                 if blocked || now.saturating_duration_since(since) < FAILURE_SHOWN {
-                    State::Failed { device, since }
+                    State::Failed { last, since }
                 } else {
                     State::Off
                 }
@@ -100,11 +107,10 @@ impl Tracker {
 
     /// Judges a change of `device` to `state` because of `reason`.
     pub(super) fn device_changed(&mut self, device: &str, state: u32, reason: u32, now: Instant) {
-        let (State::Running(Running { device: own, .. }) | State::Ended { device: own }) = &self.0
-        else {
+        let (State::Running(run) | State::Ended(run)) = &self.0 else {
             return;
         };
-        if own != device || (DISCONNECTED + 1..=ACTIVATED).contains(&state) {
+        if run.device != device || (DISCONNECTED + 1..=ACTIVATED).contains(&state) {
             return;
         }
         // Losing the device or failing needs no reason; just disconnecting does.
@@ -112,7 +118,7 @@ impl Tracker {
             !UNEXPLAINED.contains(&reason) || matches!(state, UNMANAGED | UNAVAILABLE | FAILED);
         self.0 = if explained && !DELIBERATE.contains(&reason) {
             State::Failed {
-                device: device.to_owned(),
+                last: run.clone(),
                 since: now,
             }
         } else {
@@ -122,7 +128,7 @@ impl Tracker {
 
     /// Gives up waiting for the change that ended the hotspot.
     pub(super) fn settle(&mut self) {
-        if matches!(self.0, State::Ended { .. }) {
+        if matches!(self.0, State::Ended(_)) {
             self.0 = State::Off;
         }
     }
@@ -130,7 +136,7 @@ impl Tracker {
     /// What to show, or `None` without a hotspot.
     pub(super) fn shown(&self) -> Option<Hotspot> {
         match &self.0 {
-            State::Off | State::Ended { .. } => None,
+            State::Off | State::Ended(_) => None,
             State::Running(Running { active: true, .. }) => Some(Hotspot::Active),
             State::Running(_) => Some(Hotspot::Starting),
             State::Failed { .. } => Some(Hotspot::Failed),
@@ -143,7 +149,7 @@ impl Tracker {
             State::Failed { since, .. } => {
                 Some(since + FAILURE_SHOWN).filter(|&expires| expires > now)
             }
-            State::Off | State::Running(_) | State::Ended { .. } => None,
+            State::Off | State::Running(_) | State::Ended(_) => None,
         }
     }
 }
@@ -159,6 +165,7 @@ mod tests {
 
     fn running(active: bool) -> Running {
         Running {
+            connection: "/active/1".to_owned(),
             device: DEVICE.to_owned(),
             active,
         }
@@ -251,7 +258,24 @@ mod tests {
         assert_eq!(tracker.shown(), Some(Hotspot::Active));
         tracker.read(None, &HashMap::new(), now);
         assert_eq!(tracker.shown(), Some(Hotspot::Failed), "unplugged");
-        tracker.read(Some(running(false)), &devices(50), now);
+        let again = Running {
+            connection: "/active/2".to_owned(),
+            ..running(false)
+        };
+        tracker.read(Some(again), &devices(50), now);
         assert_eq!(tracker.shown(), Some(Hotspot::Starting));
+    }
+
+    #[test]
+    fn a_failed_hotspot_that_is_still_listed_is_not_a_new_one() {
+        let now = Instant::now();
+        let mut tracker = Tracker::default();
+        tracker.read(Some(running(false)), &devices(50), now);
+        tracker.device_changed(DEVICE, FAILED, SHARED_START_FAILED, now);
+        for listed in [Some(running(false)), None] {
+            tracker.read(listed, &devices(DISCONNECTED), now);
+            tracker.settle();
+            assert_eq!(tracker.shown(), Some(Hotspot::Failed));
+        }
     }
 }

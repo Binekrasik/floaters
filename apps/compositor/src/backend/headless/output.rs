@@ -308,7 +308,10 @@ impl HeadlessOutput {
             let held = LONGEST_REFRESH.saturating_mul(u32::try_from(held).unwrap_or(u32::MAX));
             return Some(requested.max(self.next_vblank.saturating_add(held)));
         }
-        let late = requested.saturating_sub(self.next_vblank).as_nanos();
+        let late = requested
+            .saturating_add(self.spec.commit_deadline)
+            .saturating_sub(self.next_vblank)
+            .as_nanos();
         let late = u32::try_from(late.div_ceil(self.refresh_interval.as_nanos())).ok()?;
         Some(
             self.next_vblank
@@ -737,6 +740,8 @@ impl HeadlessOutput {
             (states, sync, empty)
         };
         self.direct = direct;
+        self.schedule.set_direct_scanout(self.direct.is_some());
+        self.schedule.set_waits_for_flip(self.direct.is_some());
         let submitted = Instant::now();
         update_surface_outputs(&surfaces, &self.output, &states);
         let mut feedback = OutputPresentationFeedback::new(&self.output);
