@@ -970,3 +970,63 @@ fn composition_lane_switch_remeasures_composited_cost_without_touching_direct_sc
     assert_eq!(direct.latch_lead(), lead);
     assert_eq!(direct.cost_samples, LATCH_COSTS);
 }
+
+#[test]
+fn late_woken_scheduled_cursor_commit_lengthens_commit_penalty() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(100));
+    schedule.set_cursor_plane(true);
+    let interval = schedule.interval();
+    let initial_lead = schedule.commit_lead();
+    // Cursor motion arrived right after `vblank`, well before the scheduled commit point.
+    schedule.cursor_dirty_at = Some(vblank + Duration::from_micros(100));
+    schedule.request_cursor();
+    let refresh = vblank + interval;
+    // Event loop woke 1 ms late (only 400 us before vblank, past COMMIT_AIM_TOLERANCE).
+    let late_wake = refresh.saturating_sub(Duration::from_micros(400));
+    assert!(schedule.cursor_due(late_wake));
+    schedule.cursor_submitted();
+    schedule.flip_started(late_wake, false);
+    schedule.completed(Some(refresh + interval), None);
+    assert!(
+        schedule.commit_lead() > initial_lead,
+        "a scheduled cursor commit that woke late and missed must grow commit_penalty"
+    );
+}
+
+#[test]
+fn late_arriving_cursor_motion_defers_past_missed_floor_without_poisoning_penalty() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(100));
+    schedule.set_cursor_plane(true);
+    let interval = schedule.interval();
+    let initial_lead = schedule.commit_lead();
+    let refresh = vblank + interval;
+    // Cursor motion arrives only 400 us before vblank, after the scheduled commit point.
+    let late = refresh.saturating_sub(Duration::from_micros(400));
+    schedule.cursor_dirty_at = Some(late);
+    schedule.request_cursor();
+    assert!(schedule.cursor_due(late));
+    schedule.cursor_submitted();
+    schedule.flip_started(late, false);
+    let presented = refresh + interval;
+    schedule.completed(Some(presented), None);
+    assert_eq!(
+        schedule.commit_lead(),
+        initial_lead,
+        "late-arriving cursor motion must not lengthen commit_penalty"
+    );
+    // On a later refresh, late-arriving cursor motion inside the observed miss floor defers to
+    // the following refresh's commit point instead of locking out fresher positions for two refreshes.
+    let next_refresh = presented + interval;
+    let too_late = next_refresh.saturating_sub(Duration::from_micros(300));
+    schedule.cursor_dirty_at = Some(too_late);
+    schedule.request_cursor();
+    let expected = (next_refresh + interval).saturating_sub(schedule.commit_lead());
+    assert_eq!(schedule.deadline(too_late), Some(expected));
+    assert!(!schedule.cursor_due(too_late));
+    // Motion arriving earlier than the observed miss floor still tries to make this refresh.
+    let maybe_ok = next_refresh.saturating_sub(Duration::from_micros(600));
+    schedule.cursor_updated();
+    schedule.cursor_dirty_at = Some(maybe_ok);
+    schedule.request_cursor();
+    assert!(schedule.cursor_due(maybe_ok));
+}

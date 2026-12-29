@@ -52,6 +52,27 @@ const DISPATCH_BUDGET: Duration = if cfg!(test) {
     Duration::from_micros(300)
 };
 
+/// How early before a presentation deadline the event loop wakes once so the CPU can finish
+/// exiting deep idle states (C3/PC6, whose exit latency can exceed 1 ms even under real-time
+/// scheduling).
+pub(crate) const DEADLINE_PREWAKE: Duration = Duration::from_micros(2500);
+/// Longest sleep while approaching an imminent presentation deadline, staying below deep
+/// C-state latencies so the final wakeup lands within ~100 µs without busy-waiting.
+const DEADLINE_APPROACH_STEP: Duration = Duration::from_micros(200);
+
+/// How long the event loop should sleep toward a presentation deadline `remaining` away.
+///
+/// Sleeps longer than [`DEADLINE_PREWAKE`] wake once early to pull the CPU out of deep package
+/// idle states on an idle desktop, and the final approach uses short sleeps of at most
+/// [`DEADLINE_APPROACH_STEP`] so the cpuidle governor stays in shallow states.
+pub(crate) fn sleep_until_deadline(remaining: Duration) -> Duration {
+    if remaining > DEADLINE_PREWAKE {
+        remaining.saturating_sub(DEADLINE_PREWAKE)
+    } else {
+        remaining.min(DEADLINE_APPROACH_STEP)
+    }
+}
+
 pub(crate) fn watch_sync(
     handle: &LoopHandle<'static, State>,
     sync: &smithay::backend::renderer::sync::SyncPoint,
@@ -260,7 +281,7 @@ fn run_native_loop(
             && let Some(wait) = state.time_to_next_deadline()
             && !wait.is_zero()
         {
-            timeout = Some(wait);
+            timeout = Some(sleep_until_deadline(wait));
             continue;
         }
         // Input went out as it was dispatched; this covers whoever else heard of the events.
@@ -309,19 +330,19 @@ fn run_native_loop(
         } else if state.is_window_operation_active()
             && let Some(token) = &state.native_input_token
             && let Some(deadline) = deadline
-            && deadline > now.saturating_add(Duration::from_micros(600))
+            && deadline > now.saturating_add(DEADLINE_PREWAKE)
         {
             if state.handle.disable(token).is_ok() {
                 input_paused = true;
                 let wake_at = deadline
-                    .saturating_sub(Duration::from_micros(400))
+                    .saturating_sub(DEADLINE_PREWAKE)
                     .min(now.saturating_add(Duration::from_millis(2)));
                 Some(wake_at.saturating_sub(now))
             } else {
-                Some(deadline.saturating_sub(now))
+                Some(sleep_until_deadline(deadline.saturating_sub(now)))
             }
         } else {
-            deadline.map(|deadline| deadline.saturating_sub(now))
+            deadline.map(|deadline| sleep_until_deadline(deadline.saturating_sub(now)))
         };
     }
     Ok(())
@@ -800,5 +821,26 @@ mod dispatch_tests {
             (1, false)
         );
         Ok(())
+    }
+
+    #[test]
+    fn sleep_until_deadline_prewakes_before_deep_idle_and_steps_into_imminent_deadlines() {
+        assert_eq!(sleep_until_deadline(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            sleep_until_deadline(Duration::from_micros(150)),
+            Duration::from_micros(150)
+        );
+        assert_eq!(
+            sleep_until_deadline(Duration::from_micros(1500)),
+            DEADLINE_APPROACH_STEP
+        );
+        assert_eq!(
+            sleep_until_deadline(DEADLINE_PREWAKE),
+            DEADLINE_APPROACH_STEP
+        );
+        assert_eq!(
+            sleep_until_deadline(Duration::from_millis(15)),
+            Duration::from_millis(15).saturating_sub(DEADLINE_PREWAKE)
+        );
     }
 }

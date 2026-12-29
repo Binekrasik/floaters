@@ -17,6 +17,7 @@ use crate::{
         latency::{Diagnostics, Metric},
         scheduling::{Schedule, admission_order},
     },
+    runtime::{DEADLINE_PREWAKE, sleep_until_deadline},
     scene::Scene,
     state::{State, client_data},
 };
@@ -449,8 +450,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         )
         .map_err(|error| error.error)
         .context("register headless Wayland readiness")?;
-    let cpu_priority =
-        crate::runtime::cpu_priority::schedule_event_loop(&handle, options.realtime);
+    let cpu_priority = crate::runtime::cpu_priority::schedule_event_loop(&handle, options.realtime);
 
     let mut timeout = Some(Duration::ZERO);
     let mut clients_pending = false;
@@ -493,7 +493,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             && let Some(wait) = state.time_to_next_deadline()
             && !wait.is_zero()
         {
-            timeout = Some(wait);
+            timeout = Some(sleep_until_deadline(wait));
             continue;
         }
         // Input went out as it was dispatched; this covers whoever else heard of the events.
@@ -546,18 +546,18 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             && let Some(headless) = &state.headless
             && !headless.input_clients.is_empty()
             && let Some(deadline) = deadline
-            && deadline > now.saturating_add(Duration::from_micros(600))
+            && deadline > now.saturating_add(DEADLINE_PREWAKE)
         {
             for client in &headless.input_clients {
                 let _ = state.handle.disable(&client.token);
             }
             input_paused = true;
             let wake_at = deadline
-                .saturating_sub(Duration::from_micros(400))
+                .saturating_sub(DEADLINE_PREWAKE)
                 .min(now.saturating_add(Duration::from_millis(2)));
             Some(wake_at.saturating_sub(now))
         } else {
-            deadline.map(|deadline| deadline.saturating_sub(now))
+            deadline.map(|deadline| sleep_until_deadline(deadline.saturating_sub(now)))
         };
     }
     Ok(())

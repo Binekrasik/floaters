@@ -55,8 +55,10 @@ pub(crate) struct PreparedState {
 
 enum Presentation {
     Desktop(DesktopFrame),
-    /// Only a new cursor position or image.
-    Cursor,
+    /// Only a new cursor position or image, with when cursor dirtiness first arrived.
+    Cursor {
+        dirty_at: Option<Duration>,
+    },
 }
 
 /// Extra lead after misses, which shrinks again after sustained runs of flips on time.
@@ -178,6 +180,8 @@ pub(crate) struct Schedule {
     /// performance overlay set nothing.
     damaged_at: Option<Duration>,
     cursor_dirty: bool,
+    /// When the current pending cursor update first arrived.
+    cursor_dirty_at: Option<Duration>,
     hardware_cursor: bool,
     /// Whether the display refreshes when a flip arrives rather than at fixed times.
     variable_refresh: bool,
@@ -213,6 +217,7 @@ impl Default for Schedule {
             commit_penalty: Penalty::default(),
             damaged_at: None,
             cursor_dirty: false,
+            cursor_dirty_at: None,
             hardware_cursor: false,
             variable_refresh: false,
             waits_for_flip: false,
@@ -265,6 +270,9 @@ impl Schedule {
         self.request();
     }
     pub(crate) fn request_cursor(&mut self) {
+        if !self.cursor_dirty && self.cursor_dirty_at.is_none() {
+            self.cursor_dirty_at = Some(monotonic_now());
+        }
         self.cursor_dirty = true;
         if !self.hardware_cursor {
             self.request();
@@ -367,10 +375,12 @@ impl Schedule {
     }
     pub(crate) fn cursor_updated(&mut self) {
         self.cursor_dirty = false;
+        self.cursor_dirty_at = None;
     }
     pub(crate) fn cursor_submitted(&mut self) {
         self.cursor_dirty = false;
-        self.pending = Some(Presentation::Cursor);
+        let dirty_at = self.cursor_dirty_at.take();
+        self.pending = Some(Presentation::Cursor { dirty_at });
     }
     pub(crate) fn wait_for_capacity(&mut self) {
         self.capacity_blocked = true;
@@ -605,7 +615,21 @@ impl Schedule {
         }) {
             return None;
         }
-        Some(self.commit_at(now))
+        let commit = self.commit_at(now);
+        if !self.variable_refresh
+            && !self.missed_commit_lead.is_zero()
+            && commit <= now
+            && let Some(refresh) = self.target(now)
+            && refresh.saturating_sub(now) < self.missed_commit_lead
+            && self
+                .cursor_dirty_at
+                .is_some_and(|at| at > commit && at <= now)
+        {
+            let next = refresh.saturating_add(self.interval);
+            let lead = self.commit_lead().max(self.overlap_lead(now));
+            return Some(next.saturating_sub(lead));
+        }
+        Some(commit)
     }
     fn requested_deadline(&self, now: Duration) -> Option<Duration> {
         self.desktop_deadline(now)
@@ -642,6 +666,7 @@ impl Schedule {
             self.pending = Some(Presentation::Desktop(prepared.frame));
         }
         self.cursor_dirty = false;
+        self.cursor_dirty_at = None;
     }
     /// Starts a desktop frame at `now`. A frame rendered while no flip is pending aims for
     /// the next refresh, and an overlap-latched frame aims for the refresh after the pending
@@ -691,8 +716,13 @@ impl Schedule {
         self.late_commit = None;
         if !fenced && let Some(refresh) = refresh {
             let remaining = refresh.saturating_sub(now);
+            let scheduled_at = refresh.saturating_sub(self.commit_lead());
             let scheduled_floor = self.commit_lead().saturating_sub(COMMIT_AIM_TOLERANCE);
-            if remaining >= scheduled_floor {
+            let scheduled_cursor = matches!(
+                self.pending,
+                Some(Presentation::Cursor { dirty_at: Some(at) }) if at <= scheduled_at
+            );
+            if remaining >= scheduled_floor || scheduled_cursor {
                 self.commit_aim = Some(refresh);
             } else {
                 self.late_commit = Some((refresh, remaining));
@@ -715,6 +745,7 @@ impl Schedule {
     }
     pub(crate) fn empty(&mut self, now: Duration) {
         self.cursor_dirty = false;
+        self.cursor_dirty_at = None;
         if let Some(token) = self.scheduler.begin_frame() {
             self.scheduler.complete(token);
         }
@@ -740,7 +771,7 @@ impl Schedule {
         let late_commit = self.late_commit.take();
         let desktop = match self.pending.take() {
             Some(Presentation::Desktop(frame)) => Some(frame),
-            Some(Presentation::Cursor) | None => None,
+            Some(Presentation::Cursor { .. }) | None => None,
         };
         let previous = self.desktop_presentation;
         let mut frame_time = None;
@@ -809,6 +840,7 @@ impl Schedule {
         self.direct_scanout = false;
         self.hardware_cursor = false;
         self.cursor_dirty = true;
+        self.cursor_dirty_at = None;
         self.pending = None;
         self.cancel_render();
         self.damaged_at = None;
@@ -829,6 +861,7 @@ impl Schedule {
         self.retry = Duration::ZERO;
         self.capacity_blocked = false;
         self.cursor_dirty = true;
+        self.cursor_dirty_at = None;
         self.request();
     }
 }
