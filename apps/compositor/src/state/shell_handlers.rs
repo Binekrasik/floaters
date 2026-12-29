@@ -44,7 +44,7 @@ impl XdgShellHandler for State {
             .windows
             .len()
             .saturating_add(self.pending_windows.len())
-            >= 512
+            >= super::MAX_OPEN_WINDOWS
         {
             surface.send_close();
             return;

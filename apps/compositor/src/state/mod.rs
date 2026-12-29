@@ -56,6 +56,9 @@ use std::{
 pub(crate) use timing::DeferredAcquire;
 pub(crate) use windows::window_constraints;
 
+/// The most windows open at once. Any above it are asked to close instead of being shown.
+pub(crate) const MAX_OPEN_WINDOWS: usize = 1024;
+
 pub(crate) struct ManagedWindow {
     pub(crate) id: WindowId,
     pub(crate) external_id: u64,
@@ -376,7 +379,7 @@ impl State {
             pointer_location: (0.0, 0.0).into(),
             pointer_buttons: std::collections::BTreeSet::new(),
             pointer_constraint: None,
-            policy: WindowManager::new(512),
+            policy: WindowManager::new(MAX_OPEN_WINDOWS),
             windows: std::collections::HashMap::new(),
             output_scenes: Vec::new(),
             animations: crate::animation::Animations::default(),

@@ -637,7 +637,9 @@ impl XwmHandler for State {
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if self.windows.len() + self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
+        if self.windows.len() + self.xwayland.pending.len() + self.xwayland.popups.len()
+            >= crate::state::MAX_OPEN_WINDOWS
+        {
             if let Err(error) = window.close() {
                 tracing::debug!(?error, "reject X11 window above limit");
             }
@@ -664,7 +666,9 @@ impl XwmHandler for State {
         {
             return;
         }
-        if self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
+        if self.xwayland.pending.len() + self.xwayland.popups.len()
+            >= crate::state::MAX_OPEN_WINDOWS
+        {
             return;
         }
         if !self.xwayland.pending.contains(&window) {
