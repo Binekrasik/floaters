@@ -1,11 +1,12 @@
 //! The overview's render elements.
 //!
 //! Windows on their cards aren't drawn here: the scene draws them as always, at the place
-//! [`Overview::place`] gives. This adds what is behind them: the workspace strip, and
-//! the cards with their headers. Both blur the desktop behind them. A strip that stays up while the
-//! overview closes goes in front of the windows instead. So does a workspace that is carried.
+//! [`Overview::place`] gives. This adds the cards with their headers behind them, and in front of
+//! them the workspace strip and a workspace that is carried. The cards and the strip blur what is
+//! behind them.
 use super::{
-    HEADER_HEIGHT, Hit, Landing, Overview,
+    HEADER_HEIGHT, Hit, LEGIBLE_ZOOM, Landing, Overview,
+    covered::Covered,
     hand::Pose,
     layout::{LABEL_HEIGHT, Slot, Strip, between},
     material::{Area, Material},
@@ -13,7 +14,6 @@ use super::{
 };
 use crate::{
     animation::{MotionElement, VisualRect, WorkspaceSlide},
-    config::schema::Scale,
     outputs::layout::ScenePlacement,
     overlays::switcher::thumbnail::{RoundedClip, RoundedPreview},
     protocols::layers::Layer,
@@ -29,14 +29,17 @@ use crate::{
 };
 use floaters_core::{OutputId, Rect, WindowId, WindowManager, WorkspaceId};
 use floaters_ui::acrylic::DARK_EDGE;
-use floaters_vulkan::{BlurSettings, VulkanRenderer, VulkanTexture};
+use floaters_vulkan::{BlurSettings, MAX_BACKDROPS, VulkanRenderer, VulkanTexture};
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::element::{
-            Element, Id, Kind,
-            solid::{SolidColorBuffer, SolidColorRenderElement},
-            texture::{TextureBuffer, TextureRenderElement},
+        renderer::{
+            ImportMem as _,
+            element::{
+                Element, Id, Kind,
+                solid::{SolidColorBuffer, SolidColorRenderElement},
+                texture::{TextureBuffer, TextureRenderElement},
+            },
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -56,6 +59,17 @@ const CARD_RADIUS: f32 = 10.0;
 const MINIATURE_RADIUS: f32 = 6.0;
 /// Width of the outline around the selected card and the current workspace.
 const OUTLINE: f32 = 2.0;
+
+/// With more cards than this, none blurs what is behind it: cards that small hardly show it, and
+/// the renderer accepts only so many backdrops. Leaves some for the strip, panels and prompts.
+const MAX_BLURRED_CARDS: usize = MAX_BACKDROPS - 8;
+
+/// Headers painted in one frame at most, as text takes a while. Others wait for the next frames, or
+/// show stretched until then when only their size changed.
+const HEADERS_PER_FRAME: usize = 10;
+
+/// Windows that a miniature shows at most, the ones in front. It is too small to tell more apart.
+const MINIATURE_WINDOWS: usize = 64;
 
 /// Everything on the desktop that the overview shows on one output.
 pub(crate) struct View<'a> {
@@ -105,6 +119,29 @@ impl View<'_> {
         })
         .size
     }
+
+    /// How to paint a picture `size` logical pixels large that is shown magnified by `zoom`.
+    fn resolution(&self, size: (f64, f64), zoom: f64) -> Resolution {
+        Resolution {
+            size: self.size((size.0 * zoom, size.1 * zoom)),
+            scale: self.placement.scale.factor() * zoom,
+        }
+    }
+
+    /// How to paint a picture that takes `size` physical pixels.
+    fn unscaled(&self, size: Size<i32, Physical>) -> Resolution {
+        Resolution {
+            size,
+            scale: self.placement.scale.factor(),
+        }
+    }
+}
+
+/// The physical size a picture is painted at, and the pixels to each of its logical ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Resolution {
+    size: Size<i32, Physical>,
+    scale: f64,
 }
 
 /// Elements front to back, with the surfaces they show and the
@@ -115,8 +152,10 @@ type Layered = (Vec<SceneElement>, Vec<WlSurface>, Vec<SurfaceBuffer>);
 #[derive(Default)]
 pub(crate) struct Layers {
     /// What is behind the windows and in front of the desktop.
-    pub(crate) behind: Layered,
-    /// The workspace in hand, which is in front of the windows too.
+    pub(crate) cards: Vec<SceneElement>,
+    /// The workspace strip, which is in front of the windows.
+    pub(crate) strip: Layered,
+    /// The workspace in hand, which is in front of the strip.
     pub(crate) in_hand: Layered,
 }
 
@@ -159,13 +198,9 @@ enum Picture {
     Current {
         outline: Rgba,
     },
-    Pointed {
-        /// The color of the outline while a window can be dropped there.
-        drop: Option<Rgba>,
-    },
+    Pointed,
     Button {
         pointed: bool,
-        drop: Option<Rgba>,
     },
     Carried,
 }
@@ -180,9 +215,15 @@ impl PartialEq for Icon {
 
 struct Painted {
     picture: Picture,
-    size: Size<i32, Physical>,
-    scale: Scale,
+    resolution: Resolution,
     texture: TextureBuffer<VulkanTexture>,
+}
+
+/// The outline of a card, which all cards that look the same share.
+struct SharedOutline {
+    picture: Picture,
+    resolution: Resolution,
+    texture: VulkanTexture,
 }
 
 /// What an element of a miniature belongs to.
@@ -197,6 +238,11 @@ enum Owner {
 #[derive(Default)]
 struct OutputVisuals {
     pictures: HashMap<Part, Painted>,
+    outlines: Vec<SharedOutline>,
+    /// Headers that this frame may still paint.
+    headers_left: usize,
+    /// Whether some had to wait for the next one.
+    headers_wait: bool,
     /// Parts the last frame drew; the others' textures are dropped.
     drawn: HashSet<Part>,
     /// Miniatures show the same surfaces as the desktop, so their elements need their own IDs,
@@ -282,14 +328,14 @@ fn paint(picture: &Picture, pixels: Size<i32, Physical>, painter: &mut Painter, 
                     .border(OUTLINE, *outline),
             );
         }
-        Picture::Pointed { drop } => scene.quad(target(all, theme.selected, *drop)),
-        Picture::Button { pointed, drop } => {
+        Picture::Pointed => scene.quad(target(all, theme.selected)),
+        Picture::Button { pointed } => {
             let fill = if *pointed {
                 theme.selected
             } else {
                 theme.hover
             };
-            scene.quad(target(all, fill, *drop));
+            scene.quad(target(all, fill));
             painter.glyph(scene, Glyph::Plus, all, theme.text_primary);
         }
         Picture::Carried => scene.quad(
@@ -300,18 +346,37 @@ fn paint(picture: &Picture, pixels: Size<i32, Physical>, painter: &mut Painter, 
     }
 }
 
-/// The highlight of a miniature or the button, outlined in `drop`.
-fn target(all: Bounds, fill: Rgba, drop: Option<Rgba>) -> Quad {
-    let quad = Quad::filled(all, fill).rounded(MINIATURE_RADIUS);
-    match drop {
-        Some(color) => quad.border(OUTLINE, color),
-        None => quad,
-    }
+/// Paints `picture` and hands it to the GPU.
+fn upload(
+    renderer: &mut VulkanRenderer,
+    picture: &Picture,
+    resolution: Resolution,
+) -> Option<VulkanTexture> {
+    let pixels = pixels_of(picture, resolution)?;
+    let size = (resolution.size.w, resolution.size.h).into();
+    renderer
+        .import_memory(&pixels, Fourcc::Argb8888, size, false)
+        .inspect_err(|error| tracing::warn!(?error, "upload a picture of the overview"))
+        .ok()
+}
+
+/// The highlight of a miniature or the button.
+fn target(all: Bounds, fill: Rgba) -> Quad {
+    Quad::filled(all, fill).rounded(MINIATURE_RADIUS)
+}
+
+/// Paints `picture` and returns its pixels.
+fn pixels_of(picture: &Picture, Resolution { size, scale }: Resolution) -> Option<Vec<u8>> {
+    let pixels = (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?);
+    Some(title_bar::paint_pixels(pixels, scale, |painter, scene| {
+        paint(picture, size, painter, scene);
+    }))
 }
 
 impl OutputVisuals {
     /// Covers `region` of the output with the material at `opacity`, over the blurred desktop.
-    /// `region` and `radius` are in physical pixels.
+    /// `region` and `radius` are in physical pixels. Without `blur` the desktop shows through as
+    /// it is.
     #[expect(
         clippy::too_many_arguments,
         reason = "one area of the material and the lists it is added to"
@@ -319,7 +384,7 @@ impl OutputVisuals {
     fn push_material(
         &mut self,
         renderer: &mut VulkanRenderer,
-        view: &View<'_>,
+        blur: Option<BlurSettings>,
         backdrops: &mut Backdrops,
         area: Area,
         region: Rectangle<i32, Physical>,
@@ -334,7 +399,7 @@ impl OutputVisuals {
             Area::Card(id) => BackdropKey::OverviewCard(id),
             Area::Strip => BackdropKey::OverviewStrip,
         };
-        if let Some(settings) = view.blur {
+        if let Some(settings) = blur {
             elements.extend(
                 backdrops
                     .element_in_pixels(key, region, radius, settings, opacity)
@@ -359,7 +424,7 @@ impl OutputVisuals {
         elements.push(in_pixels(edge));
         self.push_material(
             renderer,
-            view,
+            view.blur,
             backdrops,
             Area::Strip,
             area,
@@ -369,55 +434,37 @@ impl OutputVisuals {
         );
     }
 
-    /// `picture` stretched over `place` at `opacity`, drawn again only when it, its scale or
-    /// `size`, the physical size to draw it for, changed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one picture's content and where and how it shows"
-    )]
+    /// `picture` stretched over `place` at `opacity`, painted again only when it or `resolution`,
+    /// which it is painted for, changed.
     fn picture(
         &mut self,
         renderer: &mut VulkanRenderer,
-        view: &View<'_>,
         part: Part,
         picture: Picture,
         place: Rectangle<i32, Physical>,
-        size: Size<i32, Physical>,
+        resolution: Resolution,
         opacity: f64,
     ) -> Option<SceneElement> {
-        let scale = view.placement.scale;
-        let current = self.pictures.get(&part).is_some_and(|painted| {
-            painted.picture == picture && painted.size == size && painted.scale == scale
-        });
-        if !current {
-            let pixels = (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?);
-            let data = title_bar::paint_pixels(pixels, scale.factor(), |painter, scene| {
-                paint(&picture, size, painter, scene);
-            });
-            match TextureBuffer::from_memory(
-                renderer,
-                &data,
-                Fourcc::Argb8888,
-                (size.w, size.h),
-                false,
-                1,
-                Transform::Normal,
-                None,
-            ) {
-                Ok(texture) => {
-                    let painted = Painted {
-                        picture,
-                        size,
-                        scale,
-                        texture,
-                    };
-                    self.pictures.insert(part, painted);
-                }
-                Err(error) => {
-                    tracing::warn!(?error, "upload a picture of the overview");
-                    return None;
-                }
-            }
+        let known = self.pictures.get(&part);
+        let same = known.is_some_and(|painted| painted.picture == picture);
+        let current = same && known.is_some_and(|painted| painted.resolution == resolution);
+        let waits = !current
+            && (same || known.is_none())
+            && matches!(part, Part::Header(_))
+            && !self.may_paint_header();
+        if !current && !waits {
+            let texture = match &picture {
+                Picture::Card { .. } => self.shared_outline(renderer, &picture, resolution)?,
+                _ => upload(renderer, &picture, resolution)?,
+            };
+            let texture =
+                TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+            let painted = Painted {
+                picture,
+                resolution,
+                texture,
+            };
+            self.pictures.insert(part, painted);
         }
         self.drawn.insert(part);
         let painted = self.pictures.get(&part)?;
@@ -428,12 +475,43 @@ impl OutputVisuals {
             &painted.texture,
             Some(opacity),
             Some(Rectangle::from_size(
-                (f64::from(size.w), f64::from(size.h)).into(),
+                painted.resolution.size.to_f64().to_logical(1.0),
             )),
             Some((place.size.w, place.size.h).into()),
             Kind::Unspecified,
         );
         Some(in_pixels(shown.into()))
+    }
+
+    /// Counts one more header that this frame paints, or returns `false` when it painted enough.
+    fn may_paint_header(&mut self) -> bool {
+        let left = self.headers_left.checked_sub(1);
+        self.headers_wait |= left.is_none();
+        self.headers_left = left.unwrap_or(0);
+        left.is_some()
+    }
+
+    /// The outline `picture` for all cards that look like that.
+    fn shared_outline(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        picture: &Picture,
+        resolution: Resolution,
+    ) -> Option<VulkanTexture> {
+        let known = self
+            .outlines
+            .iter()
+            .find(|outline| outline.resolution == resolution && outline.picture == *picture);
+        if let Some(outline) = known {
+            return Some(outline.texture.clone());
+        }
+        let texture = upload(renderer, picture, resolution)?;
+        self.outlines.push(SharedOutline {
+            picture: picture.clone(),
+            resolution,
+            texture: texture.clone(),
+        });
+        Some(texture)
     }
 
     /// The name below the miniature at `card` of a workspace with its place in the row.
@@ -454,11 +532,10 @@ impl OutputVisuals {
         };
         self.picture(
             renderer,
-            view,
             Part::Label(workspace),
             Picture::Label { number },
             view.pixels(place),
-            view.size((width, LABEL_HEIGHT)),
+            view.resolution((width, LABEL_HEIGHT), 1.0),
             opacity,
         )
     }
@@ -533,11 +610,14 @@ fn scaled_into(card: VisualRect, from: Rect, rect: Rect) -> VisualRect {
 struct ShownCard {
     window: WindowId,
     slot: Slot,
-    /// The slot it glides to, whose size its pictures are drawn for.
+    /// The slot it glides to, whose size its pictures are painted for.
     settled: Slot,
-    /// From its slot to where a press, a hand and the sliding workspaces put it.
+    /// From its slot on the plane to where the view, a press and the sliding workspaces put it.
     pose: Pose,
-    opacity: f64,
+    /// The magnification that its pictures are painted for.
+    painted: f64,
+    /// Whether it is large enough for its header.
+    legible: bool,
 }
 
 impl Overview {
@@ -551,6 +631,8 @@ impl Overview {
         let mut layers = Layers::default();
         self.with_visuals(view.output, |overview, visuals| {
             visuals.drawn.clear();
+            visuals.headers_left = HEADERS_PER_FRAME;
+            visuals.headers_wait = false;
             let carried = overview.carried_miniature(view.now);
             overview.push_strip(
                 renderer,
@@ -563,11 +645,18 @@ impl Overview {
             if let Some(carried) = &carried {
                 push_carried(renderer, visuals, view, carried, &mut layers.in_hand);
             }
-            overview.push_cards(renderer, visuals, view, backdrops, &mut layers.behind.0);
+            overview.push_cards(renderer, visuals, view, backdrops, &mut layers.cards);
             let OutputVisuals {
                 pictures, drawn, ..
             } = visuals;
             pictures.retain(|part, _| drawn.contains(part));
+            // Only what a card in view was painted with last.
+            visuals.outlines.retain(|outline| {
+                visuals
+                    .pictures
+                    .values()
+                    .any(|painted| painted.picture == outline.picture)
+            });
             visuals.miniature_ids = std::mem::take(&mut visuals.next_miniature_ids);
         });
         layers
@@ -580,12 +669,19 @@ impl Overview {
         self.visuals.outputs.insert(output, visuals);
     }
 
-    /// The cards of `view`'s output whose workspace is in view.
+    /// Whether pictures of the last frame are still to be painted, or painted sharper.
+    pub(super) fn has_waiting_pictures(&self) -> bool {
+        self.visuals
+            .outputs
+            .values()
+            .any(|visuals| visuals.headers_wait)
+    }
+
+    /// The cards that are in view on `view`'s output.
     fn shown_cards(&self, view: &View<'_>) -> Vec<ShownCard> {
-        let width = view
-            .policy
-            .output_bounds(view.output)
-            .map_or(0.0, |bounds| f64::from(bounds.width()));
+        let Some(bounds) = view.policy.output_bounds(view.output) else {
+            return Vec::new();
+        };
         self.order
             .iter()
             .filter_map(|id| {
@@ -593,21 +689,21 @@ impl Overview {
                 if card.output != view.output {
                     return None;
                 }
-                let shift = view.slide.displacement(card.workspace, view.now)? * width;
+                let displacement = view.slide.displacement(card.workspace, view.now)?;
+                let canvas = self.canvas_of(card)?;
+                let pose = self
+                    .pose(*id, card, view.now)?
+                    .shifted(displacement * f64::from(bounds.width()));
                 let slot = card.slot(view.now);
-                let lift = self
-                    .hand
-                    .filter(|_| self.in_hand() == Some(*id))
-                    .map_or(0.0, |hand| hand.lift(view.now));
-                Some(ShownCard {
+                overlap(pose.apply(slot.frame), bounds.into()).then_some(ShownCard {
                     window: *id,
                     slot,
                     settled: card.slot,
-                    pose: self.pose(*id, slot.frame, view.now).shifted(shift),
-                    opacity: self.progress(view.now) * (1.0 - lift),
+                    pose,
+                    painted: canvas.painted(),
+                    legible: canvas.zoom(view.now) >= LEGIBLE_ZOOM,
                 })
             })
-            .filter(|card| card.opacity > 0.0)
             .collect()
     }
 
@@ -621,7 +717,10 @@ impl Overview {
         backdrops: &mut Backdrops,
         elements: &mut Vec<SceneElement>,
     ) {
-        for card in self.shown_cards(view) {
+        let progress = self.progress(view.now);
+        let cards = self.shown_cards(view);
+        let blur = view.blur.filter(|_| cards.len() <= MAX_BLURRED_CARDS);
+        for card in cards {
             let id = card.window;
             let Some(managed) = view.windows.get(&id) else {
                 continue;
@@ -631,21 +730,28 @@ impl Overview {
                 Some(Hit::Window(pointed)) if pointed == id => Some(false),
                 _ => None,
             };
-            let header = Picture::Header {
-                title: managed.surface.metadata().0,
-                icon: crate::scene::title_bar_icon(managed).map(Icon),
-                close,
-            };
-            // Drawn at their final size, so moving cards don't draw their text every frame.
-            elements.extend(visuals.picture(
-                renderer,
-                view,
-                Part::Header(id),
-                header,
-                view.pixels(card.pose.apply(card.slot.header())),
-                view.size((card.settled.header().w, HEADER_HEIGHT)),
-                card.opacity,
-            ));
+            // Of a card in hand only the window is left.
+            let lift = self
+                .hand
+                .filter(|_| self.in_hand() == Some(id))
+                .map_or(0.0, |hand| hand.lift(view.now));
+            let shown = progress * (1.0 - lift);
+            if card.legible {
+                let header = Picture::Header {
+                    title: managed.surface.metadata().0,
+                    icon: crate::scene::title_bar_icon(managed).map(Icon),
+                    close,
+                };
+                // Painted at their final size, so moving cards don't paint their text every frame.
+                elements.extend(visuals.picture(
+                    renderer,
+                    Part::Header(id),
+                    header,
+                    view.pixels(card.pose.apply(card.slot.header())),
+                    view.resolution((card.settled.header().w, HEADER_HEIGHT), card.painted),
+                    shown,
+                ));
+            }
             let outline = Picture::Card {
                 selected: (self.selected == Some(id)).then_some(self.accent.0),
                 pointed: close.is_some(),
@@ -653,12 +759,11 @@ impl Overview {
             let frame = view.pixels(card.pose.apply(card.slot.frame));
             elements.extend(visuals.picture(
                 renderer,
-                view,
                 Part::Card(id),
                 outline,
                 frame,
-                view.size((card.settled.frame.w, card.settled.frame.h)),
-                card.opacity,
+                view.resolution((card.settled.frame.w, card.settled.frame.h), card.painted),
+                shown,
             ));
             #[expect(
                 clippy::cast_possible_truncation,
@@ -666,11 +771,11 @@ impl Overview {
             )]
             let (radius, opacity) = (
                 view.placement.length(CARD_RADIUS) * card.pose.scale() as f32,
-                card.opacity as f32,
+                shown as f32,
             );
             visuals.push_material(
                 renderer,
-                view,
+                blur,
                 backdrops,
                 Area::Card(id),
                 frame,
@@ -699,7 +804,7 @@ impl Overview {
             return;
         };
         let now = view.now;
-        let progress = self.progress(now);
+        let progress = self.raised(strip, now);
         let area = strip.strip.area(progress);
         let output = VisualRect::from(bounds);
         let pushed = |hit, rect| self.pushed(hit, rect, now);
@@ -723,7 +828,6 @@ impl Overview {
         let button = strip.button(progress, now);
         let button = pushed(Hit::NewWorkspace, button).apply(button);
         let (miniature_width, miniature_height) = strip.strip.miniature;
-        let drop = self.is_carrying().then_some(self.accent.0);
 
         let places = self.outline_places(strip, carried, now);
         let offset = self.outline.offset(view.slide.offset(now), now);
@@ -731,22 +835,17 @@ impl Overview {
         if in_hand == Some(view.policy.workspace()) && offset.abs() < f64::EPSILON {
             layers.in_hand.0.extend(outline);
         } else {
-            layers.behind.0.extend(outline);
+            layers.strip.0.extend(outline);
         }
-        let layered = &mut layers.behind;
+        let layered = &mut layers.strip;
         if overlap(button, output) {
             let pointed = self.hover == Some(Hit::NewWorkspace);
-            let picture = Picture::Button {
-                pointed,
-                drop: drop.filter(|_| pointed),
-            };
             layered.0.extend(visuals.picture(
                 renderer,
-                view,
                 Part::Button,
-                picture,
+                Picture::Button { pointed },
                 view.pixels(button),
-                view.size((strip.strip.button_width(), miniature_height)),
+                view.resolution((strip.strip.button_width(), miniature_height), 1.0),
                 1.0,
             ));
         }
@@ -765,11 +864,10 @@ impl Overview {
             if self.hover == Some(Hit::Workspace(workspace)) && !miniature.leaves {
                 layered.0.extend(visuals.picture(
                     renderer,
-                    view,
                     Part::Pointed,
-                    Picture::Pointed { drop },
+                    Picture::Pointed,
                     view.pixels(card),
-                    view.size((miniature_width, miniature_height)),
+                    view.resolution((miniature_width, miniature_height), 1.0),
                     1.0,
                 ));
             }
@@ -800,7 +898,7 @@ impl Overview {
         carried: Option<&CarriedMiniature>,
         now: Instant,
     ) -> Vec<(WorkspaceId, VisualRect)> {
-        let progress = self.progress(now);
+        let progress = self.raised(strip, now);
         let in_hand = self.hand.and_then(|hand| hand.workspace());
         strip
             .miniatures
@@ -845,13 +943,12 @@ impl Overview {
         outline.size += (2 * around, 2 * around).into();
         visuals.picture(
             renderer,
-            view,
             Part::Current,
             Picture::Current {
                 outline: self.accent.0,
             },
             outline,
-            outline.size,
+            view.unscaled(outline.size),
             1.0,
         )
     }
@@ -918,25 +1015,19 @@ fn push_carried(
     let place = view.pixels(card);
     layered.0.extend(visuals.picture(
         renderer,
-        view,
         Part::Carried,
         Picture::Carried,
         place,
-        place.size,
+        view.unscaled(place.size),
         opacity * carried.lift * carried.shape,
     ));
     if carried.shape < 1.0 {
-        let button = Picture::Button {
-            pointed: false,
-            drop: None,
-        };
         layered.0.extend(visuals.picture(
             renderer,
-            view,
             Part::Morphing,
-            button,
+            Picture::Button { pointed: false },
             place,
-            place.size,
+            view.unscaled(place.size),
             opacity * (1.0 - carried.shape),
         ));
     }
@@ -966,12 +1057,21 @@ fn push_carried(
     );
 }
 
+/// `rect` on an output of scale 1, which miniatures are drawn from.
+fn physical(rect: Rect) -> Rectangle<i32, Physical> {
+    let length = |length: u32| i32::try_from(length).unwrap_or(i32::MAX);
+    Rectangle::new(
+        (rect.x(), rect.y()).into(),
+        (length(rect.width()), length(rect.height())).into(),
+    )
+}
+
 /// Appends the miniature of `workspace`, or of an empty one, as it shows on `output` with its
-/// `bounds`, front to back: its windows, the wallpaper and
-/// a plain fill. A `landing` window is still on its way to the resting place given with it. They fill the height of `card`, and one that is too narrow crops their sides.
+/// `bounds`, front to back: its windows, the wallpaper and a plain fill. A `landing` window is still on its way to the resting place
+/// given with it. They fill the height of `card`, and one that is too narrow crops their sides.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one miniature's content and place, and the lists it is added to"
+    reason = "draws one workspace of one output from every kind of state"
 )]
 fn push_workspace(
     renderer: &mut VulkanRenderer,
@@ -991,11 +1091,21 @@ fn push_workspace(
         ..card
     };
     let policy = view.policy;
+    let mut covered = Covered::new(bounds);
+    let mut left = MINIATURE_WINDOWS;
     for window in policy.windows().rev().filter(|window| {
         Some(window.workspace()) == workspace
             && !window.minimized()
             && (window.output() == output || window.geometry().overlaps_by(bounds, 1))
     }) {
+        let place = physical(window.geometry());
+        if left == 0 {
+            break;
+        }
+        let landing = landing.filter(|(landing, _)| landing.window == window.id());
+        if landing.is_none() && covered.hides(place) {
+            continue;
+        }
         let Some(managed) = view.windows.get_mut(&window.id()) else {
             continue;
         };
@@ -1009,17 +1119,29 @@ fn push_workspace(
         let Some(source) = snapshot.rect else {
             continue;
         };
+        left -= 1;
+        // One that lands isn't in front of what is at its place yet.
+        if landing.is_none() {
+            covered.veil(place);
+        }
+        for element in snapshot.elements.iter().filter(|_| landing.is_none()) {
+            let at = element.geometry(1.0.into()).loc;
+            for mut region in element.opaque_regions(1.0.into()) {
+                region.loc += at;
+                covered.cover(region);
+            }
+        }
         guards.extend(snapshot.buffers.iter().cloned());
         let shown: Vec<_> = snapshot.elements.iter().map(Rc::clone).collect();
         surfaces.push(managed.surface.wl_surface().clone());
-        // A window that lands stays in view while its workspace slides in beneath it.
         let (place, clip) = match landing {
-            Some((landing, rest)) if landing.window == window.id() => {
+            // It stays in view while its workspace slides in beneath it.
+            Some((landing, rest)) => {
                 let landed = landing.landed.sample(view.now);
                 let place = between(landing.from, scaled_into(rest, bounds, source), landed);
                 (place, around(place, card))
             }
-            _ => (scaled_into(whole, bounds, source), card),
+            None => (scaled_into(whole, bounds, source), card),
         };
         visuals.push_miniature(
             view,
@@ -1031,6 +1153,26 @@ fn push_workspace(
             elements,
         );
     }
+    push_background(
+        renderer,
+        visuals,
+        view,
+        (workspace, whole, card),
+        (output, bounds),
+        (elements, guards),
+    );
+}
+
+/// Appends what is behind the windows of `workspace`, the wallpaper and a plain fill. It fills the
+/// miniature `whole` as far as that is on its `card`.
+fn push_background(
+    renderer: &mut VulkanRenderer,
+    visuals: &mut OutputVisuals,
+    view: &View<'_>,
+    (workspace, whole, card): (Option<WorkspaceId>, VisualRect, VisualRect),
+    (output, bounds): (OutputId, Rect),
+    (elements, guards): (&mut Vec<SceneElement>, &mut Vec<SurfaceBuffer>),
+) {
     let layers = view.layers;
     for kind in crate::protocols::layers::layer_kinds(false) {
         for entry in layers.iter().rev().filter(|entry| {
@@ -1059,10 +1201,7 @@ fn push_workspace(
             );
         }
     }
-    let size = (
-        i32::try_from(bounds.width()).unwrap_or(i32::MAX),
-        i32::try_from(bounds.height()).unwrap_or(i32::MAX),
-    );
+    let size = physical(bounds).size.to_logical(1);
     visuals.miniature_fill.update(size, MINIATURE_FILL);
     let fill = Rc::new(solid(&visuals.miniature_fill, (bounds.x(), bounds.y())));
     visuals.push_miniature(

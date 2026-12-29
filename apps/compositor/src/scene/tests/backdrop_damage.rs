@@ -468,3 +468,52 @@ fn backdrop_keys_are_dropped_with_the_frames_that_stop_drawing_them() {
     assert_eq!(backdrops.tracked(), 0);
     assert_ne!(request(&mut backdrops).unwrap().id(), &id);
 }
+
+#[test]
+fn a_frame_never_asks_for_more_backdrops_than_the_renderer_accepts() {
+    let area = Rect::new(0, 0, 2000, 100).unwrap();
+    let output = Some(rect(0, 0, 2000, 100));
+    let requested = floaters_vulkan::MAX_BACKDROPS + 10;
+    let mut policy = floaters_core::WindowManager::new(requested);
+    policy.add_output(floaters_core::OutputId(1), area).unwrap();
+    for mode in [BackdropMode::Scoped, BackdropMode::FullDamage] {
+        let mut backdrops = Backdrops::default();
+        let elements: Vec<SceneElement> = (0..requested)
+            .map(|index| {
+                let window = policy
+                    .create_window(floaters_core::OutputId(1), policy.workspace(), area)
+                    .unwrap();
+                let x = i32::try_from(index).unwrap() * 25;
+                backdrops
+                    .element(
+                        BackdropKey::OverviewCard(window),
+                        rect(x, 10, 20, 20),
+                        0.0,
+                        blur_settings(),
+                        1.0,
+                    )
+                    .unwrap()
+                    .into()
+            })
+            .collect();
+        let front: Vec<_> = elements
+            .iter()
+            .take(floaters_vulkan::MAX_BACKDROPS)
+            .map(|element| element.id().clone())
+            .collect();
+        let kept: Vec<_> = backdrops
+            .finish(elements, mode, output)
+            .iter()
+            .map(|element| element.id().clone())
+            .filter(|id| front.contains(id))
+            .collect();
+        assert_eq!(kept, front, "{mode:?} keeps the ones in front");
+        assert_eq!(
+            backdrops.tracked(),
+            floaters_vulkan::MAX_BACKDROPS,
+            "{mode:?} forgets the others"
+        );
+        policy = floaters_core::WindowManager::new(requested);
+        policy.add_output(floaters_core::OutputId(1), area).unwrap();
+    }
+}

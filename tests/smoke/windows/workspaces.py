@@ -6,10 +6,10 @@ that a swipe moves the desktop with the fingers, holds still with them, turns ba
 goes where they were heading when they lift; the same for the overview; that three fingers on a
 touchscreen do what they do on a touchpad and take their touches back from the client beneath; and
 that the overview's cards, workspace strip and add button work with pointer, wheel and keys; that
-its windows cover everything else in it, cards sink under a press
-and can be carried to workspaces by pointer and finger, workspaces can be carried to another place in
-the strip and new ones out of the add button, which stays where it is, its outlines follow the accent in shell.toml, and
-that switching, creating and rearranging workspaces leaves it open.
+its windows cover the titles of their cards on the way, cards sink under a press, workspaces can be
+carried to another place in the strip and new ones out of the add button, which stays where it is,
+its outlines follow the accent in shell.toml, and that switching, creating and rearranging workspaces
+leaves it open.
 Positions are measured in captures. `--scale` runs the first output scaled.
 
 It never touches the running desktop.
@@ -373,7 +373,7 @@ class Test:
         self.move(dy=-OVERVIEW / 5)
         self.rest()
         capture = self.compositor.capture("Headless-1", "windows-in-front.png")
-        # The card's title and the top of the strip are behind the window by now.
+        # The card's title is behind the window by now.
         middle = capture.crop((480, 300, 1440, 850))
         assert middle.getcolors(1) == [(middle.width * middle.height, RED)], "something covers the window"
         self.lift(cancelled=True)
@@ -414,73 +414,20 @@ class Test:
         rest = self.card_window("cards-rest", GREEN)
         grip = ((rest[0] + rest[2]) / 2 / self.scale, (rest[1] + rest[3]) / 2 / self.scale)
         send = self.compositor.test_input
-
-        def button(pressed):
-            send({"type": "button", "code": BTN_LEFT, "pressed": pressed})
-
-        def carry(to, steps=8):
-            for step in range(1, steps + 1):
-                send({"type": "motion", "x": grip[0] + (to[0] - grip[0]) * step / steps,
-                      "y": grip[1] + (to[1] - grip[1]) * step / steps})
-                time.sleep(0.01)
         send({"type": "motion", "x": grip[0], "y": grip[1]})
-        button(True)
+        send({"type": "button", "code": BTN_LEFT, "pressed": True})
         time.sleep(0.3)
         pushed = self.card_window("cards-pushed", GREEN)
         shrunk = (pushed[2] - pushed[0]) / (rest[2] - rest[0])
         assert abs(shrunk - 0.96) < 0.01, f"the pressed card is {shrunk} of its size"
-        carry((self.width * 0.8, self.height * 0.3))
-        time.sleep(0.3)
-        held = self.card_window("cards-held", GREEN)
-        middle = ((held[0] + held[2]) / 2 / self.scale, (held[1] + held[3]) / 2 / self.scale)
-        assert abs(middle[0] - self.width * 0.8) < 3 and abs(middle[1] - self.height * 0.3) < 3, middle
-        assert held[2] - held[0] < (rest[2] - rest[0]) / 2, "the carried window didn't shrink"
-        button(False)
+        # `overview_canvas.py` checks where cards can be carried. This one is dropped beside the strip.
+        send({"type": "motion", "x": 5, "y": 5})
+        send({"type": "button", "code": BTN_LEFT, "pressed": False})
         self.compositor.wait_for(lambda: self.card_window("cards-back", GREEN) == rest, "the card to fly back", 3)
         self.expect(1, 3, True, "a drop beside the strip to change nothing")
-
-        button_at = self.add_button(3)
-        send({"type": "motion", "x": grip[0], "y": grip[1]})
-        button(True)
-        carry(self.miniature(0, 3))
-        button(False)
-        # Its own workspace lost its last window, so the view goes on to the neighbour it joined.
-        self.expect(0, 2, True, "a window carried to another workspace")
-        assert self.workspace_of(GREEN) == self.workspace_of(RED) == 0
-        time.sleep(0.4)
-        rest = self.card_window("cards-joined", GREEN)
-        assert self.card_window("cards-joined", RED) is not None, "both windows have cards"
-        grip = ((rest[0] + rest[2]) / 2 / self.scale, (rest[1] + rest[3]) / 2 / self.scale)
-        fingers = [(grip[0] + (self.add_button(2)[0] - grip[0]) * step / 8,
-                    grip[1] + (button_at[1] - grip[1]) * step / 8) for step in range(9)]
-        send({"type": "touch_down", "slot": 0, "x": fingers[0][0], "y": fingers[0][1]})
-        for x, y in fingers[1:]:
-            send({"type": "touch_motion", "slot": 0, "x": x, "y": y})
-            time.sleep(0.01)
-        send({"type": "touch_up", "slot": 0})
-        send({"type": "touch_frame"})
-        self.expect(0, 3, True, "a window carried to the add button by a finger")
-        assert self.workspace_of(GREEN) == 2
-        self.compositor.click(*self.miniature(2, 3))
-        self.expect(2, 3, True, "the new workspace")
-        time.sleep(0.4)
-        rest = self.card_window("cards-alone", GREEN)
-        grip = ((rest[0] + rest[2]) / 2 / self.scale, (rest[1] + rest[3]) / 2 / self.scale)
-        send({"type": "motion", "x": grip[0], "y": grip[1]})
-        button(True)
-        carry(self.add_button(3))
-        button(False)
-        self.expect(2, 4, True, "a lone window of the last workspace carried to the add button")
-        time.sleep(0.4)
-        self.expect(2, 4, True, "the emptied workspace to stay")
-        assert self.workspace_of(GREEN) == 3
-        self.compositor.click(*self.miniature(0, 4))
-        self.expect(0, 3, True, "the emptied workspace to disappear when left")
         self.keys(KEY_ESC)
-        self.expect(0, 3)
-        self.step(KEY_RIGHT)
         self.expect(1, 3)
-        print("pushing and carrying cards: ok")
+        print("pushing cards: ok")
 
     def order(self):
         return self.compositor.snapshot()["workspaces"]

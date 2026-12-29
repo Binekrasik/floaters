@@ -51,6 +51,15 @@ pub(super) fn hides_everything_in(
         .any(|region| Rectangle::new(region.loc + location, region.size).contains_rect(area))
 }
 
+/// What the windows of an output added to its scene.
+#[derive(Default)]
+struct Windows {
+    /// Whether an opaque fullscreen window covers the output.
+    covered: bool,
+    /// How many of the first elements belong to the window that is carried in the overview.
+    carried: usize,
+}
+
 pub(crate) struct Scene<'a> {
     pub(crate) policy: &'a floaters_core::WindowManager,
     pub(crate) animations: &'a crate::animation::Animations,
@@ -478,38 +487,40 @@ impl Scene<'_> {
             surfaces.push(popup.surface.clone());
         }
         let in_front_of_windows = elements.len();
-        let covered = if let Some((window_elements, window_surfaces, window_guards)) = early_windows
-        {
-            elements.extend(window_elements);
-            surfaces.extend(window_surfaces);
-            guards.extend(window_guards);
-            false
-        } else {
-            scene.push_window_elements(
-                renderer,
-                output_id,
-                placement,
-                true,
-                backdrops,
-                now,
-                &mut elements,
-                &mut surfaces,
-                &mut guards,
-            )
-        };
+        let Windows { covered, carried } =
+            if let Some((window_elements, window_surfaces, window_guards)) = early_windows {
+                elements.extend(window_elements);
+                surfaces.extend(window_surfaces);
+                guards.extend(window_guards);
+                // Nothing is carried under a switcher or a picker.
+                Windows::default()
+            } else {
+                scene.push_window_elements(
+                    renderer,
+                    output_id,
+                    placement,
+                    true,
+                    backdrops,
+                    now,
+                    &mut elements,
+                    &mut surfaces,
+                    &mut guards,
+                )
+            };
         if overview > 0.0 {
             let (overview, mut view) = scene.overview_view(output_id, placement, now);
             let layers = overview.elements(renderer, &mut view, backdrops);
-            for (shown, buffers) in [
-                (layers.behind.1, layers.behind.2),
-                (layers.in_hand.1, layers.in_hand.2),
-            ] {
-                surfaces.extend(shown);
+            elements.extend(layers.cards);
+            let mut in_front = Vec::new();
+            for (shown, windows, buffers) in [layers.in_hand, layers.strip] {
+                in_front.extend(shown);
+                surfaces.extend(windows);
                 guards.extend(buffers);
             }
-            elements.extend(layers.behind.0);
-            // Made after the windows, as it shows their latest pictures, but drawn over them.
-            elements.splice(in_front_of_windows..in_front_of_windows, layers.in_hand.0);
+            // Made after the windows, as they show their latest pictures, but drawn over all but the
+            // one that is carried.
+            let at = in_front_of_windows + carried;
+            elements.splice(at..at, in_front);
         }
         scene.layer_elements(
             renderer,
@@ -701,9 +712,9 @@ impl Scene<'_> {
         (elements, surfaces, guards)
     }
 
-    /// Appends the windows of `output_id` from front to back. Returns whether an opaque
-    /// fullscreen window covers the output, which only happens with `skip_covered`: what is
-    /// behind it then adds no elements, and only surfaces that must learn they aren't shown.
+    /// Appends the windows of `output_id` from front to back. With `skip_covered`, what is behind an
+    /// opaque fullscreen window that covers the output adds no elements, and only surfaces that must
+    /// learn they aren't shown.
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -720,9 +731,11 @@ impl Scene<'_> {
         elements: &mut Vec<SceneElement>,
         surfaces: &mut Vec<WlSurface>,
         guards: &mut Vec<SurfaceBuffer>,
-    ) -> bool {
+    ) -> Windows {
         let output = self.output_local(output_id).filter(|_| skip_covered);
         let mut covered = false;
+        let start = elements.len();
+        let mut in_front = 0;
         let origin = placement.origin;
         let stage = Stage::new(
             self.policy,
@@ -731,6 +744,7 @@ impl Scene<'_> {
             output_id,
             now,
         );
+        // The one that is carried is in front of all others.
         let carried = self.overview.in_hand();
         let others = self
             .animations
@@ -841,8 +855,14 @@ impl Scene<'_> {
                     backdrops,
                 ));
             }
+            if carried == Some(id) {
+                in_front = elements.len() - start;
+            }
         }
-        covered
+        Windows {
+            covered,
+            carried: in_front,
+        }
     }
 
     /// Appends the layers of `output_id` above (`foreground`) or below the windows. `covered`

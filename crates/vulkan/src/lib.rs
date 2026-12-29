@@ -7,7 +7,7 @@
 
 mod blur;
 mod ffi;
-pub use blur::BlurSettings;
+pub use blur::{BlurSettings, MAX_BACKDROPS};
 pub use ffi::pending_writes;
 mod presentation;
 
@@ -963,7 +963,7 @@ impl VulkanFrame<'_, '_> {
     /// depends only on the target around it, not on where `region` lies. The renderer
     /// keeps scratch images for each submission slot, grown to the largest sample area
     /// it has filtered.
-    /// At most 64 backdrop regions are accepted per frame.
+    /// At most [`MAX_BACKDROPS`] backdrop regions are accepted per frame.
     ///
     /// # Errors
     /// Returns [`Error::CommandCapacity`] when the frame's backdrop or command budget is exhausted.
@@ -1117,7 +1117,7 @@ impl VulkanFrame<'_, '_> {
         let Some(scissor) = self.scissor(region) else {
             return Ok(());
         };
-        if self.blur_count >= blur::MAX_BLURS {
+        if self.blur_count >= blur::MAX_BACKDROPS {
             return Err(Error::CommandCapacity);
         }
         self.reserve(1)?;

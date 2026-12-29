@@ -130,13 +130,7 @@ impl State {
         }
         self.cancel_window_touch(id);
         self.cancel_surface_stylus(surface);
-        self.remove_foreign_toplevel(id);
-        self.retire_window(id);
-        let window = self.windows.remove(&id).expect("mapped window");
-        if let Err(error) = self.policy.remove_window(window.id) {
-            tracing::error!(?error, "unmap policy failed");
-        }
-        match window.surface {
+        match self.forget_window(id).expect("mapped window") {
             WindowSurface::Wayland(surface) => {
                 self.request_initial_state(&surface, |requested| {
                     *requested = crate::window::initial_state::InitialState::default();
@@ -145,7 +139,24 @@ impl State {
             }
             WindowSurface::X11 { window, .. } => self.xwayland.pending.push(window),
         }
-        self.configure_windows();
+    }
+    /// Drops everything `id` was known by, and returns what it showed. The remaining windows are
+    /// arranged later in this turn of the event loop.
+    pub(crate) fn forget_window(&mut self, id: WindowId) -> Option<WindowSurface> {
+        self.remove_foreign_toplevel(id);
+        self.retire_window(id);
+        let ManagedWindow {
+            surface,
+            decoration,
+            snapshot,
+            ..
+        } = self.windows.remove(&id)?;
+        if let Err(error) = self.policy.remove_window(id) {
+            tracing::error!(?error, "remove window from policy");
+        }
+        self.free_later([Box::new((decoration, snapshot)) as _]);
+        self.outdate_layout();
+        Some(surface)
     }
     pub(crate) fn register_foreign_toplevel(&mut self, id: WindowId) {
         let Some((title, app_id)) = self

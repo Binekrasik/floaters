@@ -15,7 +15,7 @@ const RETURN_DURATION: Duration = Duration::from_millis(250);
 /// How long the button for a new workspace takes to turn into one, before the same scale.
 const MORPH_DURATION: Duration = Duration::from_millis(200);
 
-/// Moves and scales everything on a card or miniature together.
+/// Moves and scales everything on a card, a miniature or the plane together.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Pose {
     scale: f64,
@@ -29,7 +29,7 @@ impl Pose {
         y: 0.0,
     };
     /// Scales by `scale` and puts what was at `from` at `to`.
-    fn carrying(from: Point<f64, Logical>, to: Point<f64, Logical>, scale: f64) -> Self {
+    pub(super) fn carrying(from: Point<f64, Logical>, to: Point<f64, Logical>, scale: f64) -> Self {
         Self {
             scale,
             x: to.x - from.x * scale,

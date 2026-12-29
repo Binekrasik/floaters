@@ -586,14 +586,9 @@ impl State {
         self.xwayland.popups.retain(|popup| &popup.window != window);
         if let Some(id) = self.x11_id(window) {
             self.cancel_window_pointer_input(id);
-            self.remove_foreign_toplevel(id);
-            self.retire_window(id);
-            self.windows.remove(&id);
-            if let Err(error) = self.policy.remove_window(id) {
-                tracing::debug!(?error, "remove X11 window");
-            }
+            self.forget_window(id);
         }
-        self.configure_windows();
+        self.outdate_layout();
         self.request_redraw();
     }
 }
@@ -637,7 +632,9 @@ impl XwmHandler for State {
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if self.windows.len() + self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
+        if self.windows.len() + self.xwayland.pending.len() + self.xwayland.popups.len()
+            >= crate::state::MAX_OPEN_WINDOWS
+        {
             if let Err(error) = window.close() {
                 tracing::debug!(?error, "reject X11 window above limit");
             }
@@ -664,7 +661,9 @@ impl XwmHandler for State {
         {
             return;
         }
-        if self.xwayland.pending.len() + self.xwayland.popups.len() >= 512 {
+        if self.xwayland.pending.len() + self.xwayland.popups.len()
+            >= crate::state::MAX_OPEN_WINDOWS
+        {
             return;
         }
         if !self.xwayland.pending.contains(&window) {

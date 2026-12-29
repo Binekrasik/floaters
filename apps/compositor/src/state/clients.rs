@@ -43,7 +43,14 @@ impl ClientState {
 }
 impl ClientData for ClientState {
     fn initialized(&self, _id: ClientId) {}
-    fn disconnected(&self, _id: ClientId, _reason: DisconnectReason) {}
+    /// libwayland drops a client that doesn't read its events without a word, which looks like a
+    /// crash when all windows of a program vanish.
+    fn disconnected(&self, _id: ClientId, reason: DisconnectReason) {
+        let surfaces = self.surfaces.load(std::sync::atomic::Ordering::Relaxed);
+        if surfaces > 0 {
+            tracing::info!(surfaces, ?reason, "client disconnected with open surfaces");
+        }
+    }
 }
 pub(crate) fn client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())

@@ -48,8 +48,9 @@ const LONGEST_REFRESH: Duration = Duration::from_nanos(1_000_000_000 / 48);
 
 /// Fixed 3-buffer offscreen swapchain tracking buffer ages and ownership across
 /// displayed, queued, and prepared slots.
-pub(crate) struct HeadlessSwapchain {
-    pub(super) buffers: [OffscreenBuffer; 3],
+pub(crate) struct HeadlessSwapchain<B = OffscreenBuffer> {
+    pub(super) buffers: [B; 3],
+    /// How many composited frames ago each buffer was drawn, 1 for the latest and 0 for never.
     ages: [usize; 3],
     pub(super) displayed: Option<usize>,
     queued: Option<usize>,
@@ -65,14 +66,20 @@ impl HeadlessSwapchain {
             renderer.create_buffer(Fourcc::Argb8888, size)?,
             renderer.create_buffer(Fourcc::Argb8888, size)?,
         ];
-        Ok(Self {
+        Ok(Self::from_buffers(buffers))
+    }
+}
+
+impl<B> HeadlessSwapchain<B> {
+    fn from_buffers(buffers: [B; 3]) -> Self {
+        Self {
             buffers,
             ages: [0; 3],
             displayed: None,
             queued: None,
             prepared: None,
             last_rendered: None,
-        })
+        }
     }
 
     fn acquire_free(&mut self) -> Option<(usize, usize)> {
@@ -82,16 +89,25 @@ impl HeadlessSwapchain {
         Some((slot, self.ages[slot]))
     }
 
-    fn buffer_mut(&mut self, slot: usize) -> &mut OffscreenBuffer {
+    fn buffer_mut(&mut self, slot: usize) -> &mut B {
         &mut self.buffers[slot]
     }
 
+    /// Records a frame composited into `slot`. The damage tracker counts frames as they are drawn,
+    /// so the buffers age here and not once the frame shows: the next one may be drawn before that.
     fn mark_prepared(&mut self, slot: usize) {
         self.prepared = Some(slot);
         self.last_rendered = Some(slot);
+        for (index, age) in self.ages.iter_mut().enumerate() {
+            if index == slot {
+                *age = 1;
+            } else if *age > 0 {
+                *age = age.saturating_add(1);
+            }
+        }
     }
 
-    fn latest_buffer(&self) -> Option<&OffscreenBuffer> {
+    fn latest_buffer(&self) -> Option<&B> {
         let slot = self.last_rendered.or(self.displayed)?;
         self.buffers.get(slot)
     }
@@ -109,13 +125,6 @@ impl HeadlessSwapchain {
     fn present_queued(&mut self) -> Option<usize> {
         let slot = self.queued.take()?;
         self.displayed = Some(slot);
-        for (index, age) in self.ages.iter_mut().enumerate() {
-            if index == slot {
-                *age = 1;
-            } else if *age > 0 {
-                *age = age.saturating_add(1);
-            }
-        }
         Some(slot)
     }
 
@@ -960,5 +969,26 @@ impl HeadlessOutput {
             "simulated headless mode changed"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeadlessSwapchain;
+
+    #[test]
+    fn buffers_age_with_every_frame_drawn_even_while_an_earlier_one_waits_to_show() {
+        let mut swapchain = HeadlessSwapchain::from_buffers([(); 3]);
+        let mut drawn_at = [None::<usize>; 3];
+        for frame in 0..9 {
+            let (slot, age) = swapchain
+                .acquire_free()
+                .expect("two of three buffers are in use");
+            assert_eq!(age, drawn_at[slot].map_or(0, |drawn| frame - drawn));
+            drawn_at[slot] = Some(frame);
+            swapchain.mark_prepared(slot);
+            swapchain.present_queued();
+            swapchain.queue_prepared();
+        }
     }
 }

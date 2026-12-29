@@ -44,7 +44,7 @@ impl XdgShellHandler for State {
             .windows
             .len()
             .saturating_add(self.pending_windows.len())
-            >= 512
+            >= super::MAX_OPEN_WINDOWS
         {
             surface.send_close();
             return;
@@ -227,13 +227,7 @@ impl XdgShellHandler for State {
             }
             self.cancel_window_touch(id);
             self.cancel_surface_stylus(surface.wl_surface());
-            self.remove_foreign_toplevel(id);
-            self.retire_window(id);
-            self.windows.remove(&id);
-            if let Err(error) = self.policy.remove_window(id) {
-                tracing::error!(?error);
-            }
-            self.configure_windows();
+            self.forget_window(id);
         }
     }
 }

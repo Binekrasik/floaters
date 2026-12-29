@@ -4,10 +4,13 @@
 //! animation itself: sideways the view over the workspaces, up and down the overview. It follows
 //! them both ways, also when they catch it while it still moves. Lifting them lets it go to
 //! where it was heading.
-use crate::{animation::Reach, state::State};
+use crate::{
+    animation::{Reach, Speed},
+    state::State,
+};
 use floaters_core::WorkspaceId;
 use smithay::utils::{Logical, Point};
-use std::{collections::VecDeque, time::Instant};
+use std::time::Instant;
 
 /// Fingers in a swipe.
 pub(crate) const FINGERS: usize = 3;
@@ -23,10 +26,6 @@ const TOUCHSCREEN_OVERVIEW: f64 = 0.35;
 /// nothing jumps.
 const TOUCHPAD_SLOP: f64 = 8.0;
 const TOUCHSCREEN_SLOP: f64 = 12.0;
-/// The movement that counts towards the speed at which the fingers lift, in milliseconds.
-const SPEED_WINDOW: u32 = 100;
-/// Fingers that rest this long before they lift, in milliseconds, have no speed.
-const REST: u32 = 60;
 /// How far ahead the speed carries the animation when it is let go, in milliseconds.
 const PROJECTION: f64 = 150.0;
 
@@ -82,8 +81,7 @@ pub(crate) struct Swipe {
     /// The position of what is held, in workspaces or as the overview's progress, as the
     /// fingers ask for it. It can lie past what is possible.
     position: f64,
-    /// Recent positions with their event times in milliseconds, oldest first.
-    recent: VecDeque<(u32, f64)>,
+    speed: Speed,
 }
 
 impl Swipe {
@@ -93,38 +91,21 @@ impl Swipe {
             held: Held::Undecided,
             travel: Point::default(),
             position: 0.0,
-            recent: VecDeque::new(),
+            speed: Speed::default(),
         }
     }
     fn hold(&mut self, held: Held, position: f64, time: u32) {
         self.held = held;
         self.position = position;
-        self.recent.clear();
-        self.recent.push_back((time, position));
+        self.speed.begin(position, time);
     }
     fn advance(&mut self, distance: f64, time: u32) {
         self.position += distance;
-        self.recent.push_back((time, self.position));
-        while self.recent.len() > 2
-            && self
-                .recent
-                .front()
-                .is_some_and(|(at, _)| time.wrapping_sub(*at) > SPEED_WINDOW)
-        {
-            self.recent.pop_front();
-        }
+        self.speed.record(self.position, time);
     }
     /// Where the held thing would drift to if it were let go at `time`.
     fn projected(&self, time: u32) -> f64 {
-        let (Some((first, from)), Some((last, to))) = (self.recent.front(), self.recent.back())
-        else {
-            return self.position;
-        };
-        let elapsed = last.wrapping_sub(*first);
-        if elapsed == 0 || time.wrapping_sub(*last) > REST {
-            return self.position;
-        }
-        self.position + (to - from) / f64::from(elapsed) * PROJECTION
+        self.position + self.speed.at(time) * PROJECTION
     }
     /// The workspace, counted from the current one, where the view comes to rest. However fast
     /// the fingers are, it goes no further than the next one in their direction.
@@ -303,7 +284,7 @@ mod tests {
     #[test]
     fn resting_before_lifting_forgets_the_speed() {
         let flick = swipe(&[(0, 0.0), (20, 0.1), (40, 0.2)]);
-        assert_eq!(flick.landing(REACH, 40 + REST + 1), 0);
+        assert_eq!(flick.landing(REACH, 200), 0);
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod clients;
 mod configure;
 mod cursor;
 mod focus;
+mod leftovers;
 mod popups;
 mod redraw;
 mod seat_handlers;
@@ -55,6 +56,15 @@ use std::{
 };
 pub(crate) use timing::DeferredAcquire;
 pub(crate) use windows::window_constraints;
+
+/// The most windows open at once. Any above it are asked to close instead of being shown.
+pub(crate) const MAX_OPEN_WINDOWS: usize = 1024;
+
+/// Bytes of events kept for a client that doesn't read them, past what its socket holds. The client
+/// loses its connection beyond that, and all its windows with it. libwayland's own limit of 4 KiB
+/// is less than what a program opening hundreds of windows gets while it is busy, or a frozen one
+/// while the pointer moves over it.
+const MAX_UNREAD_EVENTS: usize = 1 << 20;
 
 pub(crate) struct ManagedWindow {
     pub(crate) id: WindowId,
@@ -178,6 +188,9 @@ pub(crate) struct State {
     /// The rectangle screenshot being selected.
     pub(crate) screenshot: Option<crate::overlays::screenshot::Screenshot>,
     surface_count: usize,
+    /// Whether windows were removed since [`State::configure_windows`] last ran.
+    pub(crate) layout_outdated: bool,
+    leftovers: leftovers::Leftovers,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
     /// Live XDG popup root surfaces, so popup hit-testing and rendering skip `PopupManager`
@@ -295,6 +308,9 @@ impl State {
         handle: LoopHandle<'static, Self>,
         safe_mode: bool,
     ) -> anyhow::Result<Self> {
+        display
+            .backend_handle()
+            .set_default_max_buffer_size(MAX_UNREAD_EVENTS);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display, seat_name);
         seat.add_keyboard(smithay::input::keyboard::XkbConfig::default(), 600, 25)?;
@@ -376,7 +392,7 @@ impl State {
             pointer_location: (0.0, 0.0).into(),
             pointer_buttons: std::collections::BTreeSet::new(),
             pointer_constraint: None,
-            policy: WindowManager::new(512),
+            policy: WindowManager::new(MAX_OPEN_WINDOWS),
             windows: std::collections::HashMap::new(),
             output_scenes: Vec::new(),
             animations: crate::animation::Animations::default(),
@@ -386,6 +402,8 @@ impl State {
             exit_presses: crate::runtime::lifecycle::ExitPresses::default(),
             screenshot: None,
             surface_count: 0,
+            layout_outdated: false,
+            leftovers: leftovers::Leftovers::default(),
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
             tracked_popups: Vec::new(),

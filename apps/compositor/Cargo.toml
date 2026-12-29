@@ -42,6 +42,7 @@ lcms2 = "6.3"
 thornyui.workspace = true
 thornyui-widgets.workspace = true
 zbus.workspace = true
+wayland-backend = { version = "0.3.17", features = ["libwayland_server_1_23"] }
 
 [dev-dependencies]
 drm-ffi = "=0.9.1"

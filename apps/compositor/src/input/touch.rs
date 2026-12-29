@@ -220,7 +220,7 @@ impl State {
         }
         if !locked && !covered && self.overview.is_open() {
             self.touch.hold(slot, position, TouchSlotTarget::Overview);
-            self.overview_touch_down(slot, position);
+            self.overview_touch_down(slot, position, time);
             return;
         }
         if covered {
@@ -332,7 +332,7 @@ impl State {
             Some(TouchSlotTarget::Prompt) => self.update_prompt_touch_move(slot, position),
             Some(TouchSlotTarget::Dialog) => self.dialog_touch_motion(slot, position, time),
             Some(TouchSlotTarget::Switcher) => self.switcher_touch_motion(slot, position),
-            Some(TouchSlotTarget::Overview) => self.overview_touch_motion(slot, position),
+            Some(TouchSlotTarget::Overview) => self.overview_touch_motion(slot, position, time),
             Some(TouchSlotTarget::Swipe) => {
                 // Together the fingers' shares move by what their centre moves.
                 self.swipe_update(moved.downscale(FINGER_COUNT), time);
@@ -401,7 +401,7 @@ impl State {
             TouchSlotTarget::Prompt => self.end_prompt_touch_move(Some(slot), time),
             TouchSlotTarget::Dialog => self.dialog_touch_up(slot, time),
             TouchSlotTarget::Switcher => self.switcher_touch_up(slot),
-            TouchSlotTarget::Overview => self.overview_touch_up(slot),
+            TouchSlotTarget::Overview => self.overview_touch_up(slot, time),
             TouchSlotTarget::Swipe => {
                 self.drop_swiping_fingers();
                 self.swipe_end(false, time);

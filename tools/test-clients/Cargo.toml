@@ -12,7 +12,7 @@ floaters-vulkan.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 serde_json.workspace = true
-smithay.workspace = true
+smithay = { workspace = true, features = ["backend_gbm"] }
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { workspace = true, features = ["client"] }

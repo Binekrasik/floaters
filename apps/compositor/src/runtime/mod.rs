@@ -356,6 +356,7 @@ pub(crate) fn dispatch_clients(display: &mut Display<State>, state: &mut State) 
         .backend()
         .dispatch_all_clients_bounded(state, 256, DISPATCH_BUDGET)
         .context("dispatch bounded Wayland requests")?;
+    state.settle_layout();
     if dispatched > 0 {
         state.sync_pointer_constraint();
     }

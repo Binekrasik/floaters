@@ -1,23 +1,33 @@
 //! Where the overview puts window cards and the workspace strip on one output. Pure geometry in
 //! desktop coordinates, shared by drawing and hit testing.
+use super::circle;
 use crate::animation::VisualRect;
 use floaters_core::Rect;
 use smithay::utils::{Logical, Point};
 
-/// Space around the cards and between them.
+/// Space around the cards that fit in view.
 const MARGIN: f64 = 32.0;
-const GAP: f64 = 16.0;
 /// Space between a card's edge and what it holds.
 const CARD_PADDING: f64 = 6.0;
 /// Height of a card's icon, title and close button.
 pub(super) const HEADER_HEIGHT: f64 = 32.0;
 /// Share of the output's width that the preview of a card takes at most.
 const WIDEST_PREVIEW: f64 = 0.42;
+/// Share that it takes at least, of the width of a 16:9 output that fits in this one. More cards than
+/// fit like that reach out of view.
+const NARROWEST_PREVIEW: f64 = 0.14;
+/// Fewer cards are side by side, where the view has the most space.
+const FEWEST_IN_CIRCLE: u32 = 4;
 
 /// Height of the workspace miniatures as a share of the output's, and its limits.
 const MINIATURE_SHARE: f64 = 0.13;
 const MINIATURE_HEIGHTS: (f64, f64) = (56.0, 160.0);
 const STRIP_PADDING: f64 = 14.0;
+/// Space between miniatures.
+const GAP: f64 = 16.0;
+/// Height of the strip that stays in view while it is tucked away: its edge and the tops of the
+/// miniatures.
+const PEEK: f64 = 22.0;
 /// Height of the name below a miniature.
 pub(super) const LABEL_HEIGHT: f64 = 24.0;
 
@@ -98,20 +108,52 @@ impl Slot {
     }
 }
 
-/// How `count` cards of one size are arranged.
-#[derive(Clone, Copy, Debug)]
-struct Grid {
-    columns: u32,
-    rows: u32,
-    preview_width: f64,
+/// The plane that the cards of one workspace lie on. Where it is seen as it is, neither moved nor
+/// zoomed, its coordinates are those of the desktop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Plane {
+    /// The part of the output above the strip that cards show in, without the margins.
+    pub(super) area: VisualRect,
+    /// The middle of that part, around which the cards are laid out, the last used one first.
+    pub(super) middle: Point<f64, Logical>,
+    /// The rectangle around all cards.
+    pub(super) content: VisualRect,
+    /// Width and height of a card.
+    pub(super) card: (f64, f64),
 }
 
-/// Slots for `count` windows of `output`, above its workspace strip, as large as they all fit.
-/// Rows fill from the left, and a last row that isn't full is centred.
-pub(super) fn window_slots(output: Rect, count: usize) -> Vec<Slot> {
-    let Ok(count) = u32::try_from(count) else {
-        return Vec::new();
+/// The size of a card whose preview is `width` wide and shaped like the output.
+fn card_around(width: f64, aspect: f64) -> (f64, f64) {
+    let around = 2.0 * CARD_PADDING;
+    (
+        width + around,
+        (width / aspect).max(1.0) + around + HEADER_HEIGHT,
+    )
+}
+
+/// The rectangle around cards of the size `card` with these middles.
+fn around(places: &[(f64, f64)], card: (f64, f64)) -> VisualRect {
+    let ends = |part: fn(&(f64, f64)) -> f64| {
+        places
+            .iter()
+            .map(part)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
+                (low.min(at), high.max(at))
+            })
     };
+    let ((left, right), (top, bottom)) = (ends(|place| place.0), ends(|place| place.1));
+    rect(
+        left - card.0 / 2.0,
+        top - card.1 / 2.0,
+        right - left + card.0,
+        bottom - top + card.1,
+    )
+}
+
+/// Slots for `count` windows of `output`, and the plane they are on. The cards form a circle with
+/// slightly uneven space between them. They are as large as all fit above the workspace strip, and reach out
+/// of view where they would get too small for that.
+pub(super) fn plane(output: Rect, count: usize) -> (Vec<Slot>, Plane) {
     let output = VisualRect::from(output);
     let area = rect(
         output.x + MARGIN,
@@ -119,52 +161,82 @@ pub(super) fn window_slots(output: Rect, count: usize) -> Vec<Slot> {
         output.w - 2.0 * MARGIN,
         output.h - Strip::new(output).height - 2.0 * MARGIN,
     );
+    let middle = Point::from((area.x + area.w / 2.0, area.y + area.h / 2.0));
     let aspect = output.w / output.h;
-    let around = 2.0 * CARD_PADDING;
-    let grid = (1..=count)
-        .map(|columns| {
-            let rows = count.div_ceil(columns);
-            let share = |length: f64, parts: u32| {
-                (length - GAP * f64::from(parts - 1)) / f64::from(parts) - around
-            };
-            let preview_width = share(area.w, columns)
-                .min((share(area.h, rows) - HEADER_HEIGHT) * aspect)
-                .min(output.w * WIDEST_PREVIEW);
-            Grid {
-                columns,
-                rows,
-                preview_width,
-            }
-        })
-        .max_by(|a, b| a.preview_width.total_cmp(&b.preview_width));
-    let Some(grid) = grid else {
-        return Vec::new();
+    let count = u32::try_from(count).unwrap_or(0);
+    if count == 0 {
+        let nothing = Plane {
+            area,
+            middle,
+            content: rect(middle.x, middle.y, 1.0, 1.0),
+            card: (area.w, area.h),
+        };
+        return (Vec::new(), nothing);
+    }
+    let stretch = if count < FEWEST_IN_CIRCLE {
+        (area.w / area.h).powi(2)
+    } else {
+        1.0
     };
-    let preview = (
-        grid.preview_width.max(1.0),
-        (grid.preview_width / aspect).max(1.0),
+    let arranged = |width: f64| {
+        let card = card_around(width, aspect);
+        let places = circle::places(count, card, stretch);
+        let content = around(&places, card);
+        (places, content, card)
+    };
+    let fits = |content: VisualRect| content.w <= area.w && content.h <= area.h;
+    let (mut width, mut widest) = (
+        (output.w.min(output.h * 16.0 / 9.0) * NARROWEST_PREVIEW).max(1.0),
+        (output.w * WIDEST_PREVIEW).max(1.0),
     );
-    let card = (preview.0 + around, preview.1 + around + HEADER_HEIGHT);
-    let span = |size: f64, parts: u32| size * f64::from(parts) + GAP * f64::from(parts - 1);
-    let top = area.y + (area.h - span(card.1, grid.rows)) / 2.0;
-    (0..count)
-        .map(|index| {
-            let (row, column) = (index / grid.columns, index % grid.columns);
-            let in_row = (count - row * grid.columns).min(grid.columns);
-            let left = area.x + (area.w - span(card.0, in_row)) / 2.0;
-            let x = left + f64::from(column) * (card.0 + GAP);
-            let y = top + f64::from(row) * (card.1 + GAP);
+    let (mut places, mut content, mut card) = arranged(width);
+    // Without this the middle one is in the middle, so that more cards don't move it.
+    let mut shift = (0.0, 0.0);
+    if fits(content) {
+        while widest - width > 1.0 {
+            let between = f64::midpoint(width, widest);
+            let larger = arranged(between);
+            if fits(larger.1) {
+                width = between;
+                (places, content, card) = larger;
+            } else {
+                widest = between;
+            }
+        }
+        shift = (content.x + content.w / 2.0, content.y + content.h / 2.0);
+    }
+    let origin = (middle.x - shift.0, middle.y - shift.1);
+    let slots = places
+        .iter()
+        .map(|(x, y)| {
+            let frame = rect(
+                origin.0 + x - card.0 / 2.0,
+                origin.1 + y - card.1 / 2.0,
+                card.0,
+                card.1,
+            );
             Slot {
-                frame: rect(x, y, card.0, card.1),
+                frame,
                 preview: rect(
-                    x + CARD_PADDING,
-                    y + CARD_PADDING + HEADER_HEIGHT,
-                    preview.0,
-                    preview.1,
+                    frame.x + CARD_PADDING,
+                    frame.y + CARD_PADDING + HEADER_HEIGHT,
+                    width,
+                    width / aspect,
                 ),
             }
         })
-        .collect()
+        .collect();
+    let plane = Plane {
+        area,
+        middle,
+        content: VisualRect {
+            x: origin.0 + content.x,
+            y: origin.1 + content.y,
+            ..content
+        },
+        card,
+    };
+    (slots, plane)
 }
 
 /// The workspace strip along the bottom of an output.
@@ -185,6 +257,10 @@ impl Strip {
             height: STRIP_PADDING + height + LABEL_HEIGHT + STRIP_PADDING / 2.0,
             miniature: ((height * output.w / output.h).max(1.0), height.max(1.0)),
         }
+    }
+    /// How much of the strip stays in view while it is tucked away, as a share of its height.
+    pub(super) fn peek(&self) -> f64 {
+        PEEK / self.height
     }
     /// The whole strip once it is `progress` of the way up from below the output.
     pub(super) fn area(&self, progress: f64) -> VisualRect {
@@ -271,8 +347,8 @@ mod tests {
         for size in [(1920, 1080), (1080, 1920), (1280, 720), (3440, 1440)] {
             let output = output(size.0, size.1);
             let strip = Strip::new(output.into()).area(1.0);
-            for count in [1, 2, 3, 5, 8, 13, 30] {
-                let slots = window_slots(output, count);
+            for count in [1, 2, 3, 4, 5, 8] {
+                let slots = plane(output, count).0;
                 assert_eq!(slots.len(), count);
                 for (index, slot) in slots.iter().enumerate() {
                     assert!(inside(slot.frame, output.into()), "{size:?} {count}");
@@ -292,9 +368,50 @@ mod tests {
     }
 
     #[test]
+    fn many_cards_stay_legible_and_reach_out_of_view_around_the_first() {
+        for size in [(1920, 1080), (1080, 1920), (3440, 1440)] {
+            let output = output(size.0, size.1);
+            for count in [60, 500, 1000] {
+                let (slots, plane) = plane(output, count);
+                assert_eq!(slots.len(), count);
+                let width = f64::from(size.0).min(f64::from(size.1) * 16.0 / 9.0);
+                assert!(slots[0].preview.w >= width * NARROWEST_PREVIEW - 1e-6);
+                assert!(slots.iter().all(|slot| inside(slot.frame, plane.content)));
+                assert!(plane.content.w > plane.area.w || plane.content.h > plane.area.h);
+                let shape = plane.content.w / plane.content.h;
+                assert!((0.75..1.35).contains(&shape), "{count} form a circle");
+                let first = slots[0].frame;
+                assert!((first.x + first.w / 2.0 - plane.middle.x).abs() < 1e-6);
+                assert!((first.y + first.h / 2.0 - plane.middle.y).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn few_cards_use_the_width_and_more_go_around_the_first() {
+        let output = output(1920, 1080);
+        let slots = plane(output, 2).0;
+        assert!((slots[0].frame.x - slots[1].frame.x).abs() > slots[0].frame.w);
+        let slots = plane(output, 8).0;
+        let middle = |slot: &Slot| {
+            let frame = slot.frame;
+            (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0)
+        };
+        let first = middle(&slots[0]);
+        for (right, below) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(
+                slots[1..]
+                    .iter()
+                    .map(middle)
+                    .any(|(x, y)| { (x > first.0) == right && (y > first.1) == below })
+            );
+        }
+    }
+
+    #[test]
     fn no_windows_need_no_slots_and_tiny_outputs_stay_valid() {
-        assert_eq!(window_slots(output(1920, 1080), 0).len(), 0);
-        for slot in window_slots(output(16, 9), 40) {
+        assert_eq!(plane(output(1920, 1080), 0).0.len(), 0);
+        for slot in plane(output(16, 9), 40).0 {
             assert!(slot.preview.w >= 1.0 && slot.preview.h >= 1.0);
         }
     }

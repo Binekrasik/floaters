@@ -892,7 +892,7 @@ impl Engine {
 /// composition allocates one set per batch, and each backdrop boundary can close one more
 /// partial batch. Every backdrop adds [`blur::SETS_PER_BLUR`] sets of two storage images.
 pub(super) fn descriptor_budget(composition: Composition) -> (u32, Vec<vk::DescriptorPoolSize>) {
-    let blurs = u32::try_from(crate::blur::MAX_BLURS).expect("backdrop limit fits u32");
+    let blurs = u32::try_from(crate::blur::MAX_BACKDROPS).expect("backdrop limit fits u32");
     let blur_sets = blurs * blur::SETS_PER_BLUR;
     let size = |ty, descriptor_count| vk::DescriptorPoolSize {
         ty,
