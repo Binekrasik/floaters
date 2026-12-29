@@ -264,7 +264,7 @@ fn storage_loop(
     let Ok(mut previous) = startup else {
         return;
     };
-    let mut watcher = create_watcher(Arc::clone(queue));
+    let mut watcher = create_watcher(path, Arc::clone(queue));
     let mut installed_paths = Vec::new();
     reinstall_watches(path, watcher.as_mut(), &mut installed_paths);
     let mut fallback = Instant::now();
@@ -453,8 +453,31 @@ fn write_default_source(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn create_watcher(queue: Arc<StorageQueue>) -> Option<notify::RecommendedWatcher> {
-    notify::recommended_watcher(move |_event: notify::Result<notify::Event>| {
+fn is_relevant_watch_event(
+    path: &Path,
+    parent: &Path,
+    event: &notify::Result<notify::Event>,
+) -> bool {
+    let Ok(event) = event else {
+        return true;
+    };
+    if matches!(event.kind, notify::EventKind::Access(_)) {
+        return false;
+    }
+    event.paths.is_empty()
+        || event
+            .paths
+            .iter()
+            .any(|changed| changed == path || changed == parent || changed.parent() == Some(parent))
+}
+
+fn create_watcher(path: &Path, queue: Arc<StorageQueue>) -> Option<notify::RecommendedWatcher> {
+    let target = path.to_path_buf();
+    let parent = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if !is_relevant_watch_event(&target, &parent, &event) {
+            return;
+        }
         let mut state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.watch_event {
             state.watch_event = true;
@@ -886,4 +909,66 @@ fn save(
         bytes: Some(text.as_bytes().to_vec()),
         revision: accepted.durable_revision,
     })
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use notify::{
+        EventKind,
+        event::{AccessKind, CreateKind, ModifyKind, RemoveKind},
+    };
+
+    #[test]
+    fn watch_filter_ignores_self_reads_and_unrelated_siblings() {
+        let path = Path::new("/home/user/.config/floaters/config.toml");
+        let parent = Path::new("/home/user/.config/floaters");
+        let event = |kind, paths: &[&str]| {
+            Ok(notify::Event {
+                kind,
+                paths: paths.iter().map(PathBuf::from).collect(),
+                attrs: notify::event::EventAttributes::default(),
+            })
+        };
+        assert!(!is_relevant_watch_event(
+            path,
+            parent,
+            &event(
+                EventKind::Access(AccessKind::Any),
+                &["/home/user/.config/floaters/config.toml"]
+            ),
+        ));
+        assert!(!is_relevant_watch_event(
+            path,
+            parent,
+            &event(
+                EventKind::Modify(ModifyKind::Any),
+                &["/home/user/.config/other-app/state.json"]
+            ),
+        ));
+        assert!(is_relevant_watch_event(
+            path,
+            parent,
+            &event(
+                EventKind::Modify(ModifyKind::Any),
+                &["/home/user/.config/floaters/config.toml"]
+            ),
+        ));
+        assert!(is_relevant_watch_event(
+            path,
+            parent,
+            &event(
+                EventKind::Create(CreateKind::File),
+                &["/home/user/.config/floaters/.tmp-save"]
+            ),
+        ));
+        assert!(is_relevant_watch_event(
+            path,
+            parent,
+            &event(
+                EventKind::Remove(RemoveKind::Folder),
+                &["/home/user/.config/floaters"]
+            ),
+        ));
+    }
 }
