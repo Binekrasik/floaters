@@ -569,6 +569,28 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
 #[derive(Debug)]
 struct FrameState<B: Buffer, F: Framebuffer> {
     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
+    plane_tests: PlaneTests,
+}
+
+/// Whether a frame may test plane configurations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaneTests {
+    Allowed,
+    /// `needed` once a test was left out.
+    Postponed { needed: bool },
+}
+
+impl PlaneTests {
+    /// Asks to test a configuration. Remembers a refusal.
+    fn request(&mut self) -> bool {
+        match self {
+            Self::Allowed => true,
+            Self::Postponed { needed } => {
+                *needed = true;
+                false
+            }
+        }
+    }
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
@@ -645,7 +667,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 .map(|info| (info.handle, PlaneState::default())),
         );
 
-        FrameState { planes: tmp }
+        FrameState {
+            planes: tmp,
+            plane_tests: PlaneTests::Allowed,
+        }
     }
 }
 
@@ -713,6 +738,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 .iter_mut()
                 .for_each(|(_, state)| state.needs_test = false);
             return Ok(());
+        }
+
+        // The state of a modeset can't be postponed, and it has no pending flip to wait for.
+        if allow_partial_update && !self.plane_tests.request() {
+            return Err(DrmError::TestFailed(surface.crtc()));
         }
 
         let res = surface.test_state(
@@ -1178,6 +1208,12 @@ bitflags::bitflags! {
         const ALLOW_CURSOR_PLANE_SCANOUT = 8;
         /// Return `EmptyFrame`, if only the cursor plane would have been updated
         const SKIP_CURSOR_ONLY_UPDATES = 16;
+        /// Keep elements only on planes that already show something compatible, and render the others.
+        ///
+        /// Testing a new plane configuration can block until pending page flips complete, on amdgpu
+        /// those of every output. [`DrmCompositor::postponed_plane_test`] tells whether a test was
+        /// left out. A left out test is not remembered as a failed one.
+        const POSTPONE_PLANE_TESTS = 32;
         /// Allow to realize the frame by assigning elements on any plane
         const ALLOW_SCANOUT = Self::ALLOW_PRIMARY_PLANE_SCANOUT.bits() | Self::ALLOW_OVERLAY_PLANE_SCANOUT.bits() | Self::ALLOW_CURSOR_PLANE_SCANOUT.bits();
         /// Safe default set of flags
@@ -1206,6 +1242,7 @@ where
     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
     supports_fencing: bool,
     reset_pending: bool,
+    postponed_plane_test: bool,
     signaled_fence: Option<Arc<OwnedFd>>,
 
     framebuffer_exporter: F,
@@ -1393,6 +1430,7 @@ where
                         primary_plane_damage_bag: DamageBag::new(4),
                         primary_is_opaque: is_opaque,
                         reset_pending: true,
+                        postponed_plane_test: false,
                         signaled_fence,
                         current_frame,
                         pending_frame: None,
@@ -1576,6 +1614,7 @@ where
             primary_plane_damage_bag: DamageBag::new(4),
             primary_is_opaque: is_opaque,
             reset_pending: true,
+            postponed_plane_test: false,
             signaled_fence,
             current_frame,
             pending_frame: None,
@@ -1936,6 +1975,9 @@ where
 
             // This will create an empty frame state, all planes are skipped by default
             let mut next_frame_state = FrameState::from_planes(self.surface.plane(), &self.planes);
+            if frame_flags.contains(FrameFlags::POSTPONE_PLANE_TESTS) {
+                next_frame_state.plane_tests = PlaneTests::Postponed { needed: false };
+            }
 
             // We want to set skip to false on all planes that previously had something assigned so that
             // they get cleared when they are not longer used
@@ -2534,6 +2576,7 @@ where
             }
         }
 
+        self.postponed_plane_test = next_frame_state.plane_tests == PlaneTests::Postponed { needed: true };
         let next_frame = PreparedFrame {
             kind: if allow_partial_update {
                 PreparedFrameKind::Partial
@@ -2683,6 +2726,7 @@ where
                 state.needs_test = false;
                 (*plane, state)
             }).collect(),
+            plane_tests: PlaneTests::Allowed,
         };
         let state = frame.plane_state_mut(update.plane).expect("cursor plane was copied");
         state.skip = false;
@@ -3102,6 +3146,12 @@ where
     /// before its rendering completes without the commit waiting for it
     pub fn supports_fencing(&self) -> bool {
         self.supports_fencing
+    }
+
+    /// Whether the latest rendered frame left out a plane test because of
+    /// [`FrameFlags::POSTPONE_PLANE_TESTS`]
+    pub fn postponed_plane_test(&self) -> bool {
+        self.postponed_plane_test
     }
 
     /// Get the format of the underlying swapchain
@@ -3744,6 +3794,8 @@ where
         let res = if is_compatible {
             frame_state.set_state(plane_info.handle, plane_state);
             true
+        } else if !frame_state.plane_tests.request() {
+            return None;
         } else {
             frame_state
                 .test_state(
@@ -4359,6 +4411,8 @@ where
             );
             frame_state.set_state(plane.handle, plane_state);
             true
+        } else if !frame_state.plane_tests.request() {
+            return Err(None);
         } else {
             frame_state
                 .test_state(

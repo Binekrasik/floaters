@@ -136,6 +136,8 @@ pub(crate) struct NativeOutput {
     pub(crate) dmabuf_feedback: Option<OutputFeedback>,
     /// Direct scanout outcome of the latest non-empty desktop frame.
     pub(crate) scanout_status: crate::scene::scanout::Scanout,
+    /// Plane tests that waited for a moment without pending flips.
+    pub(crate) plane_tests: crate::scene::plane_tests::PlaneTests,
     /// Optional effects suspended while composition is slow.
     pub(crate) effects: crate::scene::effects::Effects,
     /// Presented desktop frames for the performance overlay.

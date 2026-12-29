@@ -3,6 +3,7 @@ use super::{
     RenderedScene,
     compose::Scene,
     elements::{cursor_elements, partition_buffers},
+    plane_tests::OutputState,
     scanout, update_surface_outputs,
 };
 use crate::{
@@ -129,6 +130,11 @@ impl State {
             let primary = crate::overlays::performance::primary(
                 backend.outputs.iter().map(|output| output.origin),
             );
+            let other_flips = backend
+                .outputs
+                .iter()
+                .enumerate()
+                .any(|(other, output)| other != index && output.schedule.pending());
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
@@ -211,6 +217,7 @@ impl State {
                 &self.clock,
                 &self.handle,
                 allow_tearing,
+                other_flips,
                 capture_active,
             );
             let scene = match rendered {
@@ -829,6 +836,7 @@ impl NativeOutput {
         clock: &smithay::utils::Clock<Monotonic>,
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
         allow_tearing: bool,
+        other_flips: bool,
         capture_active: bool,
     ) -> Result<RenderedScene> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
@@ -861,8 +869,17 @@ impl NativeOutput {
                 }
             }
         }
-        let flags = output_frame_flags(self.cursor_plane_disabled, has_drag_icon, self.transform);
+        let mut flags =
+            output_frame_flags(self.cursor_plane_disabled, has_drag_icon, self.transform);
         let overlap = self.schedule.pending();
+        let state = OutputState {
+            own_flip: overlap,
+            other_flips,
+            scanned_out: self.scanout_status == scanout::Scanout::Direct,
+        };
+        if !self.plane_tests.allowed(state, now) {
+            flags |= FrameFlags::POSTPONE_PLANE_TESTS;
+        }
         let clear = Color32F::new(0.035, 0.045, 0.065, 1.0);
         let mut retried = false;
         let result = loop {
@@ -975,8 +992,11 @@ impl NativeOutput {
             );
             self.scanout_status = scanout;
         }
-        self.schedule
-            .set_waits_for_flip(self.scanout_status == scanout::Scanout::Direct);
+        self.plane_tests
+            .frame_drawn(self.scanout.postponed_plane_test(), now);
+        self.schedule.set_waits_for_flip(
+            self.scanout_status == scanout::Scanout::Direct || self.plane_tests.overdue(now),
+        );
         if empty {
             self.schedule.empty(now);
             feedback.discarded();

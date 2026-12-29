@@ -6,6 +6,7 @@ mod edges;
 pub(crate) mod effects;
 mod elements;
 mod geometry;
+pub(crate) mod plane_tests;
 mod present;
 pub(crate) mod scaled;
 pub(crate) mod scanout;

@@ -253,6 +253,7 @@ impl NativeBackend {
                 cursor_only: false,
                 tearing_flip: false,
                 cursor_plane_disabled: false,
+                plane_tests: crate::scene::plane_tests::PlaneTests::default(),
                 origin: (x, 0),
                 global,
                 pending_buffers: Vec::new(),
