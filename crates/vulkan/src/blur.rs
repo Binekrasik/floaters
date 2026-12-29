@@ -1,8 +1,9 @@
 //! Validated, bounded backdrop filtering parameters shared by both GPU composition paths.
 use crate::Error;
 
-/// Backdrop regions accepted per frame.
-pub(crate) const MAX_BLURS: usize = 64;
+/// Backdrop regions accepted per frame. One more fails the frame with
+/// [`Error::CommandCapacity`], however little of the output it repaints.
+pub const MAX_BACKDROPS: usize = 64;
 
 /// A Gaussian backdrop filter with color adjustment after filtering.
 ///

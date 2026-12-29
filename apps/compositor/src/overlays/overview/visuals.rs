@@ -29,7 +29,7 @@ use crate::{
 };
 use floaters_core::{OutputId, Rect, WindowId, WindowManager, WorkspaceId};
 use floaters_ui::acrylic::DARK_EDGE;
-use floaters_vulkan::{BlurSettings, VulkanRenderer, VulkanTexture};
+use floaters_vulkan::{BlurSettings, MAX_BACKDROPS, VulkanRenderer, VulkanTexture};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -56,6 +56,10 @@ const CARD_RADIUS: f32 = 10.0;
 const MINIATURE_RADIUS: f32 = 6.0;
 /// Width of the outline around the selected card and the current workspace.
 const OUTLINE: f32 = 2.0;
+
+/// With more cards than this, none blurs what is behind it: cards that small hardly show it, and
+/// the renderer accepts only so many backdrops. Leaves some for the strip, panels and prompts.
+const MAX_BLURRED_CARDS: usize = MAX_BACKDROPS - 8;
 
 /// Everything on the desktop that the overview shows on one output.
 pub(crate) struct View<'a> {
@@ -311,7 +315,8 @@ fn target(all: Bounds, fill: Rgba, drop: Option<Rgba>) -> Quad {
 
 impl OutputVisuals {
     /// Covers `region` of the output with the material at `opacity`, over the blurred desktop.
-    /// `region` and `radius` are in physical pixels.
+    /// `region` and `radius` are in physical pixels. Without `blur` the desktop shows through as
+    /// it is.
     #[expect(
         clippy::too_many_arguments,
         reason = "one area of the material and the lists it is added to"
@@ -319,7 +324,7 @@ impl OutputVisuals {
     fn push_material(
         &mut self,
         renderer: &mut VulkanRenderer,
-        view: &View<'_>,
+        blur: Option<BlurSettings>,
         backdrops: &mut Backdrops,
         area: Area,
         region: Rectangle<i32, Physical>,
@@ -334,7 +339,7 @@ impl OutputVisuals {
             Area::Card(id) => BackdropKey::OverviewCard(id),
             Area::Strip => BackdropKey::OverviewStrip,
         };
-        if let Some(settings) = view.blur {
+        if let Some(settings) = blur {
             elements.extend(
                 backdrops
                     .element_in_pixels(key, region, radius, settings, opacity)
@@ -359,7 +364,7 @@ impl OutputVisuals {
         elements.push(in_pixels(edge));
         self.push_material(
             renderer,
-            view,
+            view.blur,
             backdrops,
             Area::Strip,
             area,
@@ -621,7 +626,9 @@ impl Overview {
         backdrops: &mut Backdrops,
         elements: &mut Vec<SceneElement>,
     ) {
-        for card in self.shown_cards(view) {
+        let cards = self.shown_cards(view);
+        let blur = view.blur.filter(|_| cards.len() <= MAX_BLURRED_CARDS);
+        for card in cards {
             let id = card.window;
             let Some(managed) = view.windows.get(&id) else {
                 continue;
@@ -670,7 +677,7 @@ impl Overview {
             );
             visuals.push_material(
                 renderer,
-                view,
+                blur,
                 backdrops,
                 Area::Card(id),
                 frame,

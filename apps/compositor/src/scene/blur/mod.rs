@@ -46,7 +46,7 @@ pub(crate) use cache::BackdropKey;
 use cache::{Cache, Entry, Input, Shape, same_content};
 pub(crate) use elements::{BackdropElement, ScopedElement, UnoccludedElement};
 use elements::{preserve_backdrop, region_is_covered};
-use floaters_vulkan::{BackdropCache, BlurSettings, VulkanRenderer};
+use floaters_vulkan::{BackdropCache, BlurSettings, MAX_BACKDROPS, VulkanRenderer};
 use smithay::{
     backend::renderer::{
         element::{Element, Id, Kind},
@@ -63,9 +63,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Scoped mode tracks at most this many backdrops per frame, one bit each in a
-/// [`ScopedElement`]'s mask; a frame with more uses full damage.
-const MAX_SCOPED_BACKDROPS: usize = 64;
+// Scoped mode tracks each backdrop of a frame with one bit in a [`ScopedElement`]'s mask.
+const _: () = assert!(MAX_BACKDROPS <= u64::BITS as usize);
 /// Shortest time between captures of a backdrop whose content behind changes while live
 /// blur is suspended.
 pub(crate) const REFRESH: Duration = Duration::from_millis(300);
@@ -316,6 +315,9 @@ impl Backdrops {
 
     /// Ends the frame: drops keys it did not request and applies `mode` to `elements`, which are
     /// front to back in `output`-local coordinates. Without `output` the elements stay as they are.
+    ///
+    /// Of more than [`MAX_BACKDROPS`] backdrops only the ones in front stay. The renderer would
+    /// refuse the frame, and repainting it in full doesn't help against that.
     pub(crate) fn finish(
         &mut self,
         elements: Vec<SceneElement>,
@@ -328,6 +330,7 @@ impl Backdrops {
             return elements;
         }
         let elements = self.drop_covered_backdrops(elements);
+        let elements = self.drop_excess_backdrops(elements);
         self.entries.retain(|entry| entry.frame == Some(frame));
         self.indices.clear();
         self.indices.extend(
@@ -345,13 +348,6 @@ impl Backdrops {
         };
         match mode {
             BackdropMode::FullDamage => preserve_backdrop(elements, output),
-            BackdropMode::Scoped if self.indices.len() > MAX_SCOPED_BACKDROPS => {
-                tracing::warn!(
-                    backdrops = self.indices.len(),
-                    "too many backdrops to scope; repainting the output"
-                );
-                preserve_backdrop(elements, output)
-            }
             BackdropMode::Scoped => self.scope(elements, output),
         }
     }
@@ -367,10 +363,37 @@ impl Backdrops {
                 covered.push(index);
             }
         }
-        if covered.is_empty() {
+        self.drop_backdrops(elements, &covered)
+    }
+
+    /// Removes the backdrops behind the first [`MAX_BACKDROPS`].
+    fn drop_excess_backdrops(&mut self, elements: Vec<SceneElement>) -> Vec<SceneElement> {
+        let excess: Vec<usize> = elements
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| matches!(element, SceneElement::Backdrop(_)))
+            .map(|(index, _)| index)
+            .skip(MAX_BACKDROPS)
+            .collect();
+        if !excess.is_empty() {
+            tracing::debug!(
+                dropped = excess.len(),
+                "more backdrops than the renderer accepts"
+            );
+        }
+        self.drop_backdrops(elements, &excess)
+    }
+
+    /// Removes the backdrops at `dropped`, in ascending order, and forgets their entries.
+    fn drop_backdrops(
+        &mut self,
+        elements: Vec<SceneElement>,
+        dropped: &[usize],
+    ) -> Vec<SceneElement> {
+        if dropped.is_empty() {
             return elements;
         }
-        for index in &covered {
+        for index in dropped {
             if let SceneElement::Backdrop(backdrop) = &elements[*index] {
                 self.entries.retain(|entry| entry.key != backdrop.key);
             }
@@ -378,7 +401,7 @@ impl Backdrops {
         elements
             .into_iter()
             .enumerate()
-            .filter(|(index, _)| !covered.contains(index))
+            .filter(|(index, _)| dropped.binary_search(index).is_err())
             .map(|(_, element)| element)
             .collect()
     }
