@@ -30,7 +30,9 @@ use wayland_client::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
+        wl_pointer::WlPointer,
         wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
@@ -376,6 +378,8 @@ delegate_noop!(Client: ignore WlShm);
 delegate_noop!(Client: ignore ZwpLinuxDmabufV1);
 delegate_noop!(Client: ZwpLinuxBufferParamsV1);
 delegate_noop!(Client: ignore WlSurface);
+delegate_noop!(Client: ignore WlSeat);
+delegate_noop!(Client: ignore WlPointer);
 
 /// Opens the windows with these `numbers` on a connection of their own and serves them until all
 /// are closed.
@@ -387,6 +391,10 @@ fn run(
     let connection = Connection::connect_to_env().context("connect to the compositor")?;
     let (globals, mut queue) = registry_queue_init::<Client>(&connection)?;
     let qh = queue.handle();
+    // Only so that events arrive like they do for an ordinary program.
+    globals
+        .bind::<WlSeat, _, _>(&qh, 1..=1, ())?
+        .get_pointer(&qh, ());
     let mut client = Client {
         compositor: globals.bind(&qh, 4..=5, ())?,
         memory: if options.dmabuf {

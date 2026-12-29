@@ -52,6 +52,12 @@ impl State {
         Ok(())
     }
 }
+/// Surfaces one client may have. Programs that draw their own window frames use around ten for each
+/// window.
+const MAX_CLIENT_SURFACES: usize = 16 * super::MAX_OPEN_WINDOWS;
+/// Surfaces of all clients together.
+const MAX_SURFACES: usize = 4 * MAX_CLIENT_SURFACES;
+
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
 }
@@ -90,7 +96,12 @@ impl CompositorHandler for State {
                 })
                 .expect("client has surface accounting")
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if count >= 1024 || self.surface_count > 8192 {
+            if count >= MAX_CLIENT_SURFACES || self.surface_count > MAX_SURFACES {
+                tracing::warn!(
+                    surfaces = count,
+                    total = self.surface_count,
+                    "disconnecting a client with too many surfaces"
+                );
                 self.display
                     .backend_handle()
                     .kill_client(client.id(), DisconnectReason::ConnectionClosed);

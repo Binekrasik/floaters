@@ -8,6 +8,8 @@ has to answer its IPC well before its supervisor would take it for stuck and kil
 long each step took.
 """
 from concurrent.futures import ThreadPoolExecutor
+import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -22,6 +24,8 @@ SLOWEST_ANSWER = 4.0
 # Seconds without a new window that count as stuck, and for all of them to open.
 STALLED, OPENING = 15.0, 120.0
 CONNECTIONS = 8
+# Far more pointer events than fit in a client's socket and libwayland's own buffer of 4 KiB.
+MOTIONS = 2000
 CROWDS = {"shared memory": (), "GPU buffers": ("--dmabuf",)}
 
 
@@ -82,6 +86,23 @@ class Crowd:
                 opened, progressed = count, now
             time.sleep(0.05)
 
+    def freeze(self):
+        """The program stops for a moment while the pointer moves over one of its windows. The events
+        it misses have to wait for it, as a client that loses its connection loses every window."""
+        desktop = self.snapshot()
+        x, y, width, height = next(
+            window["geometry"] for window in desktop["windows"] if window["id"] == desktop["focused"])
+        os.killpg(self.client.pid, signal.SIGSTOP)
+        try:
+            for step in range(MOTIONS):
+                self.request({"type": "test_input", "event": {
+                    "type": "motion", "x": x + width / 2 + step % 40, "y": y + height / 2}})
+        finally:
+            os.killpg(self.client.pid, signal.SIGCONT)
+        self.hold(0.5)
+        assert self.client.poll() is None, "the program lost its connection while it was busy"
+        assert len(self.snapshot()["windows"]) == self.count, "windows vanished with their connection"
+
     def switch(self):
         """Alt+Tab, a row at a time from the first page to the last, and then to a window there."""
         self.key(KEY_LEFTALT, True)
@@ -120,6 +141,7 @@ class Crowd:
 
     def run(self):
         self.step(f"open {self.count} windows", self.open)
+        self.step("frozen program", self.freeze)
         self.step("Alt+Tab", self.switch)
         self.step("overview", self.overview)
         self.step("close all", self.leave)

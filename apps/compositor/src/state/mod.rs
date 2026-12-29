@@ -59,6 +59,12 @@ pub(crate) use windows::window_constraints;
 /// The most windows open at once. Any above it are asked to close instead of being shown.
 pub(crate) const MAX_OPEN_WINDOWS: usize = 1024;
 
+/// Bytes of events kept for a client that doesn't read them, past what its socket holds. The client
+/// loses its connection beyond that, and all its windows with it. libwayland's own limit of 4 KiB
+/// is less than what a program opening hundreds of windows gets while it is busy, or a frozen one
+/// while the pointer moves over it.
+const MAX_UNREAD_EVENTS: usize = 1 << 20;
+
 pub(crate) struct ManagedWindow {
     pub(crate) id: WindowId,
     pub(crate) external_id: u64,
@@ -298,6 +304,9 @@ impl State {
         handle: LoopHandle<'static, Self>,
         safe_mode: bool,
     ) -> anyhow::Result<Self> {
+        display
+            .backend_handle()
+            .set_default_max_buffer_size(MAX_UNREAD_EVENTS);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display, seat_name);
         seat.add_keyboard(smithay::input::keyboard::XkbConfig::default(), 600, 25)?;
