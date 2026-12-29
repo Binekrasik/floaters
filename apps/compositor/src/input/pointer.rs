@@ -366,8 +366,21 @@ impl State {
 
     /// Moves the pointer by the motion of a relative device. The client gets the relative
     /// motion, also where a constraint holds the pointer, and then the pointer's new position.
+    /// The corners of a screen hold the pointer back from the next one.
     pub(crate) fn device_motion(&mut self, event: &RelativeMotionEvent, time: u32) {
         self.move_pointer(Movement::By(event), time);
+    }
+
+    /// The place on a screen that `movement` towards `position` gets to.
+    fn reachable_position(
+        &self,
+        movement: &Movement<'_>,
+        position: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        self.clamp_pointer_position(match movement {
+            Movement::To(_) => position,
+            Movement::By(_) => self.stop_at_corners(position),
+        })
     }
 
     fn move_pointer(&mut self, movement: Movement<'_>, time: u32) {
@@ -398,7 +411,7 @@ impl State {
             }
             return;
         };
-        let Some(position) = self.clamp_pointer_position(position) else {
+        let Some(position) = self.reachable_position(&movement, position) else {
             if let Some(event) = relative
                 && let Some(pointer) = self.seat.get_pointer()
             {

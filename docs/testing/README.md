@@ -95,6 +95,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/windows/tiling.py` | Tiled windows: shared-edge and `Super+right-drag` resizing, drag resistance, swapping, untiling | Xwayland, Pillow, GTK 3 |
 | `tests/smoke/windows/covered_window.py` | A window behind a directly scanned out fullscreen client pauses and resumes once uncovered | GTK 3 |
 | `tests/smoke/windows/window_resize.py` | All 8 resize cursors/directions on SSD, GTK 3/4, and libadwaita CSD, `Super+right-drag`, size limits | `cage`, `grim`, Xwayland, `xprop`, Pillow, GTK 3/4, libadwaita |
+| `tests/smoke/input/corners.py` | Screen corners stopping a mouse between two outputs, and the rest of the edge letting it through | Vulkan render node, Pillow |
 | `tests/smoke/input/pointer_lock.py` | Wayland and X11 SDL2 pointer lock and unaccelerated relative motion | `cage`, Xwayland, SDL2 |
 | `tests/smoke/apps/chromium_decoration.py` | Wayland session inheritance and CSD maximize/restore in Chromium | `cage`, `grim`, `chromium-browser`, `gio`, `gsettings` |
 | `tests/smoke/apps/chromium_tab.py` | `xdg_toplevel_drag_v1` tab detach, reinsert, and merge (`--browser` defaults to Helium) | `cage`, `grim`, Chromium/Helium |

@@ -380,6 +380,20 @@ impl State {
         best.map(|(_, area)| area)
     }
 
+    /// Where a mouse motion to `to` leads when the corners of the screen the pointer is on stop
+    /// it; see [`super::corners`].
+    pub(super) fn stop_at_corners(&self, to: Point<f64, Logical>) -> Point<f64, Logical> {
+        let from = self.pointer_location;
+        match self.nearest_output_area(from) {
+            Some(area) if !area.contains(to.x, to.y) => {
+                super::corners::stop_at_corners(from, to, area, |point| {
+                    self.output_at(point).is_some()
+                })
+            }
+            _ => to,
+        }
+    }
+
     pub(crate) fn clamp_pointer_position(
         &self,
         position: Point<f64, Logical>,
