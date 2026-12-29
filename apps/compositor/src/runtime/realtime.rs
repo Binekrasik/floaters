@@ -16,6 +16,10 @@
 //! the event loop has computed for most of a [`Pace::check`], half the limit away from the kill.
 //! It returns the event loop to real time when that has calmed down. It looks at the CPU time the
 //! loop used, so many short turns without a pause count too, and it sleeps while the loop does.
+//!
+//! The kernel starts counting again whenever the thread sleeps, however short. A loop that keeps
+//! a CPU busy but slept since the last look, as with the events of an 8000 Hz mouse on a slow CPU,
+//! is in no danger and stays in real time: that is when it would wake up late otherwise.
 use anyhow::{Context as _, Result};
 use rustix::process::{Resource, Rlimit};
 use smithay::reexports::calloop::{
@@ -73,13 +77,14 @@ impl Pace {
         }
     }
 
-    /// Judges the CPU time `used` in the `elapsed` time since the previous look.
+    /// Judges the CPU time `used` in the `elapsed` time since the previous look, and whether the
+    /// event loop `slept` in it.
     ///
     /// Computing that starts right after a look goes unnoticed for less than two checks: it fills
     /// the second one. That leaves half the limit for the guard to act.
-    fn judge(&mut self, now: Instant, elapsed: Duration, used: Duration) -> Action {
+    fn judge(&mut self, now: Instant, elapsed: Duration, used: Duration, slept: bool) -> Action {
         if self.realtime {
-            if used < elapsed * 3 / 4 {
+            if slept || used < elapsed * 3 / 4 {
                 return Action::Keep;
             }
             self.realtime = false;
@@ -317,6 +322,8 @@ fn watch(
     let used = || cpu_time(subject.cpu_clock).context("read the event loop's CPU clock");
     let mut looked_at = Instant::now();
     let mut used_before = used()?;
+    let sleeps = || sleep_count(subject.thread).context("count the event loop's sleeps");
+    let mut sleeps_before = sleeps()?;
     while !signals.stop.load(Ordering::SeqCst) {
         std::thread::park_timeout(pace.check);
         let used_now = used()?;
@@ -326,7 +333,9 @@ fn watch(
             // Woken early, by a leftover wakeup or to stop.
             continue;
         }
-        match pace.judge(now, elapsed, used_now.saturating_sub(used_before)) {
+        let sleeps_now = sleeps()?;
+        let used_since = used_now.saturating_sub(used_before);
+        match pace.judge(now, elapsed, used_since, sleeps_now != sleeps_before) {
             Action::Keep => {}
             Action::Demote => {
                 signals.realtime.store(false, Ordering::Relaxed);
@@ -347,6 +356,7 @@ fn watch(
         }
         looked_at = Instant::now();
         used_before = used()?;
+        sleeps_before = sleeps()?;
     }
     Ok(())
 }
@@ -441,6 +451,19 @@ fn cpu_time(clock: libc::clockid_t) -> io::Result<Duration> {
     let seconds = u64::try_from(time.tv_sec).map_err(io::Error::other)?;
     let nanos = u32::try_from(time.tv_nsec).map_err(io::Error::other)?;
     Ok(Duration::new(seconds, nanos))
+}
+
+/// How often a `thread` of this process went to sleep, which being preempted isn't.
+///
+/// # Errors
+/// Once the thread ended, or without `/proc`.
+fn sleep_count(thread: libc::pid_t) -> io::Result<u64> {
+    let status = std::fs::read_to_string(format!("/proc/self/task/{thread}/status"))?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+        .and_then(|count| count.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("no count of context switches"))
 }
 
 /// Schedules `thread` with `SCHED_RR`, which its children don't inherit.

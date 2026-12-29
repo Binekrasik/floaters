@@ -13,7 +13,7 @@ fn computed_before_demotion(start: Duration) -> Duration {
     for look in 1..100 {
         let at = check * look;
         let used = computed(at).saturating_sub(computed(at.saturating_sub(check)));
-        if pace.judge(origin + at, check, used) == Action::Demote {
+        if pace.judge(origin + at, check, used, false) == Action::Demote {
             return computed(at);
         }
     }
@@ -33,9 +33,53 @@ fn a_busy_event_loop_that_pauses_keeps_real_time() {
     let start = Instant::now();
     let mut pace = Pace::new(Some(LIMIT), start);
     for look in 1..1000 {
-        let action = pace.judge(start + pace.check * look, pace.check, pace.check * 7 / 10);
+        let action = pace.judge(
+            start + pace.check * look,
+            pace.check,
+            pace.check * 7 / 10,
+            false,
+        );
         assert_eq!(action, Action::Keep);
     }
+}
+
+/// The events of an 8000 Hz mouse, which the kernel doesn't count together.
+#[test]
+fn an_event_loop_that_sleeps_between_many_short_turns_keeps_real_time() {
+    let start = Instant::now();
+    let mut pace = Pace::new(Some(LIMIT), start);
+    for look in 1..1000 {
+        let action = pace.judge(
+            start + pace.check * look,
+            pace.check,
+            pace.check * 19 / 20,
+            true,
+        );
+        assert_eq!(action, Action::Keep);
+    }
+}
+
+#[test]
+fn another_thread_sees_sleeping_and_not_computing_in_the_count_of_sleeps() {
+    let thread = rustix::thread::gettid().as_raw_nonzero().get();
+    let sleeps = || {
+        std::thread::spawn(move || sleep_count(thread).unwrap())
+            .join()
+            .unwrap()
+    };
+    // Joining is a sleep too, so more of them have to show.
+    let before = sleeps();
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let slept = sleeps();
+    assert!(slept >= before + 50, "{before} then {slept}");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(50) {
+        std::hint::spin_loop();
+    }
+    let computed = sleeps();
+    assert!(computed < slept + 10, "{slept} then {computed}");
 }
 
 #[test]
@@ -44,13 +88,29 @@ fn real_time_returns_once_the_event_loop_is_calm_and_not_too_often() {
     let mut pace = Pace::new(None, start);
     let check = pace.check;
     let at = |seconds| start + Duration::from_secs(seconds);
-    assert_eq!(pace.judge(at(1), check, check), Action::Demote);
-    assert_eq!(pace.judge(at(2), check, Duration::ZERO), Action::Keep);
-    assert_eq!(pace.judge(at(11), check, check), Action::Keep, "still busy");
-    assert_eq!(pace.judge(at(12), check, check / 10), Action::Promote);
-    assert_eq!(pace.judge(at(13), check, check), Action::Demote);
-    assert_eq!(pace.judge(at(21), check, Duration::ZERO), Action::Keep);
-    assert_eq!(pace.judge(at(22), check, Duration::ZERO), Action::Promote);
+    assert_eq!(pace.judge(at(1), check, check, false), Action::Demote);
+    assert_eq!(
+        pace.judge(at(2), check, Duration::ZERO, false),
+        Action::Keep
+    );
+    assert_eq!(
+        pace.judge(at(11), check, check, false),
+        Action::Keep,
+        "still busy"
+    );
+    assert_eq!(
+        pace.judge(at(12), check, check / 10, false),
+        Action::Promote
+    );
+    assert_eq!(pace.judge(at(13), check, check, false), Action::Demote);
+    assert_eq!(
+        pace.judge(at(21), check, Duration::ZERO, false),
+        Action::Keep
+    );
+    assert_eq!(
+        pace.judge(at(22), check, Duration::ZERO, false),
+        Action::Promote
+    );
 }
 
 #[test]
@@ -195,5 +255,28 @@ fn many_short_turns_without_a_pause_end_real_time_and_not_the_process() {
     assert_eq!(
         policies_during(&[&flood]),
         [libc::SCHED_OTHER, libc::SCHED_OTHER]
+    );
+}
+
+/// Computes for most of twenty times the limit, but never for long without sleeping.
+#[test]
+#[ignore = "requires RealtimeKit on the system bus; run alone"]
+fn many_short_turns_with_pauses_keep_real_time_and_the_process() {
+    let events = || {
+        let mut event_loop = EventLoop::<()>::try_new().unwrap();
+        let started = Instant::now();
+        while started.elapsed() < LIMIT * 20 {
+            let turn = Instant::now();
+            while turn.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
+            event_loop
+                .dispatch(Some(Duration::from_micros(50)), &mut ())
+                .unwrap();
+        }
+    };
+    assert_eq!(
+        policies_during(&[&events]),
+        [libc::SCHED_RR, libc::SCHED_OTHER]
     );
 }
