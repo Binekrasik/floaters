@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Measure how evenly a headless output with a simulated cursor plane shows a steadily moving pointer.
 
-A 1000 Hz pointer moves at constant speed, and every flip in the frame trace names the position it showed. The age
+A pointer moves at constant speed with the polling rate of `--rate`, and every flip in the frame trace names the position it showed. The age
 of a position is the time from its injection to its refresh. Even motion needs a new position on every refresh, all
-of them equally old."""
+of them equally old. `rate_hz` is the polling rate that was reached, `loop_cpu%` the event loop's share of a core, and
+`rt` whether the loop still had real-time priority at the end."""
 import argparse
 import bisect
 import ctypes
@@ -27,8 +28,6 @@ from harness import REPOSITORY
 from harness.headless import Compositor, Settings, rule
 from harness.keys import KEY_ENTER, KEY_LEFTMETA
 
-HZ = 165
-INTERVAL_MS = 1000 / HZ
 SPEED = 1200.0
 GPU_LOADS = {"game": ("2", "8", "64", "1"), "heavy": ("32", "32", "4096", "6")}
 SECOND_HZ = 72
@@ -45,15 +44,35 @@ class Scenario(NamedTuple):
     """A client that draws on every refresh."""
     second: bool = False
     """A `SECOND_HZ` monitor beside the measured one, with such a client on it."""
+    pauses: bool = False
+    """The pointer rests between short movements, which lets the CPU fall asleep."""
+    hover: bool = False
+    """A window under the pointer, which gets every motion."""
+    software: bool = False
+    """No cursor plane, so every cursor position is composited."""
+
+
+class Display(NamedTuple):
+    hz: int
+    commit_deadline: int
+    """How long before a refresh the simulated hardware stops taking a commit, in microseconds."""
+
+    @property
+    def interval_ms(self):
+        return 1000 / self.hz
 
 
 SCENARIOS = {
     "idle": Scenario(),
+    "pauses": Scenario(pauses=True),
+    "software": Scenario(software=True),
+    "hover": Scenario(hover=True),
     "client": Scenario(client=True),
     "drag": Scenario(drag=True),
     "dual": Scenario(second=True),
     "dual-drag": Scenario(drag=True, second=True),
     "game": Scenario(gpu="game"),
+    "game-cpu": Scenario(gpu="game", cpu=True),
     "heavy": Scenario(gpu="heavy"),
     "heavy-drag": Scenario(drag=True, gpu="heavy"),
     "cpu": Scenario(cpu=True),
@@ -70,7 +89,10 @@ class SchedAttr(ctypes.Structure):
 def prioritize_injection():
     """Keeps the injected mouse on time under CPU load, as a real one's interrupts are."""
     attributes = SchedAttr(size=ctypes.sizeof(SchedAttr), nice=-18, runtime=100_000)
-    ctypes.CDLL(None).syscall(314, 0, ctypes.byref(attributes), 0)
+    libc = ctypes.CDLL(None)
+    libc.syscall(314, 0, ctypes.byref(attributes), 0)
+    # The default 50 us of timer slack is a large part of an 8000 Hz mouse's 125 us.
+    libc.prctl(29, 1, 0, 0, 0)
 
 
 class Pointer:
@@ -78,8 +100,11 @@ class Pointer:
 
     ROW = 300.0
     STEP = 1 / 1024
+    MOVE, REST = 0.35, 0.4
 
-    def __init__(self, path):
+    def __init__(self, path, rate, pauses):
+        self.rate = rate
+        self.pauses = pauses
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.connect(str(path))
         self.times = []
@@ -103,9 +128,19 @@ class Pointer:
         start = time.monotonic()
         step = 0
         while (elapsed := time.monotonic() - start) < seconds:
-            self.move(elapsed)
+            if not self.pauses or elapsed % (self.MOVE + self.REST) < self.MOVE:
+                self.move(elapsed)
             step += 1
-            time.sleep(max(0.0, start + step / 1000 - time.monotonic()))
+            time.sleep(max(0.0, start + step / self.rate - time.monotonic()))
+
+    def rate_reached(self):
+        """How often the pointer moved while it moved, and how late its latest 1% of moves were in ms."""
+        gaps = [(b - a) / 1e6 for a, b in zip(self.times[1:], self.times[2:]) if b - a < self.REST * 5e8]
+        return 1e3 / statistics.mean(gaps), percentile(gaps, 0.99) - 1e3 / self.rate
+
+    def next_after(self, injected_ms):
+        """When the first position after the one injected at `injected_ms` was."""
+        return self.times[bisect.bisect_right(self.times, round(injected_ms * 1e6) + 1000)] / 1e6
 
     def injected_ms(self, row):
         index = round((row - self.ROW) / self.STEP)
@@ -130,7 +165,7 @@ def spread(values):
     return percentile(values, 0.95) - percentile(values, 0.05) if values else float("nan")
 
 
-def summarize(flips, pointer, start, end):
+def summarize(flips, pointer, start, end, interval_ms):
     shown = []
     for flip, _, _, row, _ in flips:
         injected = pointer.injected_ms(row) if row is not None and start <= flip <= end else None
@@ -140,15 +175,20 @@ def summarize(flips, pointer, start, end):
                if kind == "desktop" and start <= flip <= end]
     if len(shown) < 10:
         return {"updates": len(shown)}
-    gaps = [b[0] - a[0] for a, b in zip(shown, shown[1:])]
+    # A refresh without a new position only counts if a movement was waiting for longer than a refresh by then: a
+    # resting mouse, or one slower than the display, has nothing to show.
+    moving = [(a, b) for a, b in zip(shown, shown[1:])
+              if b[0] - a[0] <= 1.5 * interval_ms or b[0] - pointer.next_after(a[1]) > 1.5 * interval_ms + 2]
+    gaps = [b[0] - a[0] for a, b in moving]
     ages = [flip - injected for flip, injected in shown]
     # How far each step on screen is from the distance the pointer covered since the previous refresh.
-    steps = [abs((b[1] - a[1]) - (b[0] - a[0])) for a, b in zip(shown, shown[1:])]
+    steps = [abs((b[1] - a[1]) - (b[0] - a[0])) for a, b in moving]
     result = {
         "updates_hz": len(shown) / ((end - start) / 1e3),
-        "held_percent": 100 * sum(gap > 1.5 * INTERVAL_MS for gap in gaps) / len(gaps),
+        "held_percent": 100 * sum(gap > 1.5 * interval_ms for gap in gaps) / len(gaps),
         "gap_worst_ms": max(gaps),
         "age_median_ms": statistics.median(ages),
+        "age_worst_ms": max(ages),
         "age_spread_ms": spread(ages),
         "uneven_p95_ms": percentile(steps, 0.95),
         "desktop_hz": len(desktop) / ((end - start) / 1e3),
@@ -182,18 +222,26 @@ def enable_vrr(session):
     assert result["state"] == "committed", result
 
 
-def run(floaters, artifacts, scenario, vrr, seconds):
-    drag, gpu, cpu, client, second = SCENARIOS[scenario]
+def cpu_seconds(thread):
+    fields = Path(f"/proc/{thread}/task/{thread}/stat").read_text().rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def run(floaters, artifacts, scenario, vrr, seconds, rate, display):
+    drag, gpu, cpu, client, second, pauses, hover, software = SCENARIOS[scenario]
+    plane = "" if software else ";cursor-plane"
+    deadline = f";commit-deadline={display.commit_deadline}" if display.commit_deadline else ""
     tools = REPOSITORY / "target/release"
     socket_path = Path(tempfile.mkdtemp(prefix="fc-", dir=f"/run/user/{os.getuid()}")) / "input"
     session = Compositor(floaters.parent, artifacts, ("--input-socket", str(socket_path), "--frame-trace"),
-                         outputs=[f"1920x1080@{HZ};vrr;cursor-plane"]
+                         outputs=[f"1920x1080@{display.hz};vrr{plane}{deadline}"]
                          + [f"1920x1080@{SECOND_HZ};cursor-plane"] * second, env={"NO_COLOR": "1", **REALTIMEKIT})
     burners = []
     try:
         if vrr:
             enable_vrr(session)
-        pointer = Pointer(session.wait_for(lambda: socket_path.exists() and socket_path, "input socket"))
+        pointer = Pointer(session.wait_for(lambda: socket_path.exists() and socket_path, "input socket"),
+                          rate, pauses)
 
         outputs = session.snapshot()["outputs"]
 
@@ -217,6 +265,8 @@ def run(floaters, artifacts, scenario, vrr, seconds):
             window("latency-stress", ["--mode", "light", "--width", "800", "--height", "500"], (40, 200, 800, 500), 1)
         if drag:
             window("test-window", [], (40, 200, 800, 500))
+        if hover:
+            window("test-window", [], (200, 200, 1400, 500))
         session.wait_for(lambda: not session.snapshot()["animating"], "animations")
         if cpu:
             burners = [burn(os.cpu_count() * 3 // 2)]
@@ -226,14 +276,20 @@ def run(floaters, artifacts, scenario, vrr, seconds):
             pointer.send({"type": "button", "code": 0x110, "pressed": True})
         sweep = threading.Thread(target=pointer.sweep, args=(seconds + 0.5,))
         started = time.monotonic_ns() / 1e6
+        cpu_before = cpu_seconds(session.process.pid)
         sweep.start()
         sweep.join()
+        loop_cpu = 100 * (cpu_seconds(session.process.pid) - cpu_before) / (seconds + 0.5)
+        realtime = os.sched_getscheduler(session.process.pid) & ~os.SCHED_RESET_ON_FORK == os.SCHED_RR
         if drag:
             pointer.send({"type": "button", "code": 0x110, "pressed": False})
             pointer.send({"type": "key", "code": KEY_LEFTMETA, "pressed": False})
         time.sleep(0.1)
         log = (artifacts / "floaters.log").read_text(errors="replace")
-        return summarize(list(frames(log, outputs[0]["name"])), pointer, started + 500, started + 500 + seconds * 1000)
+        reached, late = pointer.rate_reached()
+        return {"rate_hz": reached, "rate_late_ms": late, "loop_cpu_percent": loop_cpu, "rt": realtime} | summarize(
+            list(frames(log, outputs[0]["name"])), pointer, started + 500, started + 500 + seconds * 1000,
+            display.interval_ms)
     finally:
         for burner in burners:
             os.killpg(burner.pid, signal.SIGKILL)
@@ -249,13 +305,19 @@ def main():
     parser.add_argument("--scenarios", default=",".join(SCENARIOS))
     parser.add_argument("--refresh", choices=("fixed", "vrr", "both"), default="both")
     parser.add_argument("--seconds", type=float, default=3.0)
+    parser.add_argument("--rate", type=int, default=1000, help="Polling rate of the mouse in Hz")
+    parser.add_argument("--hz", type=int, default=165, help="Refresh rate of the measured output")
+    parser.add_argument("--commit-deadline", type=int, default=0,
+                        help="Microseconds before a refresh when the simulated hardware stops taking commits")
     parser.add_argument("--artifacts", type=Path, help="New directory; defaults to a temporary one")
     arguments = parser.parse_args()
     artifacts = arguments.artifacts or Path(tempfile.mkdtemp(prefix="floaters-cadence-"))
     binaries = arguments.floaters or [REPOSITORY / "target/release/floaters"]
+    display = Display(arguments.hz, arguments.commit_deadline)
     results = []
-    columns = ("updates_hz", "held_percent", "gap_worst_ms", "age_median_ms", "age_spread_ms", "uneven_p95_ms",
-               "desktop_hz", "window_age_spread_ms", "render_worst_ms")
+    columns = ("rate_hz", "rate_late_ms", "loop_cpu_percent", "rt", "updates_hz", "held_percent", "gap_worst_ms",
+               "age_median_ms", "age_worst_ms", "age_spread_ms", "uneven_p95_ms", "desktop_hz", "window_age_spread_ms",
+               "render_worst_ms")
     print(f"{'scenario':11}{'refresh':8}{'build':>6}" + "".join(f"{c.replace('_ms', '').replace('_percent', '%'):>18}"
                                                                  for c in columns), flush=True)
     for scenario in arguments.scenarios.split(","):
@@ -263,7 +325,8 @@ def main():
             for build, binary in enumerate(binaries):
                 directory = artifacts / f"{scenario}-{refresh}-{build}"
                 directory.mkdir(parents=True)
-                result = run(binary.resolve(), directory, scenario, refresh == "vrr", arguments.seconds)
+                result = run(binary.resolve(), directory, scenario, refresh == "vrr", arguments.seconds,
+                             arguments.rate, display)
                 results.append(dict(scenario=scenario, refresh=refresh, build=str(binary), **result))
                 print(f"{scenario:11}{refresh:8}{build:>6}"
                       + "".join(f"{result[c]:18.2f}" if c in result else f"{'-':>18}" for c in columns), flush=True)
