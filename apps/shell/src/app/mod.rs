@@ -114,7 +114,7 @@ pub(crate) struct Panel {
     output: Option<u32>,
     /// Physical pixels per logical pixel from the last configure.
     pub(crate) scale: f32,
-    /// Width the clock's labels measured in the last update.
+    /// Width the clock's widest labels measured in the last update.
     pub(crate) clock_width: u32,
     /// Pointer hover and pin-reorder state for this panel.
     pub(crate) ui: TaskbarState,
@@ -184,6 +184,7 @@ pub(crate) struct Shell {
     /// Newest shortcut sequence already handled.
     last_shortcut: Option<u64>,
     pub(crate) clock: clock::Display,
+    clock_width: crate::taskbar::ClockWidth,
     clock_timer: Option<TimerId>,
     pub(crate) picker_hide_timer: Option<TimerId>,
     pub(crate) hover_timer: Option<TimerId>,
@@ -249,6 +250,7 @@ impl Shell {
             deferred_error: None,
             last_shortcut,
             clock: clock::Display::default(),
+            clock_width: crate::taskbar::ClockWidth::default(),
             clock_timer: None,
             picker_hide_timer: None,
             hover_timer: None,
@@ -547,7 +549,7 @@ impl Shell {
             Some(SurfaceRole::Taskbar(display)) => {
                 let preferred = self.bar_density();
                 let density = layout::BarDensity::from_height(height).unwrap_or(preferred);
-                let clock_width = self.measure_clock_width(density, cx);
+                let clock_width = self.clock_width(density, cx);
                 if let Some(panel) = self.panels.get_mut(&display)
                     && (panel.width != width
                         || panel.height != height
@@ -782,6 +784,14 @@ impl Shell {
         }
     }
 
+    pub(super) fn clock_format(&self) -> clock::Format {
+        clock::Format {
+            cycle: self.preferences.hour_cycle,
+            seconds: self.preferences.show_seconds,
+            locale: self.locale.time,
+        }
+    }
+
     /// Updates the formatted clock and arms the next tick timer.
     pub(crate) fn refresh_clock(&mut self, cx: &mut ShellContext<'_>) {
         if self.mode == Mode::SwitcherOnly {
@@ -791,16 +801,14 @@ impl Shell {
             cx.cancel_timer(timer);
         }
         let now = Local::now();
-        let display = clock::format(
-            now,
-            self.preferences.hour_cycle,
-            self.preferences.show_seconds,
-            self.locale.time,
-        );
+        let display = clock::display(&now, self.clock_format());
         let wait = clock::until_next_tick(now, self.preferences.show_seconds);
         if self.clock != display {
             self.clock = display;
-            self.refresh_panels(cx);
+            // The clock's width doesn't depend on the time, so the layout stays as it is.
+            for panel in self.panels.values() {
+                cx.mark_dirty(panel.surface);
+            }
         }
         self.clock_timer = Some(cx.schedule_after(wait, TimerAction::ClockTick));
     }

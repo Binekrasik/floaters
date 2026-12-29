@@ -3,8 +3,8 @@
 //! Formatting is pure over a captured local time, so callers fetch that time on a background
 //! thread (reading the system time zone can touch the disk) and format on the UI thread.
 use crate::model::preferences::HourCycle;
-use chrono::{DateTime, Local, Timelike as _};
-use std::time::Duration;
+use chrono::{DateTime, Local, TimeZone, Timelike as _, Utc};
+use std::{collections::BTreeSet, time::Duration};
 
 /// How long until the display next changes after `now`, plus a small margin past the boundary.
 pub(crate) fn until_next_tick(now: DateTime<Local>, seconds: bool) -> Duration {
@@ -44,13 +44,60 @@ fn meridiem_locale(locale: chrono::Locale) -> chrono::Locale {
     }
 }
 
-/// Formats `now` for `locale`. The date is that locale's own `d_fmt` representation.
-pub(crate) fn format(
-    now: DateTime<Local>,
-    cycle: HourCycle,
-    seconds: bool,
-    locale: chrono::Locale,
-) -> Display {
+/// Everything the clock's labels depend on besides the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Format {
+    pub(crate) cycle: HourCycle,
+    pub(crate) seconds: bool,
+    pub(crate) locale: chrono::Locale,
+}
+
+/// The compact taskbar's label.
+pub(crate) fn inline(date: &str, time: &str) -> String {
+    format!("{date}, {time}")
+}
+
+/// Every label a clock shows over time, with `digit` in place of each digit.
+pub(crate) struct Labels {
+    pub(crate) times: BTreeSet<String>,
+    pub(crate) dates: BTreeSet<String>,
+}
+
+impl Labels {
+    pub(crate) fn of(format: Format, digit: char) -> Self {
+        let with_digit =
+            |label: String| label.replace(|c: char| c.is_ascii_digit(), &digit.to_string());
+        let at = |month, day, hour| {
+            let moment = Utc
+                .with_ymd_and_hms(2026, month, day, hour, 0, 0)
+                .single()
+                .expect("days up to the 16th and whole hours exist in UTC");
+            display(&moment, format)
+        };
+        // Any seven days in a row hold every weekday, here with one and with two digits.
+        let days = || (1..=7).chain(10..=16);
+        Self {
+            times: (0..24)
+                .map(|hour| with_digit(at(1, 1, hour).time))
+                .collect(),
+            dates: (1..=12)
+                .flat_map(|month| days().map(move |day| (month, day)))
+                .map(|(month, day)| with_digit(at(month, day, 0).date))
+                .collect(),
+        }
+    }
+}
+
+/// The labels at `now`. The date is the locale's own `d_fmt` representation.
+pub(crate) fn display<Zone: TimeZone>(now: &DateTime<Zone>, format: Format) -> Display
+where
+    Zone::Offset: std::fmt::Display,
+{
+    let Format {
+        cycle,
+        seconds,
+        locale,
+    } = format;
     let twelve = match cycle {
         HourCycle::Locale => uses_twelve_hour(locale),
         HourCycle::Twelve => true,
@@ -67,20 +114,58 @@ pub(crate) fn format(
             .to_string(),
     };
     let date = now.format_localized("%x", locale).to_string();
-    let inline = format!("{date}, {time}");
+    let inline = inline(&date, &time);
     Display { time, date, inline }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     fn moment() -> DateTime<Local> {
         Local
             .with_ymd_and_hms(2026, 3, 7, 14, 5, 9)
             .single()
             .expect("unambiguous local time")
+    }
+
+    fn format(
+        now: DateTime<Local>,
+        cycle: HourCycle,
+        seconds: bool,
+        locale: chrono::Locale,
+    ) -> Display {
+        display(
+            &now,
+            Format {
+                cycle,
+                seconds,
+                locale,
+            },
+        )
+    }
+
+    #[test]
+    fn labels_cover_every_hour_and_day() {
+        use chrono::Locale::{cs_CZ, en_US, ja_JP, sq_MK};
+        for locale in [cs_CZ, en_US, ja_JP, sq_MK] {
+            let format = Format {
+                cycle: HourCycle::Twelve,
+                seconds: true,
+                locale,
+            };
+            let labels = Labels::of(format, '0');
+            let start = Utc
+                .with_ymd_and_hms(2027, 1, 1, 0, 59, 48)
+                .single()
+                .expect("a UTC time");
+            for hours in (0..24 * 365 * 3).step_by(5) {
+                let shown = display(&(start + chrono::Duration::hours(hours)), format);
+                let zeroed = |label: &str| label.replace(|c: char| c.is_ascii_digit(), "0");
+                assert!(labels.times.contains(&zeroed(&shown.time)), "{shown:?}");
+                assert!(labels.dates.contains(&zeroed(&shown.date)), "{shown:?}");
+            }
+        }
     }
 
     #[test]

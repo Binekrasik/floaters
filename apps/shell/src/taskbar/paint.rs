@@ -1,12 +1,12 @@
 //! Drawing the taskbar.
 use super::{
-    anim::{AppVisual, ChromeVisual},
-    group_state,
+    anim::{AppVisual, ChromeVisual, Control, Placement},
+    clock, group_state,
 };
 use crate::{
     app::{BarTarget, Shell},
     runtime::{DisplayId, PaintOutput, surface_protocols::BlurRequest},
-    status::Section,
+    status::{MarkPose, Section},
     ui::{
         a11y,
         a11y::{A11yTarget, TreeBuilder},
@@ -19,9 +19,9 @@ use accesskit::{Action, Role};
 use image::{RgbaImage, imageops::FilterType};
 use std::{cell::RefCell, sync::Arc, time::Instant};
 use thornyui::{
-    Bounds, FontWeight, Glyphs, Icon, Image, Quad, Rect, Rgba, Scene, TextSystem, Theme,
+    Bounds, Glyphs, Icon, Image, Quad, Rect, Rgba, Scene, TextSystem, Theme,
     geometry::{coordinate, physical_side},
-    theme::{LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Transparency},
+    theme::Transparency,
 };
 
 /// Distinct pixel sizes of the Start mark kept at once, one per output scale in use.
@@ -98,31 +98,6 @@ impl StartMark {
     }
 }
 
-pub(crate) fn measure_clock_width(
-    theme: &Theme,
-    clock: &crate::model::clock::Display,
-    density: BarDensity,
-    text: &mut TextSystem,
-) -> u32 {
-    let widest = match density {
-        BarDensity::Compact => text.measure(
-            &clock.inline,
-            compact_clock_font_size(theme, density),
-            FontWeight::MEDIUM,
-        ),
-        BarDensity::Regular => {
-            let time = text.measure(&clock.time, theme.text(TEXT_CONTROL), FontWeight::MEDIUM);
-            if theme.clock_fits_two_lines(density.height()) {
-                let date = text.measure(&clock.date, theme.text(TEXT_CAPTION), FontWeight::MEDIUM);
-                time.max(date)
-            } else {
-                time
-            }
-        }
-    };
-    layout::whole_pixels(widest).saturating_add(16)
-}
-
 /// Paints the taskbar on `display` into `scene` and builds its accessibility tree.
 #[expect(
     clippy::too_many_lines,
@@ -185,7 +160,6 @@ pub(crate) fn paint(
 
     let bar: &BarLayout = &panel.bar;
     let keyboard = panel.keyboard.as_ref();
-    let radius = density.tile_radius();
     let icon_size = density.app_icon();
     let mark_size = coordinate(density.chrome_mark());
 
@@ -194,10 +168,11 @@ pub(crate) fn paint(
     if let Some(rect) = bar.start {
         let focused = keyboard == Some(&BarTarget::Start);
         let visual = panel.ui.anim.start_visual(now);
-        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        let place = Placement::from(rect);
+        paint_chrome_tile(scene, place, &theme, density, focused, visual);
         shell.start_mark.paint(
             scene,
-            mark_slot(rect, visual),
+            mark_slot(place, density, visual),
             mark_size * visual.mark_scale,
             visual.press_scale,
             theme.text_primary,
@@ -217,12 +192,13 @@ pub(crate) fn paint(
     if let Some(rect) = bar.search {
         let focused = keyboard == Some(&BarTarget::Search);
         let visual = panel.ui.anim.search_visual(now);
-        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        let place = Placement::from(rect);
+        paint_chrome_tile(scene, place, &theme, density, focused, visual);
         paint_mark(
             scene,
             glyphs,
             SEARCH_MARK,
-            mark_slot(rect, visual),
+            mark_slot(place, density, visual),
             mark_size * ROUND_MARK_SCALE * visual.mark_scale,
             visual.press_scale,
             theme.text_primary,
@@ -294,37 +270,22 @@ pub(crate) fn paint(
         toolbar_children.push(id);
     }
 
-    if let Some(rect) = bar.overflow {
+    if let Some(place) = panel.ui.anim.overflow_placement(now) {
         let focused = keyboard == Some(&BarTarget::Overflow);
         let visual = panel.ui.anim.overflow_visual(now);
-        let x = panel.ui.anim.overflow_x(rect.x, now);
-        let tile = tile_bounds(x, rect.width, density);
-        paint_tile(
-            scene,
-            tile,
-            &theme,
-            radius,
-            visual.selected,
-            visual.hover,
-            visual.press,
-            focused,
-            1.0,
-        );
-        let glyph_bounds = Bounds::new(
-            x,
-            coordinate(rect.y) + visual.mark_y,
-            coordinate(rect.width),
-            coordinate(rect.height),
-        );
+        paint_chrome_tile(scene, place, &theme, density, focused, visual);
         paint_mark(
             scene,
             glyphs,
             MORE_MARK,
-            glyph_bounds,
+            mark_slot(place, density, visual),
             mark_size * ROUND_MARK_SCALE * visual.mark_scale,
             visual.press_scale,
-            theme.text_primary,
+            faded(theme.text_primary, place.opacity),
         );
+    }
+    if let Some(rect) = bar.overflow {
+        let focused = keyboard == Some(&BarTarget::Overflow);
         let id = tree.alloc();
         let mut node = a11y::node(
             Role::Button,
@@ -340,15 +301,14 @@ pub(crate) fn paint(
         toolbar_children.push(id);
     }
 
-    if let Some(rect) = bar.chevron {
-        let focused = false;
+    if let Some(place) = panel.ui.anim.control_placement(Control::Chevron, now) {
         let visual = panel.ui.anim.chevron_visual(now);
-        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        paint_chrome_tile(scene, place, &theme, density, false, visual);
         let size = coordinate(layout::TRAY_ICON) * visual.mark_scale;
         let scale = scene.scale();
         let physical = crate::ui::stroke::physical_side(size, scale);
         let stroke = crate::status::stroke_width(&theme, density, scale);
-        let slot = mark_slot(rect, visual);
+        let slot = mark_slot(place, density, visual);
         let mask = crate::tray::view::chevron_mask(physical, stroke, visual.selected);
         let mask = squished(&mask, visual.press_scale);
         crate::ui::stroke::draw(
@@ -356,8 +316,10 @@ pub(crate) fn paint(
             &mask,
             slot.x + slot.width / 2.0,
             slot.y + slot.height / 2.0,
-            theme.text_primary,
+            faded(theme.text_primary, place.opacity),
         );
+    }
+    if let Some(rect) = bar.chevron {
         let id = tree.alloc();
         let mut node = a11y::node(
             Role::Button,
@@ -372,24 +334,22 @@ pub(crate) fn paint(
     }
 
     let dragged = shell.tray.active_drag_address();
-    for (rect, item) in bar.tray.iter().zip(shell.tray_lists(display).0) {
-        let visual = panel.ui.anim.tray_visual(&item.address, now);
-        paint_chrome_tile(scene, *rect, &theme, density, radius, false, visual);
+    for (address, icon, place) in panel.ui.anim.tray_icons(now) {
+        let visual = panel.ui.anim.tray_visual(address, now);
+        paint_chrome_tile(scene, place, &theme, density, false, visual);
         let size = coordinate(layout::TRAY_ICON) * visual.mark_scale;
-        let slot = mark_slot(*rect, visual);
+        let slot = mark_slot(place, density, visual);
         let bounds = Bounds::new(
             slot.x + (slot.width - size) / 2.0,
             slot.y + (slot.height - size) / 2.0,
             size,
             size,
         );
-        let icon = squished(&shell.tray_icon(item, scale), visual.press_scale);
-        let alpha = if dragged == Some(item.address.as_str()) {
-            0.3
-        } else {
-            1.0
-        };
-        scene.image(bounds, &icon, alpha);
+        let icon = squished(&shell.tray_icon(icon, scale), visual.press_scale);
+        let lifted = if dragged == Some(address) { 0.3 } else { 1.0 };
+        scene.image(bounds, &icon, lifted * place.opacity);
+    }
+    for (rect, item) in bar.tray.iter().zip(shell.tray_lists(display).0) {
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, item.label().to_owned(), *rect);
         a11y::clickable(&mut node);
@@ -400,41 +360,29 @@ pub(crate) fn paint(
     }
 
     for section in [Section::Sound, Section::System] {
+        let focused = section == Section::Sound && keyboard == Some(&BarTarget::Sound);
+        let visual = panel.ui.anim.section_visual(section, now);
+        if let Some(place) = panel
+            .ui
+            .anim
+            .control_placement(Control::Section(section), now)
+        {
+            paint_section_tile(scene, place, &theme, density, focused, visual);
+        }
+        for (mark, place) in panel.ui.anim.section_marks(section, now) {
+            let pose = MarkPose {
+                x: place.span.x,
+                width: place.span.width,
+                centre_y: coordinate(density.height()) / 2.0 + visual.mark_y,
+                press_scale: visual.press_scale,
+                opacity: place.opacity,
+                blink,
+            };
+            crate::status::paint_mark(scene, text, &theme, shell.strings(), mark, density, pose);
+        }
         let Some(rect) = bar.section(section) else {
             continue;
         };
-        let focused = section == Section::Sound && keyboard == Some(&BarTarget::Sound);
-        let visual = panel.ui.anim.section_visual(section, now);
-        let gap = coordinate(density.gap());
-        let slot = Bounds::from(rect);
-        paint_tile(
-            scene,
-            Bounds::new(
-                slot.x + gap / 2.0,
-                gap,
-                slot.width - gap,
-                coordinate(density.tile()),
-            ),
-            &theme,
-            radius,
-            visual.selected,
-            visual.hover,
-            visual.press,
-            focused,
-            1.0,
-        );
-        crate::status::paint(
-            scene,
-            text,
-            &theme,
-            shell.strings(),
-            &shell.status,
-            section,
-            density,
-            mark_slot(rect, visual),
-            visual.press_scale,
-            blink,
-        );
         let id = tree.alloc();
         let mut node = match section {
             Section::Sound => {
@@ -456,8 +404,10 @@ pub(crate) fn paint(
         toolbar_children.push(id);
     }
 
+    if let Some(place) = panel.ui.anim.control_placement(Control::Clock, now) {
+        clock::paint(scene, text, &theme, &shell.clock, density, place);
+    }
     if let Some(rect) = bar.clock {
-        paint_clock(scene, text, &theme, &shell.clock, density, rect);
         let id = tree.alloc();
         let mut node = a11y::node(Role::Label, shell.strings().a11y_clock.clone(), rect);
         node.set_value(match density {
@@ -473,7 +423,7 @@ pub(crate) fn paint(
     if let Some(rect) = bar.desktop {
         let focused = keyboard == Some(&BarTarget::ShowDesktop);
         let visual = panel.ui.anim.desktop_visual(now);
-        paint_chrome_tile(scene, rect, &theme, density, radius, focused, visual);
+        paint_chrome_tile(scene, rect.into(), &theme, density, focused, visual);
         paint_divider(scene, &theme, density, rect, theme.is_rtl());
         let id = tree.alloc();
         let mut node = a11y::node(Role::Button, shell.strings().show_desktop.clone(), rect);
@@ -506,10 +456,22 @@ pub(crate) fn paint(
     }
 }
 
-/// Where a chrome mark centres in its control's slot `rect`, moved by its hop.
-fn mark_slot(rect: Rect, visual: ChromeVisual) -> Bounds {
-    let slot = Bounds::from(rect);
-    Bounds::new(slot.x, slot.y + visual.mark_y, slot.width, slot.height)
+/// `color` at `opacity` of its own.
+fn faded(color: Rgba, opacity: f32) -> Rgba {
+    Rgba {
+        alpha: color.alpha * opacity,
+        ..color
+    }
+}
+
+/// Where a chrome mark centres in its control's `place`, moved by its hop.
+fn mark_slot(place: Placement, density: BarDensity, visual: ChromeVisual) -> Bounds {
+    Bounds::new(
+        place.span.x,
+        visual.mark_y,
+        place.span.width,
+        coordinate(density.height()),
+    )
 }
 
 /// The highlight tile of a slot `slot_width` wide at `x`: a square tile centred in a button's
@@ -532,24 +494,58 @@ fn tile_bounds(x: f32, slot_width: u32, density: BarDensity) -> Bounds {
 
 fn paint_chrome_tile(
     scene: &mut Scene,
-    slot: Rect,
+    place: Placement,
     theme: &Theme,
     density: BarDensity,
-    radius: f32,
     focused: bool,
     visual: ChromeVisual,
 ) {
-    paint_tile(
-        scene,
-        tile_bounds(coordinate(slot.x), slot.width, density),
-        theme,
-        radius,
-        visual.selected,
-        visual.hover,
-        visual.press,
-        focused,
-        1.0,
+    let slot_width = layout::whole_pixels(place.span.width);
+    let tile = tile_bounds(place.span.x, slot_width, density);
+    paint_placed_tile(scene, tile, place, theme, density, focused, visual);
+}
+
+/// The highlight of a status section, as wide as the section's slot but for a gap.
+fn paint_section_tile(
+    scene: &mut Scene,
+    place: Placement,
+    theme: &Theme,
+    density: BarDensity,
+    focused: bool,
+    visual: ChromeVisual,
+) {
+    let gap = coordinate(density.gap());
+    let tile = Bounds::new(
+        place.span.x + gap / 2.0,
+        gap,
+        (place.span.width - gap).max(0.0),
+        coordinate(density.tile()),
     );
+    paint_placed_tile(scene, tile, place, theme, density, focused, visual);
+}
+
+fn paint_placed_tile(
+    scene: &mut Scene,
+    tile: Bounds,
+    place: Placement,
+    theme: &Theme,
+    density: BarDensity,
+    focused: bool,
+    visual: ChromeVisual,
+) {
+    scene.gliding(place.moves, |scene| {
+        paint_tile(
+            scene,
+            tile,
+            theme,
+            density.tile_radius(),
+            visual.selected,
+            visual.hover,
+            visual.press,
+            focused,
+            place.opacity,
+        );
+    });
 }
 
 #[expect(
@@ -705,57 +701,4 @@ fn paint_divider(scene: &mut Scene, theme: &Theme, density: BarDensity, slot: Re
     };
     let y = slot.y + slot.height.saturating_sub(divider_height) / 2;
     scene.fill(Rect::new(x, y, 1, divider_height), theme.outline);
-}
-
-fn compact_clock_font_size(theme: &Theme, density: BarDensity) -> f32 {
-    #[expect(clippy::cast_precision_loss, reason = "bar height is at most 44 px")]
-    let max_size = (density.height().saturating_sub(2)) as f32 / LINE_HEIGHT;
-    theme.text(TEXT_CAPTION).min(max_size).max(8.0)
-}
-
-fn paint_clock(
-    scene: &mut Scene,
-    text: &mut TextSystem,
-    theme: &Theme,
-    clock: &crate::model::clock::Display,
-    density: BarDensity,
-    rect: Rect,
-) {
-    let bounds = Bounds::from(rect);
-    scene.push_clip(bounds);
-    match density {
-        BarDensity::Compact => {
-            let size = compact_clock_font_size(theme, density);
-            let line = text.shape(&clock.inline, size, FontWeight::MEDIUM, scene.scale());
-            let top = bounds.y + (bounds.height - size * LINE_HEIGHT) / 2.0;
-            let x = bounds.x + (bounds.width - line.width()) / 2.0;
-            scene.text(&line, x, top, theme.text_primary);
-        }
-        BarDensity::Regular => {
-            let time_size = theme.text(TEXT_CONTROL);
-            let date_size = theme.text(TEXT_CAPTION);
-            let time_h = time_size * LINE_HEIGHT;
-            let date_h = date_size * LINE_HEIGHT;
-            let two_lines = theme.clock_fits_two_lines(density.height());
-            if two_lines {
-                let total = time_h + date_h;
-                let top = bounds.y + (bounds.height - total) / 2.0;
-                let time_line =
-                    text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
-                let date_line =
-                    text.shape(&clock.date, date_size, FontWeight::MEDIUM, scene.scale());
-                let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
-                let date_x = bounds.x + (bounds.width - date_line.width()) / 2.0;
-                scene.text(&time_line, time_x, top, theme.text_primary);
-                scene.text(&date_line, date_x, top + time_h, theme.text_secondary);
-            } else {
-                let top = bounds.y + (bounds.height - time_h) / 2.0;
-                let time_line =
-                    text.shape(&clock.time, time_size, FontWeight::MEDIUM, scene.scale());
-                let time_x = bounds.x + (bounds.width - time_line.width()) / 2.0;
-                scene.text(&time_line, time_x, top, theme.text_primary);
-            }
-        }
-    }
-    scene.pop_clip();
 }

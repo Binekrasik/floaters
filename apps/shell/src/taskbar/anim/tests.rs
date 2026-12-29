@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    status::{ArrangedMark, Battery, Charge, Profile},
     taskbar::anim::{
         icon::Kick,
         motion::{flight, landing_give},
@@ -76,6 +77,9 @@ fn sync_frame(
     anim.sync(SyncInput {
         groups,
         bar: &bar,
+        tray: &[],
+        sound: &Arrangement::default(),
+        system: &Arrangement::default(),
         snapshot: snap,
         theme: &theme,
         density,
@@ -718,4 +722,188 @@ fn returning_after_exit_finished_without_paint_starts_fresh_entrance() {
         (waiting.y_offset - depth.below).abs() < 0.01 && waiting.opacity <= 0.0,
         "fresh entrance waits below the bar: {waiting:?}"
     );
+}
+
+/// Lays out a bar with a sound section, a system section of `marks`, one tray icon and a clock.
+fn sync_end(
+    anim: &mut TaskbarAnim,
+    marks: &[MarkKey],
+    direction: thornyui::Direction,
+    now: Instant,
+) -> BarLayout {
+    let battery = Battery {
+        percent: 50,
+        charge: Charge::Discharging,
+        profile: Profile::Balanced,
+    };
+    let arrangement = |keys: &[MarkKey]| Arrangement {
+        width: 8 + 24 * u32::try_from(keys.len()).expect("a few marks"),
+        marks: (0_u16..)
+            .zip(keys)
+            .map(|(index, key)| ArrangedMark {
+                key: *key,
+                mark: Mark::Battery(battery),
+                start: 8.0 + 24.0 * f32::from(index),
+                width: 16.0,
+            })
+            .collect(),
+    };
+    let sound = arrangement(&[MarkKey::Volume]);
+    let system = arrangement(marks);
+    let bar = bar_layout(
+        1280,
+        0,
+        BarOptions {
+            direction,
+            tray_icons: 1,
+            sound_width: sound.width,
+            system_width: system.width,
+            ..BarOptions::default()
+        },
+    );
+    anim.sync(SyncInput {
+        groups: &[],
+        bar: &bar,
+        tray: &[("tray".to_owned(), TrayIcon::None)],
+        sound: &sound,
+        system: &system,
+        snapshot: &snapshot(&[]),
+        theme: &Theme::new(ThemeOptions {
+            direction,
+            ..ThemeOptions::default()
+        }),
+        density: BarDensity::Regular,
+        width: 1280,
+        start_open: false,
+        reduced_motion: false,
+        now,
+    });
+    bar
+}
+
+/// Where the tray icon, the sound section, its icon and the system section are drawn.
+fn end_positions(anim: &TaskbarAnim, now: Instant) -> [f32; 4] {
+    let control = |section| {
+        anim.control_placement(Control::Section(section), now)
+            .expect("the section shows")
+            .span
+    };
+    let (_, _, tray) = anim.tray_icons(now).next().expect("the tray icon shows");
+    let (_, volume) = anim
+        .section_marks(Section::Sound, now)
+        .next()
+        .expect("the volume shows");
+    [
+        tray.span.x,
+        control(Section::Sound).x,
+        volume.span.x,
+        control(Section::System).x,
+    ]
+}
+
+#[test]
+fn an_arriving_status_icon_pushes_its_neighbours_in_step_without_a_jump() {
+    use thornyui::Direction::{LeftToRight, RightToLeft};
+    for direction in [LeftToRight, RightToLeft] {
+        let now = Instant::now();
+        let mut anim = TaskbarAnim::default();
+        sync_end(&mut anim, &[MarkKey::Wireless], direction, now);
+        let before = end_positions(&anim, now);
+        assert!(!anim.settle(now, false), "the first layout is in place");
+
+        let marks = [MarkKey::Bluetooth, MarkKey::Wireless];
+        let bar = sync_end(&mut anim, &marks, direction, now);
+        assert_eq!(end_positions(&anim, now), before, "nothing jumps");
+        let mut previous = [0.0; 4];
+        for millis in (0..=250).step_by(10) {
+            let now = now + ms(millis);
+            let moved: Vec<f32> = end_positions(&anim, now)
+                .iter()
+                .zip(before)
+                .map(|(x, before)| (x - before).abs())
+                .collect();
+            // The system section grows away from the clock, so mirrored only its width changes.
+            let pushed = if direction == LeftToRight { 4 } else { 3 };
+            for (index, distance) in moved.iter().take(pushed).enumerate() {
+                assert!(
+                    (distance - moved[0]).abs() < 0.01,
+                    "{moved:?} at {millis} ms"
+                );
+                assert!(*distance >= previous[index] - 0.01, "moves one way");
+                previous[index] = *distance;
+            }
+        }
+        let end = now + ms(300);
+        assert!(!anim.settle(end, false));
+        let sound = bar.sound.expect("the section fits");
+        let system = bar.system.expect("the section fits");
+        let [tray, sound_x, _, system_x] = end_positions(&anim, end);
+        assert_eq!(tray, coordinate(bar.tray[0].x));
+        assert_eq!(
+            (sound_x, system_x),
+            (coordinate(sound.x), coordinate(system.x))
+        );
+        assert_eq!((tray - before[0]).abs(), 24.0);
+    }
+}
+
+#[test]
+fn a_leaving_status_icon_fades_while_the_gap_closes() {
+    let now = Instant::now();
+    let mut anim = TaskbarAnim::default();
+    let direction = thornyui::Direction::LeftToRight;
+    let both = [MarkKey::Bluetooth, MarkKey::Wireless];
+    sync_end(&mut anim, &both, direction, now);
+    sync_end(&mut anim, &[MarkKey::Wireless], direction, now);
+    let opacities = |anim: &TaskbarAnim, now| {
+        anim.section_marks(Section::System, now)
+            .map(|(_, place)| place.opacity)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        opacities(&anim, now),
+        [1.0, 1.0],
+        "nothing vanishes at once"
+    );
+    let gone = now + ms(120);
+    assert!(anim.settle(gone, false), "the neighbours still move");
+    assert_eq!(opacities(&anim, gone), [1.0]);
+    assert!(!anim.settle(now + ms(300), false));
+}
+
+#[test]
+fn the_overflow_button_fades_in_and_out() {
+    let now = Instant::now();
+    let mut anim = TaskbarAnim::default();
+    let names: Vec<String> = (0..40).map(|index| format!("app{index}")).collect();
+    let many: Vec<TaskGroup> = names
+        .iter()
+        .map(|name| group(name, &[], false, false))
+        .collect();
+    let snap = snapshot(&[]);
+    sync_frame(
+        &mut anim,
+        &many[..2],
+        &snap,
+        BarDensity::Regular,
+        false,
+        now,
+    );
+    assert_eq!(anim.overflow_placement(now), None);
+    sync_frame(&mut anim, &many, &snap, BarDensity::Regular, false, now);
+    let opacity = |anim: &TaskbarAnim, now| anim.overflow_placement(now).map(|place| place.opacity);
+    assert_eq!(opacity(&anim, now), Some(0.0));
+    let shown = now + ms(400);
+    assert_eq!(opacity(&anim, shown), Some(1.0));
+    sync_frame(
+        &mut anim,
+        &many[..2],
+        &snap,
+        BarDensity::Regular,
+        false,
+        shown,
+    );
+    assert_eq!(opacity(&anim, shown), Some(1.0));
+    anim.settle(shown + ms(150), false);
+    assert_eq!(opacity(&anim, shown + ms(150)), None);
 }

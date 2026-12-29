@@ -22,9 +22,14 @@
 //! minimizing nods down, restoring hops, maximizing swells and restoring from maximized
 //! shrinks.
 //!
+//! The controls at the bar's end, from the tray to the clock, and each icon of the status area
+//! glide to their places along one curve, so they move in step. [`glide`] describes how they come
+//! and go.
+//!
 //! Holding any pointer button on a control shrinks its icon about the icon's own centre, and the
 //! release brings it back on a nearly critically damped spring. The press is a scale apart from the
 //! gestures' poses and never moves anything, so it combines with whichever gesture is playing.
+mod glide;
 mod icon;
 mod motion;
 #[cfg(test)]
@@ -33,10 +38,13 @@ mod tests;
 use super::BarHit;
 use crate::{
     model::groups::{GroupKey, TaskGroup},
-    status::Section,
+    status::{Arrangement, Mark, MarkKey, Section},
+    tray::TrayIcon,
     ui::layout::{BarDensity, BarLayout},
 };
 use floaters_ipc::Snapshot;
+pub(crate) use glide::Placement;
+use glide::{GLIDE, Glides, Span};
 use icon::{AppAnim, ChromeAnim, ExitingApp, SlotTarget, WindowState, group_kick, target_pill};
 pub(crate) use icon::{AppVisual, ChromeVisual};
 use motion::Depth;
@@ -46,7 +54,7 @@ use std::{
 };
 use thornyui::{
     Theme,
-    anim::{Animated, Curve, Easing, Spring, Transition},
+    anim::{Curve, Easing, Spring, Transition},
     geometry::coordinate,
 };
 
@@ -113,11 +121,23 @@ pub(crate) struct ExitingSlot<'a> {
     pub(crate) visual: AppVisual,
 }
 
+/// A control at the bar's end of which there is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Control {
+    Chevron,
+    Section(Section),
+    Clock,
+}
+
 /// Inputs to [`TaskbarAnim::sync`].
 #[derive(Clone, Copy)]
 pub(crate) struct SyncInput<'a> {
     pub(crate) groups: &'a [TaskGroup],
     pub(crate) bar: &'a BarLayout,
+    /// The address and icon of each pinned tray item, in order; `bar` may have room for fewer.
+    pub(crate) tray: &'a [(String, TrayIcon)],
+    pub(crate) sound: &'a Arrangement,
+    pub(crate) system: &'a Arrangement,
     pub(crate) snapshot: &'a Snapshot,
     pub(crate) theme: &'a Theme,
     pub(crate) density: BarDensity,
@@ -148,7 +168,13 @@ pub(crate) struct TaskbarAnim {
     system: ChromeAnim,
     /// Tray icons by address, kept while they move or stay lit.
     tray: HashMap<String, ChromeAnim>,
-    overflow_x: Option<Animated<f32>>,
+    overflow_place: Glides<(), ()>,
+    controls: Glides<Control, ()>,
+    /// The tray icons on the bar by address.
+    tray_places: Glides<String, TrayIcon>,
+    sound_marks: Glides<MarkKey, Mark>,
+    system_marks: Glides<MarkKey, Mark>,
+    rtl: bool,
     prev_windows: HashMap<u64, WindowState>,
     prev_group_windows: HashMap<GroupKey, usize>,
     prev_pending: HashSet<GroupKey>,
@@ -167,6 +193,7 @@ impl TaskbarAnim {
             start_open,
             reduced_motion,
             now,
+            ..
         } = input;
 
         let curr_windows = snapshot_windows(snapshot);
@@ -240,17 +267,12 @@ impl TaskbarAnim {
 
         self.start
             .set_selected(start_open, snap_all, depth.open_hop * START_HOP, now);
-        match bar.overflow {
-            Some(rect) => {
-                let target_x = coordinate(rect.x);
-                match (&mut self.overflow_x, &slide) {
-                    (Some(x), Some(slide)) => x.animate_to(target_x, slide, now),
-                    (Some(x), None) => x.snap(target_x),
-                    (None, _) => self.overflow_x = Some(Animated::new(target_x)),
-                }
-            }
-            None => self.overflow_x = None,
-        }
+        self.overflow_place.sync(
+            bar.overflow.map(|rect| ((), (), rect.into())),
+            slide.as_ref(),
+            now,
+        );
+        self.sync_end_controls(&input);
 
         self.initialized = width > 0;
         self.workspace = snapshot.workspace;
@@ -259,6 +281,64 @@ impl TaskbarAnim {
         self.prev_windows = curr_windows;
         self.prev_group_windows = next_group_windows;
         self.prev_pending = next_pending;
+    }
+
+    /// Sends the tray, the status area and the clock to their places. Unlike the application
+    /// buttons, they are the same on every workspace, so switching doesn't put them in place.
+    fn sync_end_controls(&mut self, input: &SyncInput<'_>) {
+        let SyncInput {
+            bar,
+            tray,
+            sound,
+            system,
+            theme,
+            density,
+            width,
+            reduced_motion,
+            now,
+            ..
+        } = *input;
+        let rtl = theme.is_rtl();
+        let same_bar =
+            self.initialized && width == self.width && density == self.density && rtl == self.rtl;
+        let glide = (same_bar && !reduced_motion).then_some(GLIDE);
+        let motion = glide.as_ref();
+        self.rtl = rtl;
+
+        let controls = [
+            (Control::Chevron, bar.chevron),
+            (Control::Section(Section::Sound), bar.sound),
+            (Control::Section(Section::System), bar.system),
+            (Control::Clock, bar.clock),
+        ];
+        let shown = controls
+            .into_iter()
+            .filter_map(|(control, rect)| Some((control, (), rect?.into())));
+        self.controls.sync(shown, motion, now);
+
+        let icons = tray
+            .iter()
+            .zip(&bar.tray)
+            .map(|((address, icon), rect)| (address.clone(), icon.clone(), (*rect).into()));
+        self.tray_places.sync(icons, motion, now);
+
+        for (marks, slot, arrangement) in [
+            (&mut self.sound_marks, bar.sound, sound),
+            (&mut self.system_marks, bar.system, system),
+        ] {
+            let places = slot.into_iter().flat_map(|slot| {
+                arrangement.marks.iter().map(move |mark| {
+                    let x = if rtl {
+                        coordinate(slot.right()) - mark.start - mark.width
+                    } else {
+                        coordinate(slot.x) + mark.start
+                    };
+                    let width = mark.width;
+                    (mark.key, mark.mark, Span { x, width })
+                })
+            });
+            marks.sync(places, motion, now);
+        }
     }
 
     /// Starts the exit gesture for every previously visible group missing from `next_apps`,
@@ -488,9 +568,11 @@ impl TaskbarAnim {
             active |= moving;
             moving || icon.hover.target() > 0.0 || icon.press.target() > 0.0
         });
-        if let Some(overflow_x) = &mut self.overflow_x {
-            active |= overflow_x.settle(now);
-        }
+        active |= self.overflow_place.settle(now);
+        active |= self.controls.settle(now);
+        active |= self.tray_places.settle(now);
+        active |= self.sound_marks.settle(now);
+        active |= self.system_marks.settle(now);
         for app in self.apps.values_mut() {
             active |= app.settle(now);
             if app.pending_since.is_some() {
@@ -515,9 +597,11 @@ impl TaskbarAnim {
         for icon in self.tray.values_mut() {
             icon.snap();
         }
-        if let Some(overflow_x) = &mut self.overflow_x {
-            overflow_x.snap(overflow_x.target());
-        }
+        self.overflow_place.snap();
+        self.controls.snap();
+        self.tray_places.snap();
+        self.sound_marks.snap();
+        self.system_marks.snap();
         for app in self.apps.values_mut() {
             app.snap();
         }
@@ -562,10 +646,37 @@ impl TaskbarAnim {
         )
     }
 
-    pub(crate) fn overflow_x(&self, fallback: u32, now: Instant) -> f32 {
-        self.overflow_x
-            .as_ref()
-            .map_or_else(|| coordinate(fallback), |x| x.value(now))
+    /// Where the overflow button is drawn, also while it fades out.
+    pub(crate) fn overflow_placement(&self, now: Instant) -> Option<Placement> {
+        self.overflow_place.placement(&(), now)
+    }
+
+    /// Where `control` is drawn, also while it fades out.
+    pub(crate) fn control_placement(&self, control: Control, now: Instant) -> Option<Placement> {
+        self.controls.placement(&control, now)
+    }
+
+    /// The address, icon and place of each tray icon on the bar, the ones fading out included.
+    pub(crate) fn tray_icons(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (&str, &TrayIcon, Placement)> {
+        self.tray_places
+            .iter(now)
+            .map(|(address, icon, place)| (address.as_str(), icon, place))
+    }
+
+    /// The marks of a status section and their places, the ones fading out included.
+    pub(crate) fn section_marks(
+        &self,
+        section: Section,
+        now: Instant,
+    ) -> impl Iterator<Item = (Mark, Placement)> {
+        let marks = match section {
+            Section::Sound => &self.sound_marks,
+            Section::System => &self.system_marks,
+        };
+        marks.iter(now).map(|(_, mark, place)| (*mark, place))
     }
 
     pub(crate) fn app_visual(

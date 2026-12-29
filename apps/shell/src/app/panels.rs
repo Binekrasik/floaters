@@ -213,12 +213,15 @@ impl Shell {
         self.refresh_panels(cx);
     }
 
-    pub(crate) fn measure_clock_width(
-        &self,
+    /// The width the clock takes at `density`, whatever the time.
+    pub(super) fn clock_width(
+        &mut self,
         density: layout::BarDensity,
         cx: &mut ShellContext<'_>,
     ) -> u32 {
-        taskbar::measure_clock_width(&self.theme, &self.clock, density, cx.text_mut())
+        let format = self.clock_format();
+        self.clock_width
+            .get(&self.theme, format, density, cx.text_mut())
     }
 
     /// Recomputes every panel's groups and layout from the current state and republishes.
@@ -228,7 +231,7 @@ impl Shell {
         let reduced_motion = self.preferences.reduced_motion;
         let start_open = self.start.is_some();
         let now = Instant::now();
-        let (tray_icons, tray_drawer) = self.tray_counts();
+        let (tray, tray_drawer) = self.tray_contents();
         let displays: Vec<DisplayId> = self.panels.keys().copied().collect();
         for display in displays {
             let output_id =
@@ -237,9 +240,9 @@ impl Shell {
                 .panels
                 .get(&display)
                 .map_or(preferred_density, |panel| panel.density(preferred_density));
-            let clock_width = self.measure_clock_width(density, cx);
-            let mut section_width = |section| {
-                crate::status::measure_width(
+            let clock_width = self.clock_width(density, cx);
+            let mut arrange = |section| {
+                crate::status::arrange(
                     &self.theme,
                     &self.locale.strings,
                     &self.status,
@@ -248,8 +251,8 @@ impl Shell {
                     cx.text_mut(),
                 )
             };
-            let sound_width = section_width(Section::Sound);
-            let system_width = section_width(Section::System);
+            let sound = arrange(Section::Sound);
+            let system = arrange(Section::System);
             let groups = groups::build(&groups::GroupSource {
                 snapshot: &self.snapshot,
                 catalog: &self.catalog,
@@ -265,10 +268,10 @@ impl Shell {
                 direction: self.locale.direction,
                 clock_width,
                 density,
-                tray_icons,
+                tray_icons: tray.len(),
                 tray_drawer,
-                sound_width,
-                system_width,
+                sound_width: sound.width,
+                system_width: system.width,
             };
             let theme = self.surface_theme_for_output(output_id, "floaters-taskbar");
             let Some(panel) = self.panels.get_mut(&display) else {
@@ -282,6 +285,9 @@ impl Shell {
             panel.ui.anim.sync(taskbar::anim::SyncInput {
                 groups: &panel.groups,
                 bar: &panel.bar,
+                tray: &tray,
+                sound: &sound,
+                system: &system,
                 snapshot: &self.snapshot,
                 theme: &theme,
                 density,

@@ -140,6 +140,8 @@ Between the notification area and the clock, the status area shows two controls,
 
 Each lights up by itself under the pointer, and hovering describes what is in it ("Microphone muted · Volume 40%" or "Wi-Fi connected · Charging, 85%"). Right-clicking either opens the taskbar menu. Together they take at most a third of the taskbar and hide on narrower ones.
 
+The clock and the battery's percentage keep room for their widest text, so passing time and a changing charge move nothing. When an icon comes or goes, here or among the tray icons, its neighbours glide aside or close the gap over 250 ms while it fades in or out. With reduced motion they change at once.
+
 The indicators in detail:
 
 - **Volume and microphone.** The speaker has four icons: muted or 0%, 1-35%, 36-75% and above 75%. The microphone has two: recording, and muted or at 0%. Both follow the default devices of the PulseAudio or PipeWire server through `libpulse`, which reports changes made by any program. A device that doesn't exist is left out; without a server both are, and the shell connects again every 2 seconds.

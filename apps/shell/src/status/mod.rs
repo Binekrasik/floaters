@@ -4,9 +4,9 @@
 //! [`Status`] holds what the indicators show. Worker threads report changes as
 //! [`StatusEvent`]s; [`network`] follows the connections and their internet access, [`bluetooth`]
 //! the Bluetooth hardware, [`power`] `UPower`'s display device and the power profile, and
-//! [`audio`] the default sound devices. The taskbar gives each [`Section`] a slot, [`measure_width`]
-//! wide, and draws it with [`paint`]. A section hides when it has nothing to show, and highlights
-//! and takes the pointer as one control.
+//! [`audio`] the default sound devices. [`arrange`] lines up a [`Section`]'s marks, the taskbar gives it
+//! a slot as wide as that and draws each mark with [`paint_mark`]. A section hides when it has
+//! nothing to show, and highlights and takes the pointer as one control.
 pub(crate) mod audio;
 pub(crate) mod bluetooth;
 mod bus;
@@ -15,7 +15,7 @@ pub(crate) mod power;
 
 use crate::{
     model::locale::Strings,
-    ui::{icons, layout::BarDensity, squish::squished},
+    ui::{digits::widest_digit, icons, layout::BarDensity, squish::squished},
 };
 use audio::{AudioEvent, Device, Level};
 use bluetooth::Bluetooth;
@@ -268,11 +268,9 @@ impl Status {
             Section::Sound => self
                 .sound_devices()
                 .into_iter()
-                .map(|(device, level)| {
-                    Indicator::new(match device {
-                        Device::Source => microphone_icon(level),
-                        Device::Sink => volume_icon(level),
-                    })
+                .map(|(device, level)| match device {
+                    Device::Source => Indicator::new(MarkKey::Microphone, microphone_icon(level)),
+                    Device::Sink => Indicator::new(MarkKey::Volume, volume_icon(level)),
                 })
                 .collect(),
             Section::System => self
@@ -312,9 +310,31 @@ pub(crate) struct Blink {
     pub(crate) next: Instant,
 }
 
+/// What a mark of the status area stands for. It keeps its key while its look changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkKey {
+    Microphone,
+    Volume,
+    Hotspot,
+    Bluetooth,
+    Wired,
+    /// Wi-Fi, or the crossed out globe that takes its place without any connection.
+    Wireless,
+    Battery,
+}
+
+/// What a mark of the status area looks like.
+#[derive(Clone, Copy)]
+pub(crate) enum Mark {
+    Icon(Indicator),
+    /// The battery and its percentage.
+    Battery(Battery),
+}
+
 /// One icon of the status area.
 #[derive(Clone, Copy)]
-struct Indicator {
+pub(crate) struct Indicator {
+    key: MarkKey,
     icon: Icon,
     /// Whether it is greyed out, as a connection that isn't the one in use.
     unused: bool,
@@ -323,8 +343,9 @@ struct Indicator {
 }
 
 impl Indicator {
-    fn new(icon: Icon) -> Self {
+    fn new(key: MarkKey, icon: Icon) -> Self {
         Self {
+            key,
             icon,
             unused: false,
             blinks: false,
@@ -335,25 +356,31 @@ impl Indicator {
 fn hotspot_indicator(hotspot: Hotspot) -> Indicator {
     Indicator {
         blinks: hotspot == Hotspot::Starting,
-        ..Indicator::new(match hotspot {
-            Hotspot::Starting | Hotspot::Active => icons::HOTSPOT,
-            Hotspot::Failed => icons::HOTSPOT_ALERT,
-        })
+        ..Indicator::new(
+            MarkKey::Hotspot,
+            match hotspot {
+                Hotspot::Starting | Hotspot::Active => icons::HOTSPOT,
+                Hotspot::Failed => icons::HOTSPOT_ALERT,
+            },
+        )
     }
 }
 
 fn bluetooth_indicator(bluetooth: Bluetooth) -> Indicator {
-    Indicator::new(match bluetooth {
-        Bluetooth::Off => icons::BLUETOOTH_OFF,
-        Bluetooth::On => icons::BLUETOOTH,
-        Bluetooth::Connected => icons::BLUETOOTH_CONNECTED,
-    })
+    Indicator::new(
+        MarkKey::Bluetooth,
+        match bluetooth {
+            Bluetooth::Off => icons::BLUETOOTH_OFF,
+            Bluetooth::On => icons::BLUETOOTH,
+            Bluetooth::Connected => icons::BLUETOOTH_CONNECTED,
+        },
+    )
 }
 
 /// The wired network and Wi-Fi, each while connected, or the crossed out globe without either.
 fn network_indicators(network: Network) -> Vec<Indicator> {
     let Some(Uplink { medium, access }) = network.connection else {
-        return vec![Indicator::new(icons::NETWORK_NONE)];
+        return vec![Indicator::new(MarkKey::Wireless, icons::NETWORK_NONE)];
     };
     let mut indicators = Vec::new();
     for shown in [Medium::Wired, Medium::Wifi] {
@@ -374,19 +401,24 @@ fn network_indicators(network: Network) -> Vec<Indicator> {
                 (icons::WIFI_3, icons::WIFI_3_ALERT, icons::WIFI_3_QUESTION)
             }
         };
+        let key = match shown {
+            Medium::Wired => MarkKey::Wired,
+            Medium::Wifi => MarkKey::Wireless,
+        };
         if shown == medium {
+            let icon = match access {
+                Access::Checking | Access::Online => plain,
+                Access::Offline => alert,
+                Access::Portal => question,
+            };
             indicators.push(Indicator {
                 blinks: access == Access::Checking,
-                ..Indicator::new(match access {
-                    Access::Checking | Access::Online => plain,
-                    Access::Offline => alert,
-                    Access::Portal => question,
-                })
+                ..Indicator::new(key, icon)
             });
         } else if network.idle == Some(shown) {
             indicators.push(Indicator {
                 unused: true,
-                ..Indicator::new(plain)
+                ..Indicator::new(key, plain)
             });
         }
     }
@@ -503,38 +535,87 @@ pub(crate) fn stroke_width(theme: &Theme, density: BarDensity, scale: f32) -> u3
     crate::ui::stroke::width((Metrics::of(density).text)(theme), scale)
 }
 
-/// The width `section` needs at `density`, or zero when it shows nothing.
-pub(crate) fn measure_width(
+/// A section's marks side by side.
+#[derive(Default)]
+pub(crate) struct Arrangement {
+    /// The width of the section's slot, or zero when it shows nothing.
+    pub(crate) width: u32,
+    pub(crate) marks: Vec<ArrangedMark>,
+}
+
+/// One mark's place in its section.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrangedMark {
+    pub(crate) key: MarkKey,
+    pub(crate) mark: Mark,
+    /// How far the mark begins from the slot's inline-start edge.
+    pub(crate) start: f32,
+    pub(crate) width: f32,
+}
+
+/// The width of the battery's percentage at its widest, so a changing charge moves nothing.
+fn percentage_width(
+    theme: &Theme,
+    strings: &Strings,
+    metrics: &Metrics,
+    text: &mut TextSystem,
+) -> f32 {
+    let size = (metrics.text)(theme);
+    let digit = widest_digit(text, size, FontWeight::MEDIUM);
+    let widest_two_digits =
+        Strings::fill(&strings.percent, &[("value", &format!("{digit}{digit}"))]);
+    [percent(strings, 100), widest_two_digits]
+        .iter()
+        .map(|label| text.measure(label, size, FontWeight::MEDIUM))
+        .fold(0.0, f32::max)
+}
+
+/// Lines up what `section` shows at `density`. The widths depend on which marks there are, never
+/// on what they read.
+pub(crate) fn arrange(
     theme: &Theme,
     strings: &Strings,
     status: &Status,
     section: Section,
     density: BarDensity,
     text: &mut TextSystem,
-) -> u32 {
+) -> Arrangement {
     let metrics = Metrics::of(density);
-    let battery = status.battery_in(section).map(|battery| {
-        let label = text.measure(
-            &percent(strings, battery.percent.into()),
-            (metrics.text)(theme),
-            FontWeight::MEDIUM,
-        );
-        metrics.mark.0 + metrics.spacing + label
-    });
-    let icons = status.indicators(section).into_iter().map(|_| metrics.icon);
-    let widths = icons.chain(battery);
-    // Every indicator but the first has a gap before it.
-    let Some(content) = widths.reduce(|total, width| total + metrics.gap + width) else {
-        return 0;
+    let mut marks = Vec::new();
+    let mut end = metrics.padding;
+    let mut push = |key, mark, width| {
+        // Every mark but the first has a gap before it.
+        let start = if marks.is_empty() {
+            end
+        } else {
+            end + metrics.gap
+        };
+        end = start + width;
+        marks.push(ArrangedMark {
+            key,
+            mark,
+            start,
+            width,
+        });
     };
-    let width = metrics.padding * 2.0 + content;
+    for indicator in status.indicators(section) {
+        push(indicator.key, Mark::Icon(indicator), metrics.icon);
+    }
+    if let Some(battery) = status.battery_in(section) {
+        let label = percentage_width(theme, strings, &metrics, text);
+        let width = metrics.mark.0 + metrics.spacing + label;
+        push(MarkKey::Battery, Mark::Battery(battery), width);
+    }
+    if marks.is_empty() {
+        return Arrangement::default();
+    }
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "the area is a few dozen pixels wide"
     )]
-    let width = width.ceil() as u32;
-    width
+    let width = (end + metrics.padding).ceil() as u32;
+    Arrangement { width, marks }
 }
 
 /// The middle of `device`'s icon in the sound section at `slot`, or of the slot when it doesn't
@@ -590,93 +671,86 @@ pub(crate) fn device_at(
     devices.last().map(|(device, _)| *device)
 }
 
-/// Draws the indicators of `section` centred in `bounds`: the icons, then a white battery filled to its charge,
-/// badged with its state, and its percentage. A press leaves each symbol `press_scale` of its size
-/// about its own centre. Blinking icons go without their dots while `blink` hides them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the indicators' content, where they go and how far they are pressed"
-)]
-pub(crate) fn paint(
+/// Where and how a mark is drawn.
+#[derive(Clone, Copy)]
+pub(crate) struct MarkPose {
+    /// The mark's left edge and width.
+    pub(crate) x: f32,
+    pub(crate) width: f32,
+    pub(crate) centre_y: f32,
+    /// How much of its size a press leaves each symbol, about its own centre.
+    pub(crate) press_scale: f32,
+    pub(crate) opacity: f32,
+    /// Blinking icons go without their dots while this hides them.
+    pub(crate) blink: Option<Blink>,
+}
+
+/// Draws `mark`: an icon, or a white battery filled to its charge and badged with its state,
+/// followed by its percentage.
+pub(crate) fn paint_mark(
     scene: &mut Scene,
     text: &mut TextSystem,
     theme: &Theme,
     strings: &Strings,
-    status: &Status,
-    section: Section,
+    mark: Mark,
     density: BarDensity,
-    bounds: Bounds,
-    press_scale: f32,
-    blink: Option<Blink>,
+    pose: MarkPose,
 ) {
     let metrics = Metrics::of(density);
     let size = (metrics.text)(theme);
-    let battery = status.battery_in(section).map(|battery| {
-        let label = text.shape(
-            &percent(strings, battery.percent.into()),
-            size,
-            FontWeight::MEDIUM,
-            scene.scale(),
-        );
-        (battery, label)
-    });
-    let indicators = status.indicators(section);
-    let battery_width = battery
-        .as_ref()
-        .map(|(_, label)| metrics.mark.0 + metrics.spacing + label.width());
-    let Some(content) = indicators
-        .iter()
-        .map(|_| metrics.icon)
-        .chain(battery_width)
-        .reduce(|total, width| total + metrics.gap + width)
-    else {
-        return;
-    };
-    let rtl = theme.is_rtl();
-    let left = bounds.x + (bounds.width - content) / 2.0;
-    // Where an indicator `width` wide goes when `before` already sits between it and the start.
-    let place = |before: f32, width: f32| {
-        if rtl {
-            left + content - before - width
-        } else {
-            left + before
-        }
-    };
-    let centre = bounds.y + bounds.height / 2.0;
     let scale = scene.scale();
-    let label_y = centre - size * LINE_HEIGHT / 2.0;
+    let label_y = pose.centre_y - size * LINE_HEIGHT / 2.0;
     let (digit_top, digit_bottom) = digit_bounds(text, size, scale);
-    // All indicators share the digits' visual vertical centre.
+    // All marks share the digits' visual vertical centre.
     let visual_centre_px = (label_y * scale).round() + f32::midpoint(digit_top, digit_bottom);
-    let visual_centre = visual_centre_px / scale;
-    let icon_pixels = crate::ui::stroke::physical_side(metrics.icon, scale);
-    let mut before = 0.0;
-    for indicator in indicators {
-        let mask = if indicator.blinks && blink.is_some_and(|blink| blink.hidden) {
-            crate::ui::symbol::icon_without_dots(indicator.icon, icon_pixels)
-        } else {
-            crate::ui::symbol::icon(indicator.icon, icon_pixels)
-        };
-        if let Some(mask) = mask {
-            let middle = place(before, metrics.icon) + metrics.icon / 2.0;
-            let mask = squished(&mask, press_scale);
-            let color = Rgba {
-                alpha: if indicator.unused {
+    let color = |opacity: f32| Rgba {
+        alpha: opacity * pose.opacity,
+        ..WHITE
+    };
+    let battery = match mark {
+        Mark::Battery(battery) => battery,
+        Mark::Icon(indicator) => {
+            let icon_pixels = crate::ui::stroke::physical_side(metrics.icon, scale);
+            let shape = if indicator.blinks && pose.blink.is_some_and(|blink| blink.hidden) {
+                crate::ui::symbol::icon_without_dots(indicator.icon, icon_pixels)
+            } else {
+                crate::ui::symbol::icon(indicator.icon, icon_pixels)
+            };
+            if let Some(shape) = shape {
+                let shape = squished(&shape, pose.press_scale);
+                let opacity = if indicator.unused {
                     UNUSED_OPACITY
                 } else {
                     1.0
-                },
-                ..WHITE
-            };
-            crate::ui::stroke::draw(scene, &mask, middle, visual_centre, color);
+                };
+                crate::ui::stroke::draw(
+                    scene,
+                    &shape,
+                    pose.x + pose.width / 2.0,
+                    visual_centre_px / scale,
+                    color(opacity),
+                );
+            }
+            return;
         }
-        before += metrics.icon + metrics.gap;
-    }
-    let Some((battery, label)) = battery else {
-        return;
     };
-    let mark_x = place(before, metrics.mark.0);
-    let label_x = place(before + metrics.mark.0 + metrics.spacing, label.width());
+    let rtl = theme.is_rtl();
+    let label = text.shape(
+        &percent(strings, battery.percent.into()),
+        size,
+        FontWeight::MEDIUM,
+        scale,
+    );
+    // Where a part `width` wide goes, `before` from the mark's inline-start edge.
+    let place = |before: f32, width: f32| {
+        if rtl {
+            pose.x + pose.width - before - width
+        } else {
+            pose.x + before
+        }
+    };
+    let mark_x = place(0.0, metrics.mark.0);
+    let label_x = place(metrics.mark.0 + metrics.spacing, label.width());
     if let Some(mask) =
         crate::ui::symbol::battery(battery.icon(), battery.percent, metrics.mark.1, scale, rtl)
     {
@@ -690,11 +764,11 @@ pub(crate) fn paint(
         let top = (visual_centre_px - height / 2.0).round();
         scene.mask(
             Bounds::new(left / scale, top / scale, width / scale, height / scale),
-            &squished(&mask, press_scale),
-            WHITE,
+            &squished(&mask, pose.press_scale),
+            color(1.0),
         );
     }
-    scene.text(&label, label_x, label_y, WHITE);
+    scene.text(&label, label_x, label_y, color(1.0));
 }
 
 const WHITE: Rgba = Rgba {
@@ -957,7 +1031,7 @@ mod tests {
         let mut text = TextSystem::bundled_only();
         let mut widths = |status: &Status| {
             [Section::Sound, Section::System].map(|section| {
-                measure_width(
+                arrange(
                     &theme,
                     &strings,
                     status,
@@ -965,6 +1039,7 @@ mod tests {
                     BarDensity::Regular,
                     &mut text,
                 )
+                .width
             })
         };
         let mut status = Status::default();
@@ -995,6 +1070,68 @@ mod tests {
             status.describe(Section::System, &strings).as_deref(),
             Some("No network connection · Charging, 85%")
         );
+    }
+
+    #[test]
+    fn readings_change_no_widths() {
+        let theme = Theme::new(thornyui::ThemeOptions::default());
+        let mut text = TextSystem::bundled_only();
+        for language in ["en", "cs", "ar"] {
+            let strings = Locale::resolve(language).strings;
+            for density in [BarDensity::Regular, BarDensity::Compact] {
+                let mut widths = |percent: u8, signal| {
+                    let status = Status {
+                        battery: Some(Battery {
+                            percent,
+                            charge: Charge::Discharging,
+                            profile: Profile::Balanced,
+                        }),
+                        network: Some(network(Some((Medium::Wifi, Access::Online)), Some(signal))),
+                        volume: Some(level(percent.into())),
+                        ..Status::default()
+                    };
+                    [Section::Sound, Section::System].map(|section| {
+                        arrange(&theme, &strings, &status, section, density, &mut text).width
+                    })
+                };
+                let full = widths(100, Signal::Good);
+                for percent in 0..100 {
+                    assert_eq!(widths(percent, Signal::Weak), full, "{language} {percent}%");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_globe_takes_the_place_of_wifi() {
+        let theme = Theme::new(thornyui::ThemeOptions::default());
+        let mut text = TextSystem::bundled_only();
+        let mut keys = |network| {
+            let status = Status {
+                network: Some(network),
+                ..Status::default()
+            };
+            arrange(
+                &theme,
+                &strings(),
+                &status,
+                Section::System,
+                BarDensity::Regular,
+                &mut text,
+            )
+            .marks
+            .iter()
+            .map(|mark| mark.key)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(network(None, None)), [MarkKey::Wireless]);
+        let wifi = network(Some((Medium::Wifi, Access::Online)), Some(Signal::Good));
+        assert_eq!(keys(wifi), [MarkKey::Wireless]);
+        let both = Network {
+            idle: Some(Medium::Wifi),
+            ..network(Some((Medium::Wired, Access::Online)), Some(Signal::Good))
+        };
+        assert_eq!(keys(both), [MarkKey::Wired, MarkKey::Wireless]);
     }
 
     fn network(connection: Option<(Medium, Access)>, signal: Option<Signal>) -> Network {

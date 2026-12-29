@@ -267,23 +267,26 @@ impl Shell {
         (pinned, overflow.into_iter().chain(drawer).collect())
     }
 
-    /// How many items are pinned and whether any wait in the drawer, before the taskbar's
-    /// width limits how many pinned ones it shows.
-    pub(crate) fn tray_counts(&self) -> (usize, bool) {
+    /// The addresses and icons of the pinned items in order and whether any items wait in the
+    /// drawer, before the taskbar's width limits how many pinned ones it shows.
+    pub(crate) fn tray_contents(&self) -> (Vec<(String, TrayIcon)>, bool) {
         let (pinned, drawer) = arrange(
             &self.tray.items,
             &self.preferences.tray_pins,
             &self.preferences.tray_order,
         );
         (
-            pinned.len(),
+            pinned
+                .iter()
+                .map(|item| (item.address.clone(), item.icon.clone()))
+                .collect(),
             !drawer.is_empty() || self.tray.dragging_from_taskbar(),
         )
     }
 
-    /// The image an item shows at `scale`.
-    pub(crate) fn tray_icon(&self, item: &TrayItem, scale: f32) -> Arc<Image> {
-        match &item.icon {
+    /// The image `icon` shows at `scale`.
+    pub(crate) fn tray_icon(&self, icon: &TrayIcon, scale: f32) -> Arc<Image> {
+        match icon {
             TrayIcon::Named(name) => self.app_icon(name, TRAY_ICON, scale),
             TrayIcon::Pixmap(image) => Arc::clone(image),
             TrayIcon::None => self.app_icon("", TRAY_ICON, scale),
@@ -478,7 +481,7 @@ impl Shell {
                 size,
                 size,
             );
-            let icon = self.tray_icon(item, scale);
+            let icon = self.tray_icon(&item.icon, scale);
             let alpha = if dragged == Some(item.address.as_str()) {
                 0.3
             } else {
@@ -557,7 +560,7 @@ impl Shell {
         let Some(icon) = self
             .tray
             .item(&address)
-            .map(|item| self.tray_icon(item, scale))
+            .map(|item| self.tray_icon(&item.icon, scale))
         else {
             self.tray.drag = None;
             return false;

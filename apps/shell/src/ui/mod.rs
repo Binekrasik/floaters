@@ -1,5 +1,6 @@
 //! Drawing and layout helpers shared by the shell's surfaces.
 pub(crate) mod a11y;
+pub(crate) mod digits;
 pub(crate) mod glass;
 pub(crate) mod icon_cache;
 pub(crate) mod icons;

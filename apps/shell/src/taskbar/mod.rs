@@ -4,10 +4,12 @@
 //! Children are positioned from the panel's [`BarLayout`](crate::ui::layout::BarLayout), the same rectangles the compositor
 //! receives as minimize targets. Clicks and keys resolve their target from the current snapshot.
 pub(crate) mod anim;
+mod clock;
 pub(crate) mod input;
 mod paint;
 
-pub(crate) use paint::{StartMark, measure_clock_width, paint};
+pub(crate) use clock::ClockWidth;
+pub(crate) use paint::{StartMark, paint};
 
 use crate::{
     app::{BarTarget, Shell},
