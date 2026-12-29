@@ -31,8 +31,8 @@ schema_version = 1
 # model = "pc105"
 # options = ""
 
-# The lock screen Super+L and loginctl lock-session start: an ext-session-lock-v1
-# client and its arguments. The default runs hyprlock with its own configuration.
+# The lock screen for Super+L, loginctl lock-session and suspend: an
+# ext-session-lock-v1 client and its arguments. The default runs hyprlock with its own configuration.
 # Without a working one the session locks and stays locked until
 # loginctl unlock-session.
 # [lock]

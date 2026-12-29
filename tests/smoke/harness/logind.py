@@ -10,6 +10,7 @@ from . import process
 from .bus import start_private_bus
 
 LOGIND = r'''
+import os
 import sys
 import gi
 gi.require_version("Gio", "2.0")
@@ -18,6 +19,9 @@ from gi.repository import Gio, GLib
 XML = """<node><interface name="org.freedesktop.login1.Manager">
 <method name="GetSessionByPID"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
 <property name="LidClosed" type="b" access="read"/>
+<method name="Inhibit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="s" direction="in"/><arg type="h" direction="out"/></method>
+<signal name="PrepareForSleep"><arg type="b"/></signal>
 </interface><interface name="org.freedesktop.login1.Session">
 <method name="SetLockedHint"><arg type="b" direction="in"/></method>
 <property name="Id" type="s" access="read"/>
@@ -37,9 +41,24 @@ def call(connection, sender, path, interface, method, parameters, invocation):
     if method == "GetSessionByPID":
         compositor = sender
         invocation.return_value(GLib.Variant("(o)", (SESSION,)))
+    elif method == "Inhibit":
+        # Like logind's, the inhibitor lasts until the caller closes its end of a pipe.
+        ours, theirs = os.pipe()
+        GLib.io_add_watch(GLib.IOChannel.unix_new(ours), GLib.IO_HUP, released, ours)
+        say(f"inhibit {parameters[0]} {parameters[3]}")
+        invocation.return_value_with_unix_fd_list(
+            GLib.Variant("(h)", (0,)), Gio.UnixFDList.new_from_array([theirs]))
     else:
         say(f"hint {parameters[0]}")
         invocation.return_value(None)
+
+def released(channel, condition, pipe):
+    say("released")
+    os.close(pipe)
+    return False
+
+def prepare_for_sleep(connection, start):
+    connection.emit_signal(None, MANAGER, NAME + ".Manager", "PrepareForSleep", GLib.Variant("(b)", (start,)))
 
 def connect():
     return Gio.DBusConnection.new_for_address_sync(
@@ -74,6 +93,10 @@ def command(channel, condition):
         lid_changed(bus, lid_closed)
     elif line == "forge lid":
         lid_changed(stranger, not lid_closed)
+    elif line in ("sleep", "wake"):
+        prepare_for_sleep(bus, line == "sleep")
+    elif line == "forge sleep":
+        prepare_for_sleep(stranger, True)
     elif line == "other":
         bus.emit_signal(None, SESSION + "8", NAME + ".Session", "Unlock", None)
     else:
@@ -118,8 +141,9 @@ class Logind:
 
     def tell(self, command):
         """Has logind send `Lock`, `Unlock`, or `other` for another session's Unlock; move the lid with
-        `lid closed` and `lid open`; or a stranger send Unlocks with `forge` and the lid's opposite state
-        with `forge lid`."""
+        `lid closed` and `lid open`; announce a sleep and its end with `sleep` and `wake`; or a stranger
+        send Unlocks with `forge`, the lid's opposite state with `forge lid` and a sleep with
+        `forge sleep`."""
         sent = f"ok {command}\n"
         before = self.log.read_text().count(sent)
         self.process.stdin.write(command + "\n")
@@ -129,6 +153,11 @@ class Logind:
     def hint(self):
         """The last LockedHint the compositor set, as `["hint True"]`, or an empty list."""
         return [line for line in self.log.read_text().splitlines() if line.startswith("hint")][-1:]
+
+    def inhibitors(self):
+        """How many sleep delays the compositor took so far, and how many of them it let go of."""
+        lines = self.log.read_text().splitlines()
+        return lines.count("inhibit sleep delay"), lines.count("released")
 
     def close(self):
         process.stop([self.process, self.bus])

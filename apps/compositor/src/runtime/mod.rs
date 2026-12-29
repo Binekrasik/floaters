@@ -230,6 +230,7 @@ fn start_session(state: &mut State, options: &Options, socket: &std::ffi::OsStr)
         &state.cursor_theme.settings,
     ));
     state.logind = Some(crate::session::logind::start(&state.handle)?);
+    state.media = Some(crate::session::media::Media::start()?);
     state.start_warden(crate::session::warden::Warden::new(
         "all",
         options.test_prompt,

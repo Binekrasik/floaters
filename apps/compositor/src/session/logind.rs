@@ -1,24 +1,33 @@
-//! Locking and unlocking through logind, and the laptop lid as it reports it.
+//! What the compositor does through logind: locking, also before sleep, the lid and brightness.
 //!
 //! `loginctl lock-session` and `unlock-session`, and their `-sessions` forms, make logind emit
 //! `Lock` and `Unlock` on the session's object on the system bus. A thread listens for them on
 //! the session the compositor runs in and forwards them to the event loop, where `Unlock` is one
 //! of the two ways out of a locked session (see [`crate::session::lock`]). In the other direction it
 //! keeps the session's `LockedHint` current. logind also tells whether the lid is closed, which
-//! turns the laptop's own screen off (see [`crate::outputs::lid`]).
+//! turns the laptop's own screen off (see [`crate::outputs::lid`]), and sets the backlights the
+//! brightness keys change (see [`crate::session::brightness`]).
+//!
+//! Before the system sleeps, logind emits `PrepareForSleep`, and the session locks. The compositor
+//! holds a delay inhibitor until the locked session is on every screen, so the desktop doesn't
+//! show for a moment after waking up. logind waits for at most `InhibitDelayMaxSec`, 5 seconds by
+//! default, then sleeps anyway.
 //!
 //! logind decides who may ask for either. What this module has to rule out is a signal that
 //! logind didn't send: the system bus lets any local user address a signal straight at this
 //! connection, past its match rules. So a signal only counts when its sender, which the bus
 //! stamps on every message, is the unique name that owns `org.freedesktop.login1`, and its path
-//! and interface are those of this session, or of logind's manager for the lid. Without a system bus, logind or a session, the
-//! thread retries and the two signals do nothing; the session never unlocks for that reason.
+//! and interface are those of this session, or of logind's manager for the lid and sleep. Without
+//! a system bus, logind or a session, the thread retries and the signals do nothing; the session
+//! never unlocks for that reason.
+use super::brightness::{Adjustment, Lights};
 use crate::state::State;
 use anyhow::{Context as _, Result};
-use futures_lite::FutureExt as _;
+use futures_lite::{FutureExt as _, future};
 use smithay::reexports::calloop::{LoopHandle, channel};
 use std::{
     collections::HashMap,
+    os::fd::OwnedFd,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,7 +36,7 @@ use std::{
 };
 use zbus::{
     Connection, MatchRule, MessageStream,
-    export::ordered_stream::{self, OrderedStreamExt as _},
+    export::ordered_stream::{self, OrderedStream, OrderedStreamExt as _},
     message,
     zvariant::{OwnedObjectPath, Value},
 };
@@ -44,6 +53,8 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 /// Signals zbus holds before it stops reading the bus. Enough for a flood from another local user
 /// not to stall the few calls made while connecting.
 const QUEUE: usize = 1024;
+/// Brightness keys that wait for the thread; more are dropped.
+const BRIGHTNESS_QUEUE: usize = 8;
 /// How long a bus call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -55,6 +66,10 @@ enum Event {
     Unlock,
     /// The lid is closed, or open.
     Lid(bool),
+    /// The system is about to sleep, or woke up.
+    Sleep(bool),
+    /// The next sleep waits until this is dropped.
+    Inhibitor(OwnedFd),
 }
 
 /// The connection to logind. Dropping it ends the listener thread.
@@ -63,9 +78,28 @@ pub(crate) struct Logind {
     /// Wakes the thread after `locked` changed.
     changed: async_channel::Sender<()>,
     session: Option<String>,
+    brightness: async_channel::Sender<Adjustment>,
+    /// Delays the system's sleep while it exists.
+    inhibitor: Option<OwnedFd>,
+    /// Whether the system waits to sleep until the session is locked.
+    falling_asleep: bool,
 }
 
 impl Logind {
+    /// Changes a backlight, without waiting for it.
+    pub(crate) fn adjust_brightness(&self, adjustment: Adjustment) {
+        if self.brightness.try_send(adjustment).is_err() {
+            tracing::debug!(?adjustment, "logind is busy; dropping a brightness key");
+        }
+    }
+
+    /// Lets a system that is about to sleep do so. Call it once nothing of the desktop shows.
+    pub(crate) fn allow_sleep(&mut self) {
+        if std::mem::take(&mut self.falling_asleep) && self.inhibitor.take().is_some() {
+            tracing::info!("the session is locked; the system may sleep");
+        }
+    }
+
     /// Publishes whether the session is locked.
     pub(crate) fn set_locked_hint(&self, locked: bool) {
         self.locked.store(locked, Ordering::Release);
@@ -87,6 +121,7 @@ impl Logind {
 pub(crate) fn start(handle: &LoopHandle<'static, State>) -> Result<Logind> {
     let (events, source) = channel::channel();
     let (wake, changes) = async_channel::bounded(1);
+    let (brightness, adjustments) = async_channel::bounded(BRIGHTNESS_QUEUE);
     let locked = Arc::new(AtomicBool::new(false));
     handle
         .insert_source(source, |event, (), state| {
@@ -106,6 +141,20 @@ pub(crate) fn start(handle: &LoopHandle<'static, State>) -> Result<Logind> {
                 }
                 Event::Unlock => state.unlock_from_logind(),
                 Event::Lid(closed) => state.set_lid_closed(closed),
+                Event::Sleep(asleep) => {
+                    if let Some(logind) = &mut state.logind {
+                        logind.falling_asleep = asleep;
+                    }
+                    if asleep {
+                        tracing::info!("locking the session before the system sleeps");
+                        state.lock_and_start_locker();
+                    }
+                }
+                Event::Inhibitor(inhibitor) => {
+                    if let Some(logind) = &mut state.logind {
+                        logind.inhibitor = Some(inhibitor);
+                    }
+                }
             }
         })
         .map_err(|error| error.error)
@@ -114,12 +163,15 @@ pub(crate) fn start(handle: &LoopHandle<'static, State>) -> Result<Logind> {
     // Not joined: the thread only holds its own bus connection and ends when `changed` closes.
     std::thread::Builder::new()
         .name("logind".into())
-        .spawn(move || zbus::block_on(follow(&events, &hint, &changes)))
+        .spawn(move || zbus::block_on(follow(&events, &hint, &changes, &adjustments)))
         .context("start the logind listener")?;
     Ok(Logind {
         locked,
         changed: wake,
         session: None,
+        brightness,
+        inhibitor: None,
+        falling_asleep: false,
     })
 }
 
@@ -128,12 +180,23 @@ async fn follow(
     events: &channel::Sender<Event>,
     locked: &AtomicBool,
     changes: &async_channel::Receiver<()>,
+    adjustments: &async_channel::Receiver<Adjustment>,
 ) {
+    let mut lights = Lights::default();
     let mut retry = RETRY;
     let mut reported = false;
     loop {
         let mut connected = false;
-        match listen(events, locked, changes, &mut connected).await {
+        match listen(
+            events,
+            locked,
+            changes,
+            adjustments,
+            &mut lights,
+            &mut connected,
+        )
+        .await
+        {
             Ok(()) => return,
             Err(error) if connected || !reported => {
                 tracing::warn!(
@@ -173,6 +236,57 @@ async fn timed<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T> {
 enum Wake {
     Signal(Option<zbus::Result<zbus::Message>>),
     Hint(bool),
+    Brightness(Adjustment),
+    Inhibitor(Result<OwnedFd>),
+}
+
+/// Every signal [`listen`] follows, in the order the bus sent them, so a signal is judged by who
+/// owned logind's name at that time.
+async fn subscribe(
+    connection: &Connection,
+    session: &OwnedObjectPath,
+) -> Result<
+    impl OrderedStream<Data = zbus::Result<zbus::Message>, Ordering = message::Sequence> + Unpin,
+> {
+    let follow = async |rule: MatchRule<'_>, what: &'static str| {
+        timed(MessageStream::for_match_rule(rule, connection, Some(QUEUE)))
+            .await
+            .context(what)
+    };
+    let signal = || MatchRule::builder().msg_type(message::Type::Signal);
+    let owners = signal()
+        .sender(BUS)?
+        .interface(BUS)?
+        .member("NameOwnerChanged")?
+        .add_arg(LOGIN1)?
+        .build();
+    let session = signal()
+        .sender(LOGIN1)?
+        .interface(SESSION)?
+        .path(session.as_str())?
+        .build();
+    let sleep = signal()
+        .sender(LOGIN1)?
+        .interface(MANAGER)?
+        .path(MANAGER_PATH)?
+        .member("PrepareForSleep")?
+        .build();
+    let properties = signal()
+        .sender(LOGIN1)?
+        .interface(PROPERTIES)?
+        .path(MANAGER_PATH)?
+        .add_arg(MANAGER)?
+        .build();
+    Ok(ordered_stream::join(
+        ordered_stream::join(
+            follow(owners, "follow logind's bus name").await?,
+            follow(session, "subscribe to the session's signals").await?,
+        ),
+        ordered_stream::join(
+            follow(sleep, "follow the system's sleep").await?,
+            follow(properties, "follow logind's properties").await?,
+        ),
+    ))
 }
 
 /// Serves one bus connection. Returns `Ok` when the compositor dropped its end.
@@ -180,55 +294,15 @@ async fn listen(
     events: &channel::Sender<Event>,
     locked: &AtomicBool,
     changes: &async_channel::Receiver<()>,
+    adjustments: &async_channel::Receiver<Adjustment>,
+    lights: &mut Lights,
     connected: &mut bool,
 ) -> Result<()> {
     let connection = timed(Connection::system())
         .await
         .context("connect to the system bus")?;
     let (session, path) = session(&connection).await?;
-    let rule = MatchRule::builder()
-        .msg_type(message::Type::Signal)
-        .sender(LOGIN1)?
-        .interface(SESSION)?
-        .path(path.as_str())?
-        .build();
-    let signals = timed(MessageStream::for_match_rule(
-        rule,
-        &connection,
-        Some(QUEUE),
-    ))
-    .await
-    .context("subscribe to the session's signals")?;
-    let rule = MatchRule::builder()
-        .msg_type(message::Type::Signal)
-        .sender(BUS)?
-        .interface(BUS)?
-        .member("NameOwnerChanged")?
-        .add_arg(LOGIN1)?
-        .build();
-    let owners = timed(MessageStream::for_match_rule(
-        rule,
-        &connection,
-        Some(QUEUE),
-    ))
-    .await
-    .context("follow logind's bus name")?;
-    let rule = MatchRule::builder()
-        .msg_type(message::Type::Signal)
-        .sender(LOGIN1)?
-        .interface(PROPERTIES)?
-        .path(MANAGER_PATH)?
-        .add_arg(MANAGER)?
-        .build();
-    let properties = timed(MessageStream::for_match_rule(
-        rule,
-        &connection,
-        Some(QUEUE),
-    ))
-    .await
-    .context("follow logind's properties")?;
-    // In the order the bus sent them, so a signal is judged by who owned the name at that time.
-    let mut signals = ordered_stream::join(owners, ordered_stream::join(signals, properties));
+    let mut signals = subscribe(&connection, &path).await?;
     // Read after subscribing to its changes, so no change is missed.
     let mut owner = owner(&connection).await?;
     let _ = events.send(Event::Connected(session));
@@ -240,11 +314,27 @@ async fn listen(
         Err(error) => tracing::warn!("logind doesn't report the laptop lid: {error:#}"),
     }
     set_hint(&connection, &path, locked).await;
+    // Keys pressed while logind was away are stale.
+    while adjustments.try_recv().is_ok() {}
+    let mut inhibiting = Some(Box::pin(inhibit_sleep(&connection)));
     loop {
         // Nothing here waits for a reply: zbus stops reading the bus while a queue of signals is
-        // full, and any local user can fill one. Hints come first so that a flood can't hold
-        // them back either.
+        // full, and any local user can fill one. The reply to `Inhibit` is awaited next to the
+        // signals for that reason. Signals come last so that a flood can't hold the rest back.
         let wake = async { Wake::Hint(changes.recv().await.is_ok()) }
+            .or(async {
+                let Some(call) = &mut inhibiting else {
+                    return future::pending().await;
+                };
+                Wake::Inhibitor(call.as_mut().await)
+            })
+            .or(async {
+                match adjustments.recv().await {
+                    Ok(adjustment) => Wake::Brightness(adjustment),
+                    // `changes` closes along with it and ends the loop.
+                    Err(_) => future::pending().await,
+                }
+            })
             .or(async { Wake::Signal(signals.next().await) })
             .await;
         match wake {
@@ -262,16 +352,37 @@ async fn listen(
                     tracing::info!(running = owner.is_some(), "logind's bus name changed hands");
                     if owner.is_some() {
                         set_hint(&connection, &path, locked).await;
+                        inhibiting = Some(Box::pin(inhibit_sleep(&connection)));
                     }
                 } else if let Some(event) = session_event(&message, owner.as_deref(), path.as_str())
                     .or_else(|| lid_event(&message, owner.as_deref()))
-                    && events.send(event).is_err()
+                    .or_else(|| sleep_event(&message, owner.as_deref()))
                 {
-                    return Ok(());
+                    // The last inhibitor went when the system fell asleep.
+                    if matches!(event, Event::Sleep(false)) {
+                        inhibiting = Some(Box::pin(inhibit_sleep(&connection)));
+                    }
+                    if events.send(event).is_err() {
+                        return Ok(());
+                    }
                 }
             }
             Wake::Hint(true) => set_hint(&connection, &path, locked).await,
             Wake::Hint(false) => return Ok(()),
+            Wake::Inhibitor(inhibitor) => {
+                inhibiting = None;
+                match inhibitor {
+                    Ok(inhibitor) => {
+                        let _ = events.send(Event::Inhibitor(inhibitor));
+                    }
+                    Err(error) => tracing::warn!(
+                        "the system may sleep before the lock screen shows: {error:#}"
+                    ),
+                }
+            }
+            Wake::Brightness(adjustment) => {
+                set_brightness(&connection, &path, lights, adjustment).await;
+            }
         }
     }
 }
@@ -315,6 +426,15 @@ fn lid_event(message: &zbus::Message, owner: Option<&str>) -> Option<Event> {
     }
 }
 
+/// The start or end of the system's sleep in `message`, when `owner` sent it.
+fn sleep_event(message: &zbus::Message, owner: Option<&str>) -> Option<Event> {
+    let header = message.header();
+    if header.member()? != "PrepareForSleep" || !is_from(&header, owner, MANAGER_PATH, MANAGER) {
+        return None;
+    }
+    message.body().deserialize().ok().map(Event::Sleep)
+}
+
 /// Whether `header` is of a signal that the connection `owner` sent for `interface` at `path`.
 fn is_from(header: &message::Header<'_>, owner: Option<&str>, path: &str, interface: &str) -> bool {
     owner.is_some()
@@ -350,6 +470,48 @@ async fn owner(connection: &Connection) -> Result<Option<String>> {
     .await
     .context("find logind on the system bus")?;
     Ok(Some(reply.body().deserialize()?))
+}
+
+/// Makes the system wait before it sleeps, for as long as the returned descriptor is open.
+async fn inhibit_sleep(connection: &Connection) -> Result<OwnedFd> {
+    let reply = timed(connection.call_method(
+        Some(LOGIN1),
+        MANAGER_PATH,
+        Some(MANAGER),
+        "Inhibit",
+        &("sleep", "Floaters", "Locking the screen", "delay"),
+    ))
+    .await
+    .context("delay the system's sleep")?;
+    let inhibitor: zbus::zvariant::OwnedFd = reply.body().deserialize()?;
+    Ok(inhibitor.into())
+}
+
+/// Changes the backlights `adjustment` is about. Doesn't ask for a reply, so a refusal only shows
+/// in the light staying as it is.
+async fn set_brightness(
+    connection: &Connection,
+    path: &OwnedObjectPath,
+    lights: &mut Lights,
+    adjustment: Adjustment,
+) {
+    let targets = lights.adjust(adjustment);
+    if targets.is_empty() {
+        tracing::debug!(?adjustment, "this machine has no such backlight");
+    }
+    for target in targets {
+        let send = async {
+            let call = zbus::Message::method_call(path.as_str(), "SetBrightness")?
+                .destination(LOGIN1)?
+                .interface(SESSION)?
+                .with_flags(message::Flags::NoReplyExpected)?
+                .build(&(target.subsystem, target.device.as_str(), target.level))?;
+            connection.send(&call).await
+        };
+        if let Err(error) = timed(send).await {
+            tracing::warn!(?target, "set the brightness: {error:#}");
+        }
+    }
 }
 
 /// Publishes the lock state. Doesn't ask for a reply; logind refuses only other users' hints.
@@ -477,6 +639,31 @@ mod tests {
         }
         let malformed = signal(":1.4", MANAGER_PATH, PROPERTIES, "PropertiesChanged");
         assert!(lid_event(&malformed, Some(":1.4")).is_none());
+    }
+
+    #[test]
+    fn only_loginds_own_sleep_signals_count() {
+        let sleep = |sender: &str, path: &str, asleep: bool| {
+            zbus::Message::signal(path, MANAGER, "PrepareForSleep")
+                .and_then(|builder| builder.sender(sender))
+                .and_then(|builder| builder.build(&(asleep,)))
+                .expect("valid signal")
+        };
+        for asleep in [true, false] {
+            let signal = sleep(":1.4", MANAGER_PATH, asleep);
+            assert!(matches!(
+                sleep_event(&signal, Some(":1.4")),
+                Some(Event::Sleep(value)) if value == asleep
+            ));
+            assert!(
+                sleep_event(&signal, Some(":1.5")).is_none(),
+                "another sender"
+            );
+            assert!(sleep_event(&signal, None).is_none(), "logind isn't running");
+        }
+        assert!(sleep_event(&sleep(":1.4", PATH, true), Some(":1.4")).is_none());
+        let malformed = signal(":1.4", MANAGER_PATH, MANAGER, "PrepareForSleep");
+        assert!(sleep_event(&malformed, Some(":1.4")).is_none());
     }
 
     #[test]

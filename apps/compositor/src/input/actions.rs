@@ -1,5 +1,8 @@
 //! User actions share policy, whether requested by a shortcut, decoration, or shell.
-use crate::state::State;
+use crate::{
+    session::{brightness::Adjustment, media},
+    state::State,
+};
 use floaters_core::{Placement, Snap, WindowId};
 use smithay::{
     input::keyboard::{ModifiersState, keysyms},
@@ -30,7 +33,24 @@ pub(crate) enum Action {
     Screenshot,
     /// Locks the session and starts the lock screen.
     Lock,
+    /// Controls a media player.
+    Media(media::Command),
+    /// Changes the light of the screen or the keyboard.
+    Brightness(Adjustment),
 }
+
+impl Action {
+    /// Whether the action runs again and again while its key is held.
+    pub(crate) fn repeats(self) -> bool {
+        use floaters_ipc::ShellShortcut::{VolumeDown, VolumeUp};
+        match self {
+            Self::Shell(shortcut) => matches!(shortcut, VolumeUp | VolumeDown),
+            Self::Brightness(adjustment) => adjustment != Adjustment::KeyboardToggle,
+            _ => false,
+        }
+    }
+}
+
 /// The shell's Super+digit shortcut for an evdev key, which stays layout-independent.
 pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Option<Action> {
     if !modifiers.logo || modifiers.ctrl || modifiers.alt || modifiers.shift {
@@ -43,19 +63,48 @@ pub(crate) fn digit_shortcut(modifiers: &ModifiersState, evdev_key: u32) -> Opti
     }))
 }
 
-/// The shell's shortcut for an evdev key that changes the volume, with any modifiers held.
+/// The volume, media or brightness action of a key, with any modifiers held.
 ///
-/// Headphone buttons and wheels send the same keys as a keyboard's volume keys.
-pub(crate) fn volume_shortcut(evdev_key: u32) -> Option<Action> {
-    /// `KEY_VOLUMEDOWN`, XKB keycode 122.
-    const VOLUME_DOWN: u32 = 114;
-    /// `KEY_VOLUMEUP`, XKB keycode 123.
-    const VOLUME_UP: u32 = 115;
-    match evdev_key {
-        VOLUME_DOWN => Some(Action::Shell(floaters_ipc::ShellShortcut::VolumeDown)),
-        VOLUME_UP => Some(Action::Shell(floaters_ipc::ShellShortcut::VolumeUp)),
-        _ => None,
-    }
+/// Headphone buttons and wheels send the same keys as a keyboard. Keys are told apart by their
+/// evdev code, which doesn't depend on the layout.
+pub(crate) fn media_shortcut(evdev_key: u32, symbol: u32) -> Option<Action> {
+    use floaters_ipc::ShellShortcut::{MicrophoneMute, VolumeDown, VolumeMute, VolumeUp};
+    // Names and values from linux/input-event-codes.h.
+    const KEY_MUTE: u32 = 113;
+    const KEY_VOLUMEDOWN: u32 = 114;
+    const KEY_VOLUMEUP: u32 = 115;
+    const KEY_NEXTSONG: u32 = 163;
+    const KEY_PLAYPAUSE: u32 = 164;
+    const KEY_PREVIOUSSONG: u32 = 165;
+    const KEY_STOPCD: u32 = 166;
+    const KEY_PLAYCD: u32 = 200;
+    const KEY_PAUSECD: u32 = 201;
+    const KEY_PLAY: u32 = 207;
+    const KEY_BRIGHTNESSDOWN: u32 = 224;
+    const KEY_BRIGHTNESSUP: u32 = 225;
+    const KEY_KBDILLUMTOGGLE: u32 = 228;
+    const KEY_KBDILLUMDOWN: u32 = 229;
+    const KEY_KBDILLUMUP: u32 = 230;
+    const KEY_MICMUTE: u32 = 248;
+    Some(match evdev_key {
+        KEY_MUTE => Action::Shell(VolumeMute),
+        KEY_VOLUMEDOWN => Action::Shell(VolumeDown),
+        KEY_VOLUMEUP => Action::Shell(VolumeUp),
+        KEY_MICMUTE => Action::Shell(MicrophoneMute),
+        KEY_PLAYPAUSE | KEY_PLAYCD | KEY_PLAY => Action::Media(media::Command::PlayPause),
+        KEY_PAUSECD => Action::Media(media::Command::Pause),
+        KEY_STOPCD => Action::Media(media::Command::Stop),
+        KEY_NEXTSONG => Action::Media(media::Command::Next),
+        KEY_PREVIOUSSONG => Action::Media(media::Command::Previous),
+        KEY_BRIGHTNESSDOWN => Action::Brightness(Adjustment::ScreenDown),
+        KEY_BRIGHTNESSUP => Action::Brightness(Adjustment::ScreenUp),
+        KEY_KBDILLUMTOGGLE => Action::Brightness(Adjustment::KeyboardToggle),
+        KEY_KBDILLUMDOWN => Action::Brightness(Adjustment::KeyboardDown),
+        KEY_KBDILLUMUP => Action::Brightness(Adjustment::KeyboardUp),
+        // Many laptops send F20 for it, which XKB translates.
+        _ if symbol == keysyms::KEY_XF86AudioMicMute => Action::Shell(MicrophoneMute),
+        _ => return None,
+    })
 }
 
 /// Publishes `shortcut` for the shell on the output it applies to, bounded to the newest
@@ -100,6 +149,17 @@ impl State {
                 .and_then(|id| self.policy.window(id))
                 .map(floaters_core::Window::output)
         })
+    }
+
+    /// Whether something here can carry out the `action` of a media key. Applications get the key
+    /// otherwise.
+    pub(crate) fn takes_media_key(&self, action: Action) -> bool {
+        match action {
+            Action::Shell(_) => self.taskbar_mapped(),
+            Action::Media(_) => self.media.is_some(),
+            Action::Brightness(_) => self.logind.is_some(),
+            _ => false,
+        }
     }
 
     /// Tells the shell that a volume key it got was let go of.
@@ -245,6 +305,18 @@ impl State {
                 publish_shell_shortcut(self, shortcut);
                 return;
             }
+            Action::Media(command) => {
+                if let Some(media) = &self.media {
+                    media.send(command);
+                }
+                return;
+            }
+            Action::Brightness(adjustment) => {
+                if let Some(logind) = &self.logind {
+                    logind.adjust_brightness(adjustment);
+                }
+                return;
+            }
             Action::Screenshot => {
                 self.start_screenshot();
                 return;
@@ -343,7 +415,9 @@ impl State {
             | Action::ShowDesktop
             | Action::Shell(_)
             | Action::Screenshot
-            | Action::Lock => return,
+            | Action::Lock
+            | Action::Media(_)
+            | Action::Brightness(_) => return,
         };
         if let Err(error) = result {
             tracing::debug!(?error, "window action rejected");
@@ -355,11 +429,34 @@ impl State {
 mod tests {
     use super::*;
     #[test]
-    fn volume_keys_are_the_headphones_xkb_codes() {
-        use floaters_ipc::ShellShortcut::{VolumeDown, VolumeUp};
-        assert_eq!(volume_shortcut(123 - 8), Some(Action::Shell(VolumeUp)));
-        assert_eq!(volume_shortcut(122 - 8), Some(Action::Shell(VolumeDown)));
-        assert_eq!(volume_shortcut(121 - 8), None);
+    fn media_keys_are_found_by_their_xkb_codes() {
+        use floaters_ipc::ShellShortcut::{MicrophoneMute, VolumeDown, VolumeMute, VolumeUp};
+        for (keycode, repeats, action) in [
+            (121, false, Action::Shell(VolumeMute)),
+            (122, true, Action::Shell(VolumeDown)),
+            (123, true, Action::Shell(VolumeUp)),
+            (256, false, Action::Shell(MicrophoneMute)),
+            (171, false, Action::Media(media::Command::Next)),
+            (172, false, Action::Media(media::Command::PlayPause)),
+            (173, false, Action::Media(media::Command::Previous)),
+            (174, false, Action::Media(media::Command::Stop)),
+            (208, false, Action::Media(media::Command::PlayPause)),
+            (209, false, Action::Media(media::Command::Pause)),
+            (232, true, Action::Brightness(Adjustment::ScreenDown)),
+            (233, true, Action::Brightness(Adjustment::ScreenUp)),
+            (236, false, Action::Brightness(Adjustment::KeyboardToggle)),
+            (237, true, Action::Brightness(Adjustment::KeyboardDown)),
+            (238, true, Action::Brightness(Adjustment::KeyboardUp)),
+        ] {
+            assert_eq!(media_shortcut(keycode - 8, 0), Some(action), "{keycode}");
+            assert_eq!(action.repeats(), repeats, "{keycode}");
+        }
+        assert_eq!(
+            media_shortcut(190, keysyms::KEY_XF86AudioMicMute),
+            Some(Action::Shell(MicrophoneMute))
+        );
+        assert_eq!(media_shortcut(190, keysyms::KEY_F20), None);
+        assert!(!Action::Close.repeats());
     }
     #[test]
     fn digit_shortcuts_need_super_alone_and_cover_one_through_nine() {

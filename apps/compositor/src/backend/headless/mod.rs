@@ -411,6 +411,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         listener.socket_name(),
         &state.cursor_theme.settings,
     ));
+    state.media = Some(crate::session::media::Media::start()?);
     if options.logind {
         state.logind = Some(crate::session::logind::start(&handle)?);
     }

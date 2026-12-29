@@ -1,4 +1,4 @@
-//! The lock screen the compositor starts for Super+L and logind's `Lock`.
+//! The lock screen the compositor starts for Super+L, logind's `Lock` and before sleep.
 //!
 //! The program named by `lock.command` in the configuration connects over a private socket pair
 //! passed as `WAYLAND_SOCKET`, with [`Role::Locker`](crate::state::Role). That connection is

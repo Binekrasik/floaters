@@ -128,7 +128,7 @@ options = "ctrl:nocaps,compose:ralt"
 command = ["swaylock", "--color", "102030"]
 ```
 
-- `command`: The lock screen for `Super+L` and `loginctl lock-session`, as a program and up to 31 arguments of at most 1024 bytes. A change applies the next time Floaters starts a lock screen, also while the session is locked.
+- `command`: The lock screen for `Super+L`, `loginctl lock-session` and suspend, as a program and up to 31 arguments of at most 1024 bytes. A change applies the next time Floaters starts a lock screen, also while the session is locked.
 - The program must be an `ext-session-lock-v1` client. It inherits its connection through `WAYLAND_SOCKET`, so a wrapper script has to `exec` it, and it must not fork into the background.
 - The default is `["hyprlock"]`, which reads your `hypr/hyprlock.conf`.
 

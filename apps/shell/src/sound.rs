@@ -690,11 +690,17 @@ impl Shell {
 
     /// Asks for one step of `device`'s volume because of a key or the wheel on `display`.
     pub(crate) fn step_volume(&mut self, device: Device, up: bool, display: Option<DisplayId>) {
-        if self
-            .requests
-            .audio(AudioRequest::Step { device, up })
-            .is_some()
-        {
+        self.request_from(AudioRequest::Step { device, up }, device, display);
+    }
+
+    /// Mutes or unmutes `device` because of a key on `display`.
+    pub(crate) fn toggle_mute(&mut self, device: Device, display: Option<DisplayId>) {
+        self.request_from(AudioRequest::ToggleMute(device), device, display);
+    }
+
+    /// Sends a request for `device`, whose slider then shows on `display`.
+    fn request_from(&mut self, request: AudioRequest, device: Device, display: Option<DisplayId>) {
+        if self.requests.audio(request).is_some() {
             self.sound.stepped = display
                 .filter(|display| self.panels.contains_key(display))
                 .map(|display| (device, display));

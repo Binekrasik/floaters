@@ -4,6 +4,7 @@ use crate::{
     app::{BarTarget, Shell},
     model::groups::{GroupKey, TaskGroup},
     runtime::{DisplayId, ShellContext, service::Request},
+    status::audio::Device,
 };
 use floaters_ipc::{ShellShortcut, Snapshot, WindowAction};
 
@@ -230,6 +231,8 @@ impl Shell {
             ShellShortcut::VolumeUp => return self.volume_key_pressed(true, exact, cx),
             ShellShortcut::VolumeDown => return self.volume_key_pressed(false, exact, cx),
             ShellShortcut::VolumeReleased => return self.volume_key_released(cx),
+            ShellShortcut::VolumeMute => return self.toggle_mute(Device::Sink, exact),
+            ShellShortcut::MicrophoneMute => return self.toggle_mute(Device::Source, exact),
             _ => {}
         }
         let Some(display) = exact.or_else(|| self.panels.keys().next().copied()) else {
@@ -251,7 +254,9 @@ impl Shell {
             ShellShortcut::WindowMenu { .. }
             | ShellShortcut::VolumeUp
             | ShellShortcut::VolumeDown
-            | ShellShortcut::VolumeReleased => {}
+            | ShellShortcut::VolumeReleased
+            | ShellShortcut::VolumeMute
+            | ShellShortcut::MicrophoneMute => {}
         }
     }
 

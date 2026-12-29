@@ -1,7 +1,7 @@
 //! The session lock and `ext_session_lock_v1`.
 //!
-//! The session is locked from the moment a lock is requested, by a client, by Super+L or by
-//! logind, until one of exactly two things happens:
+//! The session is locked from the moment a lock is requested, by a client, by Super+L, by logind
+//! or by the system going to sleep, until one of exactly two things happens:
 //!
 //! - the client holding the lock sends `unlock_and_destroy` after it received `locked`;
 //! - logind emits `Unlock` for this session, which `loginctl unlock-session` asks for (see
@@ -662,26 +662,40 @@ impl State {
         self.motion(self.pointer_location, time);
     }
 
-    /// Sends `locked` to the holder once every output shows a locked frame, so nothing of the
-    /// desktop is visible any more.
+    /// Tells the holder, and a system that waits to sleep, once nothing of the desktop is visible
+    /// any more. Called on every turn of the event loop.
     pub(crate) fn confirm_lock(&mut self) {
+        if self.holder_confirmed()
+            && let Some(logind) = &mut self.logind
+        {
+            logind.allow_sleep();
+        }
+    }
+
+    /// Sends `locked` to the holder once every output shows a locked frame. Returns whether the
+    /// holder has got it.
+    fn holder_confirmed(&self) -> bool {
         let Some(holder) = self
             .session_lock
             .locked
             .as_ref()
-            .and_then(|locked| locked.holder.clone())
+            .and_then(|locked| locked.holder.as_ref())
         else {
-            return;
+            return false;
         };
         let Some(data) = holder.data::<LockData>() else {
-            return;
+            return false;
         };
-        if data.confirmed.load(Ordering::Relaxed) || !self.outputs_show_lock() {
-            return;
+        if data.confirmed.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !self.outputs_show_lock() {
+            return false;
         }
         data.confirmed.store(true, Ordering::Relaxed);
         holder.locked();
         tracing::info!("every output shows the locked session");
+        true
     }
 
     /// Whether the frame each enabled output presents is a locked one. Outputs of a session

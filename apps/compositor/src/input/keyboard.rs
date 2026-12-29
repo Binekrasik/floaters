@@ -8,9 +8,9 @@ use smithay::{
 };
 use std::time::Duration;
 
-/// How long a volume key is held before it repeats.
+/// How long a volume or brightness key is held before it repeats.
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(400);
-/// Time between repeats of a held volume key.
+/// Time between repeats of a held key.
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 
 /// The shortcut for a key. Locking also works on layouts whose L key types another script.
@@ -78,7 +78,6 @@ impl State {
         let mut overview_key = None;
         let layouts_open = self.keyboard_layouts.is_open();
         let mut layout_key = None;
-        let mut volume_key = false;
         let caps_was_on = keyboard.modifier_state().caps_lock;
         let mut turns_caps_off = false;
         let action = keyboard.input(
@@ -128,18 +127,20 @@ impl State {
                     configuration_recovery = true;
                     return FilterResult::Intercept(None);
                 }
-                // The volume keys work over everything but a secure prompt.
+                // The volume, media and brightness keys work over everything but the lock screen
+                // and secure prompts.
                 // XKB keycodes are evdev codes offset by 8.
-                let volume = key
+                let media = key
                     .raw_code()
                     .raw()
                     .checked_sub(8)
-                    .and_then(crate::input::actions::volume_shortcut)
-                    .filter(|_| data.taskbar_mapped());
-                if volume.is_some() {
+                    .and_then(|evdev| {
+                        crate::input::actions::media_shortcut(evdev, key.modified_sym().raw())
+                    })
+                    .filter(|action| data.takes_media_key(*action));
+                if media.is_some() {
                     data.super_tap = None;
-                    volume_key = true;
-                    return FilterResult::Intercept(volume);
+                    return FilterResult::Intercept(media);
                 }
                 let action = key_action(modifiers, &key).filter(|action| {
                     !matches!(action, Action::SwitchVt(_)) || data.native_session.is_some()
@@ -282,7 +283,7 @@ impl State {
             && let Some(Some(action)) = action
         {
             self.shortcut_keys.insert(keycode);
-            if volume_key {
+            if action.repeats() {
                 self.repeat_while_held(keycode, action);
             }
             self.apply_action(action, None);
@@ -296,13 +297,8 @@ impl State {
         if tapped_super && self.taskbar_mapped() {
             self.publish_super_tap();
         }
-        // XKB keycodes are evdev codes offset by 8.
-        let evdev = keycode.raw().checked_sub(8);
-        if suppressed
-            && evdev
-                .and_then(crate::input::actions::volume_shortcut)
-                .is_some()
-        {
+        // The keycodes of the volume down and up keys.
+        if suppressed && matches!(keycode.raw(), 122 | 123) {
             self.publish_volume_release();
         }
         if turns_caps_off {
@@ -311,7 +307,7 @@ impl State {
         }
     }
 
-    /// Runs `action` again and again until `keycode` is released or another volume key takes over.
+    /// Runs `action` again and again until `keycode` is released or another repeating key takes over.
     fn repeat_while_held(&mut self, keycode: smithay::backend::input::Keycode, action: Action) {
         if let Some(token) = self.key_repeat.take() {
             self.handle.remove(token);
@@ -327,7 +323,7 @@ impl State {
         }) {
             Ok(token) => self.key_repeat = Some(token),
             Err(error) => {
-                tracing::warn!(error = ?error.error, "register volume key repeat timer");
+                tracing::warn!(error = ?error.error, "register key repeat timer");
             }
         }
     }

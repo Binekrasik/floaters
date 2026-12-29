@@ -102,7 +102,7 @@ pub(crate) struct Cursor {
     pub(crate) theme: Option<String>,
     pub(crate) size: Option<u32>,
 }
-/// The lock screen started for Super+L and logind's `Lock`.
+/// The lock screen started for Super+L, logind's `Lock` and before sleep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Lock {

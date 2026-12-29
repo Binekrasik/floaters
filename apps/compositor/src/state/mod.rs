@@ -269,10 +269,12 @@ pub(crate) struct State {
     pub(crate) secure: crate::session::secure::SecureMode,
     /// The session lock, which outranks secure mode.
     pub(crate) session_lock: crate::session::lock::SessionLock,
-    /// The lock screen started for Super+L and logind, absent in unit tests.
+    /// The lock screen started for Super+L, logind and sleep, absent in unit tests.
     pub(crate) locker: Option<crate::session::locker::Locker>,
     /// The logind listener, absent in unit tests, nested and most headless sessions.
     pub(crate) logind: Option<crate::session::logind::Logind>,
+    /// Passes media keys to players, absent in unit tests and nested sessions.
+    pub(crate) media: Option<crate::session::media::Media>,
     /// The floaters-warden child, absent in unit tests and headless sessions.
     pub(crate) warden: Option<crate::session::warden::Warden>,
     /// The last reason the configured output layout couldn't be shown, logged once.
@@ -465,6 +467,7 @@ impl State {
             session_lock: crate::session::lock::SessionLock::default(),
             locker: None,
             logind: None,
+            media: None,
             warden: None,
             output_diagnostic: None,
             lid: crate::outputs::lid::Lid::default(),

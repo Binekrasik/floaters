@@ -414,8 +414,12 @@ pub enum ShellShortcut {
     VolumeUp,
     /// The volume down key, as for [`ShellShortcut::VolumeUp`].
     VolumeDown,
-    /// A volume key was let go of.
+    /// The volume up or down key was let go of.
     VolumeReleased,
+    /// The mute key, which mutes the default output or unmutes it.
+    VolumeMute,
+    /// The microphone mute key, as for [`ShellShortcut::VolumeMute`].
+    MicrophoneMute,
 }
 /// Window metadata without buffer contents or compositor internals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

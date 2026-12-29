@@ -5,7 +5,7 @@ Starts PipeWire and its PulseAudio server in the isolated headless compositor's 
 directory, with a null output and a null microphone. Its WirePlumber has every hardware monitor
 turned off, so nothing opens a real sound device, and the running desktop's server is never
 reached. It checks that the status area shows the devices, that the icons follow changes other
-programs make, that the volume keys and scrolling over the icons turn the devices up and down, that the volume slider comes and
+programs make, that the volume keys and scrolling over the icons turn the devices up and down, that the mute keys work, that the volume slider comes and
 goes with changes, and that the sound panel's sliders and mute buttons work. Captures land in the
 artifacts directory.
 """
@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import arguments, logs
 from harness.headless import Compositor
 from harness.keys import (
-    KEY_END, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_LEFTMETA, KEY_RIGHT, KEY_T, KEY_VOLUMEDOWN, KEY_VOLUMEUP,
+    KEY_END, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_LEFTMETA, KEY_MICMUTE, KEY_MUTE, KEY_RIGHT, KEY_T, KEY_VOLUMEDOWN,
+    KEY_VOLUMEUP,
 )
 from harness.pixels import differs
 from harness.sound import PROGRAMS, Sound
@@ -265,6 +266,17 @@ def check_keyboard(compositor, sound):
     print("keyboard: ok")
 
 
+def check_mute_keys(compositor, sound):
+    """The mute keys toggle their device and bring up its slider."""
+    for key, kind, name in ((KEY_MUTE, "sink", "out"), (KEY_MICMUTE, "source", "mic")):
+        for muted in (True, False):
+            compositor.wait_for(lambda: popup(compositor, "floaters-volume") is None, "no slider before the key")
+            compositor.key(key)
+            compositor.wait_for(lambda: sound.muted(kind, name) == muted, f"{name} muted: {muted}")
+            compositor.wait_for(lambda: popup(compositor, "floaters-volume"), f"{name}'s slider")
+    print("mute keys: ok")
+
+
 def check_fullscreen(compositor, binaries):
     """The slider shows over a fullscreen window, without the taskbar."""
     client = compositor.launch([str(binaries / "test-window")])
@@ -347,6 +359,7 @@ def run(binaries, artifacts):
         check_scrolling(compositor, sound)
         check_panel(compositor, sound)
         check_keyboard(compositor, sound)
+        check_mute_keys(compositor, sound)
 
         last = settle("before-restart")
         sound.close()

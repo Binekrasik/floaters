@@ -2,8 +2,8 @@
 """Check the session lock on an isolated headless Floaters with two outputs.
 
 Uses session-lock-client as the lock screen, which unlocks on Enter, and a fake logind on
-a private bus that stands in for the system bus. Asserts that Super+L, logind and ordinary lock
-clients lock the session; that a locked session shows no client pixels and passes it no keys; that
+a private bus that stands in for the system bus. Asserts that Super+L, logind, a system about to
+sleep and ordinary lock clients lock the session; that the sleep waits for the lock screen; that a locked session shows no client pixels and passes it no keys; that
 killed, missing and failing lock screens, refused clients, output changes, IPC requests and forged
 logind signals leave it locked; that only the lock client's unlock request and logind's Unlock
 end it; and that screen captures go on with a blank picture while locked and show real frames
@@ -277,6 +277,33 @@ class Test:
         self.logind.tell("Unlock")
         self.wait_for_desktop("logind-unlock")
         print("logind, killed lock screens and forged signals: ok")
+
+        # The system waits to sleep until the lock screen holds the lock and every output shows it.
+        self.wait(lambda: self.logind.inhibitors() == (1, 0), "the sleep inhibitor")
+        self.logind.tell("forge sleep")
+        time.sleep(0.5)
+        assert self.logind.hint() == ["hint False"], "a stranger's sleep locked the session"
+        for slept in (1, 2):
+            before = self.count("locked")
+            self.logind.tell("sleep")
+            self.wait(lambda: self.logind.inhibitors() == (slept, slept), "the system to be let sleep")
+            assert self.count("locked") > before, "the system sleeps before the lock screen holds the lock"
+            for output, image in self.shots("asleep"):
+                assert magenta(image) == 0, f"the desktop shows on {output} as the system falls asleep"
+            self.logind.tell("wake")
+            self.wait(lambda: self.logind.inhibitors() == (slept + 1, slept), "the next inhibitor")
+            self.wait_for_lock_screen(before, "awake")
+            self.assert_locked("awake")
+            self.keys(KEY_ENTER)
+            self.wait_for_desktop("awake-unlocked")
+        # Locked already, nothing holds the system up.
+        self.lock("before-sleep")
+        self.logind.tell("sleep")
+        self.wait(lambda: self.logind.inhibitors() == (3, 3), "a locked system to be let sleep", 2)
+        self.logind.tell("wake")
+        self.keys(KEY_ENTER)
+        self.wait_for_desktop("slept-locked")
+        print("sleep: ok")
 
         # Outputs that change while locked.
         self.lock("outputs")

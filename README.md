@@ -10,7 +10,7 @@ Floaters is a Linux Wayland compositor written in Rust that prioritizes low inpu
 - **Window management.** Floating windows, server and client decorations, edge/corner snapping with frosted tiling previews, tiles that resize together and swap by dragging, workspaces that come and go with their windows, three-finger swipes, a workspace overview to reorder them and drag windows between them, with all windows on a canvas to pan and zoom, Alt+Tab live-preview switcher, region screenshots, and unresponsive-client recovery prompts.
 - **Companion shell (`floaters-shell`).** Taskbar with grouping and pins, Start menu with search and tile groups, system tray (`StatusNotifierItem`), network, hotspot, Bluetooth, volume, microphone and battery status, wallpaper, window hover previews, keyboard layout switcher, AT-SPI accessibility, and 6 bundled locales.
 - **Security and portals (`floaters-warden`).** Isolated secure-mode dialogs for polkit, keyring, SSH (`floaters-askpass`), and GPG (`pinentry-floaters`), plus `xdg-desktop-portal` Access and PipeWire ScreenCast.
-- **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L` or `loginctl lock-session`. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/guide/desktop.md#session-lock).
+- **Session lock.** `ext-session-lock-v1` with any lock screen that speaks it, started by `Super+L`, `loginctl lock-session` or suspending. The session stays locked when the lock screen crashes, and [only two things unlock it](docs/guide/desktop.md#session-lock).
 - **Display and live config.** Graphical display settings (`floaters-display-settings`), live-reloading `config.toml` with 15-second confirmation trials for risky display changes, and private JSON IPC (`floatersctl`).
 - **X11 support.** Rootless Xwayland with Glamor/GLX acceleration, bidirectional clipboard, work-area publishing, and desktop controls.
 
@@ -77,6 +77,9 @@ sudo ./packaging/portal/install.sh
 | `Super` (tap) | Open or close Start (`--shell`) |
 | `Alt+Tab` / `Alt+Shift+Tab` | Open window switcher |
 | Volume up / down keys, headphone buttons or wheel | Change the output volume by 2% (`--shell`) |
+| Mute / microphone mute keys | Mute or unmute the output or the microphone (`--shell`) |
+| Play/pause, stop, next and previous keys | Control the media player that is playing |
+| Brightness and keyboard backlight keys | Change the built-in screen's or the keyboard's light |
 | Scroll on the taskbar's speaker or microphone icon | Change that device's volume by 2% (`--shell`) |
 | `Super+Space` / `Super+Shift+Space` | Switch keyboard layout |
 | `Super+Left` / `Right` / `Up` / `Down` | Snap, maximize, restore, or minimize |

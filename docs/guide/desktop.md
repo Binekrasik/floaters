@@ -159,7 +159,19 @@ The indicators in detail:
 - **Scrolling.** Scrolling over the speaker or the microphone turns that device up or down by 2% per wheel notch, up to 100%. Touchpads take a step every 15 pixels, and moving the fingers up turns the volume up even though they scroll naturally elsewhere. Turning the output up unmutes it; the microphone stays muted. Either way the device's slider slides up from its icon, or glides over from the other device's as window previews do between applications. Scrolling past 0% or 100% pushes the slider's handle a little out of the track. It comes straight back, or stays out while the scrolling goes on. Programs that adjust the microphone, as calls do, don't bring up its slider.
 - **Sound panel.** A slider for the output and one for the microphone, each with its icon as a button that mutes or unmutes it. The part of the track above the level is thinner than the fill. The handle between the fill and the rest of the track can be grabbed anywhere, also a little beside it, without changing the level, and it gets taller and slimmer while held; pressing elsewhere brings it there. Presses count a little above and below the track too, for fingers. A small grey mark on the track shows the level from before the panel opened, or on the volume slider the one before the change that brought it up; the handle hides it while it is there. A muted device's slider is grey. The arrow keys, Page Up, Page Down, Home and End move the focused slider, and one pressed at the end it leads to pushes the handle out of the track, where it stays while the key is held. Dragging the output's slider unmutes it; the microphone stays muted until its button is pressed. `Escape`, a click elsewhere or another click on the sound icons closes the panel. `Super+T` reaches them from the keyboard.
 
-The volume keys (XKB keycodes 123 and 122), which headphone buttons and wheels send too, turn the default output up and down in steps of 2%, up to 100%, and repeat while held. Turning up also unmutes. At 0% or 100% they push the slider's handle out of the track, where it stays while the key is held. They work with any modifier held, over fullscreen windows and Alt+Tab, but not over a secure prompt. The compositor only takes them while a taskbar is on screen; otherwise applications get them.
+### Volume, media and brightness keys
+
+The volume keys (XKB keycodes 123 and 122), which headphone buttons and wheels send too, turn the default output up and down in steps of 2%, up to 100%, and repeat while held. Turning up also unmutes. At 0% or 100% they push the slider's handle out of the track, where it stays while the key is held. The mute and microphone mute keys toggle the default output and microphone, and bring up the device's slider.
+
+The other keys of the function row need no shell:
+
+- **Play/pause, pause, stop, next and previous** control a media player over MPRIS on the session bus: one that is playing, else a paused one, else any. Among equals it is the one a key went to last. Browsers and most players support this.
+- **Screen brightness** changes the built-in screen's backlight in steps of 5%, down to 1%. External monitors are left alone.
+- **Keyboard backlight** goes up and down in tenths of its range, or one level at a time on a keyboard with fewer. The toggle key turns it off, and back on at the level it had.
+
+logind sets both kinds of brightness, so no extra permissions are needed. The brightness keys repeat while held.
+
+All of these keys work with any modifier held, over fullscreen windows and Alt+Tab, but not over the lock screen or a secure prompt. The compositor only takes the volume and mute keys while a taskbar is on screen; otherwise applications get them.
 
 ### Network, hotspot and Bluetooth
 
@@ -206,7 +218,9 @@ The shell exports roles, names, selection, and actions over AT-SPI via AccessKit
 
 ## Session lock
 
-Three things lock the session: `Super+L`, `loginctl lock-session`, and any client that takes the lock through `ext-session-lock-v1`. For the first two Floaters starts the lock screen named by `lock.command` (see [configuration](configuration.md#session-lock)), which is hyprlock by default.
+Four things lock the session: `Super+L`, `loginctl lock-session`, the system going to sleep, and any client that takes the lock through `ext-session-lock-v1`. For the first three Floaters starts the lock screen named by `lock.command` (see [configuration](configuration.md#session-lock)), which is hyprlock by default.
+
+Suspend and hibernation wait until the lock screen has locked and no output shows the desktop any more, whatever started them. logind limits that wait to `InhibitDelayMaxSec` (5 seconds by default, see `logind.conf(5)`). If the lock screen doesn't start in time, the system sleeps with the session locked and the lock screen starts after it wakes up.
 
 Only two things unlock it:
 
@@ -228,7 +242,7 @@ If no lock screen can run, log in on another virtual terminal or over SSH and ru
 - `Ctrl+Alt+F1`..`F12` still switch terminals. A terminal where you are already logged in is open to anyone at the keyboard.
 - Processes of your own user can run `loginctl unlock-session` or kill the compositor. Killing it ends the session and closes its windows.
 - When you start `floaters` from a login shell, start it with `exec floaters`. Otherwise that shell is waiting on the terminal if the compositor ends.
-- Nothing locks on idle or before suspend by itself.
+- Nothing locks on idle by itself.
 - Nested sessions lock only their own window, and follow no logind signals.
 
 ## Secure prompts and portals (`floaters-warden`)
