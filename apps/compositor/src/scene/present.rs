@@ -975,6 +975,8 @@ impl NativeOutput {
             );
             self.scanout_status = scanout;
         }
+        self.schedule
+            .set_waits_for_flip(self.scanout_status == scanout::Scanout::Direct);
         if empty {
             self.schedule.empty(now);
             feedback.discarded();

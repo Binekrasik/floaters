@@ -613,6 +613,39 @@ fn overlap_render_preserves_pending_frame_aim_and_damage_time() {
     );
 }
 
+/// A flip that misses its refresh must not make the next frame take its content early as well.
+#[test]
+fn frames_without_rendering_wait_for_a_late_flip_and_show_the_newest_content() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(200));
+    let interval = schedule.interval();
+    schedule.set_waits_for_flip(true);
+    damage(&mut schedule, vblank);
+    let latch = schedule.deadline(vblank).unwrap();
+    schedule.render_started(latch);
+    schedule.submitted();
+    schedule.flip_started(latch, false);
+    let missed = vblank + interval;
+    damage(&mut schedule, missed);
+    for late in [Duration::ZERO, interval / 2, interval * 3] {
+        assert_eq!(schedule.deadline(missed + late), None, "the flip is late");
+    }
+    schedule.completed(Some(missed + interval), Some(interval));
+    let next = schedule.deadline(missed + interval).unwrap();
+    let refresh = missed + interval * 2;
+    assert_eq!(
+        next,
+        refresh.saturating_sub(schedule.latch_lead()),
+        "latched as usual"
+    );
+
+    schedule.set_waits_for_flip(false);
+    schedule.render_started(next);
+    schedule.submitted();
+    schedule.flip_started(next, false);
+    damage(&mut schedule, next);
+    assert_eq!(schedule.deadline(next), Some(next + interval));
+}
+
 #[test]
 fn slow_frames_and_idle_outputs_render_at_once() {
     let (mut slow, vblank) = latched(Duration::from_millis(5));

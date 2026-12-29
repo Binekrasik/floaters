@@ -152,6 +152,8 @@ pub(crate) struct Schedule {
     hardware_cursor: bool,
     /// Whether the display refreshes when a flip arrives rather than at fixed times.
     variable_refresh: bool,
+    /// Whether no frame starts before the pending flip completed.
+    waits_for_flip: bool,
     presentation: Option<Duration>,
     desktop_presentation: Option<Duration>,
     interval: Duration,
@@ -178,6 +180,7 @@ impl Default for Schedule {
             cursor_dirty: false,
             hardware_cursor: false,
             variable_refresh: false,
+            waits_for_flip: false,
             presentation: None,
             desktop_presentation: None,
             interval: Duration::from_nanos(16_666_667),
@@ -240,6 +243,12 @@ impl Schedule {
     pub(crate) fn set_variable_refresh(&mut self, variable: bool) {
         self.variable_refresh = variable;
     }
+    /// Keeps frames from starting while a flip is pending, however late it is. An early start only
+    /// helps frames that take the GPU long. Any other would show content from before the flip,
+    /// a refresh older than a frame latched after it.
+    pub(crate) fn set_waits_for_flip(&mut self, waits: bool) {
+        self.waits_for_flip = waits;
+    }
     /// Enables immediate (unlatched) rendering while a fullscreen tearing client drives this output.
     pub(crate) fn set_tearing(&mut self, tearing: bool) {
         self.tearing = tearing;
@@ -256,14 +265,22 @@ impl Schedule {
                 .take(SLOW_WAITS)
                 .all(|wait| *wait > self.interval.saturating_mul(2))
     }
+    /// The most a frame may cost to start right after one refresh and still show on the next.
+    fn longest_fitting_cost(&self) -> Duration {
+        self.interval
+            .saturating_sub(LATCH_MARGIN.min(self.interval / 4))
+    }
     /// Whether the GPU is so far behind that a desktop frame starts while the flip of the one
-    /// before it is still pending.
+    /// before it is still pending. Its content is then a refresh older when it shows, so frames
+    /// only overlap while some take too long to be rendered between two refreshes.
     pub(crate) fn overlapping(&self) -> bool {
-        self.render_waits
-            .iter()
-            .filter(|wait| **wait >= self.interval / 2)
-            .count()
-            >= SLOW_WAITS
+        self.covered_cost > self.longest_fitting_cost()
+            && self
+                .render_waits
+                .iter()
+                .filter(|wait| **wait >= self.interval / 2)
+                .count()
+                >= SLOW_WAITS
     }
     pub(crate) fn cursor_dirty(&self) -> bool {
         self.cursor_dirty
@@ -286,6 +303,9 @@ impl Schedule {
             .map(|deadline| deadline.max(self.retry))
     }
     fn overlap_deadline(&self) -> Option<Duration> {
+        if self.waits_for_flip {
+            return None;
+        }
         self.pending_since.map(|since| {
             if self.overlapping() {
                 since
