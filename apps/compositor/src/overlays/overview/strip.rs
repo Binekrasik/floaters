@@ -12,7 +12,7 @@ use super::{
     output_at,
 };
 use crate::{
-    animation::{Glide, VisualRect, with_removed},
+    animation::{Glide, Momentum, VisualRect, with_removed},
     config::schema::Animations,
 };
 use floaters_core::{OutputId, WindowManager, WorkspaceId};
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 /// How long workspaces take to make room for each other, before `animations.duration_scale`.
 const REARRANGE_DURATION: Duration = Duration::from_millis(200);
 /// How long a workspace takes from below the output to its place, before the same scale.
-pub(super) const SLIDE_IN_DURATION: Duration = Duration::from_millis(350);
+const SLIDE_IN_DURATION: Duration = Duration::from_millis(350);
 const SLIDE_OUT_DURATION: Duration = Duration::from_millis(250);
 /// The curves of that. In, it goes past its place by 3% of the way and settles; more would take it
 /// over the top of the strip. Out is the same backwards.
@@ -64,6 +64,8 @@ pub(super) struct StripView {
     scroll_range: (f64, f64),
     /// Whether something carried near an end scrolls it.
     edge_scrolls: bool,
+    /// How far it made way for the plane being dragged behind it, from 0 to 1.
+    tucked: Momentum,
 }
 impl StripView {
     fn new(strip: Strip) -> Self {
@@ -74,6 +76,23 @@ impl StripView {
             scroll: Glide::default(),
             scroll_range: (0.0, 0.0),
             edge_scrolls: false,
+            tucked: Momentum::at(0.0, 0.002),
+        }
+    }
+    /// How far it is up while the overview is `progress` of the way open. Tucked away, its top
+    /// still shows.
+    pub(super) fn raised(&self, progress: f64, now: Instant) -> f64 {
+        progress * (1.0 - self.tucked.sample(now) * (1.0 - self.strip.peek()))
+    }
+    /// Tucks it away by `share` of the way more.
+    pub(super) fn tuck(&mut self, share: f64, now: Instant) {
+        self.tucked
+            .set((self.tucked.sample(now) + share).clamp(0.0, 1.0));
+    }
+    /// Lets it come back, unless it is on its way.
+    pub(super) fn untuck(&mut self, settings: &Animations, now: Instant) {
+        if self.tucked.target() > 0.0 {
+            self.tucked.settle(0.0, settings, now);
         }
     }
     /// Whether the row is longer than the strip.
@@ -108,6 +127,7 @@ impl StripView {
     }
     pub(super) fn is_gliding(&self, now: Instant) -> bool {
         self.scroll.is_gliding(now)
+            || self.tucked.is_moving(now)
             || self.button.is_gliding(now)
             || self.miniatures.iter().any(|miniature| {
                 miniature.place.is_gliding(now) || miniature.presence.is_gliding(now)
@@ -286,7 +306,7 @@ impl Overview {
         self.strips
             .retain(|output, _| policy.output_bounds(*output).is_some());
         let order = policy.workspaces();
-        self.row = if self.hand.is_some_and(|hand| hand.is_held()) && self.in_hand().is_none() {
+        self.row = if self.is_carrying() {
             // Places in the row have to mean the same as in the policy while one is dropped there.
             order.to_vec()
         } else {
@@ -409,17 +429,17 @@ impl Overview {
         settings: &Animations,
         now: Instant,
     ) {
-        let progress = self.progress(now);
         let Some(view) = self.strips.get(&output) else {
             return;
         };
+        let raised = self.raised(view, now);
         let (carried, frame) = match hit {
-            Hit::NewWorkspace => (Carried::NewWorkspace, view.button(progress, now)),
+            Hit::NewWorkspace => (Carried::NewWorkspace, view.button(raised, now)),
             Hit::Workspace(id) => {
                 let Some(miniature) = view.miniature_of(id) else {
                     return;
                 };
-                let frame = view.place(miniature, progress, now);
+                let frame = view.place(miniature, raised, now);
                 (Carried::Workspace(id), frame)
             }
             Hit::Window(_) | Hit::Close(_) | Hit::Strip | Hit::Outside => return,
@@ -468,17 +488,16 @@ impl Overview {
     ) -> Option<usize> {
         let hand = self.hand.filter(Hand::is_held)?;
         let view = self.strips.get(&hand.output)?;
-        let progress = self.progress(now);
+        let raised = self.raised(view, now);
         if output_at(policy, point) != Some(hand.output)
-            || !contains(view.strip.area(progress), point)
+            || !contains(view.strip.area(raised), point)
         {
             return None;
         }
         let gap = view.workspaces_left_of(point.x, hand.workspace(), now);
         match hand.carried {
-            Carried::Window(_) => None,
             Carried::Workspace(_) => Some(gap),
-            Carried::NewWorkspace => (!contains(view.button(progress, now), point)
+            Carried::NewWorkspace => (!contains(view.button(raised, now), point)
                 && policy.can_insert_workspace(gap))
             .then_some(gap),
         }
@@ -495,19 +514,17 @@ impl Overview {
         }
     }
 
-    /// The workspace in hand, or `None` while there is a window or nothing in it.
     pub(super) fn carried_miniature(&self, now: Instant) -> Option<CarriedMiniature> {
         let hand = self.hand?;
         let view = self.strips.get(&hand.output)?;
-        let progress = self.progress(now);
+        let raised = self.raised(view, now);
         let (hit, number, home) = match hand.carried {
-            Carried::Window(_) => return None,
             Carried::Workspace(id) => {
                 let miniature = view.miniature_of(id)?;
-                let home = view.place(miniature, progress, now);
+                let home = view.place(miniature, raised, now);
                 (Hit::Workspace(id), miniature.number, home)
             }
-            Carried::NewWorkspace => (Hit::NewWorkspace, 0, view.button(progress, now)),
+            Carried::NewWorkspace => (Hit::NewWorkspace, 0, view.button(raised, now)),
         };
         let shape = hand.shape(now);
         let button_width = view.strip.button_width();
@@ -519,7 +536,7 @@ impl Overview {
         #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
         let opacity = match hand.carried {
             Carried::NewWorkspace => (hand.reach(now) / FADE_INTO_BUTTON).clamp(0.0, 1.0) as f32,
-            Carried::Window(_) | Carried::Workspace(_) => 1.0,
+            Carried::Workspace(_) => 1.0,
         };
         Some(CarriedMiniature {
             workspace: hand.workspace(),
@@ -545,7 +562,7 @@ impl Overview {
     ) {
         let progress = self.progress(now);
         for (output, view) in &mut self.strips {
-            let area = view.strip.area(progress);
+            let area = view.strip.area(view.raised(progress, now));
             let position = view.scroll.sample(now);
             let (lowest, highest) = view.scroll_range;
             let end = if output_at(policy, point) != Some(*output) || !contains(area, point) {

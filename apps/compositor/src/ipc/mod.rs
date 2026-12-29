@@ -679,7 +679,9 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
             use smithay::backend::input::{Axis, AxisSource};
             let pointer = state.seat.get_pointer().ok_or("no pointer")?;
             let pixels = f64::from(v120) / 8.0;
-            if state.dialog_scroll(0.0, pixels) || state.overview_scroll(0.0, pixels) {
+            if state.dialog_scroll(0.0, pixels)
+                || state.overview_scroll(AxisSource::Wheel, (0.0, pixels), time)
+            {
                 return Ok(());
             }
             // A notch is 15 logical pixels, as libinput reports it.
@@ -718,13 +720,13 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
         }
         TestInput::TouchFrame => state.touch_frame(),
         TestInput::TouchCancel => state.touch_cancel(),
-        TestInput::SwipeBegin { fingers } => {
-            if usize::try_from(fingers) == Ok(crate::input::swipe::FINGERS) {
-                state.swipe_begin(crate::input::swipe::Surface::Touchpad);
-            }
-        }
-        TestInput::SwipeUpdate { dx, dy } => state.swipe_update((dx, dy).into(), time),
-        TestInput::SwipeEnd { cancelled } => state.swipe_end(cancelled, time),
+        TestInput::TouchpadScroll { .. }
+        | TestInput::PinchBegin
+        | TestInput::PinchUpdate { .. }
+        | TestInput::PinchEnd
+        | TestInput::SwipeBegin { .. }
+        | TestInput::SwipeUpdate { .. }
+        | TestInput::SwipeEnd { .. } => inject_touchpad_test_input(state, event, time),
         TestInput::StylusProximity { .. }
         | TestInput::StylusMotion { .. }
         | TestInput::StylusTip { .. }
@@ -733,6 +735,27 @@ fn inject_test_input(state: &mut State, event: &TestInput) -> Result<(), &'stati
     }
     let _ = state.display.flush_clients();
     Ok(())
+}
+
+fn inject_touchpad_test_input(state: &mut State, event: &TestInput, time: u32) {
+    match *event {
+        TestInput::TouchpadScroll { dx, dy } => {
+            state.overview_scroll(smithay::backend::input::AxisSource::Finger, (dx, dy), time);
+        }
+        TestInput::PinchBegin => state.overview_pinch_begin(time),
+        TestInput::PinchUpdate { dx, dy, scale } => {
+            state.overview_pinch_update((dx, dy).into(), scale, time);
+        }
+        TestInput::PinchEnd => state.overview_pinch_end(time),
+        TestInput::SwipeBegin { fingers }
+            if usize::try_from(fingers) == Ok(crate::input::swipe::FINGERS) =>
+        {
+            state.swipe_begin(crate::input::swipe::Surface::Touchpad);
+        }
+        TestInput::SwipeUpdate { dx, dy } => state.swipe_update((dx, dy).into(), time),
+        TestInput::SwipeEnd { cancelled } => state.swipe_end(cancelled, time),
+        _ => {}
+    }
 }
 
 fn inject_stylus_test_input(

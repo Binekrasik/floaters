@@ -192,6 +192,27 @@ pub enum TestInput {
     TouchFrame,
     /// Cancel all active touch points.
     TouchCancel,
+    /// Two fingers scroll on a simulated touchpad, in the open overview only. No distance means
+    /// that they lift.
+    TouchpadScroll {
+        /// Horizontal distance in logical pixels; positive scrolls right.
+        dx: f64,
+        /// Vertical distance in logical pixels; positive scrolls down.
+        dy: f64,
+    },
+    /// Two fingers start to move apart or together on a simulated touchpad.
+    PinchBegin,
+    /// The pinching fingers move.
+    PinchUpdate {
+        /// Horizontal movement of their middle since the last event, in logical pixels.
+        dx: f64,
+        /// Vertical movement of their middle since the last event, in logical pixels.
+        dy: f64,
+        /// How far apart they are compared to when they started.
+        scale: f64,
+    },
+    /// The pinching fingers lift.
+    PinchEnd,
     /// Fingers start a swipe on a simulated touchpad.
     SwipeBegin {
         /// How many fingers touch it.

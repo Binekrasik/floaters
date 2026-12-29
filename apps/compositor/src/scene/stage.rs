@@ -1,5 +1,5 @@
 //! Where one output draws the windows of the workspaces in view.
-use super::geometry::shows_on;
+use super::geometry::{overlaps, shows_on};
 use crate::{
     animation::{VisualRect, WorkspaceSlide},
     overlays::overview::Overview,
@@ -72,8 +72,7 @@ impl<'a> Stage<'a> {
     ) -> Option<VisualRect> {
         self.policy.output_bounds(window.output())?;
         let visual = if self.progress > 0.0 {
-            self.overview
-                .place(window, rest, visual, self.progress, self.now)
+            return self.place_in_overview(window, rest, visual);
         } else if window.minimized() {
             return None;
         } else {
@@ -85,5 +84,35 @@ impl<'a> Stage<'a> {
             window.placement(),
             visual,
         )
+    }
+    /// Like [`Self::place_window`], in the overview. A window's card only shows on its own output,
+    /// however far the view over the cards moved it, and one out of view isn't drawn at all.
+    fn place_in_overview(
+        &self,
+        window: &Window,
+        rest: Rect,
+        visual: VisualRect,
+    ) -> Option<VisualRect> {
+        let own = window.output() == self.output;
+        if !own && self.progress >= 1.0 {
+            return None;
+        }
+        // On its way to the card it leaves an output that it reached onto from another one.
+        self.place(
+            window.workspace(),
+            window.output(),
+            window.placement(),
+            visual,
+        )?;
+        let shift = self.shift(window.workspace())?;
+        let placed = self
+            .overview
+            .place(window, rest, visual, self.progress, self.now);
+        let placed = VisualRect {
+            x: placed.x + shift,
+            ..placed
+        };
+        let bounds = VisualRect::from(self.policy.output_bounds(self.output)?);
+        overlaps(placed, bounds, window.placement()).then_some(placed)
     }
 }

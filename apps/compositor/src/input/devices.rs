@@ -6,10 +6,10 @@ use smithay::{
     backend::{
         input::{
             AbsolutePositionEvent, Axis, AxisSource, Event, GestureBeginEvent, GestureEndEvent,
-            InputEvent, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
-            ProximityState, Switch, SwitchState, SwitchToggleEvent, TabletToolButtonEvent,
-            TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
-            TouchEvent,
+            GesturePinchUpdateEvent, InputEvent, KeyboardKeyEvent, PointerAxisEvent,
+            PointerButtonEvent, PointerMotionEvent, ProximityState, Switch, SwitchState,
+            SwitchToggleEvent, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
+            TabletToolTipEvent, TabletToolTipState, TouchEvent,
         },
         libinput::LibinputInputBackend,
     },
@@ -94,10 +94,11 @@ impl State {
                 {
                     return;
                 }
-                if self.overview_scroll(
+                let distance = (
                     event.amount(Axis::Horizontal).unwrap_or(0.0),
                     event.amount(Axis::Vertical).unwrap_or(0.0),
-                ) {
+                );
+                if self.overview_scroll(event.source(), distance, event.time_msec()) {
                     return;
                 }
                 if let Some(pointer) = self.seat.get_pointer() {
@@ -134,6 +135,21 @@ impl State {
             }
             InputEvent::GestureSwipeEnd { event } => {
                 self.swipe_end(GestureEndEvent::cancelled(&event), event.time_msec());
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                self.overview_pinch_begin(event.time_msec());
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                self.record_input_dispatch(Event::time(&event));
+                let delta = GesturePinchUpdateEvent::delta(&event);
+                let scale = GesturePinchUpdateEvent::scale(&event);
+                self.overview_pinch_update(delta, scale, event.time_msec());
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                self.overview_pinch_end(event.time_msec());
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                self.overview_rest(event.time_msec());
             }
             InputEvent::SwitchToggle { event } => {
                 if SwitchToggleEvent::switch(&event) == Some(Switch::Lid) {

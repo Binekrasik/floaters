@@ -19,9 +19,8 @@ All durations below assume `duration_scale = 1.0`. Interrupted transitions conti
 | Workspace switch | 300 ms | Slide the workspaces sideways along the shared curve; set by `WORKSPACE_SWITCH_DURATION` in [`animation/workspaces.rs`](../../apps/compositor/src/animation/workspaces.rs) |
 | Overview open / close | 300 ms | Move windows between their places and their cards; the strip rises from the bottom edge, and the shell's panels fade in the first third |
 | Overview press | 110 ms, then a spring | Shrink a card or workspace by 4%, shared with Alt+Tab in `floaters_ui::press` |
-| Overview card picked up / flying back / landing | 150 / 250 / 200 ms | Shrink the card to its window at the size of a miniature under the pointer; its position follows the pointer directly |
 | Overview cards rearranging | 200 ms | Shared curve for card geometry |
-| Overview workspace appearing / disappearing | 350 / 250 ms | Slide up from below the bottom edge at full size and opacity, 3% past its place and back; the same backwards on the way out. The outline of the current workspace moves to a new one only after that has settled, and a workspace leaves only after the outline has; the others close up when it is nearly gone. Both have curves of their own instead of the shared one. A window dropped on the add button settles over the same 350 ms |
+| Overview workspace appearing / disappearing | 350 / 250 ms | Slide up from below the bottom edge at full size and opacity, 3% past its place and back; the same backwards on the way out. The outline of the current workspace moves to a new one only after that has settled, and a workspace leaves only after the outline has; the others close up when it is nearly gone. Both have curves of their own instead of the shared one. |
 | Overview workspace carried / flying back or landing | 150 / 250 ms | Shrink to 90% under the pointer; the others make room in 200 ms along the shared curve |
 | Overview button turning into a workspace | 200 ms | Widen from the button to a miniature while fading over; back in 250 ms when nothing takes it |
 | Alt+Tab activation | 0 ms | Immediate settlement (including restoring minimized windows) |
@@ -37,7 +36,16 @@ A three-finger swipe doesn't start an animation. The workspace slide and the ove
 - **Release.** The position is projected 150 ms ahead at the fingers' speed over the last 100 ms. The slide goes to the nearest workspace of that, at most one away, and the overview to the nearer of open and closed.
 - **Ends.** A swipe past the last workspace shows the one it would create. Where none can be created, the view resists instead.
 
-With animations disabled, everything still follows the fingers and then jumps to its target.
+### The overview's canvas
+
+The view over the cards is a point of the plane and a magnification, in [`overlays/overview/canvas.rs`](../../apps/compositor/src/overlays/overview/canvas.rs). What drags it sets both directly, so what the fingers touch stays under them.
+
+- **Throw.** Let go, it keeps the speed of the last 100 ms and slows down by friction of 3.2 per second, so it travels its speed divided by that. Fingers that rest for 60 ms before they lift leave it where it is.
+- **Limits.** The middle of the output stays over the circle of cards. Fingers pull it past that by up to 15% of the output's height, against growing resistance, and a critically damped spring of 15 per second brings it back. The same goes for the smallest and the largest zoom. Zooming out, the limits close in until all cards are in view.
+- **Wheel.** A notch zooms by 1.2 around the pointer, on the same spring. More notches add up without a jump, as the spring keeps its speed.
+- **Strip.** It sinks with the distance the canvas is dragged and is tucked away, except for its top 22 pixels, after 120. It comes back on the same spring when the canvas has less than 40 pixels to go.
+
+With animations disabled, everything still follows the fingers and then jumps to its target, and a thrown canvas stays where it was let go.
 
 ## Maximize, restore, and resize content handling
 

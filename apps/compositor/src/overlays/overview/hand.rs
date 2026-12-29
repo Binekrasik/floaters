@@ -1,10 +1,10 @@
-//! A card or workspace taken from its place: carried by a pointer or finger, and flying back when it
-//! is let go where nothing takes it.
+//! A workspace taken from its place: carried by a pointer or finger, and flying back when it is let
+//! go where nothing takes it.
 use crate::{
     animation::{Glide, VisualRect},
     config::schema::Animations,
 };
-use floaters_core::{OutputId, WindowId, WorkspaceId};
+use floaters_core::{OutputId, WorkspaceId};
 use smithay::utils::{Logical, Point};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ const RETURN_DURATION: Duration = Duration::from_millis(250);
 /// How long the button for a new workspace takes to turn into one, before the same scale.
 const MORPH_DURATION: Duration = Duration::from_millis(200);
 
-/// Moves and scales everything on a card or miniature together.
+/// Moves and scales everything on a card, a miniature or the plane together.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Pose {
     scale: f64,
@@ -29,7 +29,7 @@ impl Pose {
         y: 0.0,
     };
     /// Scales by `scale` and puts what was at `from` at `to`.
-    fn carrying(from: Point<f64, Logical>, to: Point<f64, Logical>, scale: f64) -> Self {
+    pub(super) fn carrying(from: Point<f64, Logical>, to: Point<f64, Logical>, scale: f64) -> Self {
         Self {
             scale,
             x: to.x - from.x * scale,
@@ -72,15 +72,13 @@ impl Pose {
 /// What a hand took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Carried {
-    /// The card of this window.
-    Window(WindowId),
     /// The miniature of this workspace.
     Workspace(WorkspaceId),
     /// A workspace that is created where it is dropped.
     NewWorkspace,
 }
 
-/// The card or workspace being carried, called the card here.
+/// The workspace being carried, called the card here.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Hand {
     pub(super) carried: Carried,
@@ -138,7 +136,7 @@ impl Hand {
     pub(super) fn workspace(&self) -> Option<WorkspaceId> {
         match self.carried {
             Carried::Workspace(id) => Some(id),
-            Carried::Window(_) | Carried::NewWorkspace => None,
+            Carried::NewWorkspace => None,
         }
     }
     /// Lets the card fly back to its place. A new workspace turns back into the button.

@@ -21,20 +21,26 @@ pub(crate) fn shows_on(
     if assigned == output {
         return true;
     }
-    let Some(bounds) = policy.output_bounds(output) else {
-        return false;
-    };
-    let (x, y) = (f64::from(bounds.x()), f64::from(bounds.y()));
-    let (w, h) = (f64::from(bounds.width()), f64::from(bounds.height()));
+    policy
+        .output_bounds(output)
+        .is_some_and(|bounds| overlaps(visual, bounds.into(), placement))
+}
+
+/// Whether a window with `placement` drawn at `visual`, or its shadow, overlaps `area`.
+pub(crate) fn overlaps(
+    visual: crate::animation::VisualRect,
+    area: crate::animation::VisualRect,
+    placement: Placement,
+) -> bool {
     let reach = if placement == Placement::Fullscreen {
         0.0
     } else {
         SHADOW_REACH
     };
-    visual.x - reach < x + w
-        && visual.x + visual.w + reach > x
-        && visual.y - reach < y + h
-        && visual.y + visual.h + reach > y
+    visual.x - reach < area.x + area.w
+        && visual.x + visual.w + reach > area.x
+        && visual.y - reach < area.y + area.h
+        && visual.y + visual.h + reach > area.y
 }
 
 /// Whether a window with geometry `rect`, its title bar or its shadow overlaps `area`.

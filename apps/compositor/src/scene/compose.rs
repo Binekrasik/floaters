@@ -500,16 +500,15 @@ impl Scene<'_> {
         if overview > 0.0 {
             let (overview, mut view) = scene.overview_view(output_id, placement, now);
             let layers = overview.elements(renderer, &mut view, backdrops);
-            for (shown, buffers) in [
-                (layers.behind.1, layers.behind.2),
-                (layers.in_hand.1, layers.in_hand.2),
-            ] {
-                surfaces.extend(shown);
+            elements.extend(layers.cards);
+            let mut in_front = Vec::new();
+            for (shown, windows, buffers) in [layers.in_hand, layers.strip] {
+                in_front.extend(shown);
+                surfaces.extend(windows);
                 guards.extend(buffers);
             }
-            elements.extend(layers.behind.0);
-            // Made after the windows, as it shows their latest pictures, but drawn over them.
-            elements.splice(in_front_of_windows..in_front_of_windows, layers.in_hand.0);
+            // Made after the windows, as they show their latest pictures, but drawn over them.
+            elements.splice(in_front_of_windows..in_front_of_windows, in_front);
         }
         scene.layer_elements(
             renderer,
@@ -731,13 +730,7 @@ impl Scene<'_> {
             output_id,
             now,
         );
-        let carried = self.overview.in_hand();
-        let others = self
-            .animations
-            .stack()
-            .rev()
-            .filter(|id| Some(*id) != carried);
-        for id in carried.into_iter().chain(others) {
+        for id in self.animations.stack().rev() {
             self.animations
                 .departing(&stage, id, origin, elements, guards);
             let Some(window) = self.policy.window(id) else {

@@ -430,7 +430,9 @@ impl State {
             MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
         };
         self.reveal_pointer();
-        if self.dialog_scroll(-x, -y) || self.overview_scroll(-x, -y) {
+        if self.dialog_scroll(-x, -y)
+            || self.overview_scroll(smithay::backend::input::AxisSource::Wheel, (-x, -y), time)
+        {
             return;
         }
         if let Some(pointer) = self.seat.get_pointer() {

@@ -2,7 +2,7 @@
 //!
 //! `window-crowd WINDOWS [CONNECTIONS] [WIDTHxHEIGHT] [--animate] [--dmabuf]` maps the windows,
 //! spread evenly over the connections, one after another on each, and asks for server decorations.
-//! Their sizes vary between half of `WIDTHxHEIGHT` and all of it. With `--animate` every window
+//! Their sizes vary between half of `WIDTHxHEIGHT` and all of it, and every second one is opaque. With `--animate` every window
 //! draws a new frame each time its last one was shown, and with `--dmabuf` the windows live in GPU
 //! buffers instead of shared memory. Writes `mapped N` to standard output whenever another hundred
 //! windows are mapped and after the last one. Closes the windows it is asked to close, and exits
@@ -31,6 +31,7 @@ use wayland_client::{
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
         wl_pointer::WlPointer,
+        wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
         wl_seat::WlSeat,
         wl_shm::{self, WlShm},
@@ -116,6 +117,13 @@ impl Client {
         let decoration = self.decorations.get_toplevel_decoration(&toplevel, qh, ());
         decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         let buffers = self.buffers(index, number, qh)?;
+        // Every second window is opaque and says so, as most programs do.
+        if number.is_multiple_of(2) {
+            let region = self.compositor.create_region(qh, ());
+            region.add(0, 0, i32::MAX, i32::MAX);
+            surface.set_opaque_region(Some(&region));
+            region.destroy();
+        }
         surface.commit();
         self.windows.push(Some(Window {
             surface,
@@ -372,6 +380,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for Client {
 
 delegate_noop!(Client: WlCompositor);
 delegate_noop!(Client: WlShmPool);
+delegate_noop!(Client: WlRegion);
 delegate_noop!(Client: ZxdgDecorationManagerV1);
 delegate_noop!(Client: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(Client: ignore WlShm);

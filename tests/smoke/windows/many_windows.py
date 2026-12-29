@@ -2,8 +2,8 @@
 """Check that headless Floaters survives a thousand windows and keeps answering.
 
 One crowd of windows in shared memory and one in GPU buffers, each in a session of its own: they
-open over a few connections, show in Alt+Tab from the first page to the last and all at once in the
-overview, redraw there, and go away together when their program dies. Throughout, the compositor
+open over a few connections, show in Alt+Tab from the first page to the last and in the overview,
+which pans and zooms until all are in view, redraw there, and go away together when their program dies. Throughout, the compositor
 has to answer its IPC well before its supervisor would take it for stuck and kill it. Prints how
 long each step took.
 """
@@ -129,6 +129,16 @@ class Crowd:
         self.hold(2.0)
         assert self.snapshot()["overview"], "the overview is open"
         self.compositor.capture("Headless-1", "overview.png")
+        self.request({"type": "test_input", "event": {"type": "motion", "x": 960, "y": 440}})
+        for _ in range(60):
+            self.request({"type": "test_input", "event": {"type": "touchpad_scroll", "dx": 30, "dy": 20}})
+            time.sleep(0.008)
+        self.request({"type": "test_input", "event": {"type": "touchpad_scroll", "dx": 0, "dy": 0}})
+        self.hold(1.0)
+        for _ in range(20):
+            self.request({"type": "test_input", "event": {"type": "wheel", "v120": 120}})
+        self.hold(1.5)
+        self.compositor.capture("Headless-1", "overview-zoomed-out.png")
         self.tap(KEY_ESC)
         self.hold(1.0)
         assert not self.snapshot()["overview"], "Escape closes the overview"

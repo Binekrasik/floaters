@@ -3,6 +3,7 @@
 mod element;
 mod glide;
 pub(crate) mod layer_motion;
+mod momentum;
 #[cfg(test)]
 mod tests;
 mod tiling;
@@ -16,6 +17,7 @@ use transition::{
 pub(crate) use transition::{VisualRect, ease};
 
 pub(crate) use glide::Glide;
+pub(crate) use momentum::{Momentum, Speed};
 pub(crate) use tiling::TilingPreview;
 pub(crate) use workspaces::{Reach, WORKSPACE_SWITCH_DURATION, WorkspaceSlide, with_removed};
 
