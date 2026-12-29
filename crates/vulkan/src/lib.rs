@@ -536,8 +536,8 @@ impl VulkanRenderer {
         self.engine.active_composition()
     }
     /// Tells an adaptive renderer the shortest refresh interval among the outputs it draws
-    /// for; it leaves graphics composition only when frames take longer than two of them.
-    /// Assumes 60 Hz until called.
+    /// for; it leaves graphics composition when frames exceed its latency budget and compute
+    /// is faster. Assumes 60 Hz until called.
     pub fn set_refresh_interval(&mut self, interval: std::time::Duration) {
         self.engine.set_refresh_interval(interval);
     }

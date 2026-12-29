@@ -11,12 +11,11 @@
 //! Both sides are timed on the GPU clock. The event loop sees completions late, often only
 //! at the next flip, which would charge the active lane for time the loop slept.
 //!
-//! Graphics is preferred while its frames take less than [`KEEPS_UP`] refreshes. Frames are
-//! prepared while the previous one waits for its flip, so up to there every refresh gets
-//! one, and compute shows fewer of a client's frames even where its probes look faster: they
-//! don't wait for the client's own rendering as a frame does. Past that, compute is worth
-//! using when its estimate beats graphics by [`ADVANTAGE`]. Composition returns once graphics
-//! is predicted to keep up again or beats compute by the same factor.
+//! Graphics is preferred while its frames stay within [`GRAPHICS_BUDGET`] of a refresh (capped
+//! at [`MAX_GRAPHICS_BUDGET`]). Past that, as when a graphics-heavy game fills the graphics
+//! queue while the compute queue stays open, compute is worth using when its estimate beats
+//! graphics by [`ADVANTAGE`]. Composition returns once graphics is back within budget or beats
+//! compute by the same factor.
 //!
 //! One probe proves little, because predictions are off by up to a factor of two under load.
 //! Each probe therefore adds the seconds by which it clears that bar to a balance, or takes
@@ -39,8 +38,12 @@ pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const GROUP_INVOCATIONS: u32 = 256;
 /// Most workgroups in one probe dispatch, enough for a 1080p frame.
 const MAX_PROBE_GROUPS: u32 = 8192;
-/// Refreshes a frame may take on the graphics lane before compute is worth using.
-const KEEPS_UP: f64 = 2.0;
+/// Fraction of a refresh a frame may take on the graphics lane (capped at
+/// [`MAX_GRAPHICS_BUDGET`]) before a faster compute lane is worth switching to.
+const GRAPHICS_BUDGET: f64 = 0.5;
+/// Upper bound in seconds on the graphics latency budget, so 60 Hz outputs do not stay
+/// queued behind a graphics-bound game for 8+ ms when compute finishes in half the time.
+const MAX_GRAPHICS_BUDGET: f64 = 0.004;
 /// Factor by which a lane's estimate must beat the active one.
 const ADVANTAGE: f64 = 1.25;
 /// Minimum estimate difference, in seconds, to return to graphics for its speed.
@@ -111,9 +114,10 @@ pub(super) struct Selector {
     forced: Option<usize>,
     /// Expected submission-to-completion seconds per lane.
     estimates: [Option<f64>; 2],
-    /// Submission-to-completion seconds of the active lane's frames since the latest probe,
-    /// and their count.
-    recent: (f64, u32),
+    /// Submission-to-completion seconds (sum, count, peak) of the active lane's frames since
+    /// the latest probe. Blending mean and peak catches bimodal graphics queue waits that still
+    /// force late latching to cover the peak.
+    recent: (f64, u32, f64),
     /// Pixels drawn per frame, smoothed.
     work: f64,
     /// The graphics lane, preferred while it keeps up.
@@ -138,7 +142,7 @@ impl Selector {
             refresh: DEFAULT_REFRESH,
             forced: None,
             estimates: [None; 2],
-            recent: (0.0, 0),
+            recent: (0.0, 0, 0.0),
             work: DEFAULT_WORK,
             balance: 0.0,
             switched: None,
@@ -164,8 +168,10 @@ impl Selector {
     /// submission to `lane`.
     pub(super) fn observe_frame(&mut self, lane: usize, completion: Duration, work: f64) {
         if self.probe_lane().is_some_and(|other| other != lane) {
-            self.recent.0 += completion.as_secs_f64();
+            let seconds = completion.as_secs_f64();
+            self.recent.0 += seconds;
             self.recent.1 = self.recent.1.saturating_add(1);
+            self.recent.2 = self.recent.2.max(seconds);
         }
         if work > 0.0 {
             self.work = blend(Some(self.work), work, WORK_WEIGHT);
@@ -189,8 +195,8 @@ impl Selector {
         let predicted = (wait + execution).as_secs_f64();
         let candidate = blend(self.estimates[lane], predicted, PROBE_WEIGHT);
         self.estimates[lane] = Some(candidate);
-        let (seconds, frames) = std::mem::take(&mut self.recent);
-        let finished = (frames > 0).then(|| seconds / f64::from(frames));
+        let (seconds, frames, peak) = std::mem::take(&mut self.recent);
+        let finished = (frames > 0).then(|| f64::midpoint(seconds / f64::from(frames), peak));
         let pending = pending.map(|age| age.as_secs_f64());
         // Without a frame since the previous probe there is nothing new to compare.
         let active = finished.into_iter().chain(pending).reduce(f64::max)?;
@@ -210,7 +216,7 @@ impl Selector {
     /// Seconds by which a frame estimate of `candidate` for the inactive lane clears the bar
     /// for a switch, given `active` for the lane in use; negative when it misses.
     fn excess(&self, active: f64, candidate: f64) -> f64 {
-        let limit = self.refresh * KEEPS_UP;
+        let limit = (self.refresh * GRAPHICS_BUDGET).min(MAX_GRAPHICS_BUDGET);
         if self.active == self.graphics {
             return active - (candidate * ADVANTAGE).max(limit);
         }
@@ -691,9 +697,9 @@ mod tests {
     }
 
     #[test]
-    fn graphics_is_kept_while_it_keeps_up() {
-        // Compute looks much faster, but graphics finishes within two refreshes.
-        let mut load = Load::new(1, [MS * 10, MS * 11], [MS * 3, MS * 9]);
+    fn graphics_is_kept_within_its_latency_budget() {
+        // Compute looks faster, but graphics stays within half a 165 Hz refresh (3 ms).
+        let mut load = Load::new(1, [MS * 2, MS * 2], [MS, MS * 2]);
         assert_eq!(load.switches(Duration::from_secs(60)), 0);
     }
 
@@ -705,27 +711,32 @@ mod tests {
 
     #[test]
     fn slow_graphics_frames_move_to_faster_compute_and_stay() {
-        let mut load = Load::new(1, [MS * 18, MS * 26], [MS * 16, MS * 31]);
+        let mut load = Load::new(1, [MS * 5, MS * 10], [MS * 4, MS * 10]);
         assert_eq!(load.switches(Duration::from_secs(1)), 1);
         assert_eq!(load.selector.active(), 0);
         assert_eq!(load.switches(Duration::from_secs(60)), 0);
     }
 
     #[test]
-    fn composition_returns_to_graphics_once_it_would_keep_up() {
-        let mut load = Load::new(0, [MS * 10, MS * 10], [MS * 3, MS * 9]);
+    fn composition_returns_to_graphics_once_it_is_within_budget() {
+        let mut load = Load::new(0, [MS * 5, MS * 2], [MS * 4, MS * 2]);
         assert_eq!(load.switches(Duration::from_secs(1)), 1);
         assert_eq!(load.selector.active(), 1);
         assert_eq!(load.switches(Duration::from_secs(60)), 0);
     }
 
     #[test]
-    fn slower_displays_tolerate_slower_graphics_frames() {
-        let mut load = Load::new(1, [MS * 10, MS * 26], [MS * 10, MS * 26]);
+    fn slower_displays_keep_slightly_higher_graphics_budget() {
+        // At 60 Hz the budget is capped at 4 ms; at 165 Hz it tightens to 3.03 ms.
+        let mut load = Load::new(
+            1,
+            [Duration::from_micros(1500), Duration::from_micros(3800)],
+            [Duration::from_micros(1500), Duration::from_micros(3800)],
+        );
         load.selector.set_refresh(Duration::from_micros(16_667));
         assert_eq!(load.switches(Duration::from_secs(60)), 0);
         load.selector.set_refresh(REFRESH);
-        assert_eq!(load.switches(Duration::from_secs(1)), 1);
+        assert_eq!(load.switches(Duration::from_secs(5)), 1);
     }
 
     #[test]
@@ -733,9 +744,9 @@ mod tests {
         // Probes of either lane promise 1 ms, but frames on both take 20 ms.
         let mut load = Load::new(1, [MS * 20; 2], [MS; 2]);
         let first = load.switches(Duration::from_secs(10));
-        assert!((1..=6).contains(&first), "{first} switches in 10 s");
+        assert!((1..=8).contains(&first), "{first} switches in 10 s");
         let minute = load.switches(Duration::from_secs(60));
-        assert!(minute <= 6, "{minute} switches per minute");
+        assert!(minute <= 8, "{minute} switches per minute");
         // The raised cost still lets a starved lane go within a second.
         let active = load.selector.active();
         load.frames[active] = MS * 180;
