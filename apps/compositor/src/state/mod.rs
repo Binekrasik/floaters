@@ -4,6 +4,7 @@ mod clients;
 mod configure;
 mod cursor;
 mod focus;
+mod leftovers;
 mod popups;
 mod redraw;
 mod seat_handlers;
@@ -187,6 +188,9 @@ pub(crate) struct State {
     /// The rectangle screenshot being selected.
     pub(crate) screenshot: Option<crate::overlays::screenshot::Screenshot>,
     surface_count: usize,
+    /// Whether windows were removed since [`State::configure_windows`] last ran.
+    pub(crate) layout_outdated: bool,
+    leftovers: leftovers::Leftovers,
     pending_windows: Vec<ToplevelSurface>,
     pub(crate) popups: PopupManager,
     /// Live XDG popup root surfaces, so popup hit-testing and rendering skip `PopupManager`
@@ -398,6 +402,8 @@ impl State {
             exit_presses: crate::runtime::lifecycle::ExitPresses::default(),
             screenshot: None,
             surface_count: 0,
+            layout_outdated: false,
+            leftovers: leftovers::Leftovers::default(),
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
             tracked_popups: Vec::new(),

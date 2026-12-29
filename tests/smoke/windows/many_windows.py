@@ -21,6 +21,9 @@ from harness.keys import KEY_DOWN, KEY_ESC, KEY_LEFTALT, KEY_LEFTMETA, KEY_LEFTS
 
 # The supervisor kills the compositor after five seconds without a turn of its event loop.
 SLOWEST_ANSWER = 4.0
+# Closing everything at once must not stop the desktop. It took a second when every window that went
+# away had all others arranged anew.
+SLOWEST_WHILE_CLOSING = 0.4
 # Seconds without a new window that count as stuck, and for all of them to open.
 STALLED, OPENING = 15.0, 120.0
 CONNECTIONS = 8
@@ -138,6 +141,7 @@ class Crowd:
             assert time.monotonic() < deadline, "windows stay behind their program"
             time.sleep(0.05)
         self.hold(0.5)
+        assert self.slowest < SLOWEST_WHILE_CLOSING, f"closing blocked for {self.slowest:.2f} s"
 
     def run(self):
         self.step(f"open {self.count} windows", self.open)

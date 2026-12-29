@@ -90,7 +90,22 @@ pub(super) fn take_commit_ack_serial(surface: &WlSurface) -> Option<Option<Seria
 }
 
 impl State {
+    /// Has the remaining windows arranged after one was removed, at the latest at the end of this
+    /// turn of the event loop. A program that ends takes all its windows along at once, and
+    /// arranging the others after each one would block the loop for a second with a thousand.
+    pub(crate) fn outdate_layout(&mut self) {
+        if !std::mem::replace(&mut self.layout_outdated, true) {
+            self.handle.insert_idle(Self::settle_layout);
+        }
+    }
+    /// Arranges the windows if any were removed since the last time.
+    pub(crate) fn settle_layout(&mut self) {
+        if self.layout_outdated {
+            self.configure_windows();
+        }
+    }
     pub(crate) fn configure_windows(&mut self) {
+        self.layout_outdated = false;
         self.scene_changed();
         self.show_desktop.sync(&self.policy);
         if self.popup_workspace != self.policy.workspace() {

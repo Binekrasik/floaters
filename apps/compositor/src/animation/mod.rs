@@ -117,11 +117,17 @@ struct Departing {
     transition: Transition,
     output: OutputId,
 }
+/// Windows shown closing at once. When more close together, only the last ones fade out: windows
+/// close oldest first, so those are the ones in front.
+const MAX_DEPARTING: usize = 64;
+
 #[derive(Default)]
 pub(crate) struct Animations {
     settings: crate::config::schema::Animations,
     tracked: HashMap<WindowId, Tracked>,
     departing: Vec<Departing>,
+    /// Snapshots of closed windows that don't fade out. Freeing them takes a while.
+    unshown: Vec<Snapshot>,
     stack: Vec<WindowId>,
     pub(crate) tiling_preview: Option<TilingPreview>,
     /// The view's way from one workspace to another.
@@ -198,10 +204,9 @@ impl Animations {
             );
         }
         self.sync_stack(policy);
-        // Repeated client map/unmap cycles cannot retain more snapshots than the desktop window limit.
-        if self.departing.len() > 512 {
-            self.departing.drain(..self.departing.len() - 512);
-        }
+        let excess = self.departing.len().saturating_sub(MAX_DEPARTING);
+        self.unshown
+            .extend(self.departing.drain(..excess).map(|old| old.snapshot));
     }
     #[expect(
         clippy::too_many_lines,
@@ -401,11 +406,16 @@ impl Animations {
     pub(crate) fn remove(&mut self, id: WindowId, mut snapshot: Snapshot, now: Instant) {
         let old = self.tracked.remove(&id);
         if !self.settings.enabled || self.settings.duration_scale == 0.0 {
-            self.take_departing(id);
+            let outgoing = self.take_departing(id);
+            self.unshown.extend(outgoing.map(|old| old.snapshot));
+            self.unshown.push(snapshot);
             return;
         }
         let outgoing = self.take_departing(id);
-        let Some(old) = old else { return };
+        let Some(old) = old else {
+            self.unshown.push(snapshot);
+            return;
+        };
         let from = if let Some(outgoing) = outgoing {
             let from = outgoing.transition.sample(now);
             snapshot = outgoing.snapshot;
@@ -431,6 +441,8 @@ impl Animations {
                     kind: TransitionKind::Close,
                 },
             });
+        } else {
+            self.unshown.push(snapshot);
         }
     }
     pub(crate) fn rect(&self, id: WindowId, rect: Rect, now: Instant) -> VisualRect {
@@ -580,6 +592,7 @@ impl State {
         let interactive = self.interactive_windows();
         self.animations
             .sync(&self.policy, &mut self.windows, &targets, &interactive, now);
+        self.free_unshown_snapshots();
         self.sync_tiling_preview_and_timer(now);
     }
     /// Fast path for interactive moves that only changed `id`'s position on its current output.
@@ -653,6 +666,15 @@ impl State {
         {
             self.animations
                 .remove(id, std::mem::take(&mut managed.snapshot), Instant::now());
+            self.free_unshown_snapshots();
         }
+    }
+    fn free_unshown_snapshots(&mut self) {
+        let unshown = std::mem::take(&mut self.animations.unshown);
+        self.free_later(
+            unshown
+                .into_iter()
+                .map(|snapshot| Box::new(snapshot) as Box<dyn std::any::Any>),
+        );
     }
 }

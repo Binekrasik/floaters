@@ -184,7 +184,7 @@ fn the_session_ends_once_the_last_app_closed() -> anyhow::Result<()> {
     desktop.state.check_responsiveness(Instant::now());
     assert!(desktop.state.running);
     desktop.wire.write_all(&words(&[TOPLEVEL, 8 << 16]))?;
-    desktop.display.dispatch_clients(&mut desktop.state)?;
+    crate::runtime::dispatch_clients(&mut desktop.display, &mut desktop.state)?;
     assert!(!desktop.state.running);
     Ok(())
 }

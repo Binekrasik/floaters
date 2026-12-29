@@ -586,14 +586,9 @@ impl State {
         self.xwayland.popups.retain(|popup| &popup.window != window);
         if let Some(id) = self.x11_id(window) {
             self.cancel_window_pointer_input(id);
-            self.remove_foreign_toplevel(id);
-            self.retire_window(id);
-            self.windows.remove(&id);
-            if let Err(error) = self.policy.remove_window(id) {
-                tracing::debug!(?error, "remove X11 window");
-            }
+            self.forget_window(id);
         }
-        self.configure_windows();
+        self.outdate_layout();
         self.request_redraw();
     }
 }
