@@ -86,7 +86,8 @@ impl<'a> Stage<'a> {
         )
     }
     /// Like [`Self::place_window`], in the overview. A window's card only shows on its own output,
-    /// however far the view over the cards moved it, and one out of view isn't drawn at all.
+    /// however far the view over the cards moved it, and one out of view isn't drawn at all. The one
+    /// that is carried shows on all outputs.
     fn place_in_overview(
         &self,
         window: &Window,
@@ -94,16 +95,18 @@ impl<'a> Stage<'a> {
         visual: VisualRect,
     ) -> Option<VisualRect> {
         let own = window.output() == self.output;
-        if !own && self.progress >= 1.0 {
-            return None;
+        if self.overview.in_hand() != Some(window.id()) {
+            if !own && self.progress >= 1.0 {
+                return None;
+            }
+            // On its way to the card it leaves an output that it reached onto from another one.
+            self.place(
+                window.workspace(),
+                window.output(),
+                window.placement(),
+                visual,
+            )?;
         }
-        // On its way to the card it leaves an output that it reached onto from another one.
-        self.place(
-            window.workspace(),
-            window.output(),
-            window.placement(),
-            visual,
-        )?;
         let shift = self.shift(window.workspace())?;
         let placed = self
             .overview

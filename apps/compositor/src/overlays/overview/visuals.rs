@@ -5,7 +5,7 @@
 //! them the workspace strip and a workspace that is carried. The cards and the strip blur what is
 //! behind them.
 use super::{
-    HEADER_HEIGHT, Hit, LEGIBLE_ZOOM, Overview,
+    HEADER_HEIGHT, Hit, LEGIBLE_ZOOM, Landing, Overview,
     covered::Covered,
     hand::Pose,
     layout::{LABEL_HEIGHT, Slot, Strip, between},
@@ -581,6 +581,18 @@ fn overlap(a: VisualRect, b: VisualRect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
+/// The smallest rectangle around `rect` and `card`, at the card's opacity.
+fn around(rect: VisualRect, card: VisualRect) -> VisualRect {
+    let (x, y) = (rect.x.min(card.x), rect.y.min(card.y));
+    VisualRect {
+        x,
+        y,
+        w: (rect.x + rect.w).max(card.x + card.w) - x,
+        h: (rect.y + rect.h).max(card.y + card.h) - y,
+        opacity: card.opacity,
+    }
+}
+
 /// `rect` on the desktop area `from`, scaled into `card`.
 fn scaled_into(card: VisualRect, from: Rect, rect: Rect) -> VisualRect {
     let (from, rect) = (VisualRect::from(from), VisualRect::from(rect));
@@ -705,7 +717,7 @@ impl Overview {
         backdrops: &mut Backdrops,
         elements: &mut Vec<SceneElement>,
     ) {
-        let shown = self.progress(view.now);
+        let progress = self.progress(view.now);
         let cards = self.shown_cards(view);
         let blur = view.blur.filter(|_| cards.len() <= MAX_BLURRED_CARDS);
         for card in cards {
@@ -718,6 +730,12 @@ impl Overview {
                 Some(Hit::Window(pointed)) if pointed == id => Some(false),
                 _ => None,
             };
+            // Of a card in hand only the window is left.
+            let lift = self
+                .hand
+                .filter(|_| self.in_hand() == Some(id))
+                .map_or(0.0, |hand| hand.lift(view.now));
+            let shown = progress * (1.0 - lift);
             if card.legible {
                 let header = Picture::Header {
                     title: managed.surface.metadata().0,
@@ -860,6 +878,10 @@ impl Overview {
                 Some(workspace),
                 card,
                 (view.output, bounds),
+                self.landing
+                    .as_ref()
+                    .filter(|landing| landing.output == view.output)
+                    .map(|landing| (landing, strip.place(miniature, progress, now))),
                 layered,
             );
         }
@@ -1030,6 +1052,7 @@ fn push_carried(
         carried.workspace,
         card,
         (carried.output, source),
+        None,
         layered,
     );
 }
@@ -1044,7 +1067,12 @@ fn physical(rect: Rect) -> Rectangle<i32, Physical> {
 }
 
 /// Appends the miniature of `workspace`, or of an empty one, as it shows on `output` with its
-/// `bounds`, front to back: its windows, the wallpaper and a plain fill. They fill the height of `card`, and one that is too narrow crops their sides.
+/// `bounds`, front to back: its windows, the wallpaper and a plain fill. A `landing` window is still on its way to the resting place
+/// given with it. They fill the height of `card`, and one that is too narrow crops their sides.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "draws one workspace of one output from every kind of state"
+)]
 fn push_workspace(
     renderer: &mut VulkanRenderer,
     visuals: &mut OutputVisuals,
@@ -1052,6 +1080,7 @@ fn push_workspace(
     workspace: Option<WorkspaceId>,
     card: VisualRect,
     (output, bounds): (OutputId, Rect),
+    landing: Option<(&Landing, VisualRect)>,
     (elements, surfaces, guards): &mut Layered,
 ) {
     let width = card.h * f64::from(bounds.width()) / f64::from(bounds.height());
@@ -1073,7 +1102,8 @@ fn push_workspace(
         if left == 0 {
             break;
         }
-        if covered.hides(place) {
+        let landing = landing.filter(|(landing, _)| landing.window == window.id());
+        if landing.is_none() && covered.hides(place) {
             continue;
         }
         let Some(managed) = view.windows.get_mut(&window.id()) else {
@@ -1090,8 +1120,11 @@ fn push_workspace(
             continue;
         };
         left -= 1;
-        covered.veil(place);
-        for element in &snapshot.elements {
+        // One that lands isn't in front of what is at its place yet.
+        if landing.is_none() {
+            covered.veil(place);
+        }
+        for element in snapshot.elements.iter().filter(|_| landing.is_none()) {
             let at = element.geometry(1.0.into()).loc;
             for mut region in element.opaque_regions(1.0.into()) {
                 region.loc += at;
@@ -1101,16 +1134,45 @@ fn push_workspace(
         guards.extend(snapshot.buffers.iter().cloned());
         let shown: Vec<_> = snapshot.elements.iter().map(Rc::clone).collect();
         surfaces.push(managed.surface.wl_surface().clone());
+        let (place, clip) = match landing {
+            // It stays in view while its workspace slides in beneath it.
+            Some((landing, rest)) => {
+                let landed = landing.landed.sample(view.now);
+                let place = between(landing.from, scaled_into(rest, bounds, source), landed);
+                (place, around(place, card))
+            }
+            None => (scaled_into(whole, bounds, source), card),
+        };
         visuals.push_miniature(
             view,
             Owner::Window(window.id()),
             shown.iter(),
             source,
-            scaled_into(whole, bounds, source),
-            card,
+            place,
+            clip,
             elements,
         );
     }
+    push_background(
+        renderer,
+        visuals,
+        view,
+        (workspace, whole, card),
+        (output, bounds),
+        (elements, guards),
+    );
+}
+
+/// Appends what is behind the windows of `workspace`, the wallpaper and a plain fill. It fills the
+/// miniature `whole` as far as that is on its `card`.
+fn push_background(
+    renderer: &mut VulkanRenderer,
+    visuals: &mut OutputVisuals,
+    view: &View<'_>,
+    (workspace, whole, card): (Option<WorkspaceId>, VisualRect, VisualRect),
+    (output, bounds): (OutputId, Rect),
+    (elements, guards): (&mut Vec<SceneElement>, &mut Vec<SurfaceBuffer>),
+) {
     let layers = view.layers;
     for kind in crate::protocols::layers::layer_kinds(false) {
         for entry in layers.iter().rev().filter(|entry| {

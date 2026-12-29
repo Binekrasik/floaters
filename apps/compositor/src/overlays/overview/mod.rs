@@ -12,6 +12,10 @@
 //! itself away while the plane is dragged. Switching workspaces, from the strip or not, leaves the
 //! overview open.
 //!
+//! A card can be carried to a workspace in the strip, which moves its window there. While it is
+//! carried it is only its window, in front of everything on every output. A button picks it up by
+//! dragging it, a finger only after it rested on it for a moment, as it drags the plane otherwise.
+//!
 //! A workspace can be carried along the strip to another place in the row, and the button for a new
 //! one gives one to carry. See [`strip`].
 //!
@@ -64,6 +68,12 @@ const REARRANGE_DURATION: Duration = Duration::from_millis(200);
 const PANELS_GONE: f64 = 0.35;
 /// How far a press moves before it drags the strip, a workspace or a card instead of clicking.
 const DRAG_THRESHOLD: f64 = 8.0;
+/// How long a finger rests on a card until it picks it up instead of dragging the plane.
+const HOLD: Duration = Duration::from_millis(400);
+/// Size of a carried window relative to a miniature.
+const CARRIED_SIZE: f64 = 0.8;
+/// How long a dropped window takes to settle in its miniature, before the same scale.
+const LANDING_DURATION: Duration = Duration::from_millis(200);
 /// Size of a minimized window's image as its card fades in, relative to the final one.
 const MINIMIZED_SCALE: f64 = 0.9;
 /// Below this magnification cards are too small for their icon, title and close button.
@@ -110,10 +120,20 @@ impl Card {
     }
 }
 
+/// A window that was just dropped on a workspace, settling in its miniature.
+struct Landing {
+    window: WindowId,
+    output: OutputId,
+    from: VisualRect,
+    /// From 0, at `from`, to 1, in its place.
+    landed: Glide,
+}
+
 /// A button, finger or pen held down on the overview.
 struct Press {
     hit: Hit,
     output: OutputId,
+    since: Instant,
     start: Point<f64, Logical>,
     last: Point<f64, Logical>,
     /// Whether it moved far enough to scroll the strip, so letting go clicks nothing.
@@ -147,8 +167,9 @@ pub(crate) struct Overview {
     press: Option<Press>,
     /// What sinks under the press, or comes back up after one.
     push: Option<Push<Hit>>,
-    /// The workspace being carried, or flying back.
+    /// The card or workspace being carried, or flying back.
     hand: Option<Hand>,
+    landing: Option<Landing>,
     /// Where in the row, among the other workspaces, the carried one would be dropped.
     gap: Option<usize>,
     /// The finger aiming at the overview and where it is. The pointer aims while this is `None`.
@@ -238,6 +259,9 @@ impl Overview {
         let in_view = self.hand.is_none_or(|hand| match hand.carried {
             Carried::Workspace(id) => policy.workspaces().contains(&id),
             Carried::NewWorkspace => true,
+            Carried::Window(id) => policy
+                .window(id)
+                .is_some_and(|window| window.workspace() == policy.workspace()),
         });
         if !in_view {
             self.hand = None;
@@ -257,11 +281,15 @@ impl Overview {
         }
     }
 
-    /// Gives the place of each window that is gone to the last card beside it, the farthest out, so
-    /// that the others stay where they are.
+    /// Gives the place of each window that is gone or moved to another plane to the last card beside
+    /// it, the farthest out, so that the others stay where they are.
     fn close_gaps(&mut self, policy: &WindowManager) {
         let plane = |id: &WindowId| self.cards.get(id).map(|card| (card.output, card.workspace));
-        let remains = |id: &WindowId| policy.window(*id).is_some();
+        let remains = |id: &WindowId| {
+            policy.window(*id).is_some_and(|window| {
+                plane(id).is_none_or(|here| here == (window.output(), window.workspace()))
+            })
+        };
         let mut index = 0;
         while let Some(id) = self.order.get(index) {
             if remains(id) {
@@ -353,6 +381,11 @@ impl Overview {
             || self.cards.values().any(|card| card.moved.is_gliding(now))
             || self.canvases.values().any(|canvas| canvas.is_moving(now))
             || self.outline.is_gliding(now)
+            || self.is_held_down()
+            || self
+                .landing
+                .as_ref()
+                .is_some_and(|landing| landing.landed.is_gliding(now))
             || self.strips.values().any(|view| view.is_gliding(now))
     }
 
@@ -409,14 +442,89 @@ impl Overview {
             })
     }
 
-    /// Where the view over the cards and a press put what is on the plane at the `card` of `window`.
+    /// Where the view over the cards, a press and a hand put what is on the plane at the `card` of
+    /// `window`.
     fn pose(&self, window: WindowId, card: &Card, now: Instant) -> Option<Pose> {
         let view = self.canvas_of(card)?.pose(now);
         let frame = view.apply(card.slot(now).frame);
-        Some(self.pushed(Hit::Window(window), frame, now).after(view))
+        let pushed = self.pushed(Hit::Window(window), frame, now).after(view);
+        Some(match &self.hand {
+            Some(hand) if hand.carried == Carried::Window(window) => {
+                hand.pose(frame, now).after(pushed)
+            }
+            _ => pushed,
+        })
     }
 
-    /// Whether a pointer or finger carries a workspace.
+    /// The window that is carried or flies back, which is in front of everything else.
+    pub(crate) fn in_hand(&self) -> Option<WindowId> {
+        match self.hand?.carried {
+            Carried::Window(id) => Some(id),
+            Carried::Workspace(_) | Carried::NewWorkspace => None,
+        }
+    }
+
+    /// Whether a finger rests on a card and picks it up unless it moves before.
+    fn is_held_down(&self) -> bool {
+        self.touch.is_some()
+            && self
+                .press
+                .as_ref()
+                .is_some_and(|press| matches!(press.hit, Hit::Window(_)))
+    }
+
+    /// Takes the card of `window` from its place at the point `at`.
+    fn pick_up(
+        &mut self,
+        window: &floaters_core::Window,
+        at: Point<f64, Logical>,
+        settings: &Animations,
+        now: Instant,
+    ) {
+        let Some(card) = self.cards.get(&window.id()) else {
+            return;
+        };
+        let (Some(strip), Some(canvas)) = (self.strips.get(&card.output), self.canvas_of(card))
+        else {
+            return;
+        };
+        let slot = card.slot(now);
+        let view = canvas.pose(now);
+        let shown = view.apply(layout::fit(window.geometry().into(), slot.preview));
+        let (w, h) = strip.strip.miniature;
+        let scale = (CARRIED_SIZE * (w / shown.w).min(h / shown.h)).min(1.0);
+        self.hand = Some(Hand::take(
+            Carried::Window(window.id()),
+            card.output,
+            view.apply(slot.frame),
+            at,
+            scale,
+            settings,
+            now,
+        ));
+        self.press = None;
+    }
+
+    /// The workspace, new or not, that a carried window would move to when dropped at `point`,
+    /// and the output whose strip it is on.
+    fn drop_target(
+        &self,
+        policy: &WindowManager,
+        point: Point<f64, Logical>,
+        now: Instant,
+    ) -> Option<(Hit, OutputId)> {
+        let window = policy.window(self.in_hand().filter(|_| self.is_carrying())?)?;
+        let output = output_at(policy, point)?;
+        let hit = self.hit(policy, point, now)?;
+        let moves = match hit {
+            Hit::Workspace(id) => (id, output) != (window.workspace(), window.output()),
+            Hit::NewWorkspace => policy.can_create_workspace(Side::Right),
+            Hit::Window(_) | Hit::Close(_) | Hit::Strip | Hit::Outside => false,
+        };
+        moves.then_some((hit, output))
+    }
+
+    /// Whether a pointer or finger carries a card or a workspace.
     pub(crate) fn is_carrying(&self) -> bool {
         self.hand.is_some_and(|hand| hand.is_held())
     }
@@ -663,7 +771,11 @@ impl State {
             now,
         );
         overview.drop_gone_workspaces(&self.policy, self.animations.settings(), now);
-        if overview.is_carrying() {
+        overview
+            .landing
+            .take_if(|landing| !landing.landed.is_gliding(now));
+        self.pick_up_held_card(now);
+        if self.overview.is_carrying() {
             // The strip can scroll under a resting hand.
             self.follow_overview_aim(now);
         }
@@ -753,8 +865,22 @@ impl State {
         self.run_animations(now);
     }
 
-    /// Moves what the press at `point` holds: the strip, a workspace that it takes along or, for a
-    /// finger, the plane, once it has moved far enough not to be a click.
+    /// Picks up the card that a finger has rested on for long enough.
+    fn pick_up_held_card(&mut self, now: Instant) {
+        if self.overview.is_held_down()
+            && let Some((_, at)) = self.overview.touch
+            && let Some(press) = &self.overview.press
+            && now.saturating_duration_since(press.since) >= HOLD
+            && let Hit::Window(id) = press.hit
+            && let Some(window) = self.policy.window(id)
+        {
+            self.overview
+                .pick_up(window, at, self.animations.settings(), now);
+        }
+    }
+
+    /// Moves what the press at `point` holds: the strip, a card or workspace that it takes along or,
+    /// for a finger, the plane, once it has moved far enough not to be a click.
     fn drag_in_overview(&mut self, point: Point<f64, Logical>, now: Instant) {
         if self.overview.is_carrying() {
             if let Some(hand) = &mut self.overview.hand {
@@ -806,7 +932,12 @@ impl State {
                 self.hold_canvas_with_fingers(now);
                 return;
             }
-            Hit::Window(_) | Hit::Close(_) | Hit::Strip | Hit::Outside => return,
+            Hit::Window(id) => {
+                if let Some(window) = self.policy.window(id) {
+                    self.overview.pick_up(window, start, settings, now);
+                }
+            }
+            Hit::Close(_) | Hit::Strip | Hit::Outside => return,
         }
         if let Some(hand) = &mut self.overview.hand {
             hand.carry(point);
@@ -815,8 +946,8 @@ impl State {
         self.request_redraw();
     }
 
-    /// Highlights what the pointer or finger is over. The other workspaces make room for one that
-    /// it carries.
+    /// Highlights what the pointer or finger is over, or where it would drop the window it
+    /// carries. For a workspace the others make room there.
     fn follow_overview_aim(&mut self, now: Instant) {
         let hit = if self.overview.is_carrying() {
             let aim = self.overview_aim();
@@ -829,7 +960,7 @@ impl State {
             if rearranged {
                 self.request_redraw();
             }
-            None
+            self.overview_drop_target(now).map(|(hit, _)| hit)
         } else if self.overview.grasp.is_some() {
             // The cards move, and not to be aimed at.
             None
@@ -842,11 +973,22 @@ impl State {
         }
     }
 
+    fn overview_drop_target(&self, now: Instant) -> Option<(Hit, OutputId)> {
+        self.overview
+            .drop_target(&self.policy, self.overview_aim()?, now)
+    }
+
     /// Drops what is carried where it is. The overview stays open for the next one.
     fn drop_in_overview(&mut self, now: Instant) {
         // The pointer can have come here without a motion that made room.
         self.follow_overview_aim(now);
-        self.drop_workspace_in_overview(now);
+        match self.overview.hand.map(|hand| hand.carried) {
+            Some(Carried::Window(id)) => self.drop_window_in_overview(id, now),
+            Some(Carried::Workspace(_) | Carried::NewWorkspace) => {
+                self.drop_workspace_in_overview(now);
+            }
+            None => {}
+        }
         self.follow_overview_aim(now);
         self.update_pointer_cursor();
         self.run_animations(now);
@@ -869,12 +1011,63 @@ impl State {
                 }
                 None => false,
             },
-            (_, None) => false,
+            (Carried::Window(_), _) | (_, None) => false,
         };
         self.overview
             .let_go(&self.policy, self.animations.settings(), now);
         if changed {
             self.configure_windows();
+        }
+    }
+
+    /// Moves the carried window to the workspace under it, or lets its card fly back where there
+    /// is none.
+    fn drop_window_in_overview(&mut self, id: WindowId, now: Instant) {
+        let target = self.overview_drop_target(now);
+        let settings = self.animations.settings();
+        let from = self.policy.window(id).map(|window| {
+            let rest = window.geometry();
+            let progress = self.overview.progress(now);
+            self.overview
+                .place(window, rest, rest.into(), progress, now)
+        });
+        let moved = match target {
+            Some((Hit::Workspace(workspace), output)) => self
+                .policy
+                .move_to_workspace(id, workspace, output)
+                .map(|()| Some(output)),
+            Some((Hit::NewWorkspace, output)) => self
+                .policy
+                .move_to_new_workspace(id, output)
+                .map(|moved| moved.then_some(output)),
+            _ => Ok(None),
+        };
+        match (moved, from) {
+            (Ok(Some(output)), Some(from)) => {
+                let mut landed = Glide::at(0.0);
+                // In a new workspace it settles together with that.
+                let duration = match target {
+                    Some((Hit::NewWorkspace, _)) => strip::SLIDE_IN_DURATION,
+                    _ => LANDING_DURATION,
+                };
+                landed.glide(1.0, duration, settings, now);
+                self.overview.hand = None;
+                self.overview.landing = Some(Landing {
+                    window: id,
+                    output,
+                    from,
+                    landed,
+                });
+                self.configure_windows();
+            }
+            (result, _) => {
+                if let Err(error) = result {
+                    tracing::debug!(?error, "move a window to another workspace");
+                }
+                if let Some(hand) = &mut self.overview.hand {
+                    hand.let_go(settings, now);
+                }
+            }
         }
     }
 
@@ -926,6 +1119,7 @@ impl State {
             self.overview.press = Some(Press {
                 hit,
                 output,
+                since: now,
                 start: point,
                 last: point,
                 scrolls: false,
@@ -1037,6 +1231,109 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_card_moves_its_window_to_the_workspace_below_it() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, windows, now) = open_overview();
+        for id in windows {
+            // A window that lands in the same slot over there must not keep a card here.
+            let slot = overview.cards[&id].slot;
+            let window = policy.window(id).unwrap();
+            overview.pick_up(window, centre(slot.preview), &settings, now);
+            assert!(overview.is_carrying());
+            let view = &overview.strips[&OutputId(1)];
+            let miniature = |index: usize| centre(view.place(&view.miniatures[index], 1.0, now));
+            let (own, other) = (miniature(0), miniature(1));
+            let button = centre(view.button(1.0, now));
+            let target = |point| {
+                overview
+                    .drop_target(&policy, point, now)
+                    .map(|(hit, _)| hit)
+            };
+            assert_eq!(target(own), None, "it is there already");
+            assert_eq!(target(centre(slot.preview)), None);
+            assert_eq!(target(button), Some(Hit::NewWorkspace));
+            let workspace = policy.workspaces()[1];
+            assert_eq!(target(other), Some(Hit::Workspace(workspace)));
+
+            overview.hand = None;
+            policy
+                .move_to_workspace(id, workspace, OutputId(1))
+                .unwrap();
+            overview.sync(&policy, &settings, now);
+            assert_eq!(overview.cards[&id].workspace, workspace);
+        }
+    }
+
+    #[test]
+    fn a_carried_card_is_dropped_when_its_workspace_goes_out_of_view() {
+        let settings = Animations::default();
+        let (mut policy, mut overview, [id, _], now) = open_overview();
+        let window = policy.window(id).unwrap();
+        overview.pick_up(window, (500.0, 400.0).into(), &settings, now);
+        assert_eq!(overview.in_hand(), Some(id));
+        policy.step_workspace(1);
+        overview.sync(&policy, &settings, now);
+        assert_eq!(overview.in_hand(), None);
+    }
+
+    #[test]
+    fn a_window_that_moves_away_leaves_its_place_to_the_last_card() {
+        let (mut policy, mut overview, _, now) = open_overview();
+        let place = Rect::new(100, 100, 600, 400).unwrap();
+        let settings = Animations::default();
+        for _ in 0..20 {
+            policy
+                .create_window(OutputId(1), policy.workspaces()[0], place)
+                .unwrap();
+        }
+        overview.sync(&policy, &settings, now);
+        let here: Vec<_> = overview
+            .order
+            .iter()
+            .copied()
+            .filter(|id| overview.cards[id].workspace == policy.workspaces()[0])
+            .collect();
+        let slots: Vec<_> = here.iter().map(|id| overview.cards[id].slot).collect();
+        policy
+            .move_to_workspace(here[3], policy.workspaces()[1], OutputId(1))
+            .unwrap();
+        overview.sync(&policy, &settings, now);
+        assert_eq!(overview.cards[&here[21]].slot, slots[3]);
+        for index in (0..21).filter(|index| *index != 3) {
+            assert_eq!(overview.cards[&here[index]].slot, slots[index]);
+        }
+        assert_eq!(overview.order.last(), Some(&here[3]), "it joins at the rim");
+    }
+
+    #[test]
+    fn a_carried_card_stays_under_the_pointer_while_the_plane_zooms() {
+        let settings = Animations::default();
+        let (policy, mut overview, [id, _], now) = open_overview();
+        let later = now + Duration::from_secs(5);
+        let grip = centre(overview.cards[&id].slot.frame);
+        overview.pick_up(policy.window(id).unwrap(), grip, &settings, now);
+        let to = Point::from((700.0, 800.0));
+        if let Some(hand) = &mut overview.hand {
+            hand.carry(to);
+        }
+        let shown = |overview: &Overview, now| {
+            let card = &overview.cards[&id];
+            centre(
+                overview
+                    .pose(id, card, now)
+                    .unwrap()
+                    .apply(card.slot(now).frame),
+            )
+        };
+        let near = |a: Point<f64, Logical>| (a.x - to.x).hypot(a.y - to.y) < 0.5;
+        assert!(near(shown(&overview, now)));
+        for canvas in overview.canvases.values_mut() {
+            canvas.zoom_at((300.0, 200.0).into(), 1.4, &settings, now);
+        }
+        assert!(near(shown(&overview, later)));
+    }
+
+    #[test]
     fn only_a_press_that_is_still_on_its_target_pushes_it() {
         let settings = Animations::default();
         let (_, mut overview, [id, _], now) = open_overview();
@@ -1050,6 +1347,7 @@ mod tests {
         let press = |hit| Press {
             hit,
             output: OutputId(1),
+            since: now,
             start: (0.0, 0.0).into(),
             last: (0.0, 0.0).into(),
             scrolls: false,

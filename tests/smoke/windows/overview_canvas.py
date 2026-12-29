@@ -6,8 +6,9 @@ touchpad and a finger on a touchscreen drag the plane, which stays under them, h
 and glides on when it is thrown; that the workspace strip gives way as far as the plane is dragged,
 keeps its top in view and comes back; that the wheel and pinches on a touchpad and a touchscreen zoom around the pointer or the fingers; that
 three fingers switch workspaces in the overview, also from a plane that is held; that a click and a tap
-focus a window wherever the plane is, that neither moves a window, and that the other output's cards
-stay where they are. Positions are measured in captures.
+focus a window wherever the plane is; that the left button and a finger that rests on a card first carry
+its window to a workspace, to a new one and to the other output, that it flies back from anywhere else,
+and that this disturbs none of the gestures; and that dragging the plane moves no window. Positions are measured in captures.
 
 It never touches the running desktop.
 """
@@ -33,6 +34,8 @@ STRIP, TUCKED, TUCK_DISTANCE = 894.6, 1058, 120
 NOTCH = 1.2
 # A finger drags the plane once it can't be a tap any more, so the plane trails it by that much.
 SLOP = 14
+# Longer than a finger has to rest on a card to pick it up.
+HOLD = 0.6
 
 WINDOW = '''
 import sys
@@ -397,25 +400,202 @@ class Test:
         self.reopen()
         print("three fingers in the overview: ok")
 
-    def test_windows_stay(self):
-        """Dragging a card with the left button does nothing, neither does a click with the middle one."""
+    def miniature(self, index, count):
+        """The centre of a workspace's miniature, or of the add button after the last one."""
+        height = HEIGHT * 0.13
+        step = height * WIDTH / HEIGHT + 16
+        start = WIDTH / 2 - (count * step + height) / 2
+        y = HEIGHT - 7 - 24 - height / 2
+        return start + index * step + ((height if index == count else step - 16) / 2), y
+
+    def workspace_of(self, colour):
+        """The place of the window's workspace, and the output it is on."""
+        snapshot = self.compositor.snapshot()
+        window = next(window for window in snapshot["windows"] if window["title"] == title(colour))
+        return snapshot["workspaces"].index(window["workspace"]), window["output"]
+
+    def card_centre(self, colour):
+        return middle(self.card(colour))
+
+    def carry(self, at, to, by_finger, steps=10):
+        """Picks up what is at `at` and brings it to `to`, still held. Returns what lets go of it."""
+        if by_finger:
+            finger = Finger(self.compositor)
+            finger.begin(at)
+            time.sleep(HOLD)
+            move, let_go = lambda x, y: finger.touch("touch_motion", x=x, y=y), finger.end
+        else:
+            self.send({"type": "motion", "x": at[0], "y": at[1]})
+            self.send({"type": "button", "code": BTN_LEFT, "pressed": True})
+
+            def move(x, y):
+                self.send({"type": "motion", "x": x, "y": y})
+
+            def let_go():
+                self.send({"type": "button", "code": BTN_LEFT, "pressed": False})
+        for step in range(1, steps + 1):
+            move(*(start + (end - start) * step / steps for start, end in zip(at, to, strict=True)))
+            time.sleep(0.008)
+        return let_go
+
+    def expect_at(self, colour, workspace, output, what):
+        try:
+            self.compositor.wait_for(lambda: self.workspace_of(colour) == (workspace, output), what, 3)
+        except TimeoutError:
+            raise AssertionError(f"{what}: {self.workspace_of(colour)}") from None
+
+    def test_carrying(self, by_finger):
+        """Leaves everything as it was."""
+        how = "finger" if by_finger else "left button"
+        home, before = self.card(self.central), self.arrangement()
+        here = self.workspace_of(self.central)
+        aside = (WIDTH * 0.25, HEIGHT * 0.7)
+        let_go = self.carry(middle(home), aside, by_finger)
+        time.sleep(0.4)
+        held = self.card(self.central)
+        assert close_to(middle(held), aside, 3), f"{how}: the window is at {middle(held)} instead of {aside}"
+        assert held[2] - held[0] < (home[2] - home[0]) * 0.8, f"{how}: the carried window didn't shrink"
+        others = [colour for colour in CARDS if colour != self.central]
+        assert abs(self.strip_top() - STRIP) <= 2, f"{how}: the strip isn't there to drop the window on"
+        # The wheel still zooms the plane beneath it.
+        self.send({"type": "wheel", "v120": 120})
+        time.sleep(0.4)
+        assert close_to(middle(self.card(self.central)), aside, 3), f"{how}: zooming took the window along"
+        let_go()
+        self.expect(0, True, f"{how}: a window dropped beside the strip")
+        assert self.arrangement() == before, f"{how}: a drop beside the strip changed something"
+        assert all(self.card(colour) for colour in others)
+        self.reopen()
+        assert close_to(self.card(self.central), home, 1), f"{how}: the card didn't fly back"
+
+        # To the other workspace and back.
+        let_go = self.carry(middle(home), self.miniature(1, 2), by_finger)
+        # In front of the strip, which would blur it.
+        time.sleep(0.3)
+        x, y = self.miniature(1, 2)
+        # Beside the pointer.
+        pixel = self.capture().getpixel((round(x) + 45, round(y)))
+        assert max(abs(a - b) for a, b in zip(pixel, self.central)) < 6, f"{how}: the strip covers the window"
+        let_go()
+        self.expect(0, True, f"{how}: a window dropped on a workspace")
+        self.expect_at(self.central, 1, here[1], f"{how}: the window to move")
+        self.compositor.click(*self.miniature(1, 2))
+        self.expect(1, True, "the other workspace")
+        let_go = self.carry(self.card_centre(self.central), self.miniature(0, 2), by_finger)
+        let_go()
+        self.expect(1, True, f"{how}: a window dropped on the first workspace")
+        self.expect_at(self.central, 0, here[1], f"{how}: the window to come back")
+        self.compositor.click(*self.miniature(0, 2))
+        self.expect(0, True, "the first workspace")
+        self.reopen()
+
+        # To a new one, which goes away with its last window.
+        self.carry(self.card_centre(self.central), self.miniature(2, 2), by_finger)()
+        self.expect(0, True, f"{how}: a window dropped on the add button")
+        self.expect_at(self.central, 2, here[1], f"{how}: a new workspace")
+        self.compositor.click(*self.miniature(2, 3))
+        self.expect(2, True, "the new workspace")
+        self.carry(self.card_centre(self.central), self.miniature(0, 3), by_finger)()
+        self.expect_at(self.central, 0, here[1], f"{how}: the window to come back from the new workspace")
+        self.compositor.wait_for(lambda: len(self.compositor.snapshot()["workspaces"]) == 2, "the empty one to go")
+        self.settle("the workspaces")
+        if self.workspace():
+            self.compositor.click(*self.miniature(0, 2))
+        self.expect(0, True, "the first workspace")
+        self.reopen()
+        print(f"carrying windows with the {how}: ok")
+
+    def workspace(self):
+        snapshot = self.compositor.snapshot()
+        return snapshot["workspaces"].index(snapshot["workspace"])
+
+    def test_other_output(self):
+        """A window dropped on the strip of the other output moves there, and is drawn on the way."""
+        height = 1024 * 0.13
+        step = height * 1280 / 1024 + 16
+        start = WIDTH + 640 - (2 * step + height) / 2
+        there = start + (step - 16) / 2, 1024 - 7 - 24 - height / 2
+        here = self.workspace_of(self.central)
+        let_go = self.carry(self.card_centre(self.central), there, False)
+        time.sleep(0.4)
+        seen = bounds(self.capture(SECOND), self.central)
+        assert seen and close_to(middle(seen), (there[0] - WIDTH, there[1]), 12), f"on the other output at {seen}"
+        let_go()
+        self.expect(0, True, "a window dropped on the other output")
+        self.compositor.wait_for(lambda: self.workspace_of(self.central)[1] != here[1], "the window to move over", 3)
+        assert self.workspace_of(self.central)[0] == 0
+        card = bounds(self.capture(SECOND).crop((0, 0, 1280, 830)), self.central)
+        at = middle(card)
+        self.carry((at[0] + WIDTH, at[1]), self.miniature(0, 2), False)()
+        self.expect_at(self.central, *here, "the window to come back from the other output")
+        self.settle("the cards")
+        self.reopen()
+        print("carrying a window to the other output: ok")
+
+    def test_no_collisions(self):
+        """What picks a card up and what doesn't."""
         before, home = self.arrangement(), self.card(self.central)
         start = middle(home)
-        self.send({"type": "motion", "x": start[0], "y": start[1]})
-        self.send({"type": "button", "code": BTN_LEFT, "pressed": True})
-        for step in range(1, 11):
-            self.send({"type": "motion", "x": start[0] + 30 * step, "y": start[1] + 50 * step})
+        # A finger that moves at once drags the plane, however long it stays afterwards.
+        finger = Finger(self.compositor)
+        finger.begin(start)
+        self.drag(finger, 60, 30)
+        time.sleep(HOLD)
+        now = self.card(self.central)
+        assert abs(now[2] - now[0] - (home[2] - home[0])) <= 1, "a finger that drags the plane picked up a card"
+        assert now[0] - home[0] > 30, "the finger didn't drag the plane"
+        finger.end()
+        self.reopen()
+        # A finger that rests and lifts chooses nothing, and the card goes back.
+        finger.begin(start)
+        time.sleep(HOLD)
+        finger.end()
+        self.expect(0, True, "a finger that rested on a card")
+        assert close_to(self.card(self.central), home, 1) and self.arrangement() == before
+        # Two fingers that rest on a card still zoom.
+        for slot, side in enumerate((-1, 1)):
+            self.send({"type": "touch_down", "slot": slot, "x": start[0] + side * 60, "y": start[1]})
+        time.sleep(HOLD)
+        for step in range(1, 9):
+            for slot, side in enumerate((-1, 1)):
+                self.send({"type": "touch_motion", "slot": slot, "x": start[0] + side * (60 + 3 * step), "y": start[1]})
             time.sleep(0.008)
-        # It comes up from under the press, at its place and not at the pointer.
-        self.compositor.wait_for(lambda: close_to(self.card(self.central), home, 1), "the card to stay", 3)
-        self.send({"type": "button", "code": BTN_LEFT, "pressed": False})
-        self.expect(0, True, "a card dragged with the left button")
+        self.rest()
+        self.expect_zoomed(home, 84 / 60, (0, 0), "two fingers that rested")
+        for slot in range(2):
+            self.send({"type": "touch_up", "slot": slot})
+        self.expect(0, True, "a pinch")
+        self.reopen()
+        # Two more fingers turn a carried card into a swipe, which lets it fly back.
+        finger.begin((start[0], start[1]))
+        time.sleep(HOLD)
+        for slot, offset in ((1, 80), (2, 160)):
+            self.send({"type": "touch_down", "slot": slot, "x": start[0] + offset, "y": start[1]})
+        for step in range(1, 11):
+            for slot in range(3):
+                self.send({"type": "touch_motion", "slot": slot, "x": start[0] + 80 * slot - 60 * step, "y": start[1]})
+            time.sleep(0.008)
+        for slot in range(3):
+            self.send({"type": "touch_up", "slot": slot})
+        self.send({"type": "touch_frame"})
+        self.expect(1, True, "a swipe with a card in hand")
+        assert self.arrangement()[1] == before[1], "the swipe took a window along"
+        self.compositor.click(*self.miniature(0, 2))
+        self.expect(0, True, "the first workspace")
+        # Escape puts a carried card back and leaves the overview open.
+        let_go = self.carry(self.card_centre(self.central), (300, 600), False)
+        self.keys(KEY_ESC)
+        self.expect(0, True, "Escape with a card in hand")
+        let_go()
+        self.expect(0, True, "letting go after Escape")
+        assert self.arrangement()[1] == before[1]
+        # The middle button never picks up anything.
         button = Button(self.compositor)
         button.begin(start)
         button.end()
         self.expect(0, True, "a click with the middle button")
-        assert close_to(self.card(self.central), home, 1) and self.arrangement() == before
-        print("windows stay where they are: ok")
+        self.reopen()
+        print("carrying beside the other gestures: ok")
 
     def test_activation(self):
         """A click and a tap focus the window under them after the plane moved and grew."""
@@ -450,8 +630,12 @@ class Test:
         print("choosing windows: ok")
 
     def run(self):
-        self.send({"type": "motion", "x": WIDTH + 640, "y": 500})
         self.open_windows([ELSEWHERE])
+        x, y, width, _ = next(window["geometry"] for window in self.compositor.snapshot()["windows"])
+        first = self.workspace_of(ELSEWHERE)[1]
+        self.compositor.drag((x + width / 2, y + 100), (WIDTH + 640, 500))
+        self.settle("the window on the other output")
+        assert self.workspace_of(ELSEWHERE)[1] != first, "the window didn't move to the other output"
         self.send({"type": "motion", "x": WIDTH / 2, "y": 440})
         self.keys(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHT)
         self.expect(1, False, "a second workspace")
@@ -475,7 +659,10 @@ class Test:
         self.test_wheel()
         self.test_pinches()
         self.test_swipes()
-        self.test_windows_stay()
+        self.test_carrying(by_finger=False)
+        self.test_carrying(by_finger=True)
+        self.test_other_output()
+        self.test_no_collisions()
         self.test_activation()
 
 

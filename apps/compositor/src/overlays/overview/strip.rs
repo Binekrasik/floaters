@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 /// How long workspaces take to make room for each other, before `animations.duration_scale`.
 const REARRANGE_DURATION: Duration = Duration::from_millis(200);
 /// How long a workspace takes from below the output to its place, before the same scale.
-const SLIDE_IN_DURATION: Duration = Duration::from_millis(350);
+pub(super) const SLIDE_IN_DURATION: Duration = Duration::from_millis(350);
 const SLIDE_OUT_DURATION: Duration = Duration::from_millis(250);
 /// The curves of that. In, it goes past its place by 3% of the way and settles; more would take it
 /// over the top of the strip. Out is the same backwards.
@@ -306,7 +306,7 @@ impl Overview {
         self.strips
             .retain(|output, _| policy.output_bounds(*output).is_some());
         let order = policy.workspaces();
-        self.row = if self.is_carrying() {
+        self.row = if self.is_carrying() && self.in_hand().is_none() {
             // Places in the row have to mean the same as in the policy while one is dropped there.
             order.to_vec()
         } else {
@@ -496,6 +496,7 @@ impl Overview {
         }
         let gap = view.workspaces_left_of(point.x, hand.workspace(), now);
         match hand.carried {
+            Carried::Window(_) => None,
             Carried::Workspace(_) => Some(gap),
             Carried::NewWorkspace => (!contains(view.button(raised, now), point)
                 && policy.can_insert_workspace(gap))
@@ -514,11 +515,13 @@ impl Overview {
         }
     }
 
+    /// The workspace in hand, or `None` while there is a window or nothing in it.
     pub(super) fn carried_miniature(&self, now: Instant) -> Option<CarriedMiniature> {
         let hand = self.hand?;
         let view = self.strips.get(&hand.output)?;
         let raised = self.raised(view, now);
         let (hit, number, home) = match hand.carried {
+            Carried::Window(_) => return None,
             Carried::Workspace(id) => {
                 let miniature = view.miniature_of(id)?;
                 let home = view.place(miniature, raised, now);
@@ -536,7 +539,7 @@ impl Overview {
         #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
         let opacity = match hand.carried {
             Carried::NewWorkspace => (hand.reach(now) / FADE_INTO_BUTTON).clamp(0.0, 1.0) as f32,
-            Carried::Workspace(_) => 1.0,
+            Carried::Window(_) | Carried::Workspace(_) => 1.0,
         };
         Some(CarriedMiniature {
             workspace: hand.workspace(),

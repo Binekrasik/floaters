@@ -1,6 +1,7 @@
 //! The input that drags and zooms the plane with the cards.
 //!
-//! One finger, two fingers on a touchpad or the middle mouse button drag it. The wheel and two
+//! One finger, two fingers on a touchpad or the middle mouse button drag it. A finger that rests on
+//! a card first picks that up instead. The wheel and two
 //! fingers that move apart or together zoom it. Whatever takes hold of it stops it first. Three
 //! fingers swipe instead, as everywhere on the desktop, and take over from fingers that held it.
 use super::{Overview, State, layout::contains, output_at};
@@ -102,6 +103,8 @@ impl Overview {
     /// Moves the plane along from where it is held to `to`, magnified by `factor`. The strip gives
     /// way to the movement.
     fn drag_canvas(&mut self, to: Point<f64, Logical>, factor: f64, now: Instant, time: u32) {
+        // Something carried needs the strip, to be dropped there.
+        let gives_way = !self.is_carrying();
         let Some(grasp) = &mut self.grasp else {
             return;
         };
@@ -111,7 +114,7 @@ impl Overview {
         canvas.drag(grasp.at, to, factor, time);
         let moved = to - grasp.at;
         grasp.at = to;
-        if let Some(view) = self.strips.get_mut(&grasp.output) {
+        if gives_way && let Some(view) = self.strips.get_mut(&grasp.output) {
             view.tuck(moved.x.hypot(moved.y) / TUCK_DISTANCE, now);
         }
     }
@@ -358,7 +361,10 @@ impl State {
         let now = Instant::now();
         let plane = self.overview.plane_at(&self.policy, point, now);
         let Some((_, first)) = self.overview.touch else {
-            if self.overview.press.is_some() || self.overview.grasp.is_some() {
+            if self.overview.press.is_some()
+                || self.overview.grasp.is_some()
+                || self.overview.is_carrying()
+            {
                 return;
             }
             self.overview.touch = Some((slot, point));

@@ -420,11 +420,11 @@ class Test:
         pushed = self.card_window("cards-pushed", GREEN)
         shrunk = (pushed[2] - pushed[0]) / (rest[2] - rest[0])
         assert abs(shrunk - 0.96) < 0.01, f"the pressed card is {shrunk} of its size"
-        # Off the card it comes back up, and letting go there does nothing.
+        # `overview_canvas.py` checks where cards can be carried. This one is dropped beside the strip.
         send({"type": "motion", "x": 5, "y": 5})
-        self.compositor.wait_for(lambda: self.card_window("cards-back", GREEN) == rest, "the card to come up", 3)
         send({"type": "button", "code": BTN_LEFT, "pressed": False})
-        self.expect(1, 3, True, "a press that left its card to change nothing")
+        self.compositor.wait_for(lambda: self.card_window("cards-back", GREEN) == rest, "the card to fly back", 3)
+        self.expect(1, 3, True, "a drop beside the strip to change nothing")
         self.keys(KEY_ESC)
         self.expect(1, 3)
         print("pushing cards: ok")

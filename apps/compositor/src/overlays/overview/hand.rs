@@ -1,10 +1,10 @@
-//! A workspace taken from its place: carried by a pointer or finger, and flying back when it is let
-//! go where nothing takes it.
+//! A card or workspace taken from its place: carried by a pointer or finger, and flying back when it
+//! is let go where nothing takes it.
 use crate::{
     animation::{Glide, VisualRect},
     config::schema::Animations,
 };
-use floaters_core::{OutputId, WorkspaceId};
+use floaters_core::{OutputId, WindowId, WorkspaceId};
 use smithay::utils::{Logical, Point};
 use std::time::{Duration, Instant};
 
@@ -72,13 +72,15 @@ impl Pose {
 /// What a hand took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Carried {
+    /// The card of this window.
+    Window(WindowId),
     /// The miniature of this workspace.
     Workspace(WorkspaceId),
     /// A workspace that is created where it is dropped.
     NewWorkspace,
 }
 
-/// The workspace being carried, called the card here.
+/// The card or workspace being carried, called the card here.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Hand {
     pub(super) carried: Carried,
@@ -136,7 +138,7 @@ impl Hand {
     pub(super) fn workspace(&self) -> Option<WorkspaceId> {
         match self.carried {
             Carried::Workspace(id) => Some(id),
-            Carried::NewWorkspace => None,
+            Carried::Window(_) | Carried::NewWorkspace => None,
         }
     }
     /// Lets the card fly back to its place. A new workspace turns back into the button.
