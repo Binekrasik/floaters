@@ -333,7 +333,8 @@ impl State {
                 "enable touchpad natural scrolling"
             );
         }
-        if device.has_capability(smithay::reexports::input::DeviceCapability::Pointer) {
+        // Keyboards and mice with extra keys also have pointer devices that never move it.
+        if device.config_accel_is_available() {
             if let Some(profile) = self.pointer_settings.profile
                 && let Err(error) = device.config_accel_set_profile(profile)
             {

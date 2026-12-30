@@ -44,7 +44,9 @@ fn main() -> Result<()> {
     } else {
         Mode::Full
     };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // Icons of installed apps are parsed often, and usvg warns about every harmless `none` in them.
+    let filter = env_logger::Env::default().default_filter_or("warn,usvg=error");
+    env_logger::Builder::from_env(filter).init();
     let socket = floaters_ipc::default_socket_path()
         .context("set FLOATERS_SOCKET, or XDG_RUNTIME_DIR and WAYLAND_DISPLAY")?;
     let snapshot = runtime::ipc::snapshot(&socket)
