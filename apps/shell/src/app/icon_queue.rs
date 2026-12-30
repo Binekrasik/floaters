@@ -85,6 +85,14 @@ impl Shell {
                     .map(|name| (name.to_owned(), tray_size)),
             );
         }
+        if let Some(panel) = self
+            .sound
+            .panel_display()
+            .and_then(|display| self.panels.get(&display))
+        {
+            let size = physical_icon_size(crate::sound::APP_ICON, panel.scale);
+            icons.extend(self.sound_app_icons().map(|name| (name, size)));
+        }
         icons
     }
 

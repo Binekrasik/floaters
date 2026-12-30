@@ -1,4 +1,4 @@
-//! Taskbar tooltips.
+//! Tooltips of the taskbar and the sound panel. One shows at a time.
 use super::popup_layer_spec;
 use crate::{
     app::{Shell, SurfaceRole},
@@ -36,13 +36,46 @@ impl Shell {
         let Some(work_area) = self.work_area(display, cx) else {
             return;
         };
+        let (width, height) = self.tooltip_size(&text, cx);
+        let centered = (anchor.x + anchor.width / 2).saturating_sub(width / 2);
+        let rect = layout::menu_above(work_area, centered, width, height);
+        self.place_tooltip(display, text, rect, cx);
+    }
+
+    /// Shows `text` right above `anchor`, an output-local part of an open popup.
+    pub(crate) fn show_tooltip_above(
+        &mut self,
+        display: DisplayId,
+        text: String,
+        anchor: Rect,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(work_area) = self.work_area(display, cx) else {
+            return;
+        };
+        let (width, height) = self.tooltip_size(&text, cx);
+        let centered = (anchor.x + anchor.width / 2).saturating_sub(width / 2);
+        let rect = layout::menu_above_y(work_area, centered, anchor.y, width, height);
+        self.place_tooltip(display, text, rect, cx);
+    }
+
+    fn tooltip_size(&self, text: &str, cx: &mut ShellContext<'_>) -> (u32, u32) {
         let size = self.theme.text(thornyui::theme::TEXT_CAPTION);
         let text_width = cx
             .text_mut()
-            .measure(&text, size, thornyui::FontWeight::NORMAL);
+            .measure(text, size, thornyui::FontWeight::NORMAL);
         let width = layout::whole_pixels(text_width).saturating_add(1 + TOOLTIP_PADDING * 2);
-        let centered = (anchor.x + anchor.width / 2).saturating_sub(width / 2);
-        let rect = layout::menu_above(work_area, centered, width, self.theme.tooltip_height());
+        (width, self.theme.tooltip_height())
+    }
+
+    /// Opens a tooltip at `rect` on `display`, or changes the open one.
+    fn place_tooltip(
+        &mut self,
+        display: DisplayId,
+        text: String,
+        rect: Rect,
+        cx: &mut ShellContext<'_>,
+    ) {
         if let Some(tooltip) = &mut self.bar_tooltip {
             tooltip.text = text;
             cx.place_layer(tooltip.surface, rect);

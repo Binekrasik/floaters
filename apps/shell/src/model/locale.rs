@@ -98,6 +98,14 @@ pub(crate) struct Strings {
     pub(crate) unmute_output: String,
     pub(crate) mute_microphone: String,
     pub(crate) unmute_microphone: String,
+    /// What an application's button in the sound panel does; `{app}` is its name.
+    pub(crate) mute_app: String,
+    pub(crate) unmute_app: String,
+    pub(crate) apps_playing: String,
+    pub(crate) apps_recording: String,
+    pub(crate) no_apps_playing: String,
+    pub(crate) no_apps_recording: String,
+    pub(crate) back: String,
     pub(crate) a11y_sound: String,
     /// The names of the network media.
     pub(crate) network_wired: String,

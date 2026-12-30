@@ -1,4 +1,4 @@
-//! The glide of a popup's panel to another place and size, for window previews and volume sliders.
+//! The glide of a popup's panel to another place and size, for window previews and the sound popups.
 //!
 //! A layer surface can't be moved in step with its contents, so for the length of the glide the
 //! surface covers the panel's old and new places and the shell draws the panel moving inside it.
@@ -51,9 +51,13 @@ impl PanelMotion {
 
     /// The panel as drawn at `now` on its way to `target`, the panel of the glide's placement.
     pub(crate) fn panel_at(&self, target: Rect, now: Instant) -> Rect {
+        lerp_rect(self.from, target, self.progress(now))
+    }
+
+    /// How far the panel has come at `now`, from 0 to 1.
+    pub(crate) fn progress(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.started);
-        let progress = EASING.apply((elapsed.as_secs_f32() / DURATION.as_secs_f32()).min(1.0));
-        lerp_rect(self.from, target, progress)
+        EASING.apply((elapsed.as_secs_f32() / DURATION.as_secs_f32()).min(1.0))
     }
 }
 

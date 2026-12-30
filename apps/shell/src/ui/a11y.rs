@@ -47,6 +47,14 @@ pub(crate) enum A11yTarget {
     SoundMute(Device),
     /// A device's volume slider.
     SoundSlider(Device),
+    /// The arrow that lists the applications on a device.
+    SoundApps(Device),
+    /// The way back from them.
+    SoundBack,
+    /// An application's mute button, by its key.
+    SoundAppMute(Device, String),
+    /// An application's volume slider, by its key.
+    SoundAppSlider(Device, String),
     /// A tray icon, by its address.
     TrayItem(String),
     MenuRow {

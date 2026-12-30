@@ -372,6 +372,10 @@ impl Shell {
                 self.tooltip_timer = None;
                 self.show_bar_tooltip(display, text, rect, cx);
             }
+            TimerAction::SoundTooltip(id) => {
+                self.tooltip_timer = None;
+                self.show_sound_tooltip(id, cx);
+            }
             TimerAction::PickerSettle(session) => self.settle_picker(session, cx),
             TimerAction::SoundSettle(id) => self.settle_sound_popup(id, cx),
             TimerAction::PickerHide => {
@@ -508,16 +512,22 @@ impl Shell {
             }
             Event::Preferences(preferences) => self.replace_preferences(*preferences, cx),
             Event::Tray(event) => self.handle_tray_event(event, cx),
+            Event::Status(event @ crate::status::StatusEvent::Streams(_)) => {
+                if self.status.apply(event) {
+                    self.sound_apps_changed(cx);
+                }
+            }
             Event::Status(event) => {
-                let before = match event {
-                    crate::status::StatusEvent::Audio(event) => self.status.level(event.device),
+                let audio = match &event {
+                    crate::status::StatusEvent::Audio(event) => Some(*event),
                     _ => None,
                 };
+                let before = audio.and_then(|event| self.status.level(event.device));
                 if self.status.apply(event) {
                     self.refresh_panels(cx);
                     self.refresh_status_tooltip(cx);
                 }
-                if let crate::status::StatusEvent::Audio(event) = event {
+                if let Some(event) = audio {
                     self.sound_changed(event, before, cx);
                 }
             }

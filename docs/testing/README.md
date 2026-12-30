@@ -53,7 +53,7 @@ Scripts share the `tests/smoke/harness` package, and add `tests/smoke` to the im
 | `harness.ipc` | Requests and configuration subscriptions over the private IPC socket |
 | `harness.bus` | A private D-Bus session bus |
 | `harness.battery` | A fake UPower and power profile service |
-| `harness.sound` | A private PipeWire with one null output and microphone |
+| `harness.sound` | A private PipeWire with one null output and microphone, and applications that play or record |
 | `harness.logind` | A fake logind on a bus of its own, with a session to lock and a lid |
 | `harness.logs` | The check for Vulkan validation errors and panics, and Xwayland's display |
 | `harness.keys`, `harness.shell`, `harness.pixels`, `harness.process` | Input codes, taskbar geometry, capture comparison, stopping process groups |
@@ -74,7 +74,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/outputs/output_scale.py` | Headless fractional scaling: refused fractional-pixel scales, scaled layout and capture size, `wp_fractional_scale_v1` / `wl_surface.enter` traffic, a client buffer drawn 1:1, an X11 client's outputs, DPI, 1:1 drawing and pointer input, and the shell on a scaled output; `--scale` picks the scale (default 1.5) | Vulkan render node, Xwayland, `xprop`, Pillow, GTK 3 |
 | `tests/smoke/shell/battery.py` | Taskbar battery indicator at regular and compact heights against a fake UPower and power profile service on a private system bus: placement, charge and profile changes, removal | Vulkan render node, `dbus-broker-launch`, GI, Pillow |
 | `tests/smoke/shell/network.py` | Taskbar network, Wi-Fi, hotspot and Bluetooth indicators in every state, how their dots blink, login pages, the servers, interval and timeout of the internet check, and the separate controls for sound and for the rest, against a fake NetworkManager, BlueZ and UPower on a private system bus and a private PipeWire; runs in a network namespace that owns the servers' addresses | Vulkan render node, `unshare` with user namespaces, `ip`, PipeWire, WirePlumber, `pactl`, `dbus-broker-launch`, GI, Pillow |
-| `tests/smoke/shell/sound.py` | Volume and microphone indicators, volume and mute keys, volume slider, sound panel, server restart, against a private PipeWire with null devices | Vulkan render node, `dbus-broker-launch`, `pipewire`, `wireplumber`, `pipewire-pulse`, `pactl`, Pillow |
+| `tests/smoke/shell/sound.py` | Volume and microphone indicators, volume and mute keys, volume slider, sound panel, the lists of applications with their volume, server restart, against a private PipeWire with null devices | Vulkan render node, `dbus-broker-launch`, `pipewire`, `wireplumber`, `pipewire-pulse`, `pactl`, `pacat`, Pillow |
 | `tests/smoke/outputs/display_settings.py` | `floaters-display-settings` UI staging, layout drag, and apply flow | Vulkan render node, Pillow |
 | `tests/smoke/capture/screenshot.py` | Region/output capture, PNG and clipboard equality, popup preservation, open-file limit warning | Pillow, `wl-clipboard` |
 | `tests/smoke/session/secure_prompt.py` | `floaters-warden` secure mode, input isolation, and test prompt flow | Vulkan render node, Pillow |

@@ -17,7 +17,7 @@ use crate::{
     model::locale::Strings,
     ui::{icons, layout::BarDensity, squish::squished},
 };
-use audio::{AudioEvent, Device, Level};
+use audio::{AppStream, AudioEvent, Device, Level, StreamsEvent};
 use bluetooth::Bluetooth;
 use network::{Access, Hotspot, Medium, Network, Signal, Uplink};
 use std::{
@@ -89,12 +89,14 @@ pub(crate) enum Charge {
 }
 
 /// A change one of the status workers saw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StatusEvent {
     /// The battery changed, or `None` when there is none to show.
     Battery(Option<Battery>),
     /// A default sound device changed.
     Audio(AudioEvent),
+    /// The applications' streams on a default sound device changed.
+    Streams(StreamsEvent),
     /// The network changed, or `None` when nothing manages it.
     Network(Option<Network>),
     /// Bluetooth changed, or `None` when there is no hardware for it.
@@ -116,6 +118,17 @@ pub(crate) struct Status {
     /// The last volume request for the output and the microphone; older readings are stale.
     volume_serial: u64,
     microphone_serial: u64,
+    /// What applications play on the output and record from the microphone.
+    playing: Streams,
+    recording: Streams,
+}
+
+/// The applications' streams on one device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Streams {
+    shown: Vec<AppStream>,
+    /// The last request that changes them; older readings are stale.
+    serial: u64,
 }
 
 impl Status {
@@ -141,6 +154,15 @@ impl Status {
                 }
                 let changed = *shown != level;
                 *shown = level;
+                changed
+            }
+            StatusEvent::Streams(event) => {
+                let streams = self.streams_mut(event.device);
+                if event.serial < streams.serial {
+                    return false;
+                }
+                let changed = streams.shown != event.streams;
+                streams.shown = event.streams;
                 changed
             }
             StatusEvent::Network(network) => {
@@ -196,6 +218,63 @@ impl Status {
         if let Some(level) = shown {
             level.percent = percent.into();
             level.muted &= device == Device::Source || percent == 0;
+        }
+    }
+
+    const fn streams_mut(&mut self, device: Device) -> &mut Streams {
+        match device {
+            Device::Sink => &mut self.playing,
+            Device::Source => &mut self.recording,
+        }
+    }
+
+    /// The applications' streams on `device`, as shown.
+    pub(crate) fn streams(&self, device: Device) -> &[AppStream] {
+        match device {
+            Device::Sink => &self.playing.shown,
+            Device::Source => &self.recording.shown,
+        }
+    }
+
+    /// Shows the streams numbered `indices` on `device` at `percent` until a reading that includes
+    /// request `serial` arrives.
+    pub(crate) fn expect_app_volume(
+        &mut self,
+        device: Device,
+        indices: &[u32],
+        percent: u8,
+        serial: u64,
+    ) {
+        self.expect_streams(device, indices, serial, |level| {
+            level.percent = percent.into();
+            level.muted &= device == Device::Source || percent == 0;
+        });
+    }
+
+    /// [`Self::expect_app_volume`] for muting.
+    pub(crate) fn expect_app_muted(
+        &mut self,
+        device: Device,
+        indices: &[u32],
+        muted: bool,
+        serial: u64,
+    ) {
+        self.expect_streams(device, indices, serial, |level| level.muted = muted);
+    }
+
+    fn expect_streams(
+        &mut self,
+        device: Device,
+        indices: &[u32],
+        serial: u64,
+        change: impl Fn(&mut Level),
+    ) {
+        let streams = self.streams_mut(device);
+        streams.serial = serial;
+        for stream in &mut streams.shown {
+            if indices.contains(&stream.index) {
+                change(&mut stream.level);
+            }
         }
     }
 
@@ -986,6 +1065,40 @@ mod tests {
             adjusted: false,
         };
         assert!(status.apply(StatusEvent::Audio(gone)));
+    }
+
+    #[test]
+    fn an_applications_moving_slider_ignores_readings_from_before_it_moved() {
+        let reading = |levels: &[(u16, bool)], serial| {
+            let streams = (1..)
+                .zip(levels)
+                .map(|(index, &(percent, muted))| AppStream {
+                    index,
+                    level: Level { percent, muted },
+                    origin: audio::Origin::default(),
+                });
+            StatusEvent::Streams(StreamsEvent {
+                device: Device::Sink,
+                streams: streams.collect(),
+                serial,
+            })
+        };
+        let mut status = Status::default();
+        let levels = |status: &Status| -> Vec<(u16, bool)> {
+            let streams = status.streams(Device::Sink).iter();
+            streams
+                .map(|stream| (stream.level.percent, stream.level.muted))
+                .collect()
+        };
+        assert!(status.apply(reading(&[(40, true), (50, true)], 0)));
+        status.expect_app_volume(Device::Sink, &[1], 130, 2);
+        assert_eq!(levels(&status), [(130, false), (50, true)], "it unmutes");
+        assert!(!status.apply(reading(&[(90, false), (50, true)], 1)));
+        assert!(!status.apply(reading(&[(130, false), (50, true)], 2)));
+        status.expect_app_muted(Device::Sink, &[1, 2], true, 3);
+        assert_eq!(levels(&status), [(130, true), (50, true)]);
+        assert!(status.apply(reading(&[], 3)), "both ended");
+        assert_eq!(status.streams(Device::Source), []);
     }
 
     #[test]

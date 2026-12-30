@@ -6,8 +6,8 @@ directory, with a null output and a null microphone. Its WirePlumber has every h
 turned off, so nothing opens a real sound device, and the running desktop's server is never
 reached. It checks that the status area shows the devices, that the icons follow changes other
 programs make, that the volume keys and scrolling over the icons turn the devices up and down, that the mute keys work, that the volume slider comes and
-goes with changes, and that the sound panel's sliders and mute buttons work. Captures land in the
-artifacts directory.
+goes with changes, that the sound panel's sliders and mute buttons work, and that its lists of
+applications follow them and set their volume. Captures land in the artifacts directory.
 """
 import os
 from pathlib import Path
@@ -31,6 +31,7 @@ PADDING = 6
 ROW_PADDING = 6
 ROW = 40
 BUTTON = 28
+PANEL_WIDTH = 308
 # From the screen's right edge to the status area, past the clock and the show-desktop button.
 STATUS_END = 96
 
@@ -247,6 +248,131 @@ def check_panel(compositor, sound):
     print("sound panel: ok")
 
 
+def check_apps(compositor, sound):
+    """The arrow beside a slider lists the applications on that device, with volumes of their own."""
+    screen_width, screen_height = compositor.capture("Headless-1", "before-apps.png").size
+
+    def panel():
+        return popup(compositor, "floaters-sound")
+
+    def place():
+        x, y, _, _ = panel()
+        return x + MARGIN, y + MARGIN
+
+    def click_button(row, end=False):
+        """Clicks the first or last button of the panel's row numbered `row`."""
+        left, top = place()
+        x = left + PANEL_WIDTH - PADDING - BUTTON / 2 if end else left + PADDING + BUTTON / 2
+        compositor.click(x, top + ROW_PADDING + ROW * (row + 0.5))
+
+    def settled(rows):
+        """Waits until the panel has `rows` rows and stands still."""
+        height = rows * ROW + 2 * ROW_PADDING
+        compositor.wait_for(lambda: panel() and MARGIN < panel()[3] - height <= 2 * MARGIN, f"{rows} rows")
+        time.sleep(0.4)
+
+    def capture(name):
+        return compositor.capture("Headless-1", f"apps-{name}.png")
+
+    sound.pactl("load-module", "module-null-sink", "sink_name=other")
+    sound.pactl("set-default-sink", "out")
+    browser = [sound.stream("Browser", "firefox") for _ in range(2)]
+    player = sound.stream("Player", "player")
+    sound.stream("Elsewhere", "elsewhere", device="other")
+    compositor.wait_for(lambda: len(sound.streams("sink-input")) == 4, "four streams")
+
+    compositor.click(screen_width - 125, screen_height - 22)
+    compositor.wait_for(panel, "the panel opens")
+    settled(2)
+    capture("devices")
+    click_button(1, end=True)
+    time.sleep(0.4)
+    capture("nothing-records")
+    assert panel()[3] - 2 * ROW - 2 * ROW_PADDING <= 2 * MARGIN, "nothing records, so the arrow does nothing"
+
+    click_button(0, end=True)
+    settled(3)
+    capture("playing")
+
+    # Both of the browser's streams follow its slider, to 160 % at the end, and unmute.
+    def playing(name):
+        return [stream[1:] for stream in sound.streams("sink-input") if stream[0] == name]
+
+    click_button(1)
+    compositor.wait_for(lambda: playing("Browser") == [(100, True)] * 2, "the browser is muted")
+    assert playing("Player") == [(100, False)]
+    time.sleep(0.4)
+    capture("muted")
+    left, top = place()
+    row = top + ROW_PADDING + ROW * 1.5
+    start = left + PADDING + BUTTON + PADDING
+    compositor.test_input({"type": "motion", "x": start + 60, "y": row})
+    compositor.test_input({"type": "button", "code": 0x110, "pressed": True})
+    for step in range(40):
+        compositor.test_input({"type": "motion", "x": start + 60 + step * 2, "y": row})
+    compositor.test_input({"type": "motion", "x": left + PANEL_WIDTH, "y": row})
+    compositor.wait_for(lambda: playing("Browser") == [(160, False)] * 2, "dragged to the end")
+    time.sleep(0.3)
+    capture("loudest")
+    compositor.test_input({"type": "motion", "x": left, "y": row})
+    compositor.wait_for(lambda: playing("Browser") == [(0, False)] * 2, "dragged to the start")
+    compositor.test_input({"type": "button", "code": 0x110, "pressed": False})
+    assert playing("Elsewhere") == [(100, False)] and sound.volume("sink", "out") > 0
+    click_button(1)
+    compositor.wait_for(lambda: playing("Browser") == [(0, True)] * 2, "muted again")
+    click_button(1)
+    compositor.wait_for(lambda: playing("Browser") == [(0, False)] * 2, "and not")
+
+    # Its name shows above the icon.
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    compositor.test_input({"type": "motion", "x": left + PADDING + BUTTON / 2, "y": row + ROW})
+    tooltip = compositor.wait_for(lambda: popup(compositor, "floaters-tooltip"), "the tooltip")
+    assert tooltip[1] + tooltip[3] <= row + ROW - BUTTON / 2, "it is above the icon"
+    time.sleep(0.3)
+    capture("tooltip")
+    compositor.test_input({"type": "motion", "x": left + 150, "y": row + ROW})
+    compositor.wait_for(lambda: popup(compositor, "floaters-tooltip") is None, "the tooltip leaves")
+
+    # Applications come and go while they are listed.
+    more = [sound.stream(f"Song {index}", f"song{index}") for index in range(7)]
+    settled(7.5)
+    capture("many")
+    for process in (*browser, player, *more):
+        process.terminate()
+    settled(2)
+    capture("none-left")
+
+    recorder = sound.stream("Recorder", "recorder", record=True)
+    compositor.wait_for(lambda: len(sound.streams("source-output")) == 1, "the recorder")
+    click_button(0)
+    settled(2)
+    capture("back")
+    click_button(1, end=True)
+    settled(2)
+    capture("recording")
+    click_button(1)
+    compositor.wait_for(lambda: sound.streams("source-output") == [("Recorder", 100, True)], "the recorder is muted")
+    compositor.click(start + 60, place()[1] + ROW_PADDING + ROW * 1.5)
+    compositor.wait_for(lambda: 20 < sound.streams("source-output")[0][1] < 80, "the recorder is turned down")
+    assert sound.streams("source-output")[0][2], "it stays muted"
+
+    # Escape goes back first, and the arrow keeps the keyboard.
+    compositor.key(KEY_ESC)
+    time.sleep(0.5)
+    assert panel(), "Escape returns to the devices"
+    capture("escape")
+    compositor.key(KEY_ENTER)
+    time.sleep(0.5)
+    capture("keyboard")
+    compositor.key(KEY_ENTER)
+    time.sleep(0.5)
+    compositor.key(KEY_ESC)
+    compositor.wait_for(lambda: panel() is None, "Escape closes the panel")
+    recorder.terminate()
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    print("applications: ok")
+
+
 def check_keyboard(compositor, sound):
     """Super+T reaches the status area, and the panel's first slider takes the arrow keys."""
     sound.pactl("set-sink-volume", "out", "50%")
@@ -358,6 +484,7 @@ def run(binaries, artifacts):
         check_slider(compositor, sound)
         check_scrolling(compositor, sound)
         check_panel(compositor, sound)
+        check_apps(compositor, sound)
         check_keyboard(compositor, sound)
         check_mute_keys(compositor, sound)
 

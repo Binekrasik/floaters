@@ -177,6 +177,18 @@ impl Shell {
             (SurfaceRole::Sound(_), A11yTarget::SoundSlider(device), action) => {
                 self.sound_slider_a11y(device, action, cx);
             }
+            (SurfaceRole::Sound(_), A11yTarget::SoundApps(device), A11yAction::Click) => {
+                self.show_sound_apps(device, false, cx);
+            }
+            (SurfaceRole::Sound(_), A11yTarget::SoundBack, A11yAction::Click) => {
+                self.leave_sound_apps(false, cx);
+            }
+            (SurfaceRole::Sound(_), A11yTarget::SoundAppMute(device, app), A11yAction::Click) => {
+                self.toggle_app_mute(device, &app, cx);
+            }
+            (SurfaceRole::Sound(_), A11yTarget::SoundAppSlider(device, app), action) => {
+                self.sound_app_slider_a11y(device, &app, action, cx);
+            }
             (SurfaceRole::Taskbar(display), A11yTarget::TrayItem(address), A11yAction::Click) => {
                 self.tray_a11y(display, &address, PointerButton::Left, cx);
             }

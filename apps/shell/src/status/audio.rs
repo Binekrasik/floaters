@@ -1,8 +1,9 @@
-//! The default output and microphone, through the `PulseAudio` protocol on a thread of their own.
+//! The default output and microphone and the applications' streams on them, through the `PulseAudio`
+//! protocol on a thread of their own.
 //!
 //! `PipeWire` serves the same protocol, so one client covers both servers. The thread subscribes
 //! to the server's changes, reads a default device again whenever it or the choice of default
-//! changes, and reports what it read. Only changes are reported, each with the serial of the last
+//! changes, reads the streams again whenever one of them does, and reports what it read. Only changes are reported, each with the serial of the last
 //! request it includes, so the shell can ignore readings older than what it asked for. Without a
 //! server both devices read as `None`, and the thread connects again every [`RETRY`].
 //!
@@ -10,6 +11,10 @@
 //! and writes a byte to a socket in the `libpulse` main loop, so it never blocks and the thread
 //! picks the request up at once. `libpulse` callbacks only record answers in [`Answers`]; the
 //! loop in [`Worker::follow`] acts on them between iterations.
+mod streams;
+
+pub(crate) use streams::{AppStream, LOUDEST_APP, Origin, StreamsEvent};
+
 use super::StatusEvent;
 use libpulse_binding::{
     callbacks::ListResult,
@@ -35,6 +40,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use streams::Stream;
 
 /// How often the thread looks for the service stopping.
 const STOP_POLL: Duration = Duration::from_millis(250);
@@ -78,7 +84,7 @@ pub(crate) struct AudioEvent {
 }
 
 /// What the shell asks of the audio server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AudioRequest {
     /// Moves `device` one [`STEP`], up to 100 %. Turning the output up also unmutes it; the
     /// microphone stays muted until it is asked to record.
@@ -88,6 +94,19 @@ pub(crate) enum AudioRequest {
     SetVolume { device: Device, percent: u8 },
     /// Mutes or unmutes a device.
     ToggleMute(Device),
+    /// Sets the `streams` of an application on `device` to `percent`, from 0 to [`LOUDEST_APP`].
+    /// Any volume but 0 unmutes streams that play; those that record stay muted.
+    SetAppVolume {
+        device: Device,
+        streams: Vec<u32>,
+        percent: u8,
+    },
+    /// Mutes or unmutes the `streams` of an application on `device`.
+    SetAppMuted {
+        device: Device,
+        streams: Vec<u32>,
+        muted: bool,
+    },
 }
 
 /// The shell's end of the request queue.
@@ -168,6 +187,8 @@ pub(crate) fn run(send: impl Fn(StatusEvent), inbox: &AudioInbox, stop: &AtomicB
 /// A device as the server described it.
 #[derive(Clone, Debug, PartialEq)]
 struct Endpoint {
+    /// The server's number for the device, which its streams refer to.
+    index: u32,
     name: String,
     volume: ChannelVolumes,
     muted: bool,
@@ -176,6 +197,7 @@ struct Endpoint {
 impl Endpoint {
     fn of_sink(info: &SinkInfo<'_>) -> Option<Self> {
         Some(Self {
+            index: info.index,
             name: info.name.as_ref()?.to_string(),
             volume: info.volume,
             muted: info.mute,
@@ -189,6 +211,7 @@ impl Endpoint {
             return None;
         }
         Some(Self {
+            index: info.index,
             name: info.name.as_ref()?.to_string(),
             volume: info.volume,
             muted: info.mute,
@@ -210,9 +233,9 @@ fn percent_of(volume: Volume) -> u16 {
     u16::try_from(percent).unwrap_or(u16::MAX)
 }
 
-/// The volume that reads as `percent`.
+/// The volume that reads as `percent`; above 100 the server amplifies.
 fn volume_of(percent: u8) -> Volume {
-    let volume = u64::from(Volume::NORMAL.0) * u64::from(percent.min(100)) / 100;
+    let volume = u64::from(Volume::NORMAL.0) * u64::from(percent) / 100;
     Volume(u32::try_from(volume).unwrap_or(Volume::NORMAL.0))
 }
 
@@ -293,6 +316,10 @@ struct Answers {
     defaults: Answer<Defaults>,
     sink: Answer<Option<Endpoint>>,
     source: Answer<Option<Endpoint>>,
+    /// The streams that play on any output.
+    playing: Answer<Vec<Stream>>,
+    /// The streams that record from any source.
+    recording: Answer<Vec<Stream>>,
 }
 
 impl Answers {
@@ -300,6 +327,13 @@ impl Answers {
         match device {
             Device::Sink => &mut self.sink,
             Device::Source => &mut self.source,
+        }
+    }
+
+    fn streams(&mut self, device: Device) -> &mut Answer<Vec<Stream>> {
+        match device {
+            Device::Sink => &mut self.playing,
+            Device::Source => &mut self.recording,
         }
     }
 }
@@ -318,6 +352,10 @@ struct Tracked {
     stepped: bool,
     /// The last reading sent to the shell, or `None` before the first.
     reported: Option<AudioEvent>,
+    /// The streams on every device of this kind, not only the default one.
+    streams: Vec<Stream>,
+    /// The last streams sent to the shell, or `None` before the first.
+    reported_streams: Option<StreamsEvent>,
 }
 
 struct Worker<'a, S> {
@@ -381,7 +419,7 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         Ok(())
     }
 
-    /// Forgets both devices after the connection ended.
+    /// Forgets both devices and their streams after the connection ended.
     fn disconnected(&mut self) {
         while self.inbox.queue.try_recv().is_ok() {
             self.handled += 1;
@@ -389,6 +427,7 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         for device in [Device::Sink, Device::Source] {
             self.tracked(device).name = None;
             self.adopt(device, None);
+            self.adopt_streams(device, Vec::new());
         }
     }
 
@@ -414,6 +453,12 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         }
         if let Some(endpoint) = source {
             self.adopt(Device::Source, endpoint);
+        }
+        for device in [Device::Sink, Device::Source] {
+            let streams = answers.borrow_mut().streams(device).reply.take();
+            if let Some(streams) = streams {
+                self.adopt_streams(device, streams);
+            }
         }
         if let Some(defaults) = defaults {
             for (device, name) in [
@@ -446,6 +491,9 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
             .since
             .is_none_or(|since| now.saturating_duration_since(since) >= SETTLE);
         let level = endpoint.as_ref().map(Endpoint::level);
+        let index = |endpoint: &Option<Endpoint>| endpoint.as_ref().map(|it| it.index);
+        // A device that was plugged in again keeps its name and gets another number.
+        let renumbered = index(&tracked.endpoint) != index(&endpoint);
         tracked.endpoint = endpoint;
         let last = tracked.reported;
         let moved = last.is_none_or(|last| last.level != level);
@@ -459,6 +507,36 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         if moved || stepped || last.is_none_or(|last| last.serial != serial) {
             tracked.reported = Some(reading);
             (self.send)(StatusEvent::Audio(reading));
+        }
+        if renumbered {
+            self.report_streams(device);
+        }
+    }
+
+    /// Makes `streams` the current reading of everything on devices of `device`'s kind.
+    fn adopt_streams(&mut self, device: Device, streams: Vec<Stream>) {
+        self.tracked(device).streams = streams;
+        self.report_streams(device);
+    }
+
+    /// Reports the streams on the default device if they say anything new.
+    fn report_streams(&mut self, device: Device) {
+        let serial = self.handled;
+        let tracked = self.tracked(device);
+        let default = tracked.endpoint.as_ref().map(|endpoint| endpoint.index);
+        let reading = StreamsEvent {
+            device,
+            streams: tracked
+                .streams
+                .iter()
+                .filter(|stream| Some(stream.device) == default)
+                .map(Stream::reading)
+                .collect(),
+            serial,
+        };
+        if tracked.reported_streams.as_ref() != Some(&reading) {
+            tracked.reported_streams = Some(reading.clone());
+            (self.send)(StatusEvent::Streams(reading));
         }
     }
 
@@ -503,6 +581,28 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
                 }
             });
         }
+        if answers.borrow_mut().playing.take_question() {
+            let answers = Rc::clone(answers);
+            let mut found = Vec::new();
+            introspector.get_sink_input_info_list(move |result| match result {
+                ListResult::Item(info) => streams::collect(&mut found, Stream::playing(info)),
+                ListResult::End | ListResult::Error => {
+                    let found = std::mem::take(&mut found);
+                    answers.borrow_mut().playing.answer(found);
+                }
+            });
+        }
+        if answers.borrow_mut().recording.take_question() {
+            let answers = Rc::clone(answers);
+            let mut found = Vec::new();
+            introspector.get_source_output_info_list(move |result| match result {
+                ListResult::Item(info) => streams::collect(&mut found, Stream::recording(info)),
+                ListResult::End | ListResult::Error => {
+                    let found = std::mem::take(&mut found);
+                    answers.borrow_mut().recording.answer(found);
+                }
+            });
+        }
     }
 
     fn handle(&mut self, request: AudioRequest, context: &Context, answers: &SharedAnswers) {
@@ -543,6 +643,33 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
                     self.set_muted(device, !muted, context, answers);
                 }
             }
+            AudioRequest::SetAppVolume {
+                device,
+                streams,
+                percent,
+            } => {
+                let unmutes = device == Device::Sink && percent > 0;
+                self.change_streams(device, &streams, context, answers, |stream| {
+                    let scaled = stream.volume.scale(volume_of(percent.min(LOUDEST_APP)));
+                    StreamChange {
+                        volume: scaled.is_some(),
+                        muted: unmutes && std::mem::take(&mut stream.muted),
+                    }
+                });
+            }
+            AudioRequest::SetAppMuted {
+                device,
+                streams,
+                muted,
+            } => {
+                self.change_streams(device, &streams, context, answers, |stream| {
+                    stream.muted = muted;
+                    StreamChange {
+                        volume: false,
+                        muted: true,
+                    }
+                });
+            }
         }
     }
 
@@ -559,7 +686,8 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
         let Some(endpoint) = &mut self.tracked(device).endpoint else {
             return;
         };
-        if endpoint.volume.scale(volume_of(percent)).is_none() {
+        let target = volume_of(percent.min(100));
+        if endpoint.volume.scale(target).is_none() {
             return;
         }
         let done = Some(begin_change(device, answers));
@@ -596,6 +724,56 @@ impl<S: Fn(StatusEvent)> Worker<'_, S> {
             }
         }
     }
+
+    /// Applies `change` to the readings of the streams numbered `indices` and sends the server
+    /// what it changed. Streams that ended meanwhile are left out.
+    fn change_streams(
+        &mut self,
+        device: Device,
+        indices: &[u32],
+        context: &Context,
+        answers: &SharedAnswers,
+        change: impl Fn(&mut Stream) -> StreamChange,
+    ) {
+        // The shell waits for a reading with this request's serial, even if it changes nothing.
+        answers.borrow_mut().streams(device).stale = true;
+        let mut introspector = context.introspect();
+        let streams = &mut self.tracked(device).streams;
+        for stream in streams
+            .iter_mut()
+            .filter(|stream| indices.contains(&stream.index))
+        {
+            let changed = change(stream);
+            if changed.volume {
+                let done = Some(begin_stream_change(device, answers));
+                match device {
+                    Device::Sink => {
+                        introspector.set_sink_input_volume(stream.index, &stream.volume, done);
+                    }
+                    Device::Source => {
+                        introspector.set_source_output_volume(stream.index, &stream.volume, done);
+                    }
+                }
+            }
+            if changed.muted {
+                let done = Some(begin_stream_change(device, answers));
+                match device {
+                    Device::Sink => {
+                        introspector.set_sink_input_mute(stream.index, stream.muted, done);
+                    }
+                    Device::Source => {
+                        introspector.set_source_output_mute(stream.index, stream.muted, done);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which parts of a stream's reading to send to the server.
+struct StreamChange {
+    volume: bool,
+    muted: bool,
 }
 
 /// The server's or `libpulse`'s words for `error`.
@@ -612,6 +790,13 @@ fn begin_change(device: Device, answers: &SharedAnswers) -> Box<dyn FnMut(bool)>
     Box::new(move |_| answers.borrow_mut().device(device).confirm())
 }
 
+/// [`begin_change`] for the streams on devices of `device`'s kind.
+fn begin_stream_change(device: Device, answers: &SharedAnswers) -> Box<dyn FnMut(bool)> {
+    answers.borrow_mut().streams(device).changing += 1;
+    let answers = Rc::clone(answers);
+    Box::new(move |_| answers.borrow_mut().streams(device).confirm())
+}
+
 /// Marks what changes as stale from now on, and everything once to begin with.
 fn subscribe(context: &mut Context, answers: &SharedAnswers) {
     let changed = Rc::clone(answers);
@@ -620,15 +805,24 @@ fn subscribe(context: &mut Context, answers: &SharedAnswers) {
         match facility {
             Some(Facility::Sink) => answers.sink.stale = true,
             Some(Facility::Source) => answers.source.stale = true,
+            Some(Facility::SinkInput) => answers.playing.stale = true,
+            Some(Facility::SourceOutput) => answers.recording.stale = true,
             Some(Facility::Server) => answers.defaults.stale = true,
             _ => {}
         }
     })));
     context.subscribe(
-        InterestMaskSet::SINK | InterestMaskSet::SOURCE | InterestMaskSet::SERVER,
+        InterestMaskSet::SINK
+            | InterestMaskSet::SOURCE
+            | InterestMaskSet::SINK_INPUT
+            | InterestMaskSet::SOURCE_OUTPUT
+            | InterestMaskSet::SERVER,
         |_| {},
     );
-    answers.borrow_mut().defaults.stale = true;
+    let mut answers = answers.borrow_mut();
+    answers.defaults.stale = true;
+    answers.playing.stale = true;
+    answers.recording.stale = true;
 }
 
 #[cfg(test)]
@@ -639,6 +833,7 @@ mod tests {
         let mut volume = ChannelVolumes::default();
         volume.set(2, volume_of(percent));
         Endpoint {
+            index: name.bytes().next().unwrap_or_default().into(),
             name: name.to_owned(),
             volume,
             muted,
@@ -647,7 +842,7 @@ mod tests {
 
     #[test]
     fn percentages_survive_the_trip_to_server_units_and_back() {
-        for percent in 0..=100 {
+        for percent in 0..=LOUDEST_APP {
             assert_eq!(percent_of(volume_of(percent)), u16::from(percent));
         }
         assert_eq!(percent_of(Volume(Volume::NORMAL.0 / 2 * 3)), 150);
@@ -703,10 +898,15 @@ mod tests {
     #[test]
     fn readings_tell_an_adjustment_from_another_device() {
         let sent = RefCell::new(Vec::new());
+        let audio_only = |event| {
+            if let StatusEvent::Audio(event) = event {
+                sent.borrow_mut().push(event);
+            }
+        };
         let (_requests, inbox) = channel().expect("a socket pair");
         let stop = AtomicBool::new(false);
         let mut worker = Worker {
-            send: |event| sent.borrow_mut().push(event),
+            send: audio_only,
             inbox: &inbox,
             stop: &stop,
             sink: Tracked::default(),
@@ -731,16 +931,13 @@ mod tests {
         let readings: Vec<_> = sent
             .borrow()
             .iter()
-            .map(|event| match event {
-                StatusEvent::Audio(event) => (
+            .map(|event| {
+                (
                     event.device,
                     event.level.map(|level| (level.percent, level.muted)),
                     event.serial,
                     event.adjusted,
-                ),
-                StatusEvent::Battery(_) | StatusEvent::Network(_) | StatusEvent::Bluetooth(_) => {
-                    panic!("the worker reports sound only")
-                }
+                )
             })
             .collect();
         assert_eq!(
@@ -756,6 +953,57 @@ mod tests {
                 (Device::Sink, Some((60, true)), 1, true),
                 (Device::Sink, None, 1, false),
                 (Device::Source, None, 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn streams_are_reported_for_the_default_device_only() {
+        let sent = RefCell::new(Vec::new());
+        let streams_only = |event| {
+            if let StatusEvent::Streams(event) = event {
+                sent.borrow_mut().push((
+                    event.device,
+                    event
+                        .streams
+                        .iter()
+                        .map(|stream| (stream.index, stream.level.percent))
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        };
+        let (_requests, inbox) = channel().expect("a socket pair");
+        let stop = AtomicBool::new(false);
+        let mut worker = Worker {
+            send: streams_only,
+            inbox: &inbox,
+            stop: &stop,
+            sink: Tracked::default(),
+            source: Tracked::default(),
+            handled: 0,
+        };
+        let stream = |index, device: u8, percent| Stream {
+            index,
+            device: device.into(),
+            volume: endpoint("any", percent, false).volume,
+            muted: false,
+            origin: Origin::default(),
+        };
+        let playing = vec![stream(1, b'a', 130), stream(2, b'b', 40)];
+        worker.adopt_streams(Device::Sink, playing.clone());
+        worker.adopt(Device::Sink, Some(endpoint("a", 40, false)));
+        worker.adopt(Device::Sink, Some(endpoint("a", 45, false)));
+        worker.adopt_streams(Device::Sink, playing);
+        worker.adopt(Device::Sink, Some(endpoint("b", 45, false)));
+        worker.disconnected();
+        assert_eq!(
+            *sent.borrow(),
+            [
+                (Device::Sink, vec![]),
+                (Device::Sink, vec![(1, 130)]),
+                (Device::Sink, vec![(2, 40)]),
+                (Device::Sink, vec![]),
+                (Device::Source, vec![]),
             ]
         );
     }

@@ -1,4 +1,5 @@
 """A sound server of a test's own, with one null device each way."""
+import json
 import os
 from pathlib import Path
 import re
@@ -6,7 +7,7 @@ import signal
 import subprocess
 import time
 
-PROGRAMS = ("pipewire", "wireplumber", "pipewire-pulse", "pactl")
+PROGRAMS = ("pipewire", "wireplumber", "pipewire-pulse", "pactl", "pacat")
 NO_HARDWARE = """
 wireplumber.profiles = {
   main = {
@@ -61,6 +62,30 @@ class Sound:
 
     def muted(self, kind, name):
         return "yes" in self.pactl(f"get-{kind}-mute", name)
+
+    def stream(self, name, binary, record=False, device=None):
+        """An application called `name` that plays silence or records, until its process ends."""
+        command = ["pacat", "--record" if record else "--playback", "--raw", f"--client-name={name}",
+                   f"--property=application.name={name}", f"--property=application.process.binary={binary}"]
+        if device:
+            command.append(f"--device={device}")
+        command.append("/dev/null" if record else "/dev/zero")
+        process = subprocess.Popen(command, env=self.env, start_new_session=True)
+        self.processes.append(process)
+        return process
+
+    def streams(self, kind):
+        """The volume in percent and whether it is muted for each `sink-input` or `source-output`, as a sorted list
+        of (application, percent, muted)."""
+        listed = json.loads(self.pactl("--format=json", "list", f"{kind}s"))
+        return sorted(
+            (
+                stream["properties"].get("application.name", ""),
+                max(int(channel["value_percent"].rstrip("%")) for channel in stream["volume"].values()),
+                stream["mute"],
+            )
+            for stream in listed
+        )
 
     def close(self):
         for process in reversed(self.processes):

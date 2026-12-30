@@ -1,15 +1,22 @@
 //! The two sound popups above the status area: a volume slider for one device, which appears when
-//! the output's volume changes or the wheel turns the microphone, and a panel with a slider and a mute button for each default device.
+//! the output's volume changes or the wheel turns the microphone, and a panel with a slider and a
+//! mute button for each default device. An arrow beside a slider turns the panel's page to the
+//! applications on that device, each with a slider and a mute button of its own.
 //!
 //! One popup is open at a time, so opening either closes the other. The volume slider takes no
 //! keyboard focus and leaves [`VOLUME_SHOWN`] after the last change, unless the pointer is over
 //! it. The panel behaves like a menu: it takes the keyboard and closes on `Escape` or a click
 //! elsewhere. Both show the levels in [`crate::status::Status`], which a moving slider updates
 //! at once, before the audio server answers.
+mod apps;
+mod view;
+
+pub(crate) use view::APP_ICON;
+
 use crate::{
     app::{Shell, SurfaceRole},
     model::locale::Strings,
-    popup::{popup_layer_spec, rounded_rect_region},
+    popup::{TOOLTIP_DELAY, popup_layer_spec, rounded_rect_region},
     runtime::{
         DisplayId, InputRegionUpdate, LayerKeyboard, PaintOutput, ShellContext, SurfaceId,
         TimerAction, TimerId,
@@ -18,7 +25,7 @@ use crate::{
     },
     status::{
         self,
-        audio::{AudioEvent, AudioRequest, Device, Level},
+        audio::{AudioEvent, AudioRequest, Device, LOUDEST_APP, Level},
     },
     ui::{
         a11y::{self, A11yTarget, BuiltTree, TreeBuilder},
@@ -28,24 +35,21 @@ use crate::{
         widget_host::WidgetHost,
     },
 };
-use accesskit::{Action, Role};
-use std::time::{Duration, Instant};
+use accesskit::{Action, Node, Role};
+use apps::App;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use thornyui::{
-    Bounds, Icon, Rect, Scene, TextAlign, TextSystem, Theme,
-    anim::{Curve, Easing, Transition},
-    controls::{Levels, Tone, button_surface},
-    geometry::coordinate,
-    rgba,
-    theme::{CONTROL_RADIUS, PANEL_RADIUS, Transparency},
+    Bounds, Rect, Scene, TextSystem,
+    theme::{PANEL_RADIUS, Transparency},
 };
 use thornyui_widgets::{
-    Element, Event, EventCx, Key, LayoutCx, PaintCx, PointerButton, ScrollSource, ScrollUnit, Size,
-    Status, Widget, WidgetExt,
-    widgets::{
-        Align, Insets, Layer, Placement, SLIDER_PUSH_TIME, SLIDER_REACH, SliderEnd, container,
-        hstack, layers, slider, text, vstack,
-    },
+    ScrollSource, ScrollUnit,
+    widgets::{SLIDER_PUSH_TIME, SLIDER_REACH, SliderEnd},
 };
+use view::{AppPage, DevicePage, Frame, Traces, panel_size, rows, view};
 
 /// Namespace of the volume slider. The compositor slides it in as it does window previews.
 const VOLUME_NAMESPACE: &str = "floaters-volume";
@@ -57,7 +61,7 @@ const VOLUME_SHOWN: Duration = Duration::from_millis(1500);
 /// it from centring above its icon, and from gliding between the two icons.
 const VOLUME_WIDTH: u32 = 220;
 /// Width of the panel at the default text size.
-const PANEL_WIDTH: u32 = 280;
+const PANEL_WIDTH: u32 = 308;
 /// Space between a popup's edge and what it shows, and between the icon, the slider, the percentage
 /// and the next row.
 const SPACE: u32 = 12;
@@ -65,8 +69,6 @@ const SPACE: u32 = 12;
 const ROW_PADDING: u32 = SPACE - SLIDER_REACH;
 /// How far a mute button reaches past its icon, into the space around it.
 const BUTTON_REACH: u32 = 6;
-/// Side of the sound popup's icon, matching the regular taskbar's status icons.
-const ICON: f32 = 16.0;
 /// How far assistive technology moves a slider at a time, in percent.
 const A11Y_STEP: u8 = 2;
 /// How far a touchpad scrolls per volume step, in logical pixels: what one wheel notch sends.
@@ -84,10 +86,17 @@ const KEY_REPEATS_WITHIN: Duration = Duration::from_millis(550);
 const SLIDE_IN: Duration = Duration::from_millis(160);
 
 /// What the widgets send.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SoundMessage {
     Volume(Device, u8),
     ToggleMute(Device),
+    /// Lists the applications on a device.
+    ShowApps(Device),
+    /// Returns from them to the devices.
+    Back,
+    /// Sets the volume of the application with this key.
+    AppVolume(Device, String, u8),
+    ToggleAppMute(Device, String),
 }
 
 /// Which popup is open.
@@ -95,22 +104,36 @@ pub(crate) enum SoundMessage {
 pub(super) enum Kind {
     /// One device's slider, shown because its volume changed.
     Volume(Device),
-    /// Both devices with their mute buttons.
+    /// The panel with both devices and their mute buttons.
     Panel,
+    /// The panel with the applications on one device.
+    Apps(Device),
 }
 
 impl Kind {
     const fn namespace(self) -> &'static str {
         match self {
             Self::Volume(_) => VOLUME_NAMESPACE,
-            Self::Panel => PANEL_NAMESPACE,
+            Self::Panel | Self::Apps(_) => PANEL_NAMESPACE,
+        }
+    }
+
+    const fn is_panel(self) -> bool {
+        matches!(self, Self::Panel | Self::Apps(_))
+    }
+
+    /// The device whose applications show.
+    const fn apps_device(self) -> Option<Device> {
+        match self {
+            Self::Apps(device) => Some(device),
+            Self::Volume(_) | Self::Panel => None,
         }
     }
 
     const fn width(self) -> u32 {
         match self {
             Self::Volume(_) => VOLUME_WIDTH,
-            Self::Panel => PANEL_WIDTH,
+            Self::Panel | Self::Apps(_) => PANEL_WIDTH,
         }
     }
 }
@@ -148,22 +171,37 @@ impl Previous {
     }
 }
 
+/// The panel's page turning between the devices and the applications on one of them, for as long as
+/// the popup's [`PanelMotion`] runs.
+#[derive(Clone, Copy)]
+struct PageTurn {
+    /// The device whose applications come or go.
+    device: Device,
+    /// How far the applications had come in when the turn began, from 0 to 1.
+    from: f32,
+}
+
 struct SoundPopup {
     id: u64,
     kind: Kind,
     previous: Previous,
+    /// The levels of the listed applications from when they first showed, by their keys.
+    previous_apps: HashMap<String, u16>,
     display: DisplayId,
     surface: SurfaceId,
     placement: PopupSurface,
-    /// The volume slider's running glide to another device's icon. Meanwhile `placement` covers
-    /// its old and new places.
+    /// The volume slider's running glide to another device's icon, or the panel's to the size of
+    /// its other page. Meanwhile `placement` covers the old and new places.
     motion: Option<PanelMotion>,
+    turn: Option<PageTurn>,
     shaped: bool,
     host: WidgetHost<SoundMessage>,
     /// The surface's size and scale in the last frame.
     size: (u32, u32),
     scale: f32,
     pointer_inside: bool,
+    /// The application whose icon is under the pointer.
+    hovered_app: Option<String>,
     /// The element the next frame gives the keyboard to.
     focus: Option<&'static str>,
 }
@@ -174,6 +212,30 @@ impl SoundPopup {
         let target = self.placement.panel;
         self.motion
             .map_or(target, |motion| motion.panel_at(target, now))
+    }
+
+    /// How far the applications have come in over the devices at `now`, from 0 to 1.
+    fn turned(&self, now: Instant) -> f32 {
+        let target = f32::from(u8::from(self.kind.apps_device().is_some()));
+        match (self.motion, self.turn) {
+            (Some(motion), Some(turn)) => turn.from + (target - turn.from) * motion.progress(now),
+            _ => target,
+        }
+    }
+
+    /// The device whose applications show, also on their way out.
+    fn apps_device(&self) -> Option<Device> {
+        let leaving = self.turn.map(|turn| turn.device);
+        self.kind.apps_device().or(leaving)
+    }
+
+    /// Remembers the levels of `apps` that haven't been listed since the page was opened.
+    fn remember_apps(&mut self, apps: &[App]) {
+        for app in apps {
+            self.previous_apps
+                .entry(app.key.clone())
+                .or_insert(app.level.percent);
+        }
     }
 }
 
@@ -362,7 +424,7 @@ impl SoundState {
     pub(crate) fn panel_display(&self) -> Option<DisplayId> {
         self.popup
             .as_ref()
-            .filter(|popup| popup.kind == Kind::Panel)
+            .filter(|popup| popup.kind.is_panel())
             .map(|popup| popup.display)
     }
 
@@ -379,248 +441,6 @@ impl SoundState {
     fn with_id(&mut self, id: u64) -> Option<&mut SoundPopup> {
         self.popup.as_mut().filter(|popup| popup.id == id)
     }
-}
-
-/// The devices `kind` shows, with their levels.
-fn rows(kind: Kind, status: &status::Status) -> Vec<(Device, Level)> {
-    [Device::Sink, Device::Source]
-        .into_iter()
-        .filter(|&device| kind == Kind::Panel || kind == Kind::Volume(device))
-        .filter_map(|device| Some((device, status.level(device)?)))
-        .collect()
-}
-
-/// The size of `kind`'s popup with `rows` rows.
-fn panel_size(kind: Kind, theme: &Theme, rows: usize) -> (u32, u32) {
-    let rows = u32::try_from(rows).unwrap_or(1).max(1);
-    (
-        theme.scaled_width(kind.width()),
-        rows * (theme.compact_control_height() + 2 * SLIDER_REACH) + 2 * ROW_PADDING,
-    )
-}
-
-const fn button_name(device: Device) -> &'static str {
-    match device {
-        Device::Sink => "sound-mute-output",
-        Device::Source => "sound-mute-microphone",
-    }
-}
-
-const fn slider_name(device: Device) -> &'static str {
-    match device {
-        Device::Sink => "sound-output",
-        Device::Source => "sound-microphone",
-    }
-}
-
-/// What a device's button does now.
-fn button_label(strings: &Strings, device: Device, muted: bool) -> &str {
-    match (device, muted) {
-        (Device::Sink, false) => &strings.mute_output,
-        (Device::Sink, true) => &strings.unmute_output,
-        (Device::Source, false) => &strings.mute_microphone,
-        (Device::Source, true) => &strings.unmute_microphone,
-    }
-}
-
-/// A grid-fitted symbol in a square as tall as a slider's track, optionally acting as a plain mute
-/// button that takes presses as far above and below as the slider does.
-struct SymbolControl {
-    icon: Icon,
-    on_press: Option<SoundMessage>,
-}
-
-impl SymbolControl {
-    const fn new(icon: Icon) -> Self {
-        Self {
-            icon,
-            on_press: None,
-        }
-    }
-
-    const fn on_press(mut self, message: SoundMessage) -> Self {
-        self.on_press = Some(message);
-        self
-    }
-}
-
-impl Widget<SoundMessage> for SymbolControl {
-    fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
-        let side = cx.theme().compact_control_height();
-        Size::new(
-            coordinate(side).min(available.width),
-            coordinate(side + 2 * SLIDER_REACH),
-        )
-    }
-
-    fn paint(&self, cx: &mut PaintCx<'_>) {
-        let bounds = cx.bounds();
-        if self.on_press.is_some() {
-            const FADE: Transition =
-                Transition::timed(Duration::from_millis(150), Easing::Out(Curve::Expo));
-            let state = cx.control_state();
-            let lit = state.hovered || state.focused;
-            let levels = Levels {
-                hover: cx.animate("hover", f32::from(u8::from(lit)), &FADE),
-                press: cx.animate("press", f32::from(u8::from(state.selected)), &FADE),
-            };
-            let theme = cx.theme();
-            button_surface(
-                cx.scene(),
-                bounds.inset(0.0, coordinate(SLIDER_REACH)),
-                theme,
-                Tone::Plain,
-                coordinate(CONTROL_RADIUS),
-                levels,
-                true,
-            );
-        }
-        let color = cx.theme().text_primary;
-        let scene = cx.scene();
-        let physical = crate::ui::stroke::physical_side(ICON, scene.scale());
-        if let Some(mask) = crate::ui::symbol::icon(self.icon, physical) {
-            crate::ui::stroke::draw(
-                scene,
-                &mask,
-                bounds.x + bounds.width / 2.0,
-                bounds.y + bounds.height / 2.0,
-                color,
-            );
-        }
-    }
-
-    fn event(&mut self, cx: &mut EventCx<'_, SoundMessage>, event: &Event) -> Status {
-        let Some(message) = self.on_press else {
-            return Status::Ignored;
-        };
-        match event {
-            Event::PointerPressed {
-                button: PointerButton::Left,
-                ..
-            } => {
-                cx.request_paint();
-                Status::Handled
-            }
-            Event::PointerReleased {
-                x,
-                y,
-                button: PointerButton::Left,
-            } => {
-                if cx.bounds().contains(*x, *y) {
-                    cx.emit(message);
-                }
-                cx.request_paint();
-                Status::Handled
-            }
-            Event::Key(key)
-                if key.pressed
-                    && !key.repeat
-                    && !key.modifiers.command()
-                    && matches!(key.key, Key::Enter | Key::Space) =>
-            {
-                cx.emit(message);
-                Status::Handled
-            }
-            _ => Status::Ignored,
-        }
-    }
-
-    fn interactive(&self) -> bool {
-        self.on_press.is_some()
-    }
-
-    fn focusable(&self) -> bool {
-        self.on_press.is_some()
-    }
-
-    fn kind(&self) -> &'static str {
-        if self.on_press.is_some() {
-            "button"
-        } else {
-            "icon"
-        }
-    }
-}
-
-/// A slider's value, from 0 to 100, as a whole number.
-fn whole_percent(value: f32) -> u8 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to 0..=100 first"
-    )]
-    let percent = value.round().clamp(0.0, 100.0) as u8;
-    percent
-}
-
-/// `percent` in a column that fits "100%", so the slider keeps its width.
-fn percentage(strings: &Strings, percent: u16) -> Element<SoundMessage> {
-    let widest = text(status::percent(strings, percent.max(100))).color(rgba(0));
-    let shown = text(status::percent(strings, percent)).align(TextAlign::End);
-    layers(widest)
-        .layer(Layer::new(shown, Placement::Fill))
-        .key("percent")
-}
-
-/// What the user's changes leave on the sliders besides the levels.
-#[derive(Clone, Copy, Default)]
-struct Traces {
-    previous: Previous,
-    /// The device whose handle is pushed past an end, and that end.
-    pushed: Option<(Device, SliderEnd)>,
-}
-
-/// The popup's widgets on a `size` surface: per row an icon, a slider and the percentage. The
-/// panel's icons are buttons.
-fn view(
-    kind: Kind,
-    rows: &[(Device, Level)],
-    traces: Traces,
-    theme: &Theme,
-    strings: &Strings,
-    size: (u32, u32),
-    panel: Rect,
-) -> Element<SoundMessage> {
-    let lines = rows.iter().map(|&(device, level)| {
-        let mark = match device {
-            Device::Sink => status::volume_icon(level),
-            Device::Source => status::microphone_icon(level),
-        };
-        let mark = match kind {
-            Kind::Volume(_) => SymbolControl::new(mark).key("icon"),
-            Kind::Panel => SymbolControl::new(mark)
-                .on_press(SoundMessage::ToggleMute(device))
-                .name(button_name(device)),
-        };
-        let pushed = traces.pushed.filter(|&(pushed, _)| pushed == device);
-        let slider = slider(0.0..=100.0, f32::from(level.percent))
-            .on_change(move |percent| SoundMessage::Volume(device, whole_percent(percent)))
-            .previous(traces.previous.get(device).map(f32::from))
-            .overshoot(pushed.map(|(_, end)| end))
-            .muted(level.muted)
-            .name(slider_name(device));
-        let slider = hstack([slider, percentage(strings, level.percent)])
-            .spacing(coordinate(SPACE))
-            .align(Align::Center);
-        hstack([mark, container(slider).flex(1.0).into()])
-            .spacing(coordinate(SPACE - BUTTON_REACH))
-            .align(Align::Center)
-            .key(slider_name(device))
-    });
-    let (start, end) = (SPACE - BUTTON_REACH, SPACE);
-    let (left, right) = if theme.is_rtl() {
-        (end, start)
-    } else {
-        (start, end)
-    };
-    container(vstack(lines).spacing(0.0).align(Align::Stretch))
-        .padding(Insets {
-            top: coordinate(panel.y + ROW_PADDING),
-            right: coordinate(size.0.saturating_sub(panel.right()) + right),
-            bottom: coordinate(size.1.saturating_sub(panel.bottom()) + ROW_PADDING),
-            left: coordinate(panel.x + left),
-        })
-        .into()
 }
 
 impl Shell {
@@ -668,7 +488,7 @@ impl Shell {
                     if popup.pointer_inside {
                         return;
                     }
-                    self.glide_volume(kind, display, cx);
+                    self.glide_sound_popup(kind, display, cx);
                     self.mark_previous(device, before);
                 }
             }
@@ -799,11 +619,13 @@ impl Shell {
         self.close_picker(cx);
         self.close_tray_drawer(cx);
         self.open_sound_popup(Kind::Panel, display, cx);
+        // Loaded ahead, so the applications don't show without them at first.
+        self.queue_sound_app_icons(cx);
         if keyboard
             && let Some(popup) = &mut self.sound.popup
             && let Some((device, _)) = rows(popup.kind, &self.status).first()
         {
-            popup.focus = Some(slider_name(*device));
+            popup.focus = Some(view::slider_name(*device));
         }
     }
 
@@ -817,7 +639,7 @@ impl Shell {
         let radius = if shaped { PANEL_RADIUS } else { 0 };
         let keyboard = match kind {
             Kind::Volume(_) => LayerKeyboard::None,
-            Kind::Panel => LayerKeyboard::Exclusive,
+            Kind::Panel | Kind::Apps(_) => LayerKeyboard::Exclusive,
         };
         let surface = cx.open_layer(popup_layer_spec(
             display,
@@ -836,10 +658,12 @@ impl Shell {
             id,
             kind,
             previous: Previous::of(&self.status),
+            previous_apps: HashMap::new(),
             display,
             surface,
             placement,
             motion: None,
+            turn: None,
             shaped,
             host: WidgetHost::new(
                 self.surface_theme(display, kind.namespace(), cx),
@@ -848,6 +672,7 @@ impl Shell {
             size: (placement.surface.width, placement.surface.height),
             scale: 1.0,
             pointer_inside: false,
+            hovered_app: None,
             focus: None,
         });
         self.refresh_status_tiles(cx);
@@ -855,6 +680,9 @@ impl Shell {
 
     pub(crate) fn close_sound_popup(&mut self, cx: &mut ShellContext<'_>) {
         if let Some(popup) = self.sound.popup.take() {
+            if popup.kind.is_panel() {
+                self.hide_sound_tooltip(cx);
+            }
             self.dismiss_surface(popup.surface, cx);
             self.refresh_status_tiles(cx);
         }
@@ -875,6 +703,7 @@ impl Shell {
             .take_if(|popup| popup.surface == surface)
             .is_some()
         {
+            self.hide_sound_tooltip(cx);
             self.refresh_status_tiles(cx);
         }
     }
@@ -906,9 +735,10 @@ impl Shell {
         self.sound.hide_timer = Some(cx.schedule_after(VOLUME_SHOWN, TimerAction::VolumeHide));
     }
 
-    /// Turns the open volume slider into `kind`'s, which glides over to its own icon as window
-    /// previews do between applications. Reduced motion moves it at once.
-    fn glide_volume(&mut self, kind: Kind, display: DisplayId, cx: &mut ShellContext<'_>) {
+    /// Turns the open popup into `kind`'s. A volume slider glides over to its own icon as window
+    /// previews do between applications, and the panel to the size of its other page. Reduced
+    /// motion moves it at once.
+    fn glide_sound_popup(&mut self, kind: Kind, display: DisplayId, cx: &mut ShellContext<'_>) {
         let Some(settled) = self.sound_placement(kind, display, cx) else {
             return;
         };
@@ -931,6 +761,110 @@ impl Shell {
         cx.place_layer(popup.surface, popup.placement.surface);
     }
 
+    /// Turns the panel's page to the applications on `device`, if there are any. `keyboard` gives
+    /// the way back the keyboard.
+    pub(crate) fn show_sound_apps(
+        &mut self,
+        device: Device,
+        keyboard: bool,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let apps = self.sound_apps(device);
+        if apps.is_empty() {
+            return;
+        }
+        self.turn_sound_page(Kind::Apps(device), keyboard.then_some(view::BACK), cx);
+        if let Some(popup) = &mut self.sound.popup {
+            popup.previous_apps.clear();
+            popup.remember_apps(&apps);
+        }
+    }
+
+    /// Turns the page back from the applications to the devices. `keyboard` gives the arrow that
+    /// led to them the keyboard.
+    pub(crate) fn leave_sound_apps(&mut self, keyboard: bool, cx: &mut ShellContext<'_>) {
+        let popup = self.sound.popup.as_ref();
+        if let Some(device) = popup.and_then(|popup| popup.kind.apps_device()) {
+            let focus = keyboard.then(|| view::arrow_name(device));
+            self.turn_sound_page(Kind::Panel, focus, cx);
+        }
+    }
+
+    /// Slides the page of `kind` in over the one that shows.
+    fn turn_sound_page(
+        &mut self,
+        kind: Kind,
+        focus: Option<&'static str>,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(popup) = self
+            .sound
+            .popup
+            .as_ref()
+            .filter(|popup| popup.kind.is_panel())
+        else {
+            return;
+        };
+        let device = kind.apps_device().or(popup.kind.apps_device());
+        let from = popup.turned(Instant::now());
+        let display = popup.display;
+        self.hide_sound_tooltip(cx);
+        self.glide_sound_popup(kind, display, cx);
+        if let Some(popup) = &mut self.sound.popup {
+            popup.turn = device.map(|device| PageTurn { device, from });
+            popup.focus = focus;
+            cx.mark_dirty(popup.surface);
+        }
+    }
+
+    /// The applications on `device`.
+    fn sound_apps(&self, device: Device) -> Vec<App> {
+        apps::grouped(self.status.streams(device), &self.catalog)
+    }
+
+    /// The icons of all applications with sound.
+    pub(crate) fn sound_app_icons(&self) -> impl Iterator<Item = String> {
+        [Device::Sink, Device::Source]
+            .into_iter()
+            .flat_map(|device| self.sound_apps(device))
+            .map(|app| app.icon)
+    }
+
+    /// Loads the icons the open panel's applications need.
+    fn queue_sound_app_icons(&mut self, cx: &mut ShellContext<'_>) {
+        let panel = self.sound.panel_display();
+        if let Some(scale) = panel.and_then(|display| Some(self.panels.get(&display)?.scale)) {
+            let icons: Vec<String> = self.sound_app_icons().collect();
+            self.queue_icons(icons, APP_ICON, scale, cx);
+        }
+    }
+
+    /// Shows in the open panel that applications began or stopped using a device, or that one's
+    /// volume changed.
+    pub(crate) fn sound_apps_changed(&mut self, cx: &mut ShellContext<'_>) {
+        if self.sound.panel_display().is_none() {
+            return;
+        }
+        self.queue_sound_app_icons(cx);
+        let listed = self
+            .sound
+            .popup
+            .as_ref()
+            .and_then(|popup| popup.kind.apps_device());
+        if let Some(device) = listed {
+            let apps = self.sound_apps(device);
+            let hovered_left = self.sound.popup.as_mut().is_some_and(|popup| {
+                popup.remember_apps(&apps);
+                let hovered = popup.hovered_app.as_ref();
+                hovered.is_some_and(|key| apps.iter().all(|app| app.key != *key))
+            });
+            if hovered_left {
+                self.hide_sound_tooltip(cx);
+            }
+        }
+        self.refresh_sound_popup(cx);
+    }
+
     /// Fits the popup's surface to its panel once its glide has ended.
     pub(crate) fn settle_sound_popup(&mut self, id: u64, cx: &mut ShellContext<'_>) {
         if let Some(popup) = self.sound.with_id(id)
@@ -938,23 +872,31 @@ impl Shell {
                 .motion
                 .take_if(|motion| !motion.is_moving(Instant::now()))
         {
+            popup.turn = None;
             popup.placement = motion.settled;
             cx.place_layer(popup.surface, popup.placement.surface);
         }
     }
 
     /// Where a popup goes: centred above its device's icon, or the speaker for the panel, inside
-    /// the work area. `None` when it would have nothing to show.
+    /// the work area. `None` when it would have nothing to show, as without the device whose
+    /// applications it lists.
     fn sound_placement(
         &self,
         kind: Kind,
         display: DisplayId,
         cx: &ShellContext<'_>,
     ) -> Option<PopupSurface> {
-        let rows = rows(kind, &self.status).len();
-        if rows == 0 {
-            return None;
-        }
+        let rows = match kind {
+            Kind::Volume(_) | Kind::Panel => {
+                let rows = rows(kind, &self.status).len();
+                (rows > 0).then_some(rows)?
+            }
+            Kind::Apps(device) => {
+                self.status.level(device)?;
+                self.sound_apps(device).len()
+            }
+        };
         let bar = self.panels.get(&display)?;
         let density = bar.density(self.bar_density());
         let work_area = self.work_area(display, cx)?;
@@ -962,7 +904,7 @@ impl Shell {
         let rtl = self.theme.is_rtl();
         let device = match kind {
             Kind::Volume(device) => device,
-            Kind::Panel => Device::Sink,
+            Kind::Panel | Kind::Apps(_) => Device::Sink,
         };
         // A bar too narrow for the status area leaves the popup at the end the area belongs to.
         let centre = bar.bar.sound.map_or_else(
@@ -981,8 +923,17 @@ impl Shell {
         ))
     }
 
-    /// Fits the open popup to the devices there are and redraws it.
+    /// Fits the open popup to the devices and applications there are and redraws it. Applications
+    /// give way to the devices when theirs is gone.
     fn refresh_sound_popup(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(popup) = &mut self.sound.popup
+            && let Some(device) = popup.kind.apps_device()
+            && self.status.level(device).is_none()
+        {
+            popup.kind = Kind::Panel;
+            popup.turn = None;
+            self.hide_sound_tooltip(cx);
+        }
         let Some((kind, display)) = self
             .sound
             .popup
@@ -1001,6 +952,7 @@ impl Shell {
                 .map_or(popup.placement, |motion| motion.settled);
             if settled != placement {
                 popup.motion = None;
+                popup.turn = None;
                 popup.placement = placement;
                 cx.place_layer(popup.surface, placement.surface);
             }
@@ -1026,26 +978,105 @@ impl Shell {
         if left && matches!(popup.kind, Kind::Volume(_)) {
             self.schedule_volume_hide(cx);
         }
-        self.sound_messages(id, cx);
+        self.track_hovered_app(event, cx);
+        self.sound_messages(id, false, cx);
+    }
+
+    /// Starts and ends the tooltip that names the application whose icon is under the pointer.
+    fn track_hovered_app(&mut self, event: PointerEvent, cx: &mut ShellContext<'_>) {
+        let point = match event {
+            PointerEvent::Enter { x, y } | PointerEvent::Motion { x, y } => Some((x, y)),
+            PointerEvent::Leave | PointerEvent::Scroll(_) => None,
+            // The pointer stays on the icon, which now needs no tooltip.
+            PointerEvent::Press { .. } | PointerEvent::Release { .. } => {
+                self.cancel_tooltip_timer(cx);
+                self.hide_bar_tooltip(cx);
+                return;
+            }
+        };
+        let Some(popup) = self.sound.popup.as_ref() else {
+            return;
+        };
+        let hovered = point
+            .zip(popup.kind.apps_device())
+            .and_then(|((x, y), device)| {
+                self.sound_apps(device).into_iter().find(|app| {
+                    let name = view::app_button_name(&app.key);
+                    let shown = popup.host.visible_bounds_of(&name);
+                    shown.is_some_and(|bounds| bounds.contains(x, y))
+                })
+            })
+            .map(|app| app.key);
+        if hovered == popup.hovered_app {
+            return;
+        }
+        let id = popup.id;
+        self.hide_sound_tooltip(cx);
+        if hovered.is_some() {
+            let shows = TimerAction::SoundTooltip(id);
+            self.tooltip_timer = Some(cx.schedule_after(TOOLTIP_DELAY, shows));
+        }
+        if let Some(popup) = &mut self.sound.popup {
+            popup.hovered_app = hovered;
+        }
+    }
+
+    /// Names the application under the pointer above its icon.
+    pub(crate) fn show_sound_tooltip(&mut self, id: u64, cx: &mut ShellContext<'_>) {
+        let Some(popup) = self.sound.popup.as_ref().filter(|popup| popup.id == id) else {
+            return;
+        };
+        let (Some(key), Some(device)) = (&popup.hovered_app, popup.kind.apps_device()) else {
+            return;
+        };
+        let icon = popup.host.visible_bounds_of(&view::app_button_name(key));
+        let app = self
+            .sound_apps(device)
+            .into_iter()
+            .find(|app| app.key == *key);
+        if let (Some(icon), Some(app)) = (icon.map(whole_rect), app) {
+            let surface = popup.placement.surface;
+            let anchor = Rect::new(
+                surface.x + icon.x,
+                surface.y + icon.y,
+                icon.width,
+                icon.height,
+            );
+            self.show_tooltip_above(popup.display, app.name, anchor, cx);
+        }
+    }
+
+    /// Ends the tooltip in the panel and the wait for one.
+    fn hide_sound_tooltip(&mut self, cx: &mut ShellContext<'_>) {
+        if let Some(popup) = &mut self.sound.popup {
+            popup.hovered_app = None;
+        }
+        self.cancel_tooltip_timer(cx);
+        self.hide_bar_tooltip(cx);
     }
 
     pub(crate) fn sound_key(&mut self, id: u64, event: &KeyEvent, cx: &mut ShellContext<'_>) {
-        if event.key == "escape" && event.widget.pressed {
-            self.close_sound_popup(cx);
-            return;
-        }
         let Some(popup) = self.sound.with_id(id) else {
             return;
         };
+        if event.key == "escape" && event.widget.pressed {
+            if popup.kind.apps_device().is_some() {
+                self.leave_sound_apps(true, cx);
+            } else {
+                self.close_sound_popup(cx);
+            }
+            return;
+        }
         popup.host.key(event, cx.text_mut());
         if popup.host.needs_paint() {
             cx.mark_dirty(popup.surface);
         }
-        self.sound_messages(id, cx);
+        self.sound_messages(id, true, cx);
     }
 
-    /// Runs the messages the widgets sent, then shows them what came of it.
-    fn sound_messages(&mut self, id: u64, cx: &mut ShellContext<'_>) {
+    /// Runs the messages the widgets sent, then shows them what came of it. `keyboard` says whether
+    /// a key made them.
+    fn sound_messages(&mut self, id: u64, keyboard: bool, cx: &mut ShellContext<'_>) {
         let messages = self
             .sound
             .with_id(id)
@@ -1062,6 +1093,12 @@ impl Shell {
                 SoundMessage::ToggleMute(device) => {
                     self.requests.audio(AudioRequest::ToggleMute(device));
                 }
+                SoundMessage::ShowApps(device) => self.show_sound_apps(device, keyboard, cx),
+                SoundMessage::Back => self.leave_sound_apps(keyboard, cx),
+                SoundMessage::AppVolume(device, app, percent) => {
+                    self.set_app_volume(device, &app, percent, cx);
+                }
+                SoundMessage::ToggleAppMute(device, app) => self.toggle_app_mute(device, &app, cx),
             }
         }
         self.sound_rebuild(id, Instant::now());
@@ -1078,6 +1115,70 @@ impl Shell {
         self.refresh_sound_popup(cx);
     }
 
+    fn sound_app(&self, device: Device, key: &str) -> Option<App> {
+        self.sound_apps(device)
+            .into_iter()
+            .find(|app| app.key == key)
+    }
+
+    /// Sets all streams of an application on `device` to `percent`, showing it before the server
+    /// answers.
+    fn set_app_volume(
+        &mut self,
+        device: Device,
+        key: &str,
+        percent: u8,
+        cx: &mut ShellContext<'_>,
+    ) {
+        let Some(app) = self.sound_app(device, key) else {
+            return;
+        };
+        let request = AudioRequest::SetAppVolume {
+            device,
+            streams: app.streams.clone(),
+            percent,
+        };
+        if let Some(serial) = self.requests.audio(request) {
+            self.status
+                .expect_app_volume(device, &app.streams, percent, serial);
+            self.refresh_sound_popup(cx);
+        }
+    }
+
+    /// Mutes all streams of an application on `device`, or unmutes them if they all are muted,
+    /// showing it before the server answers.
+    pub(crate) fn toggle_app_mute(&mut self, device: Device, key: &str, cx: &mut ShellContext<'_>) {
+        let Some(app) = self.sound_app(device, key) else {
+            return;
+        };
+        let muted = !app.level.muted;
+        let request = AudioRequest::SetAppMuted {
+            device,
+            streams: app.streams.clone(),
+            muted,
+        };
+        if let Some(serial) = self.requests.audio(request) {
+            self.status
+                .expect_app_muted(device, &app.streams, muted, serial);
+            self.refresh_sound_popup(cx);
+        }
+    }
+
+    /// Runs an assistive technology's `action` on an application's slider.
+    pub(crate) fn sound_app_slider_a11y(
+        &mut self,
+        device: Device,
+        key: &str,
+        action: Action,
+        cx: &mut ShellContext<'_>,
+    ) {
+        if let Some(app) = self.sound_app(device, key)
+            && let Some(percent) = a11y_step(app.level, LOUDEST_APP, action)
+        {
+            self.set_app_volume(device, key, percent, cx);
+        }
+    }
+
     /// Runs an assistive technology's `action` on `device`'s slider.
     pub(crate) fn sound_slider_a11y(
         &mut self,
@@ -1085,16 +1186,11 @@ impl Shell {
         action: Action,
         cx: &mut ShellContext<'_>,
     ) {
-        let Some(level) = self.status.level(device) else {
-            return;
-        };
-        let percent = u8::try_from(level.percent.min(100)).unwrap_or(100);
-        let target = match action {
-            Action::Increment => percent.saturating_add(A11Y_STEP).min(100),
-            Action::Decrement => percent.saturating_sub(A11Y_STEP),
-            _ => return,
-        };
-        self.set_volume(device, target, cx);
+        if let Some(level) = self.status.level(device)
+            && let Some(percent) = a11y_step(level, 100, action)
+        {
+            self.set_volume(device, percent, cx);
+        }
     }
 
     /// Toggles mute for an assistive technology's click on `device`'s button.
@@ -1109,17 +1205,52 @@ impl Shell {
             return;
         };
         let theme = self.surface_theme_for_display(popup.display, popup.kind.namespace());
+        // While the applications show, the devices are at most on their way in or out.
+        let devices = match popup.kind {
+            Kind::Volume(_) => popup.kind,
+            Kind::Panel | Kind::Apps(_) => Kind::Panel,
+        };
+        let with_apps: Vec<Device> = [Device::Sink, Device::Source]
+            .into_iter()
+            .filter(|&device| !self.status.streams(device).is_empty())
+            .collect();
+        let apps = popup.apps_device().map(|device| {
+            let apps = self.sound_apps(device).into_iter().map(|app| {
+                let image = self.app_icon(&app.icon, APP_ICON, popup.scale);
+                (app, image)
+            });
+            (device, apps.collect::<Vec<_>>())
+        });
+        let apps = apps.as_ref().map(|(device, apps)| AppPage {
+            device: *device,
+            apps,
+            previous: &popup.previous_apps,
+            // A low screen may leave less room than they take.
+            height: match popup.kind {
+                Kind::Apps(_) => popup.placement.panel.height,
+                Kind::Volume(_) | Kind::Panel => {
+                    panel_size(Kind::Apps(*device), &theme, apps.len()).1
+                }
+            },
+        });
         let root = view(
-            popup.kind,
-            &rows(popup.kind, &self.status),
-            Traces {
-                previous: popup.previous,
-                pushed: self.sound.overshoot.at(now),
+            &DevicePage {
+                kind: devices,
+                rows: &rows(devices, &self.status),
+                traces: Traces {
+                    previous: popup.previous,
+                    pushed: self.sound.overshoot.at(now),
+                },
+                with_apps: &with_apps,
+            },
+            apps.as_ref(),
+            &Frame {
+                size: popup.size,
+                panel: popup.panel_at(now),
+                turned: popup.turned(now),
             },
             &theme,
             self.strings(),
-            popup.size,
-            popup.panel_at(now),
         );
         let reduced_motion = self.preferences.reduced_motion;
         if let Some(popup) = self.sound.with_id(id) {
@@ -1191,35 +1322,56 @@ impl Shell {
         let group_id = tree.alloc();
         tree.add_root_child(group_id);
         let mut children = Vec::new();
+        let mut add = |node: Node, target| {
+            let id = tree.alloc();
+            tree.push(id, node);
+            tree.bind_target(id, target);
+            children.push(id);
+        };
         for (device, level) in rows(popup.kind, &self.status) {
-            if let Some(bounds) = popup.host.bounds_of(button_name(device)) {
-                let label = button_label(strings, device, level.muted);
-                let mut button = a11y::node(Role::Button, label, whole_rect(bounds));
-                a11y::clickable(&mut button);
-                let id = tree.alloc();
-                tree.push(id, button);
-                tree.bind_target(id, A11yTarget::SoundMute(device));
-                children.push(id);
+            if let Some(bounds) = popup.host.bounds_of(view::button_name(device)) {
+                let label = view::button_label(strings, device, level.muted);
+                add(button_node(label, bounds), A11yTarget::SoundMute(device));
             }
-            if let Some(bounds) = popup.host.bounds_of(slider_name(device)) {
+            if let Some(bounds) = popup.host.bounds_of(view::slider_name(device)) {
                 let label = match device {
                     Device::Sink => strings.volume.as_str(),
                     Device::Source => strings.microphone.as_str(),
                 };
-                let mut node = a11y::node(Role::Slider, label, whole_rect(bounds));
-                node.set_min_numeric_value(0.0);
-                node.set_max_numeric_value(100.0);
-                node.set_numeric_value(f64::from(level.percent));
-                node.set_value(status::percent(strings, level.percent));
-                node.add_action(Action::Increment);
-                node.add_action(Action::Decrement);
+                let mut node = slider_node(strings, label, level, 100, bounds);
                 if matches!(popup.kind, Kind::Volume(_)) {
                     a11y::set_live_polite(&mut node);
                 }
-                let id = tree.alloc();
-                tree.push(id, node);
-                tree.bind_target(id, A11yTarget::SoundSlider(device));
-                children.push(id);
+                add(node, A11yTarget::SoundSlider(device));
+            }
+            if let Some(bounds) = popup.host.bounds_of(view::arrow_name(device))
+                && !self.status.streams(device).is_empty()
+            {
+                let label = view::apps_title(strings, device);
+                add(button_node(label, bounds), A11yTarget::SoundApps(device));
+            }
+        }
+        if let Some(device) = popup.kind.apps_device() {
+            if let Some(bounds) = popup.host.bounds_of(view::BACK) {
+                add(button_node(&strings.back, bounds), A11yTarget::SoundBack);
+            }
+            for app in self.sound_apps(device) {
+                let button = view::app_button_name(&app.key);
+                if let Some(bounds) = popup.host.visible_bounds_of(&button) {
+                    let template = if app.level.muted {
+                        &strings.unmute_app
+                    } else {
+                        &strings.mute_app
+                    };
+                    let label = Strings::fill(template, &[("app", &app.name)]);
+                    let target = A11yTarget::SoundAppMute(device, app.key.clone());
+                    add(button_node(&label, bounds), target);
+                }
+                let slider = view::app_slider_name(&app.key);
+                if let Some(bounds) = popup.host.visible_bounds_of(&slider) {
+                    let node = slider_node(strings, &app.name, app.level, LOUDEST_APP, bounds);
+                    add(node, A11yTarget::SoundAppSlider(device, app.key));
+                }
             }
         }
         let mut group = a11y::node(Role::Group, strings.a11y_sound.clone(), panel);
@@ -1227,6 +1379,34 @@ impl Shell {
         tree.push(group_id, group);
         Some(tree.finish())
     }
+}
+
+/// Where an assistive technology's `action` takes a slider at `level` that ends at `loudest`.
+fn a11y_step(level: Level, loudest: u8, action: Action) -> Option<u8> {
+    let percent = u8::try_from(level.percent).unwrap_or(u8::MAX).min(loudest);
+    match action {
+        Action::Increment => Some(percent.saturating_add(A11Y_STEP).min(loudest)),
+        Action::Decrement => Some(percent.saturating_sub(A11Y_STEP)),
+        _ => None,
+    }
+}
+
+fn button_node(label: &str, bounds: Bounds) -> Node {
+    let mut node = a11y::node(Role::Button, label, whole_rect(bounds));
+    a11y::clickable(&mut node);
+    node
+}
+
+/// A slider from 0 to `loudest` percent.
+fn slider_node(strings: &Strings, label: &str, level: Level, loudest: u8, bounds: Bounds) -> Node {
+    let mut node = a11y::node(Role::Slider, label, whole_rect(bounds));
+    node.set_min_numeric_value(0.0);
+    node.set_max_numeric_value(f64::from(loudest));
+    node.set_numeric_value(f64::from(level.percent));
+    node.set_value(status::percent(strings, level.percent));
+    node.add_action(Action::Increment);
+    node.add_action(Action::Decrement);
+    node
 }
 
 fn whole_rect(bounds: Bounds) -> Rect {
@@ -1241,7 +1421,7 @@ fn whole_rect(bounds: Bounds) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::locale::Locale, runtime::input::PointerButton, status::Status};
+    use crate::status::Status;
 
     fn level(percent: u16) -> Level {
         Level {
@@ -1464,48 +1644,5 @@ mod tests {
         no_output.volume = None;
         assert_eq!(devices(Kind::Volume(Device::Sink), &no_output), []);
         assert_eq!(devices(Kind::Panel, &no_output), [Device::Source]);
-    }
-
-    #[test]
-    fn the_panels_controls_stay_inside_it_and_name_their_device() {
-        let theme = Theme::new(thornyui::ThemeOptions::default());
-        let strings = Locale::resolve("en").strings;
-        let mut text = TextSystem::bundled_only();
-        let rows = rows(Kind::Panel, &status());
-        let (width, height) = panel_size(Kind::Panel, &theme, rows.len());
-        let panel = Rect::new(20, 12, width, height);
-        let size = (width + 40, height + 30);
-        let mut host = WidgetHost::new(theme.clone(), true);
-        let root = view(
-            Kind::Panel,
-            &rows,
-            Traces::default(),
-            &theme,
-            &strings,
-            size,
-            panel,
-        );
-        host.view(root, &theme, size, 1.0, true);
-        host.paint(&mut Scene::new(1.0), &mut text);
-        let mut click = |name: &str, at: f32| {
-            let bounds = host.bounds_of(name).expect("the control is laid out");
-            assert!(bounds.x >= 20.0 && bounds.right() <= coordinate(panel.right()));
-            assert!(bounds.y >= 12.0 && bounds.bottom() <= coordinate(panel.bottom()));
-            let (x, y) = (bounds.x + bounds.width * at, bounds.y + bounds.height / 2.0);
-            let button = PointerButton::Left;
-            host.pointer(PointerEvent::Press { button, x, y }, &mut text);
-            host.pointer(PointerEvent::Release { button, x, y }, &mut text);
-            host.take_messages()
-        };
-        for device in [Device::Sink, Device::Source] {
-            assert_eq!(
-                click(button_name(device), 0.5),
-                [SoundMessage::ToggleMute(device)]
-            );
-            assert_eq!(
-                click(slider_name(device), 0.5),
-                [SoundMessage::Volume(device, 50)]
-            );
-        }
     }
 }
