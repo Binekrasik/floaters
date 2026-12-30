@@ -418,19 +418,66 @@ fn previews_fill_their_slot_on_scaled_outputs() {
 fn drag_icon_disables_cursor_plane_scanout_while_normal_frames_keep_it() {
     use crate::config::schema::Transform as OutputTransform;
 
-    let normal = output_frame_flags(false, false, OutputTransform::Normal);
+    let normal = output_frame_flags(false, false, OutputTransform::Normal, true);
     assert!(normal.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
     assert!(normal.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
 
-    let with_drag_icon = output_frame_flags(false, true, OutputTransform::Normal);
+    let with_drag_icon = output_frame_flags(false, true, OutputTransform::Normal, true);
     assert!(!with_drag_icon.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
     assert!(with_drag_icon.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
 
-    let plane_disabled = output_frame_flags(true, false, OutputTransform::Normal);
+    let plane_disabled = output_frame_flags(true, false, OutputTransform::Normal, true);
     assert!(!plane_disabled.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
 
-    let rotated = output_frame_flags(false, false, OutputTransform::Rotate90);
+    let rotated = output_frame_flags(false, false, OutputTransform::Rotate90, true);
     assert_eq!(rotated, FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+}
+
+#[test]
+fn an_output_without_overlay_planes_still_scans_out_fullscreen_windows_and_the_cursor() {
+    let transform = crate::config::schema::Transform::Normal;
+    let with = output_frame_flags(false, false, transform, true);
+    let without = output_frame_flags(false, false, transform, false);
+    assert!(with.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+    assert_eq!(with - without, FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+}
+
+/// A window on an overlay plane stays there while the pointer moves. When a moved cursor counted
+/// as a change of the planes, each frame drawn during a flip took the window off again.
+#[test]
+fn moving_the_cursor_leaves_the_other_planes_alone() {
+    use smithay::{
+        backend::{
+            allocator::{Format, Modifier},
+            drm::compositor::PlaneProperties,
+        },
+        utils::{Point, Rectangle, Size},
+    };
+    let cursor = PlaneProperties {
+        src: Rectangle::from_size(Size::from((64.0, 64.0))),
+        dst: Rectangle::new(Point::from((100, 200)), Size::from((64, 64))),
+        transform: Transform::Normal,
+        alpha: 1.0,
+        format: Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Linear,
+        },
+    };
+    let mut moved = cursor;
+    moved.dst.loc.x += 7;
+    assert!(cursor.needs_no_test_after(&cursor, false));
+    assert!(moved.needs_no_test_after(&cursor, true));
+    assert!(!moved.needs_no_test_after(&cursor, false), "a window moved");
+
+    let mut resized = moved;
+    resized.dst.size.w = 128;
+    let mut reformatted = moved;
+    reformatted.format.code = Fourcc::Xrgb8888;
+    let mut retiled = moved;
+    retiled.format.modifier = Modifier::Invalid;
+    for changed in [resized, reformatted, retiled] {
+        assert!(!changed.needs_no_test_after(&cursor, true), "{changed:?}");
+    }
 }
 
 /// A rotated output shows its cursor plane unrotated, so the plane's image and position must

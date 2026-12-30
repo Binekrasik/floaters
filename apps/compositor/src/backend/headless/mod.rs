@@ -737,10 +737,8 @@ impl State {
                     screenshot: self.screenshot.as_mut(),
                     overlay,
                 },
-                self.pointer_sample,
                 now,
                 render_started,
-                &self.clock,
                 &self.handle,
                 capture_active,
             );

@@ -148,6 +148,8 @@ pub(crate) struct NativeOutput {
     pub(crate) shows_lock: bool,
     /// The next commit performs a modeset; its duration is logged.
     pub(crate) modeset_pending: bool,
+    /// A KMS commit just waited in the kernel for another output.
+    pub(crate) kms_stalled: bool,
     /// Content rotation.
     pub(crate) transform: crate::config::schema::Transform,
     /// Overscan inset in percent of the mode on every edge.

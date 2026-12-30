@@ -9,11 +9,37 @@
 //! An output that scans a client buffer out makes its tests at once, unless its own flip is
 //! pending. Compositing instead would change the format of its primary plane, and the driver waits
 //! the same way when such a frame is committed.
+//!
+//! Showing an element on an overlay plane, and taking it off again, needs a slow commit each time,
+//! with the same wait. Which windows qualify changes all the time while they open, move or get
+//! covered, so [`Neighbours::allow_overlays`] keeps overlay planes for outputs where a change costs
+//! nothing.
 use std::time::Duration;
 
 /// How long frames may be composited while tests wait. Outputs that flip all the time leave no
 /// better moment, and direct scanout saves more than one wait costs.
 const PATIENCE: Duration = Duration::from_millis(250);
+
+/// The other lit outputs of the same GPU.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Neighbours {
+    /// There is at least one.
+    pub(crate) lit: bool,
+    /// One of them has a pending flip.
+    pub(crate) flipping: bool,
+}
+
+impl Neighbours {
+    /// Whether an output may show windows on overlay planes.
+    ///
+    /// Beside another output, amdgpu holds each commit that changes the set of planes back until
+    /// that one flipped, and the cursor with it. With `variable_refresh`, the flip after such a
+    /// commit can take until the display's lowest refresh rate, 20.8 ms at 48 Hz. Compositing the
+    /// element takes the GPU a fraction of a millisecond instead.
+    pub(crate) fn allow_overlays(self, variable_refresh: bool) -> bool {
+        !self.lit && !variable_refresh
+    }
+}
 
 /// What an output and its neighbours do when a frame starts.
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,6 +99,19 @@ mod tests {
         other_flips: true,
         ..IDLE
     };
+
+    #[test]
+    fn overlay_planes_are_only_for_a_lone_output_with_a_fixed_refresh() {
+        let alone = Neighbours::default();
+        let beside_another = Neighbours {
+            lit: true,
+            flipping: false,
+        };
+        assert!(alone.allow_overlays(false));
+        assert!(!alone.allow_overlays(true));
+        assert!(!beside_another.allow_overlays(false));
+        assert!(!beside_another.allow_overlays(true));
+    }
 
     #[test]
     fn planes_are_tested_only_while_no_flip_is_pending() {

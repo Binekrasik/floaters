@@ -249,6 +249,14 @@ impl Schedule {
             u32::try_from(elapsed.as_nanos() / self.interval.as_nanos()).unwrap_or(u32::MAX);
         Some(previous.saturating_add(self.interval.saturating_mul(intervals.saturating_add(1))))
     }
+    /// The latest refresh a flip committed at `now` should show on. A variable refresh display
+    /// past its shortest refresh may first finish showing the previous frame once more.
+    pub(crate) fn commit_target(&self, now: Duration) -> Option<Duration> {
+        self.target(now).or_else(|| {
+            (self.variable_refresh && self.presentation.is_some())
+                .then(|| now.saturating_add(self.interval))
+        })
+    }
     /// The output's refresh interval, from its latest completion or a 60 Hz default.
     pub(crate) fn interval(&self) -> Duration {
         self.interval
@@ -732,6 +740,19 @@ impl Schedule {
             && frame.aim.is_some_and(|aim| now >= aim)
         {
             frame.latched = false;
+        }
+    }
+    /// Keeps the current frame and flip from lengthening any lead when they miss their refresh.
+    /// For after a KMS call that waited for another output: no earlier start or commit would
+    /// have made up for that.
+    pub(crate) fn excuse_misses(&mut self) {
+        self.commit_aim = None;
+        self.late_commit = None;
+        if let Some(Presentation::Desktop(frame)) = &mut self.pending {
+            frame.latched = false;
+        }
+        if let Some(prepared) = &mut self.rendering {
+            prepared.frame.latched = false;
         }
     }
     pub(crate) fn cancel_render(&mut self) {

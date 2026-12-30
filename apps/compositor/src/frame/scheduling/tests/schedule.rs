@@ -1030,3 +1030,40 @@ fn late_arriving_cursor_motion_defers_past_missed_floor_without_poisoning_penalt
     schedule.request_cursor();
     assert!(schedule.cursor_due(maybe_ok));
 }
+
+/// One commit that waited for another output must not make later frames start or commit early.
+#[test]
+fn a_wait_for_another_output_lengthens_no_lead() {
+    let run = |excused: bool| {
+        let (mut schedule, vblank) = latched(Duration::from_micros(600));
+        schedule.set_cursor_plane(true);
+        let interval = schedule.interval();
+        damage(&mut schedule, vblank);
+        let latch = schedule.deadline(vblank).unwrap();
+        schedule.render_started(latch);
+        let commit = schedule.commit_at(latch);
+        schedule.submitted();
+        schedule.flip_started(commit, false);
+        if excused {
+            schedule.excuse_misses();
+        }
+        schedule.completed(Some(vblank + interval * 3), Some(interval));
+        (schedule.latch_penalty, schedule.commit_penalty)
+    };
+    let (_, commit) = run(false);
+    assert!(commit.extra > Duration::ZERO, "an ordinary miss counts");
+    assert_eq!(run(true), (Penalty::default(), Penalty::default()));
+}
+
+#[test]
+fn a_flip_after_the_shortest_variable_refresh_still_has_a_target() {
+    let (mut schedule, vblank) = latched(Duration::from_micros(600));
+    let interval = schedule.interval();
+    schedule.set_variable_refresh(true);
+    let early = vblank + interval / 2;
+    assert_eq!(schedule.commit_target(early), Some(vblank + interval));
+    let late = vblank + interval * 5;
+    assert_eq!(schedule.target(late), None);
+    assert_eq!(schedule.commit_target(late), Some(late + interval));
+    assert_eq!(Schedule::default().commit_target(late), None);
+}

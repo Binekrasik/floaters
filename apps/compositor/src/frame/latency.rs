@@ -1,6 +1,7 @@
 //! Fixed-size latency samples and an optional per-frame trace.
 //!
-//! Reports sort at most 256 values per metric every five seconds. The frame trace logs one
+//! Every five seconds a report covers what was recorded since the one before it: percentiles of
+//! the latest 256 values per metric at most, and the worst of all. The frame trace logs one
 //! line per completed native flip with offsets from the frame's scene sample, so frame
 //! cadence and each pipeline stage can be read without rolling aggregation.
 use std::time::Duration;
@@ -56,6 +57,8 @@ struct Samples {
     values: [u64; 256],
     count: usize,
     next: usize,
+    /// The longest value, also when newer ones replaced it.
+    worst: u64,
 }
 impl Default for Samples {
     fn default() -> Self {
@@ -63,12 +66,15 @@ impl Default for Samples {
             values: [0; 256],
             count: 0,
             next: 0,
+            worst: 0,
         }
     }
 }
 impl Samples {
     fn record(&mut self, value: Duration) {
-        self.values[self.next] = u64::try_from(value.as_micros()).unwrap_or(u64::MAX);
+        let value = u64::try_from(value.as_micros()).unwrap_or(u64::MAX);
+        self.values[self.next] = value;
+        self.worst = self.worst.max(value);
         self.next = (self.next + 1) % self.values.len();
         self.count = (self.count + 1).min(self.values.len());
     }
@@ -79,9 +85,9 @@ impl Samples {
         let mut sorted = self.values;
         let values = &mut sorted[..self.count];
         values.sort_unstable();
-        Some(
-            [50, 95, 99, 100].map(|percentile| values[(self.count * percentile).div_ceil(100) - 1]),
-        )
+        let [median, p95, p99] =
+            [50, 95, 99].map(|percentile| values[(self.count * percentile).div_ceil(100) - 1]);
+        Some([median, p95, p99, self.worst])
     }
 }
 #[derive(Default)]
@@ -90,7 +96,8 @@ pub(crate) struct Diagnostics {
     /// Log every completed flip; independent of the rolling reports.
     pub(crate) frames: bool,
     samples: [Samples; 11],
-    last_report: Duration,
+    /// When the current reporting period began. Absent before anything asked for a report.
+    reported: Option<Duration>,
     hardware: u64,
     fallback: u64,
     missed: u64,
@@ -139,6 +146,11 @@ impl Diagnostics {
         if let Some(interval) = interval {
             self.record(Metric::CursorInterval, interval);
         }
+        if moved.is_some()
+            && let (Some(committed), Some(pointer)) = (timing.committed, timing.pointer)
+        {
+            self.record(Metric::PointerAge, committed.saturating_sub(pointer));
+        }
         if !self.frames {
             return;
         }
@@ -161,12 +173,14 @@ impl Diagnostics {
             ),
             commit_us = offset(timing.committed.map(|at| at.saturating_sub(timing.sampled))),
             commit_cpu_us = offset(timing.commit_cpu),
-            flip_us = micros(flip.saturating_sub(timing.sampled)),
+            // A modeset completes with the time of a refresh before it.
+            flip_us = offset(flip.checked_sub(timing.sampled)),
             target_us = offset(timing.target.map(|at| at.saturating_sub(timing.sampled))),
             missed,
             fenced = timing.fenced,
             overlap = timing.overlap,
             scanout = timing.scanout.map(crate::scene::scanout::Scanout::name),
+            overlays = timing.overlays,
             cursor_x = timing.cursor.map(|(x, _)| x),
             cursor_y = timing.cursor.map(|(_, y)| y),
             cursor_moved = moved.is_some(),
@@ -175,12 +189,17 @@ impl Diagnostics {
         );
     }
     pub(crate) fn report(&mut self, now: Duration, output: &str) {
-        if !self.enabled || now.saturating_sub(self.last_report) < Duration::from_secs(5) {
+        if !self.enabled {
             return;
         }
-        self.last_report = now;
+        let since = *self.reported.get_or_insert(now);
+        if now.saturating_sub(since) < Duration::from_secs(5) {
+            return;
+        }
+        self.reported = Some(now);
         for metric in Metric::ALL {
-            if let Some([median, p95, p99, worst]) = self.samples[metric as usize].percentiles() {
+            let samples = std::mem::take(&mut self.samples[metric as usize]);
+            if let Some([median, p95, p99, worst]) = samples.percentiles() {
                 tracing::info!(
                     output,
                     metric = metric.name(),
@@ -191,6 +210,9 @@ impl Diagnostics {
                     "latency samples"
                 );
             }
+        }
+        if self.hardware + self.fallback + self.missed == 0 {
+            return;
         }
         tracing::info!(
             output,
@@ -221,8 +243,11 @@ pub(crate) struct FrameTiming {
     pub(crate) readiness: Option<Duration>,
     /// Monotonic time of the KMS commit.
     pub(crate) committed: Option<Duration>,
-    /// CPU time of the KMS commit call that started at `committed`.
+    /// How long the KMS commit call that started at `committed` took.
     pub(crate) commit_cpu: Option<Duration>,
+    /// The part of it that counts as the frame's cost, without waits for other outputs. Absent for
+    /// a modeset, whose frame costs nothing like the ones after it.
+    pub(crate) commit_cost: Option<Duration>,
     /// Whether the commit carried a render fence that had not signaled yet.
     pub(crate) fenced: bool,
     /// Whether the frame was rendered while the previous flip was still pending.
@@ -235,6 +260,10 @@ pub(crate) struct FrameTiming {
     pub(crate) completion: Option<Duration>,
     /// Logical cursor position the commit shows, when it shows a cursor.
     pub(crate) cursor: Option<(f64, f64)>,
+    /// When the pointer last moved before the commit.
+    pub(crate) pointer: Option<Duration>,
+    /// How many overlay planes a desktop frame uses.
+    pub(crate) overlays: Option<usize>,
     /// Whether the frame shows the display confirmation card.
     pub(crate) trial_card: bool,
     /// Whether the frame shows the locked session instead of the desktop.
@@ -262,12 +291,15 @@ impl FrameTiming {
             readiness: None,
             committed: None,
             commit_cpu: None,
+            commit_cost: None,
             fenced: false,
             overlap: false,
             scanout: None,
             gpu: None,
             completion: None,
             cursor: None,
+            pointer: None,
+            overlays: None,
             trial_card: false,
             locked: false,
             watched_sync: false,
@@ -284,6 +316,21 @@ impl FrameTiming {
         } else {
             self.gpu.unwrap_or(observed)
         }))
+    }
+    /// Sets the refresh a frame committed now should show on, unless it was drawn for one. A frame
+    /// drawn during the flip before it, or long after one, wasn't.
+    pub(crate) fn aim_at_commit(&mut self, refresh: Option<Duration>) {
+        if self.overlap || self.target.is_none() {
+            self.target = refresh;
+        }
+    }
+    /// What the frame took to draw and commit, once that is known. Absent for a modeset.
+    pub(crate) fn cost(&self) -> Option<Duration> {
+        Some(
+            self.rendered
+                .saturating_add(self.gpu_wait().unwrap_or_default())
+                .saturating_add(self.commit_cost?),
+        )
     }
     /// Returns submission-to-observation time once, the first time the fence is seen signaled.
     pub(crate) fn ready(&mut self) -> Option<Duration> {
@@ -313,6 +360,47 @@ mod tests {
         }
         assert_eq!(samples.count, 256);
         assert_eq!(samples.percentiles(), Some([383, 499, 509, 511]));
+    }
+
+    #[test]
+    fn a_report_covers_its_own_period_and_the_worst_of_all_values() {
+        let ms = Duration::from_millis;
+        let mut diagnostics = Diagnostics {
+            enabled: true,
+            ..Diagnostics::default()
+        };
+        diagnostics.report(ms(60_000), "test");
+        diagnostics.record(Metric::SceneCpu, ms(11));
+        for _ in 0..300 {
+            diagnostics.record(Metric::SceneCpu, ms(1));
+        }
+        let samples = |diagnostics: &Diagnostics| {
+            diagnostics.samples[Metric::SceneCpu as usize].percentiles()
+        };
+        diagnostics.report(ms(64_999), "test");
+        assert_eq!(samples(&diagnostics), Some([1_000, 1_000, 1_000, 11_000]));
+        diagnostics.report(ms(65_000), "test");
+        assert_eq!(samples(&diagnostics), None);
+    }
+
+    #[test]
+    fn a_resting_pointer_has_no_age() {
+        let ms = Duration::from_millis;
+        let mut diagnostics = Diagnostics {
+            enabled: true,
+            ..Diagnostics::default()
+        };
+        let mut flip = |at: Duration, cursor: (f64, f64)| {
+            let mut timing = FrameTiming::new(at, None, std::time::Instant::now(), None, 0);
+            timing.cursor = Some(cursor);
+            timing.committed = Some(at);
+            timing.pointer = Some(ms(9));
+            diagnostics.frame("test", &timing, at + ms(1), false);
+        };
+        flip(ms(10), (1.0, 0.0));
+        flip(ms(1_000), (1.0, 0.0));
+        let ages = &diagnostics.samples[Metric::PointerAge as usize];
+        assert_eq!((ages.count, ages.worst), (1, 1_000));
     }
 
     #[test]

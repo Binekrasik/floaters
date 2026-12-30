@@ -480,14 +480,8 @@ impl HeadlessOutput {
             self.vblank_seq,
             wp_presentation_feedback::Kind::Vsync,
         );
-        if !cursor_only {
-            self.schedule.observe_frame_cost(
-                queued
-                    .timing
-                    .rendered
-                    .saturating_add(queued.timing.gpu_wait().unwrap_or_default())
-                    .saturating_add(queued.timing.commit_cpu.unwrap_or_default()),
-            );
+        if !cursor_only && let Some(cost) = queued.timing.cost() {
+            self.schedule.observe_frame_cost(cost);
         }
         if let Some(frame) = self
             .schedule
@@ -517,14 +511,11 @@ impl HeadlessOutput {
             self.schedule.cursor_updated();
             return false;
         }
-        if let Some(sample) = pointer.1 {
-            self.latency
-                .record(Metric::PointerAge, now.saturating_sub(sample));
-        }
         let mut timing = FrameTiming::new(now, self.schedule.target(now), Instant::now(), None, 0);
         timing.cursor_only = true;
         timing.committed = Some(now);
         timing.cursor = shown;
+        timing.pointer = pointer.1;
         self.plane_cursor = shown;
         self.queued = Some(HeadlessQueued {
             feedback: OutputPresentationFeedback::new(&self.output),
@@ -553,10 +544,6 @@ impl HeadlessOutput {
         let Some(frame) = self.prepared.take() else {
             return;
         };
-        if let Some(sample) = pointer.1 {
-            self.latency
-                .record(Metric::PointerAge, now.saturating_sub(sample));
-        }
         let fenced = frame
             .timing
             .sync
@@ -570,7 +557,10 @@ impl HeadlessOutput {
             self.plane_cursor = timing.cursor;
         }
         timing.committed = Some(now);
+        timing.pointer = pointer.1;
         timing.commit_cpu = Some(commit_started.elapsed());
+        timing.commit_cost = timing.commit_cpu;
+        timing.aim_at_commit(self.schedule.commit_target(now));
         timing.fenced = fenced;
         self.queued = Some(HeadlessQueued {
             feedback: frame.feedback,
@@ -675,7 +665,6 @@ impl HeadlessOutput {
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Scene rendering, damage retry, sync registration, and feedback share one frame transaction"
     )]
@@ -683,10 +672,8 @@ impl HeadlessOutput {
         &mut self,
         renderer: &mut VulkanRenderer,
         scene: Scene<'_>,
-        pointer_sample: Option<Duration>,
         now: Duration,
         render_started: Instant,
-        clock: &smithay::utils::Clock<Monotonic>,
         handle: &LoopHandle<'static, State>,
         capture_active: bool,
     ) -> Result<RenderedScene> {
@@ -793,12 +780,6 @@ impl HeadlessOutput {
                     .saturating_duration_since(render_started)
                     .saturating_sub(scene_cpu),
             );
-            if let Some(sample) = pointer_sample {
-                self.latency.record(
-                    Metric::PointerAge,
-                    Duration::from_micros(clock.now().as_micros()).saturating_sub(sample),
-                );
-            }
             let submission_id = if submission_before == renderer.submission_id() {
                 0
             } else {

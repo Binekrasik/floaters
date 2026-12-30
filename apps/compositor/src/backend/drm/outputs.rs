@@ -267,6 +267,7 @@ impl NativeBackend {
                 card_frames: 0,
                 shows_lock: false,
                 modeset_pending: false,
+                kms_stalled: false,
                 transform: crate::config::schema::Transform::Normal,
                 overscan: 0,
                 scale: crate::config::schema::Scale::ONE,

@@ -453,16 +453,33 @@ where
     }
 }
 
+/// What a plane shows of its framebuffer, and where.
 #[derive(Debug, Copy, Clone, PartialEq)]
-struct PlaneProperties {
+pub struct PlaneProperties {
+    /// The part of the framebuffer.
     pub src: Rectangle<f64, BufferCoords>,
+    /// Where it shows on the CRTC.
     pub dst: Rectangle<i32, Physical>,
+    /// How it is rotated and flipped.
     pub transform: Transform,
+    /// Its opacity.
     pub alpha: f32,
+    /// Pixel format and modifier of the framebuffer.
     pub format: DrmFormat,
 }
 
 impl PlaneProperties {
+    /// Whether KMS needs no test to go from `previous` to these properties. A `cursor_image` on
+    /// its cursor plane may also move, which cursor-only commits do without a test as well.
+    #[inline]
+    pub fn needs_no_test_after(&self, previous: &PlaneProperties, cursor_image: bool) -> bool {
+        let mut expected = *previous;
+        if cursor_image {
+            expected.dst.loc = self.dst.loc;
+        }
+        self.is_compatible(&expected)
+    }
+
     #[inline]
     fn is_compatible(&self, other: &PlaneProperties) -> bool {
         self.src == other.src
@@ -545,12 +562,23 @@ impl<B: Buffer, F: Framebuffer> PlaneState<B, F> {
     }
 
     #[inline]
-    fn is_compatible(&self, other: &Self) -> bool {
-        match (self.config.as_ref(), other.config.as_ref()) {
-            (Some(a), Some(b)) => a.is_compatible(b),
+    fn needs_no_test_after(&self, previous: &Self) -> bool {
+        match (self.config.as_ref(), previous.config.as_ref()) {
+            (Some(config), Some(before)) => config.properties.needs_no_test_after(
+                &before.properties,
+                self.shows_cursor_image() && previous.shows_cursor_image(),
+            ),
             (None, None) => true,
             _ => false,
         }
+    }
+
+    /// Whether this is a cursor plane with a copy of the cursor's image, not a client buffer.
+    #[inline]
+    fn shows_cursor_image(&self) -> bool {
+        self.element_state
+            .as_ref()
+            .is_some_and(|element| element.cursor_size.is_some())
     }
 }
 
@@ -728,7 +756,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         let is_fully_compatible = self.planes.iter().all(|(handle, state)| {
             previous_frame
                 .plane_state(*handle)
-                .map(|other| state.is_compatible(other))
+                .map(|other| state.needs_no_test_after(other))
                 .unwrap_or(false)
         });
 

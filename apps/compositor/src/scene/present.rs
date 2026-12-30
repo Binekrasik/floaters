@@ -3,11 +3,13 @@ use super::{
     RenderedScene,
     compose::Scene,
     elements::{cursor_elements, partition_buffers},
-    plane_tests::OutputState,
+    plane_tests::{Neighbours, OutputState},
     scanout, update_surface_outputs,
 };
 use crate::{
-    backend::drm::NativeOutput, frame::scheduling::PreparedState, outputs::layout::ScenePlacement,
+    backend::drm::NativeOutput,
+    frame::{kms_call::KmsTimer, scheduling::PreparedState},
+    outputs::layout::ScenePlacement,
     state::State,
 };
 use anyhow::{Context, Result};
@@ -137,11 +139,14 @@ impl State {
             let primary = crate::overlays::performance::primary(
                 backend.outputs.iter().map(|output| output.origin),
             );
-            let other_flips = backend
-                .outputs
-                .iter()
-                .enumerate()
-                .any(|(other, output)| other != index && output.schedule.pending());
+            let neighbours = Neighbours {
+                lit: output_count > 1,
+                flipping: backend
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .any(|(other, output)| other != index && output.schedule.pending()),
+            };
             let Some(output) = backend.outputs.get_mut(index) else {
                 continue;
             };
@@ -218,13 +223,11 @@ impl State {
                     screenshot: self.screenshot.as_mut(),
                     overlay,
                 },
-                self.pointer_sample,
                 now,
                 render_started,
-                &self.clock,
                 &self.handle,
                 allow_tearing,
-                other_flips,
+                neighbours,
                 capture_active,
             );
             let scene = match rendered {
@@ -305,6 +308,16 @@ impl State {
                     now,
                     &mut fifo_signaled,
                 )?;
+            }
+        }
+        // The event loop stood still meanwhile, so every output was late.
+        let stalls = backend
+            .outputs
+            .iter_mut()
+            .map(|output| std::mem::take(&mut output.kms_stalled));
+        if stalls.fold(false, |any, stalled| any | stalled) {
+            for output in &mut backend.outputs {
+                output.schedule.excuse_misses();
             }
         }
         self.finish_blocker_clears(fifo_signaled);
@@ -422,14 +435,11 @@ fn present_vblank_feedback(
         output.card_frames = output.card_frames.saturating_add(1);
     }
     if !output.cursor_only
-        && let Some(timing) = &timing
+        && let Some(cost) = timing
+            .as_ref()
+            .and_then(crate::frame::latency::FrameTiming::cost)
     {
-        output.schedule.observe_frame_cost(
-            timing
-                .rendered
-                .saturating_add(timing.gpu_wait().unwrap_or_default())
-                .saturating_add(timing.commit_cpu.unwrap_or_default()),
-        );
+        output.schedule.observe_frame_cost(cost);
     }
     let interval = output
         .output
@@ -650,11 +660,8 @@ impl NativeOutput {
                     self.schedule.request_damage();
                 }
             }
-            if let Some(sample) = pointer.1 {
-                self.latency.record(
-                    crate::frame::latency::Metric::PointerAge,
-                    now.saturating_sub(sample),
-                );
+            if let Some(frame) = &mut self.prepared {
+                frame.timing.pointer = pointer.1;
             }
             if let Err(error) = self.submit_prepared(now) {
                 self.retry_session_frame(error, now)?;
@@ -681,7 +688,7 @@ impl NativeOutput {
             .as_ref()
             .is_some_and(|sync| !sync.is_reached());
         let allow_tearing = frame.allow_tearing && !self.vrr && !self.modeset_pending;
-        let commit_started = std::time::Instant::now();
+        let kms_timer = KmsTimer::start();
         let tearing_used = match self
             .scanout
             .queue_frame_with_tearing(frame.feedback, allow_tearing)
@@ -693,9 +700,11 @@ impl NativeOutput {
                 return Err(anyhow::Error::new(error).context("queue ready KMS frame"));
             }
         };
+        let call = kms_timer.stop();
         self.tearing_flip = tearing_used;
         self.pending_buffers = frame.buffers;
-        if std::mem::take(&mut self.modeset_pending) {
+        let modeset = std::mem::take(&mut self.modeset_pending);
+        if modeset {
             if self.vrr_hold == crate::backend::drm::VrrHold::Modeset {
                 self.vrr_hold = crate::backend::drm::VrrHold::Until(
                     std::time::Instant::now() + std::time::Duration::from_secs(1),
@@ -704,19 +713,22 @@ impl NativeOutput {
             }
             tracing::info!(
                 output = %self.output.name(),
-                elapsed_us = u64::try_from(commit_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                elapsed_us = u64::try_from(call.total.as_micros()).unwrap_or(u64::MAX),
                 "modeset committed"
             );
         }
         let mut timing = frame.timing;
         timing.committed = Some(now);
-        timing.commit_cpu = Some(commit_started.elapsed());
+        timing.commit_cpu = Some(call.total);
+        timing.commit_cost = (!modeset).then_some(call.cost);
         timing.fenced = fenced;
+        timing.aim_at_commit(self.schedule.commit_target(now));
         self.timing = Some(timing);
         self.cursor_only = false;
         self.schedule.set_cursor_plane(frame.hardware_cursor);
         self.schedule.submitted();
         self.schedule.flip_started(now, fenced);
+        self.kms_stalled |= call.stalled();
         Ok(())
     }
 
@@ -751,6 +763,7 @@ impl NativeOutput {
             pointer_location,
             ScenePlacement::unscaled(self.placement().origin),
         )?;
+        let kms_timer = KmsTimer::start();
         // Scaled outputs draw the cursor with the scene rather than on the cursor plane.
         let update = if elements.len() == 1
             && !self.cursor_plane_disabled
@@ -778,8 +791,10 @@ impl NativeOutput {
         };
         match update {
             CursorUpdate::Queued => {
+                let call = kms_timer.stop();
                 self.schedule.cursor_submitted();
                 self.schedule.flip_started(now, false);
+                self.kms_stalled |= call.stalled();
                 self.cursor_only = true;
                 let mut timing = crate::frame::latency::FrameTiming::new(
                     now,
@@ -790,15 +805,11 @@ impl NativeOutput {
                 );
                 timing.cursor_only = true;
                 timing.committed = Some(now);
+                timing.commit_cpu = Some(call.total);
                 timing.cursor = self.shown_cursor(pointer_location);
+                timing.pointer = pointer_sample;
                 self.timing = Some(timing);
                 self.latency.cursor(true);
-                if let Some(sample) = pointer_sample {
-                    self.latency.record(
-                        crate::frame::latency::Metric::PointerAge,
-                        now.saturating_sub(sample),
-                    );
-                }
                 self.send_cursor_frames(cursor, now, fifo_signaled);
                 return Ok(true);
             }
@@ -843,13 +854,11 @@ impl NativeOutput {
         &mut self,
         renderer: &mut VulkanRenderer,
         scene: Scene<'_>,
-        pointer_sample: Option<Duration>,
         now: Duration,
         render_started: std::time::Instant,
-        clock: &smithay::utils::Clock<Monotonic>,
         handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
         allow_tearing: bool,
-        other_flips: bool,
+        neighbours: Neighbours,
         capture_active: bool,
     ) -> Result<RenderedScene> {
         let shown_cursor = self.shown_cursor(scene.pointer_location);
@@ -882,12 +891,16 @@ impl NativeOutput {
                 }
             }
         }
-        let mut flags =
-            output_frame_flags(self.cursor_plane_disabled, has_drag_icon, self.transform);
+        let mut flags = output_frame_flags(
+            self.cursor_plane_disabled,
+            has_drag_icon,
+            self.transform,
+            neighbours.allow_overlays(self.scanout.vrr_enabled()),
+        );
         let overlap = self.schedule.pending();
         let state = OutputState {
             own_flip: overlap,
-            other_flips,
+            other_flips: neighbours.flipping,
             scanned_out: self.scanout_status == scanout::Scanout::Direct,
         };
         if !self.plane_tests.allowed(state, now) {
@@ -990,6 +1003,7 @@ impl NativeOutput {
         } else if !empty {
             scanout_guards.extend(rendering_guards);
         }
+        let overlays = result.overlay_elements.len();
         drop(result);
         if sync.is_none() {
             self.observe_render_wait(Duration::ZERO);
@@ -1023,12 +1037,6 @@ impl NativeOutput {
                     .saturating_duration_since(render_started)
                     .saturating_sub(scene_cpu),
             );
-            if let Some(sample) = pointer_sample {
-                self.latency.record(
-                    crate::frame::latency::Metric::PointerAge,
-                    Duration::from_micros(clock.now().as_micros()).saturating_sub(sample),
-                );
-            }
             let mut timing = crate::frame::latency::FrameTiming::new(
                 now,
                 self.schedule.target(now),
@@ -1044,6 +1052,7 @@ impl NativeOutput {
             timing.cursor = shown_cursor;
             timing.overlap = overlap;
             timing.scanout = scanout;
+            timing.overlays = Some(overlays);
             timing.trial_card = trial_card;
             timing.locked = locked;
             timing.watched_sync = watched_sync;
@@ -1070,8 +1079,12 @@ pub(super) fn output_frame_flags(
     cursor_plane_disabled: bool,
     has_drag_icon: bool,
     transform: crate::config::schema::Transform,
+    allow_overlays: bool,
 ) -> FrameFlags {
     let mut flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
+    if !allow_overlays {
+        flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    }
     // Composite the cursor with a drag icon so both move in one primary-plane frame instead of
     // putting the cursor on the cursor plane and dropping it in `advance_prepared`.
     if cursor_plane_disabled || has_drag_icon {
