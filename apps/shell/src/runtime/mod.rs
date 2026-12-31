@@ -132,6 +132,8 @@ pub(crate) enum TimerAction {
         rect: Rect,
     },
     PickerHide,
+    /// Brings up this window, which an item being dragged is held over.
+    RaiseHeld(u64),
     /// Ends the panel move or resize of the picker with this session.
     PickerSettle(u64),
     /// Names the application under the pointer in the sound panel with this id.
@@ -302,6 +304,9 @@ struct SeatEntry {
     last_pointer_press: Option<(SurfaceId, u32)>,
     last_touch_press: Option<(SurfaceId, u32)>,
     active_offer: Option<(SurfaceId, DragOffer)>,
+    /// The surface under an application's item, until the drag leaves it. That also comes for a
+    /// surface that closed meanwhile.
+    item_over: Option<SurfaceId>,
     touch_points: HashMap<i32, (SurfaceId, (f32, f32))>,
     modifiers: Modifiers,
 }
@@ -319,6 +324,7 @@ impl SeatEntry {
             last_pointer_press: None,
             last_touch_press: None,
             active_offer: None,
+            item_over: None,
             touch_points: HashMap::new(),
             modifiers: Modifiers::default(),
         }

@@ -120,6 +120,12 @@ impl PickerState {
         DrawnCard { origin, opacity }
     }
 
+    /// The window whose card is at `(x, y)`, surface-local.
+    pub(crate) fn window_at(&self, x: f32, y: f32) -> Option<u64> {
+        let (PickerHit::Card(index) | PickerHit::Close(index)) = self.hit(x, y)?;
+        self.windows.get(index).copied()
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<PickerHit> {
         let panel = self.placement.panel;
         if !Bounds::from(panel).contains(x, y) {

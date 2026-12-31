@@ -138,6 +138,8 @@ The 44 px taskbar sits at the bottom of each output (or 32 px when **Compact tas
 | Middle-click | Launch a new instance if the desktop entry allows it |
 | Right-click / `Shift+F10` | Open context menu |
 | Drag pinned button (8+ px) | Reorder pins |
+| Hold a dragged item over it (one window) | Bring up the window after 500 ms, to drop the item there |
+| Hold a dragged item over it (multiple windows) | Open the window picker after 350 ms; holding the item over a card for 500 ms brings up that window |
 
 Right-clicking a server title bar (or an app requesting `xdg_toplevel.show_window_menu`) opens a window menu at the pointer, including an **Always on top** toggle and, for a tiled window, **Untile**. `Super+T` focuses the taskbar for keyboard navigation; `Super+1`..`Super+9` activate the corresponding taskbar button.
 

@@ -5,6 +5,7 @@
 //! background tasks in [`runtime`](crate::runtime).
 mod icon_queue;
 mod input;
+mod item_drag;
 mod panels;
 mod settings;
 mod switcher_overlay;
@@ -188,6 +189,8 @@ pub(crate) struct Shell {
     clock_timer: Option<TimerId>,
     pub(crate) picker_hide_timer: Option<TimerId>,
     pub(crate) hover_timer: Option<TimerId>,
+    /// An application's item being dragged over the taskbar or the window picker.
+    item_drag: Option<item_drag::ItemDrag>,
     pub(crate) tooltip_timer: Option<TimerId>,
     /// The Super+Space keyboard layout switcher surface.
     pub(crate) layout_popup: Option<LayoutPopup>,
@@ -254,6 +257,7 @@ impl Shell {
             clock_timer: None,
             picker_hide_timer: None,
             hover_timer: None,
+            item_drag: None,
             tooltip_timer: None,
             layout_popup: None,
             tray: crate::tray::view::TrayState::default(),
@@ -376,6 +380,7 @@ impl Shell {
                 self.tooltip_timer = None;
                 self.show_sound_tooltip(id, cx);
             }
+            TimerAction::RaiseHeld(window) => self.raise_held_window(window, cx),
             TimerAction::PickerSettle(session) => self.settle_picker(session, cx),
             TimerAction::SoundSettle(id) => self.settle_sound_popup(id, cx),
             TimerAction::PickerHide => {

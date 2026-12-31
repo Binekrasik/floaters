@@ -83,6 +83,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/capture/wlr_screencopy.py` | `zwlr_screencopy_manager_v1` compared with `ext-image-copy-capture-v1`: whole outputs, regions, `copy_with_damage`, pacing, the cursor, rotated and scaled outputs | Vulkan render node, GTK 3, GI, Pillow |
 | `tests/smoke/capture/screencast.py` | `ext-image-copy-capture-v1` and ScreenCast portal streaming | Vulkan render node, PipeWire |
 | `tests/smoke/shell/tray.py` | `StatusNotifierItem` drawer, pinning, unpinning, drag-to-pin, check-row menus, and icons surviving another item's updates | `dbus-broker-launch`, `cage`, `grim`, Pillow, GI |
+| `tests/smoke/shell/item_drag.py` | An item dragged from one window to another that is covered: held over a taskbar button and over a card of the window picker, carried through Alt+Tab, let go of over its panel, and moved across the taskbar without stopping | Vulkan render node, GTK 3, Pillow |
 | `tests/smoke/shell/keyboard_layout.py` | `Super+Space` cycling, layout popup pixels, cancellation, and live `[keyboard]` reload | `cage`, `grim`, Pillow, GTK 3 |
 | `tests/smoke/shell/accessibility.py` | AT-SPI tree inspection and shell actions on a private accessibility bus | `dbus-broker-launch`, `libatspi`, GI |
 | `tests/smoke/shell/shell_locale.py` | Arabic RTL shell layout at 200% text scaling | `cage`, `grim`, Pillow |

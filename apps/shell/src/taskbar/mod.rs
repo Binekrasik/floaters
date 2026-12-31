@@ -267,7 +267,8 @@ impl Shell {
     }
 
     /// Starts the timers that open the window picker and the tooltip of the control `hit` under
-    /// the pointer. While a button is held nothing opens, so no timer starts.
+    /// the pointer. While a button is held nothing opens, so no timer starts. An item being
+    /// dragged gets no tooltips, and the picker only to choose between several windows.
     fn await_hover(
         &mut self,
         display: DisplayId,
@@ -281,10 +282,12 @@ impl Shell {
         let Some((kind, rect)) = hit.filter(|_| !holding) else {
             return;
         };
+        let item_over = self.is_item_over();
+        let fewest_windows = if item_over { 2 } else { 1 };
         if let BarHit::App(key) = &kind
             && self
                 .group(display, key)
-                .is_some_and(|group| !group.windows.is_empty())
+                .is_some_and(|group| group.windows.len() >= fewest_windows)
         {
             if let Some(timer) = self.picker_hide_timer.take() {
                 cx.cancel_timer(timer);
@@ -307,7 +310,7 @@ impl Shell {
                 },
             ));
         }
-        if let Some(text) = self.taskbar_tooltip_text(display, &kind) {
+        if !item_over && let Some(text) = self.taskbar_tooltip_text(display, &kind) {
             self.tooltip_timer = Some(cx.schedule_after(
                 TOOLTIP_DELAY,
                 TimerAction::BarTooltip {

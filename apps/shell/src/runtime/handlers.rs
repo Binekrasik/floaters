@@ -743,6 +743,18 @@ impl TouchHandler for RuntimeState {
     }
 }
 
+impl RuntimeState {
+    /// Tells the shell where the item that `seat` drags over it is, if there is one.
+    fn item_dragged_to(&mut self, seat: usize, x: f32, y: f32) {
+        if let Some(surface) = self.inner.seats[seat].item_over {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell.item_dragged_to(surface, x, y, &mut cx);
+        }
+    }
+}
+
 impl DataDeviceHandler for RuntimeState {
     fn enter(
         &mut self,
@@ -766,20 +778,20 @@ impl DataDeviceHandler for RuntimeState {
         else {
             return;
         };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "surface drag coordinates are small logical positions"
+        )]
+        let (x, y) = (x as f32, y as f32);
         let has_tray_mime =
             offer.with_mime_types(|mimes| mimes.iter().any(|mime| mime == TRAY_DRAG_MIME));
-        let target = self
-            .surface_for(wl_surface)
-            .filter(|&surface| has_tray_mime && self.shell.accepts_tray_drag(surface));
+        let surface = self.surface_for(wl_surface);
+        let target =
+            surface.filter(|&surface| has_tray_mime && self.shell.accepts_tray_drag(surface));
         if let Some(surface) = target {
             offer.accept_mime_type(offer.serial, Some(TRAY_DRAG_MIME.to_owned()));
             offer.set_actions(DndAction::Move, DndAction::Move);
             self.inner.seats[seat_idx].active_offer = Some((surface, offer));
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "surface drag coordinates are small logical positions"
-            )]
-            let (x, y) = (x as f32, y as f32);
             let mut cx = ShellContext {
                 inner: &mut self.inner,
             };
@@ -789,6 +801,8 @@ impl DataDeviceHandler for RuntimeState {
             offer.accept_mime_type(offer.serial, None);
             offer.set_actions(DndAction::None, DndAction::None);
             self.inner.seats[seat_idx].active_offer = None;
+            self.inner.seats[seat_idx].item_over = surface.filter(|_| !has_tray_mime);
+            self.item_dragged_to(seat_idx, x, y);
         }
     }
 
@@ -805,6 +819,12 @@ impl DataDeviceHandler for RuntimeState {
                 inner: &mut self.inner,
             };
             self.shell.handle_tray_drag(DragEvent::Leave, &mut cx);
+        }
+        if self.inner.seats[seat_idx].item_over.take().is_some() {
+            let mut cx = ShellContext {
+                inner: &mut self.inner,
+            };
+            self.shell.item_drag_left(&mut cx);
         }
     }
 
@@ -823,15 +843,16 @@ impl DataDeviceHandler for RuntimeState {
         }) else {
             return;
         };
-        let Some((surface, _)) = self.inner.seats[seat_idx].active_offer.as_ref() else {
-            return;
-        };
-        let surface = *surface;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "surface drag coordinates are small logical positions"
         )]
         let (x, y) = (x as f32, y as f32);
+        self.item_dragged_to(seat_idx, x, y);
+        let Some((surface, _)) = self.inner.seats[seat_idx].active_offer.as_ref() else {
+            return;
+        };
+        let surface = *surface;
         let mut cx = ShellContext {
             inner: &mut self.inner,
         };
