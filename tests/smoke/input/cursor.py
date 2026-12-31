@@ -113,13 +113,16 @@ def main():
         session.motion(x + 60, y + 110)
         session.button(True)
         session.motion(x + 100, y + 110)
-        session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("begin") == 2, "drag to cancel")
+        session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("begin") == 2, "drag to minimize")
         session.motion(x + 400, y + 110)
         session.capture("accepted-drag-before-minimize")
         session.action("minimize")
+        wait_for_preview(session, "drag-after-minimize", (x + 388, y + 92, x + 435, y + 131))
+        assert (artifacts / "drag-client.log").read_text().splitlines().count("end") == 1, "minimizing ended the drag"
+        # Nothing is under the item any more, so letting go cancels.
+        session.button(False)
         session.wait_for(lambda: (artifacts / "drag-client.log").read_text().splitlines().count("end") == 2, "drag cancellation")
         assert (artifacts / "drag-client.log").read_text().splitlines().count("received") == 1, "cancellation performed a drop"
-        session.button(False)
         session.action("activate")
         wait_for_preview(session, "after-cancellation-restore", None)
         session.motion(x + 60, y + 110)

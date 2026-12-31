@@ -163,6 +163,8 @@ pub(crate) struct State {
     pub(crate) surface_outputs_dirty: bool,
     /// Cursor state for an active client drag-and-drop grab.
     pub(crate) dnd_cursor: DndCursor,
+    /// The surface under the item being dragged, as of the last motion.
+    pub(crate) drag_target: Option<WlSurface>,
     pub(crate) toplevel_drags: crate::protocols::toplevel_drag::ToplevelDrags,
     pub(crate) toplevel_icons: crate::protocols::toplevel_icon::ToplevelIconCache,
     pub(crate) xdg_outputs: crate::protocols::xdg_output::XdgOutputs,
@@ -381,6 +383,7 @@ impl State {
             surface_outputs: crate::protocols::surface_scale::SurfaceOutputs::default(),
             surface_outputs_dirty: true,
             dnd_cursor: DndCursor::Inactive,
+            drag_target: None,
             toplevel_drags: crate::protocols::toplevel_drag::ToplevelDrags::default(),
             toplevel_icons: crate::protocols::toplevel_icon::ToplevelIconCache::default(),
             xdg_outputs: crate::protocols::xdg_output::XdgOutputs::default(),

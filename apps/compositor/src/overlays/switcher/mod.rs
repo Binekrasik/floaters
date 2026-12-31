@@ -247,7 +247,7 @@ impl State {
             };
             self.switcher.session = Some(session);
             self.close_shell_popups();
-            self.cancel_pointer_input();
+            self.give_pointer_to_overlay();
             self.reconcile_focus();
         }
         self.switcher.advance(backwards, 1);

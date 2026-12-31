@@ -671,7 +671,7 @@ impl State {
         if !self.overview.open {
             self.overview.open = true;
             self.close_shell_popups();
-            self.cancel_pointer_input();
+            self.give_pointer_to_overlay();
         }
         self.overview_changed(now);
     }

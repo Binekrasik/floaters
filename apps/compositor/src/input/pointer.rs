@@ -80,7 +80,9 @@ impl State {
         let hidden_caption = self
             .caption_grab
             .is_some_and(|(id, _)| !self.policy.is_visible(id));
-        if invalid_interaction || hidden_grab || hidden_caption {
+        // An item being dragged leaves its window behind, so that one may go out of sight.
+        let ends_grab = hidden_grab && !self.is_dragging_item();
+        if invalid_interaction || ends_grab || hidden_caption {
             self.cancel_pointer_input();
         }
         if self
@@ -107,8 +109,8 @@ impl State {
         self.update_cursor();
     }
 
-    /// Aims the resting pointer at the scene about to be drawn, and returns the caption button
-    /// under it.
+    /// Aims the resting pointer, or the item it drags, at the scene about to be drawn, and
+    /// returns the caption button under it.
     ///
     /// A window that opens, closes or moves changes the surface under the pointer without any
     /// motion event. Clients hear of it only when the surface changes.
@@ -117,16 +119,21 @@ impl State {
         if self.pointer_constraint.is_some() {
             self.sync_pointer_constraint_with(PointerHit::Known(target.as_ref()));
         }
-        if self.pointer_follows_scene()
-            && let Some(pointer) = self.seat.get_pointer()
-        {
-            let under = match &target {
-                Some(SurfaceTarget::Surface { focus, .. }) => Some(&focus.0),
-                Some(SurfaceTarget::Decoration(..)) | None => None,
-            };
-            if pointer.current_focus().as_ref() != under {
-                self.motion(self.pointer_location, self.clock.now().as_millis());
-            }
+        let under = match &target {
+            Some(SurfaceTarget::Surface { focus, .. }) => Some(&focus.0),
+            Some(SurfaceTarget::Decoration(..)) | None => None,
+        };
+        let stale = if self.is_dragging_item() {
+            self.drag_target.as_ref() != under
+        } else {
+            self.pointer_follows_scene()
+                && self
+                    .seat
+                    .get_pointer()
+                    .is_some_and(|pointer| pointer.current_focus().as_ref() != under)
+        };
+        if stale {
+            self.motion(self.pointer_location, self.clock.now().as_millis());
         }
         caption_hover_from(target.as_ref())
     }
@@ -245,6 +252,28 @@ impl State {
             },
         );
         pointer.frame(self);
+    }
+
+    /// Whether the pointer holds an item of a client's drag-and-drop.
+    pub(crate) fn is_dragging_item(&self) -> bool {
+        self.dnd_cursor != DndCursor::Inactive
+            && self
+                .seat
+                .get_pointer()
+                .is_some_and(|pointer| pointer.is_grabbed())
+    }
+
+    /// Takes the pointer from the clients for an overlay that has just opened over them. An item
+    /// being dragged stays on the cursor, so it can be dropped once the overlay is gone.
+    pub(crate) fn give_pointer_to_overlay(&mut self) {
+        if !self.is_dragging_item() {
+            self.cancel_pointer_input();
+            return;
+        }
+        if let Some(mut grab) = self.popup_grab.take() {
+            grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+        }
+        self.motion(self.pointer_location, self.clock.now().as_millis());
     }
 
     pub(crate) fn cancel_pointer_input(&mut self) {
@@ -461,6 +490,9 @@ impl State {
                     Some(SurfaceTarget::Decoration(..)) | None => None,
                 }
             };
+            if self.dnd_cursor != DndCursor::Inactive {
+                self.drag_target = focus.as_ref().map(|(surface, _)| surface.clone());
+            }
             // The surface the pointer comes from gets the relative motion, which goes ahead of
             // the position it leads to. The focus passed along only aims a grab that ends.
             if let Some(event) = relative {
@@ -613,9 +645,14 @@ impl State {
             self.secure_button(button, state, time);
             return;
         }
-        if self.screenshot_button(button, state)
-            || self.switcher_button(button, state)
-            || self.overview_button(button, state)
+        // Letting go of an item ends its drag, whatever covers the desktop.
+        let lets_go = state == ButtonState::Released
+            && self.pointer_buttons.contains(&button)
+            && self.is_dragging_item();
+        if !lets_go
+            && (self.screenshot_button(button, state)
+                || self.switcher_button(button, state)
+                || self.overview_button(button, state))
         {
             return;
         }

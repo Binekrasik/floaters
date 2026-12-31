@@ -118,6 +118,7 @@ impl State {
     /// Drops the icon of a drag whose grab the caller cancelled.
     pub(crate) fn cancel_drag_icon(&mut self) {
         self.dnd_cursor = DndCursor::Inactive;
+        self.drag_target = None;
         if self.drag_icon.take().is_some() {
             self.request_cursor_update(self.cursor_bounds);
         }

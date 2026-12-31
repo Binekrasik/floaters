@@ -40,6 +40,7 @@ Useful launch options:
 - Dragging a tiled window by its title bar, or with `Super` + left button, and releasing it over another tile swaps the two; over a free half or quarter it moves there, also on another output. Every such place pulls on the window while it is within 192 px of lining up with it (less for small tiles), strongly when close and not at all at that distance. Released within the pull, the window glides into that place, or back into its own. Released where nothing pulls on it, it floats under the pointer in its previous floating size. `Super+Down` and **Untile** in the window menu do the same in place.
 - Dragging a window to an output edge or corner shows a frosted tiling indicator beneath the window (10 px rounded corners, 200 ms morph/retract, using `[layer_blur]` settings). Snapped windows report all four edges as tiled so CSD clients drop rounded corners.
 - Interactive move/resize cancels on session pause, nested focus loss, or window unmap, releasing buttons, popups, and drag-and-drop transfers.
+- An item being dragged stays on the cursor while you switch windows or workspaces, also with Alt+Tab or the overview, and when the window it came from is minimized. Letting go of it over Alt+Tab or the overview cancels the drag.
 
 ### Workspaces and the overview
 

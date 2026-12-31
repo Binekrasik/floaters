@@ -87,7 +87,7 @@ A new script needs a parser from `arguments.parser`, one of the two session clas
 | `tests/smoke/shell/accessibility.py` | AT-SPI tree inspection and shell actions on a private accessibility bus | `dbus-broker-launch`, `libatspi`, GI |
 | `tests/smoke/shell/shell_locale.py` | Arabic RTL shell layout at 200% text scaling | `cage`, `grim`, Pillow |
 | `tests/smoke/shell/session_name.py` | Shell session naming (pass the `floaters-shell` test binary path; the compositor is always the release build unless `--compositor` names one) | `cargo test -p floaters-shell --no-run` |
-| `tests/smoke/input/cursor.py` | GTK drag-preview placement, drop transfer, and disconnect cleanup | `cage`, `grim`, Pillow, GTK 3 |
+| `tests/smoke/input/cursor.py` | GTK drag-preview placement, drop transfer, a drag that outlasts its minimized window, and disconnect cleanup | `cage`, `grim`, Pillow, GTK 3 |
 | `tests/smoke/input/cursor_defaults.py` | Cursor theme inheritance, XSETTINGS/Xresources, and custom cursors in GTK 3/4, SDL2, and Xlib; X11 cursor size on an output at 1.2 | `cage`, `grim`, Xwayland, GTK 3/4, SDL2, `xrdb`, `gsettings` |
 | `tests/smoke/input/touch_stylus.py` | Touch and stylus input, title-bar drags, and stylus acceleration | Vulkan render node |
 | `tests/smoke/windows/xwayland.py` | X11 launch, keyboard, menus, bidirectional clipboard, work areas, GLX acceleration, Xwayland crash cleanup | `cage`, `grim`, Xwayland, `glxinfo`, `glxgears`, `gio`, `xprop`, Pillow, GTK 3 |

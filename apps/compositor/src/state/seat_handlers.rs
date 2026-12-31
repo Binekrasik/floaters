@@ -138,6 +138,7 @@ impl ClientDndGrabHandler for State {
         self.toplevel_drags.finish();
         self.drag_icon = None;
         self.dnd_cursor = DndCursor::Inactive;
+        self.drag_target = None;
         // Smithay calls this from inside the pointer grab, so the hit test waits for the next
         // motion; until a surface regains focus and sets its own cursor, show the default one.
         self.cursor_override = Some(
