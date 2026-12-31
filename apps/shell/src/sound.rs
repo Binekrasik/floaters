@@ -819,7 +819,11 @@ impl Shell {
 
     /// The applications on `device`.
     fn sound_apps(&self, device: Device) -> Vec<App> {
-        apps::grouped(self.status.streams(device), &self.catalog)
+        apps::grouped(
+            self.status.streams(device),
+            &self.catalog,
+            &self.snapshot.windows,
+        )
     }
 
     /// The icons of all applications with sound.
@@ -840,7 +844,7 @@ impl Shell {
     }
 
     /// Shows in the open panel that applications began or stopped using a device, or that one's
-    /// volume changed.
+    /// volume or icon changed.
     pub(crate) fn sound_apps_changed(&mut self, cx: &mut ShellContext<'_>) {
         if self.sound.panel_display().is_none() {
             return;

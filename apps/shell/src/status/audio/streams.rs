@@ -10,6 +10,8 @@ use libpulse_binding::{
 pub(crate) const LOUDEST_APP: u8 = 160;
 /// Streams read of each kind; the rest are left out.
 const MAX_STREAMS: usize = 256;
+/// Ancestors looked at when following a stream's process to the one that started it.
+const MAX_ANCESTORS: usize = 16;
 /// Characters kept of each name an application gives itself.
 const LONGEST_NAME: usize = 128;
 
@@ -24,6 +26,9 @@ pub(crate) struct Origin {
     pub(crate) icon: Option<String>,
     /// Its name for people.
     pub(crate) name: Option<String>,
+    /// The process that opened the stream, then the ancestors that run the same program, as a
+    /// browser has for the one that plays its sound. Empty when unknown.
+    pub(crate) processes: Vec<u32>,
 }
 
 impl Origin {
@@ -33,15 +38,50 @@ impl Origin {
             let value: String = value.trim().chars().take(LONGEST_NAME).collect();
             (!value.is_empty()).then_some(value)
         };
+        let sandboxed = property("pipewire.access.portal.app_id");
+        // A sandbox numbers its processes itself, so its numbers mean others out here.
+        let process = property("application.process.id")
+            .filter(|_| sandboxed.is_none())
+            .and_then(|process| process.parse().ok());
         Self {
-            id: property("application.id").or_else(|| property("pipewire.access.portal.app_id")),
+            id: property("application.id").or(sandboxed),
             binary: property("application.process.binary"),
             icon: property("application.icon_name"),
             name: property("application.name")
                 .or_else(|| property("node.name"))
                 .or_else(|| Some(stream_name?.chars().take(LONGEST_NAME).collect())),
+            processes: process.map_or_else(Vec::new, |process| {
+                same_program(process, |process| {
+                    std::fs::read_to_string(format!("/proc/{process}/stat")).ok()
+                })
+            }),
         }
     }
+}
+
+/// `process` and its ancestors up to the first that runs another program, from what `read_stat`
+/// returns of their `/proc/<pid>/stat`. A process that can't be read ends the list.
+fn same_program(process: u32, mut read_stat: impl FnMut(u32) -> Option<String>) -> Vec<u32> {
+    let mut read = |process| {
+        let stat = read_stat(process)?;
+        // The name is in parentheses and may hold any character, also more of them.
+        let (_, stat) = stat.split_once('(')?;
+        let (name, stat) = stat.rsplit_once(')')?;
+        let parent: u32 = stat.split_ascii_whitespace().nth(1)?.parse().ok()?;
+        Some((name.to_owned(), parent))
+    };
+    let mut processes = vec![process];
+    let Some((program, mut parent)) = read(process) else {
+        return processes;
+    };
+    while processes.len() < MAX_ANCESTORS
+        && let Some((name, next)) = read(parent)
+        && name == program
+    {
+        processes.push(parent);
+        parent = next;
+    }
+    processes
 }
 
 /// One stream as the shell sees it.
@@ -117,5 +157,29 @@ impl Stream {
 pub(super) fn collect(found: &mut Vec<Stream>, stream: Option<Stream>) {
     if found.len() < MAX_STREAMS {
         found.extend(stream);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_is_followed_to_the_first_process_of_its_program() {
+        let stat = |process| {
+            let (name, parent) = match process {
+                40 => ("app) (x", 30),
+                30 => ("app) (x", 20),
+                20 => ("bash", 10),
+                10 => ("app) (x", 1),
+                _ => return None,
+            };
+            Some(format!("{process} ({name}) S {parent} {process} 0 -1"))
+        };
+        assert_eq!(same_program(40, stat), [40, 30]);
+        assert_eq!(same_program(20, stat), [20], "the shell is another program");
+        assert_eq!(same_program(99, stat), [99], "a process that is gone");
+        let own_parent = |_: u32| Some("5 (loop) S 5".to_owned());
+        assert_eq!(same_program(5, own_parent).len(), MAX_ANCESTORS);
     }
 }

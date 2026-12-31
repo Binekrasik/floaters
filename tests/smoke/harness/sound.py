@@ -63,12 +63,15 @@ class Sound:
     def muted(self, kind, name):
         return "yes" in self.pactl(f"get-{kind}-mute", name)
 
-    def stream(self, name, binary, record=False, device=None):
-        """An application called `name` that plays silence or records, until its process ends."""
+    def stream(self, name, binary, record=False, device=None, pid=None):
+        """An application called `name` that plays silence or records, until its process ends. It says that it is the
+        process `pid` if that is given."""
         command = ["pacat", "--record" if record else "--playback", "--raw", f"--client-name={name}",
                    f"--property=application.name={name}", f"--property=application.process.binary={binary}"]
         if device:
             command.append(f"--device={device}")
+        if pid:
+            command.append(f"--property=application.process.id={pid}")
         command.append("/dev/null" if record else "/dev/zero")
         process = subprocess.Popen(command, env=self.env, start_new_session=True)
         self.processes.append(process)

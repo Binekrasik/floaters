@@ -14,7 +14,7 @@ use smithay::{
         Seat,
         keyboard::{KeyboardTarget, KeysymHandle, ModifiersState},
     },
-    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    reexports::wayland_server::{DisplayHandle, Resource, protocol::wl_surface::WlSurface},
     utils::{IsAlive, Serial},
     wayland::{
         compositor::with_states,
@@ -43,6 +43,22 @@ impl WindowSurface {
         match self {
             Self::Wayland(window) => window.wl_surface(),
             Self::X11 { surface, .. } => surface,
+        }
+    }
+
+    /// The process that owns the window. Xwayland is the client of every X11 window, so theirs are
+    /// unknown.
+    pub(crate) fn pid(&self, display: &DisplayHandle) -> Option<u32> {
+        match self {
+            Self::Wayland(window) => {
+                let credentials = window
+                    .wl_surface()
+                    .client()?
+                    .get_credentials(display)
+                    .ok()?;
+                u32::try_from(credentials.pid).ok()
+            }
+            Self::X11 { .. } => None,
         }
     }
 

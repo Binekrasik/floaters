@@ -7,11 +7,12 @@ turned off, so nothing opens a real sound device, and the running desktop's serv
 reached. It checks that the status area shows the devices, that the icons follow changes other
 programs make, that the volume keys and scrolling over the icons turn the devices up and down, that the mute keys work, that the volume slider comes and
 goes with changes, that the sound panel's sliders and mute buttons work, and that its lists of
-applications follow them and set their volume. Captures land in the artifacts directory.
+applications follow them, set their volume and show the icons their windows send. Captures land in the artifacts directory.
 """
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 
@@ -373,6 +374,69 @@ def check_apps(compositor, sound):
     print("applications: ok")
 
 
+# A window whose icon is red, and green once its process gets a signal.
+ICON_CLIENT = """
+import signal
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk
+GLib.set_prgname("smoke.icon.window")
+Gtk.init()
+window = Gtk.Window(title="Own icon")
+def show_icon(*color):
+    pixels = GLib.Bytes.new(bytes((*color, 255)) * 64 * 64)
+    texture = Gdk.MemoryTexture.new(64, 64, Gdk.MemoryFormat.R8G8B8A8, pixels, 64 * 4)
+    window.get_surface().set_icon_list([texture])
+    window.queue_draw()
+    return True
+window.set_child(Gtk.Label(label="Own icon"))
+window.present()
+show_icon(255, 0, 0)
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, show_icon, 0, 255, 0)
+GLib.MainLoop().run()
+"""
+
+
+def check_own_icon(compositor, sound):
+    """An application is listed with the icon its window sends, also when that changes while the list is open."""
+    screen_width, screen_height = compositor.capture("Headless-1", "before-icon.png").size
+    client = compositor.launch(["/usr/bin/python3", "-c", ICON_CLIENT])
+
+    def sent_icon():
+        windows = compositor.snapshot()["windows"]
+        return next((window.get("icon_path") for window in windows if window["app_id"] == "smoke.icon.window"), None)
+
+    red = compositor.wait_for(sent_icon, "a window with an icon")
+    # Neither name leads to the window, as with a game that runs in Java. Only its process does.
+    player = sound.stream("Some game", "java", pid=client.pid)
+    compositor.wait_for(lambda: len(sound.streams("sink-input")) == 1, "the game's stream")
+    compositor.click(screen_width - 125, screen_height - 22)
+    x, y, _, _ = compositor.wait_for(lambda: popup(compositor, "floaters-sound"), "the panel opens")
+    time.sleep(0.5)
+    right = x + MARGIN + PANEL_WIDTH - PADDING - BUTTON / 2
+    compositor.click(right, y + MARGIN + ROW_PADDING + ROW / 2)
+    time.sleep(0.6)
+    # With one application, its row is where the microphone's was.
+    icon = (int(x + MARGIN + PADDING + BUTTON / 2), int(y + MARGIN + ROW_PADDING + ROW * 1.5))
+
+    def shows(color, name):
+        return compositor.capture("Headless-1", f"own-icon-{name}.png").getpixel(icon) == color
+
+    compositor.wait_for(lambda: shows((255, 0, 0), "red"), "the window's icon")
+    client.send_signal(signal.SIGUSR1)
+    compositor.wait_for(lambda: sent_icon() not in (None, red), "another icon")
+    compositor.wait_for(lambda: shows((0, 255, 0), "green"), "the changed icon in the open list")
+    compositor.key(KEY_ESC)
+    time.sleep(0.5)
+    compositor.key(KEY_ESC)
+    compositor.wait_for(lambda: popup(compositor, "floaters-sound") is None, "Escape closes the panel")
+    for process in (player, client):
+        process.terminate()
+    compositor.wait_for(lambda: not compositor.snapshot()["windows"], "the window closes")
+    compositor.test_input({"type": "motion", "x": 600.0, "y": 300.0})
+    print("own icon: ok")
+
+
 def check_keyboard(compositor, sound):
     """Super+T reaches the status area, and the panel's first slider takes the arrow keys."""
     sound.pactl("set-sink-volume", "out", "50%")
@@ -485,6 +549,7 @@ def run(binaries, artifacts):
         check_scrolling(compositor, sound)
         check_panel(compositor, sound)
         check_apps(compositor, sound)
+        check_own_icon(compositor, sound)
         check_keyboard(compositor, sound)
         check_mute_keys(compositor, sound)
 

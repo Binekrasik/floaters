@@ -45,6 +45,7 @@ fn snapshot(windows: &[(u64, &str, bool, &str)]) -> Snapshot {
                 always_on_top: false,
                 icon_name: None,
                 icon_path: None,
+                pid: None,
             })
             .collect(),
         outputs: Vec::new(),

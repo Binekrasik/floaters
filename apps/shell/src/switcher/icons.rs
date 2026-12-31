@@ -53,6 +53,7 @@ mod tests {
             always_on_top: false,
             icon_name: Some("nonexistent-theme-icon-name".to_owned()),
             icon_path: Some(path_str.clone()),
+            pid: None,
         };
         let spec = window_icon(&window, None);
         assert_eq!(

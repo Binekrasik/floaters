@@ -359,6 +359,7 @@ pub(super) fn windows_chrome_equal(a: &[floaters_ipc::Window], b: &[floaters_ipc
                 always_on_top,
                 icon_name,
                 icon_path,
+                pid,
             } = lhs;
             *id == rhs.id
                 && *title == rhs.title
@@ -370,6 +371,7 @@ pub(super) fn windows_chrome_equal(a: &[floaters_ipc::Window], b: &[floaters_ipc
                 && *always_on_top == rhs.always_on_top
                 && *icon_name == rhs.icon_name
                 && *icon_path == rhs.icon_path
+                && *pid == rhs.pid
         })
 }
 

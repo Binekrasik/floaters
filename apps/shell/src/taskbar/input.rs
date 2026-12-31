@@ -435,6 +435,7 @@ mod tests {
                 always_on_top: false,
                 icon_name: None,
                 icon_path: None,
+                pid: None,
             }],
             outputs: Vec::new(),
             layers: Vec::new(),

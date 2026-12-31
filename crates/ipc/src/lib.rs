@@ -449,6 +449,9 @@ pub struct Window {
     /// Absolute path to a compositor-cached PNG decoded from `xdg_toplevel_icon_v1`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_path: Option<String>,
+    /// The process that owns the window. Unknown for X11 windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 /// An output and its current logical area.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

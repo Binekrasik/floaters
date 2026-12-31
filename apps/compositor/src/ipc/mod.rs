@@ -882,6 +882,7 @@ pub(crate) fn snapshot(state: &State) -> Snapshot {
                 always_on_top: window.always_on_top(),
                 icon_name: icon.name,
                 icon_path: icon.path,
+                pid: managed.surface.pid(&state.display),
             })
         })
         .collect();

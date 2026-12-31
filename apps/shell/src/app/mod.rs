@@ -436,6 +436,8 @@ impl Shell {
         if windows_changed {
             self.queue_icons_in_use(cx);
             self.expire_pending_launches();
+            // The panel shows applications with the icons of their windows.
+            self.sound_apps_changed(cx);
         }
         if panels_changed {
             self.refresh_panels(cx);
