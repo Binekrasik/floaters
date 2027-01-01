@@ -150,15 +150,6 @@ impl Overview {
             }
         }
     }
-
-    /// Has the cards' pictures painted anew where zooming has come to rest. Returns whether any are.
-    pub(super) fn follow_zooms(&mut self, now: Instant) -> bool {
-        let mut repaints = false;
-        for canvas in self.canvases.values_mut() {
-            repaints |= canvas.follow_zoom(now);
-        }
-        repaints
-    }
 }
 
 impl State {

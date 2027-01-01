@@ -44,6 +44,7 @@ The view over the cards is a point of the plane and a magnification, in [`overla
 - **Throw.** Let go, it keeps the speed of the last 100 ms and slows down by friction of 3.2 per second, so it travels its speed divided by that. Fingers that rest for 60 ms before they lift leave it where it is.
 - **Limits.** The middle of the output stays over the circle of cards. Fingers pull it past that by up to 15% of the output's height, against growing resistance, and a critically damped spring of 15 per second brings it back. The same goes for the smallest and the largest zoom. Zooming out, the limits close in until all cards are in view.
 - **Wheel.** A notch zooms by 1.2 around the pointer, on the same spring. More notches add up without a jump, as the spring keeps its speed.
+- **Sharpness.** The cards' titles and outlines are painted again for every frame of a zoom, at the size they show at. A frame paints up to 16 titles that only changed their size, those painted longest ago first, so with more of them in view some are stretched for a frame or more. An outline is painted as one corner, which is mirrored, and stretched between the corners.
 - **Strip.** It sinks with the distance the canvas is dragged and is tucked away, except for its top 22 pixels, after 120. It comes back on the same spring when the canvas has less than 40 pixels to go.
 
 With animations disabled, everything still follows the fingers and then jumps to its target, and a thrown canvas stays where it was let go.

@@ -22,6 +22,7 @@
 //! Whether the overview is *open* is separate from its progress. An open overview takes all
 //! input. A swipe that opens it, or the glide that closes it, leaves input to the desktop.
 mod canvas;
+mod card_outline;
 mod circle;
 mod covered;
 mod gestures;
@@ -763,7 +764,6 @@ impl State {
             .hand
             .take_if(|hand| !hand.is_held() && !hand.is_gliding(now));
         overview.untuck_strips(self.animations.settings(), now);
-        let repaints = overview.follow_zooms(now);
         overview.sequence_outline(
             &self.policy,
             self.animations.slide.offset(now),
@@ -783,7 +783,7 @@ impl State {
         if !gliding {
             self.overview.retire(now);
         }
-        gliding || repaints || self.overview.has_waiting_pictures()
+        gliding || self.overview.has_waiting_headers()
     }
 
     pub(crate) fn overview_key(&mut self, symbol: u32, shift: bool) {

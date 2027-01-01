@@ -4,7 +4,8 @@
 Asserts that the cards are around the one used last; that the middle mouse button, two fingers on a
 touchpad and a finger on a touchscreen drag the plane, which stays under them, holds still with them
 and glides on when it is thrown; that the workspace strip gives way as far as the plane is dragged,
-keeps its top in view and comes back; that the wheel and pinches on a touchpad and a touchscreen zoom around the pointer or the fingers; that
+keeps its top in view and comes back; that the wheel and pinches on a touchpad and a touchscreen zoom around the pointer or the fingers, with cards as
+sharp on the way as at rest; that
 three fingers switch workspaces in the overview, also from a plane that is held; that a click and a tap
 focus a window wherever the plane is; that the left button and a finger that rests on a card first carry
 its window to a workspace, to a new one and to the other output, that it flies back from anywhere else,
@@ -150,6 +151,13 @@ class Test:
     def card(self, colour):
         """Where the window of `colour` is on the plane, without the miniatures in the strip."""
         return bounds(self.capture().crop((0, 0, WIDTH, int(STRIP))), colour)
+
+    def other_cards(self, window):
+        """Everything above the strip but the card of `window`, which is only highlighted at rest."""
+        image = self.capture().crop((0, 0, WIDTH, int(STRIP) - 2))
+        left, top, right, bottom = window
+        image.paste((0, 0, 0), (left - 40, top - 80, right + 40, bottom + 40))
+        return image
 
     def strip_top(self):
         """The first row of the strip, measured beside the miniatures and the cards."""
@@ -326,9 +334,13 @@ class Test:
         held = self.expect_zoomed(home, 1.5, moved, "a held pinch on the touchpad")
         time.sleep(0.3)
         assert self.card(self.central) == held, "the plane moved while the pinch was held"
+        zooming = self.other_cards(held)
         self.send({"type": "pinch_end"})
         self.expect(0, True, "a pinch on the touchpad")
         self.expect_zoomed(home, 1.5, moved, "a pinch on the touchpad")
+        # Stretched pictures would be blurred until the zoom rests.
+        different = ImageChops.difference(zooming, self.other_cards(held)).convert("L")
+        assert different.getextrema()[1] <= 8, f"cards look different while they zoom, by {different.getextrema()[1]}"
         self.reopen()
 
         def fingers(kind, apart=0.0, dx=0.0, dy=0.0):

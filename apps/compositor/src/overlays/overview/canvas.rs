@@ -104,8 +104,6 @@ pub(super) struct Canvas {
     hold: Option<Hold>,
     /// Whether it was moved from where it first was, and stays there when cards come and go.
     moved: bool,
-    /// The magnification that the cards' pictures are painted for.
-    painted: f64,
 }
 
 impl Canvas {
@@ -118,7 +116,6 @@ impl Canvas {
             zoom: Momentum::at(0.0, ZOOM_PRECISION),
             hold: None,
             moved: false,
-            painted: 1.0,
             plane,
         }
     }
@@ -144,12 +141,6 @@ impl Canvas {
     /// How much the cards are magnified.
     pub(super) fn zoom(&self, now: Instant) -> f64 {
         self.zoom.sample(now).exp()
-    }
-
-    /// The magnification to paint the cards' pictures for. It only follows the zoom once that
-    /// rests, as painting text takes longer than stretching it.
-    pub(super) fn painted(&self) -> f64 {
-        self.painted
     }
 
     /// The point of the plane in the middle of the output.
@@ -181,16 +172,6 @@ impl Canvas {
     pub(super) fn is_travelling(&self, now: Instant) -> bool {
         let left = |value: &Momentum| (value.target() - value.sample(now)).abs() * self.zoom(now);
         self.is_moving(now) && left(&self.x).max(left(&self.y)) > CRAWL
-    }
-
-    /// Lets the pictures follow the zoom when that rests. Returns whether they have to be painted.
-    pub(super) fn follow_zoom(&mut self, now: Instant) -> bool {
-        let zoom = self.zoom.target().exp();
-        if self.is_held() || self.zoom.is_moving(now) || (self.painted - zoom).abs() < 1e-6 {
-            return false;
-        }
-        self.painted = zoom;
-        true
     }
 
     /// Where the middle of the output may be on the plane at `zoom`. It can be anywhere over the
@@ -526,10 +507,6 @@ mod tests {
         assert!((canvas.zoom(midway) - seen).abs() < 1e-9);
         assert!(near(canvas.point_at(pointer, now + LATER), under));
         assert!((canvas.zoom(now + LATER) - 1.44).abs() < 1e-3);
-        assert!((canvas.painted() - 1.0).abs() < 1e-9);
-        assert!(!canvas.follow_zoom(midway), "it still zooms");
-        assert!(canvas.follow_zoom(now + LATER));
-        assert!((canvas.painted() - 1.44).abs() < 1e-3);
     }
 
     #[test]

@@ -467,7 +467,7 @@ fn outline_width(factor: f64) -> i32 {
 )]
 fn outline_pixels(factor: f64, color: [f32; 4]) -> (Vec<u8>, i32, i32) {
     let radius = WINDOW_RADIUS * factor as f32;
-    let corner = (radius * SMOOTH_REACH).ceil() as i32;
+    let corner = corner_reach(radius);
     let side = corner * 2 + 1;
     let width = outline_width(factor) as f32;
     let window = RoundedBox::new(side as f32, side as f32, radius);
@@ -576,6 +576,23 @@ fn nine_patches(
             target(dst.size.w - bw, bh, bw, ih),
         ),
     ]
+}
+
+/// The patch that [`nine_patches`] leaves out, of a texture with one pixel between its corners of
+/// `corner` pixels.
+fn middle_patch(dst: Rectangle<i32, Physical>, corner: i32) -> Patch {
+    let (w, h) = (
+        corner.clamp(0, dst.size.w / 2),
+        corner.clamp(0, dst.size.h / 2),
+    );
+    let middle = f64::from(corner) + 0.25;
+    (
+        Rectangle::new((middle, middle).into(), (0.5, 0.5).into()),
+        Rectangle::new(
+            (w, h).into(),
+            (dst.size.w - 2 * w, dst.size.h - 2 * h).into(),
+        ),
+    )
 }
 
 /// Draws `patches` of `texture` into `dst`, limited to `damage`.
@@ -783,6 +800,77 @@ impl RenderElement<VulkanRenderer> for ShadowElement {
     }
 }
 
+/// A rounded frame that keeps its corners and the width of its line at any size, in the output's
+/// physical pixels.
+#[derive(Debug)]
+pub(crate) struct FrameElement {
+    /// Has to change along with `texture`.
+    pub(crate) id: Id,
+    pub(crate) rect: Rectangle<i32, Physical>,
+    /// The frame around a single pixel, which is stretched in the middle.
+    pub(crate) texture: VulkanTexture,
+    /// How far its corners reach, as [`corner_reach`] gives it.
+    pub(crate) corner: i32,
+    /// Whether the middle shows anything.
+    pub(crate) filled: bool,
+    pub(crate) opacity: f32,
+}
+
+/// How many pixels a corner of `radius` pixels reaches along the edges.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "corners are a few dozen pixels"
+)]
+pub(crate) fn corner_reach(radius: f32) -> i32 {
+    (radius * SMOOTH_REACH).ceil() as i32
+}
+
+impl Element for FrameElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+    fn current_commit(&self) -> CommitCounter {
+        CommitCounter::default()
+    }
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        Rectangle::from_size((f64::from(self.rect.size.w), f64::from(self.rect.size.h)).into())
+    }
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.rect
+    }
+    fn alpha(&self) -> f32 {
+        self.opacity
+    }
+    fn kind(&self) -> Kind {
+        Kind::Unspecified
+    }
+}
+
+impl RenderElement<VulkanRenderer> for FrameElement {
+    fn draw(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        _src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque: &[Rectangle<i32, Physical>],
+    ) -> Result<(), floaters_vulkan::Error> {
+        if dst.size.w <= 0 || dst.size.h <= 0 {
+            return Ok(());
+        }
+        let drawn = (self.corner, self.corner);
+        frame.draw_with_opacity(self.opacity, |frame| {
+            let edges = nine_patches(dst, self.corner, drawn, 1);
+            draw_patches(frame, &self.texture, dst, &edges, damage)?;
+            if self.filled {
+                let middle = middle_patch(dst, self.corner);
+                draw_patches(frame, &self.texture, dst, &[middle], damage)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Client content of a floating window, cut to the window's rounded corners.
 ///
 /// It wraps one element of the window's surface tree and knows the whole window, so it clips
@@ -983,5 +1071,7 @@ mod tests {
             .sum();
         // Everything but the middle, which the window covers.
         assert_eq!(area, 100 * 50 - 70 * 20);
+        let (_, middle) = middle_patch(dst, 15);
+        assert_eq!(middle, Rectangle::new((15, 15).into(), (70, 20).into()));
     }
 }

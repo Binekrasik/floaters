@@ -46,7 +46,7 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
 };
 
-pub(crate) use decoration::Decoration;
+pub(crate) use decoration::{Decoration, FrameElement, corner_reach};
 
 render_elements! {
     #[derive(Debug)]
@@ -65,6 +65,7 @@ render_elements! {
     Unoccluded=blur::UnoccludedElement,
     Outline=decoration::OutlineElement,
     Shadow=decoration::ShadowElement,
+    Frame=decoration::FrameElement,
     Clipped=decoration::ClippedElement,
     Scaled=scaled::ScaledElement,
 }

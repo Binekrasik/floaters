@@ -6,6 +6,7 @@
 //! behind them.
 use super::{
     HEADER_HEIGHT, Hit, LEGIBLE_ZOOM, Landing, Overview,
+    card_outline::{CARD_RADIUS, CardOutlines, Look},
     covered::Covered,
     hand::Pose,
     layout::{LABEL_HEIGHT, Slot, Strip, between},
@@ -43,7 +44,7 @@ use smithay::{
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Physical, Rectangle, Size, Transform},
+    utils::{Logical, Physical, Rectangle, Size, Transform},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -55,18 +56,17 @@ use thornyui::{Bounds, Glyph, Image, Quad, Rgba, Scene, rgba, theme};
 
 /// Fill of a miniature without a wallpaper.
 const MINIATURE_FILL: [f32; 4] = [0.14, 0.14, 0.14, 1.0];
-const CARD_RADIUS: f32 = 10.0;
 const MINIATURE_RADIUS: f32 = 6.0;
 /// Width of the outline around the selected card and the current workspace.
-const OUTLINE: f32 = 2.0;
+pub(super) const OUTLINE: f32 = 2.0;
 
 /// With more cards than this, none blurs what is behind it: cards that small hardly show it, and
 /// the renderer accepts only so many backdrops. Leaves some for the strip, panels and prompts.
 const MAX_BLURRED_CARDS: usize = MAX_BACKDROPS - 8;
 
-/// Headers painted in one frame at most, as text takes a while. Others wait for the next frames, or
-/// show stretched until then when only their size changed.
-const HEADERS_PER_FRAME: usize = 10;
+/// Headers painted in one frame at most, as text takes a while: about 1.5 ms for this many. Others wait
+/// for the next frames, or show stretched until then when only their size changed.
+const HEADERS_PER_FRAME: usize = 16;
 
 /// Windows that a miniature shows at most, the ones in front. It is too small to tell more apart.
 const MINIATURE_WINDOWS: usize = 64;
@@ -163,7 +163,6 @@ pub(crate) struct Layers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Part {
     Header(WindowId),
-    Card(WindowId),
     /// The name of a workspace, or of one that is still to be created.
     Label(Option<WorkspaceId>),
     /// The outline around the current workspace's miniature.
@@ -185,12 +184,6 @@ enum Picture {
         icon: Option<Icon>,
         /// Whether the close button shows, and whether it is pointed at.
         close: Option<bool>,
-    },
-    /// A card's outline, and its fill while it is pointed at.
-    Card {
-        /// The color of the outline of the selected card.
-        selected: Option<Rgba>,
-        pointed: bool,
     },
     Label {
         number: usize,
@@ -216,14 +209,11 @@ impl PartialEq for Icon {
 struct Painted {
     picture: Picture,
     resolution: Resolution,
+    /// The frame it was painted in, as [`OutputVisuals::frame`] counts them.
+    frame: u64,
+    /// Holds the picture from the row `top` on, and others painted in the same frame.
     texture: TextureBuffer<VulkanTexture>,
-}
-
-/// The outline of a card, which all cards that look the same share.
-struct SharedOutline {
-    picture: Picture,
-    resolution: Resolution,
-    texture: VulkanTexture,
+    top: i32,
 }
 
 /// What an element of a miniature belongs to.
@@ -238,10 +228,10 @@ enum Owner {
 #[derive(Default)]
 struct OutputVisuals {
     pictures: HashMap<Part, Painted>,
-    outlines: Vec<SharedOutline>,
-    /// Headers that this frame may still paint.
-    headers_left: usize,
-    /// Whether some had to wait for the next one.
+    card_outlines: CardOutlines,
+    /// Counts the frames drawn.
+    frame: u64,
+    /// Whether some headers had to wait for the next one.
     headers_wait: bool,
     /// Parts the last frame drew; the others' textures are dropped.
     drawn: HashSet<Part>,
@@ -299,19 +289,6 @@ fn paint(picture: &Picture, pixels: Size<i32, Physical>, painter: &mut Painter, 
                 painter.glyph(scene, Glyph::Close, cell, theme.text_primary);
             }
         }
-        Picture::Card { selected, pointed } => {
-            let fill = if *pointed {
-                theme.hover
-            } else {
-                Rgba::TRANSPARENT
-            };
-            let (width, color) = selected.map_or((1.0, rgba(DARK_EDGE)), |color| (OUTLINE, color));
-            scene.quad(
-                Quad::filled(all, fill)
-                    .rounded(CARD_RADIUS)
-                    .border(width, color),
-            );
-        }
         Picture::Label { number } => painter.line(
             scene,
             &format!("Workspace {number}"),
@@ -344,20 +321,6 @@ fn paint(picture: &Picture, pixels: Size<i32, Physical>, painter: &mut Painter, 
                 .border(1.0, rgba(DARK_EDGE)),
         ),
     }
-}
-
-/// Paints `picture` and hands it to the GPU.
-fn upload(
-    renderer: &mut VulkanRenderer,
-    picture: &Picture,
-    resolution: Resolution,
-) -> Option<VulkanTexture> {
-    let pixels = pixels_of(picture, resolution)?;
-    let size = (resolution.size.w, resolution.size.h).into();
-    renderer
-        .import_memory(&pixels, Fourcc::Argb8888, size, false)
-        .inspect_err(|error| tracing::warn!(?error, "upload a picture of the overview"))
-        .ok()
 }
 
 /// The highlight of a miniature or the button.
@@ -445,73 +408,95 @@ impl OutputVisuals {
         resolution: Resolution,
         opacity: f64,
     ) -> Option<SceneElement> {
-        let known = self.pictures.get(&part);
-        let same = known.is_some_and(|painted| painted.picture == picture);
-        let current = same && known.is_some_and(|painted| painted.resolution == resolution);
-        let waits = !current
-            && (same || known.is_none())
-            && matches!(part, Part::Header(_))
-            && !self.may_paint_header();
-        if !current && !waits {
-            let texture = match &picture {
-                Picture::Card { .. } => self.shared_outline(renderer, &picture, resolution)?,
-                _ => upload(renderer, &picture, resolution)?,
+        let current = self
+            .pictures
+            .get(&part)
+            .is_some_and(|painted| painted.picture == picture && painted.resolution == resolution);
+        if !current {
+            self.paint_together(renderer, vec![(part, picture, resolution)]);
+        }
+        self.show(part, place, opacity)
+    }
+
+    /// Paints `pictures` below each other into one texture. Uploading one for each of them takes longer.
+    /// They stay as they were, with a line in the log, when that fails.
+    fn paint_together(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        pictures: Vec<(Part, Picture, Resolution)>,
+    ) {
+        // Keeps a picture out of its neighbours where they are stretched.
+        const GAP: i32 = 1;
+        let width = pictures.iter().map(|(.., at)| at.size.w).max().unwrap_or(0);
+        let Ok(columns) = usize::try_from(width) else {
+            return;
+        };
+        let mut pixels = Vec::new();
+        let mut tops = Vec::with_capacity(pictures.len());
+        let mut height = 0;
+        for (_, picture, resolution) in &pictures {
+            let Some(rows) = pixels_of(picture, *resolution) else {
+                return;
             };
-            let texture =
-                TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+            tops.push(height);
+            height += resolution.size.h + GAP;
+            let row = rows.len() / usize::try_from(resolution.size.h).unwrap_or(1).max(1);
+            for row in rows.chunks_exact(row.max(1)) {
+                pixels.extend_from_slice(row);
+                pixels.resize(pixels.len().next_multiple_of(columns * 4), 0);
+            }
+            pixels.resize(pixels.len() + columns * 4, 0);
+        }
+        if pixels.is_empty() {
+            return;
+        }
+        let texture = renderer
+            .import_memory(&pixels, Fourcc::Argb8888, (width, height).into(), false)
+            .inspect_err(|error| tracing::warn!(?error, "upload pictures of the overview"));
+        let Ok(texture) = texture else {
+            return;
+        };
+        for ((part, picture, resolution), top) in pictures.into_iter().zip(tops) {
             let painted = Painted {
                 picture,
                 resolution,
-                texture,
+                frame: self.frame,
+                texture: TextureBuffer::from_texture(
+                    renderer,
+                    texture.clone(),
+                    1,
+                    Transform::Normal,
+                    None,
+                ),
+                top,
             };
             self.pictures.insert(part, painted);
         }
+    }
+
+    /// The picture of `part` as it was last painted, if it was, stretched over `place` at `opacity`.
+    fn show(
+        &mut self,
+        part: Part,
+        place: Rectangle<i32, Physical>,
+        opacity: f64,
+    ) -> Option<SceneElement> {
         self.drawn.insert(part);
         let painted = self.pictures.get(&part)?;
         #[expect(clippy::cast_possible_truncation, reason = "opacities are f32")]
         let opacity = opacity.clamp(0.0, 1.0) as f32;
+        let (width, height) = (painted.resolution.size.w, painted.resolution.size.h);
+        let source =
+            Rectangle::<i32, Logical>::new((0, painted.top).into(), (width, height).into());
         let shown = TextureRenderElement::from_texture_buffer(
             place.loc.to_f64(),
             &painted.texture,
             Some(opacity),
-            Some(Rectangle::from_size(
-                painted.resolution.size.to_f64().to_logical(1.0),
-            )),
+            Some(source.to_f64()),
             Some((place.size.w, place.size.h).into()),
             Kind::Unspecified,
         );
         Some(in_pixels(shown.into()))
-    }
-
-    /// Counts one more header that this frame paints, or returns `false` when it painted enough.
-    fn may_paint_header(&mut self) -> bool {
-        let left = self.headers_left.checked_sub(1);
-        self.headers_wait |= left.is_none();
-        self.headers_left = left.unwrap_or(0);
-        left.is_some()
-    }
-
-    /// The outline `picture` for all cards that look like that.
-    fn shared_outline(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        picture: &Picture,
-        resolution: Resolution,
-    ) -> Option<VulkanTexture> {
-        let known = self
-            .outlines
-            .iter()
-            .find(|outline| outline.resolution == resolution && outline.picture == *picture);
-        if let Some(outline) = known {
-            return Some(outline.texture.clone());
-        }
-        let texture = upload(renderer, picture, resolution)?;
-        self.outlines.push(SharedOutline {
-            picture: picture.clone(),
-            resolution,
-            texture: texture.clone(),
-        });
-        Some(texture)
     }
 
     /// The name below the miniature at `card` of a workspace with its place in the row.
@@ -610,12 +595,12 @@ fn scaled_into(card: VisualRect, from: Rect, rect: Rect) -> VisualRect {
 struct ShownCard {
     window: WindowId,
     slot: Slot,
-    /// The slot it glides to, whose size its pictures are painted for.
+    /// The slot it glides to, whose size its header is painted for.
     settled: Slot,
     /// From its slot on the plane to where the view, a press and the sliding workspaces put it.
     pose: Pose,
-    /// The magnification that its pictures are painted for.
-    painted: f64,
+    /// How much the view magnifies it.
+    zoom: f64,
     /// Whether it is large enough for its header.
     legible: bool,
 }
@@ -631,8 +616,7 @@ impl Overview {
         let mut layers = Layers::default();
         self.with_visuals(view.output, |overview, visuals| {
             visuals.drawn.clear();
-            visuals.headers_left = HEADERS_PER_FRAME;
-            visuals.headers_wait = false;
+            visuals.frame += 1;
             let carried = overview.carried_miniature(view.now);
             overview.push_strip(
                 renderer,
@@ -650,13 +634,7 @@ impl Overview {
                 pictures, drawn, ..
             } = visuals;
             pictures.retain(|part, _| drawn.contains(part));
-            // Only what a card in view was painted with last.
-            visuals.outlines.retain(|outline| {
-                visuals
-                    .pictures
-                    .values()
-                    .any(|painted| painted.picture == outline.picture)
-            });
+            visuals.card_outlines.end_frame();
             visuals.miniature_ids = std::mem::take(&mut visuals.next_miniature_ids);
         });
         layers
@@ -669,8 +647,8 @@ impl Overview {
         self.visuals.outputs.insert(output, visuals);
     }
 
-    /// Whether pictures of the last frame are still to be painted, or painted sharper.
-    pub(super) fn has_waiting_pictures(&self) -> bool {
+    /// Whether headers of the last frame are still to be painted, or painted sharper.
+    pub(super) fn has_waiting_headers(&self) -> bool {
         self.visuals
             .outputs
             .values()
@@ -690,7 +668,7 @@ impl Overview {
                     return None;
                 }
                 let displacement = view.slide.displacement(card.workspace, view.now)?;
-                let canvas = self.canvas_of(card)?;
+                let zoom = self.canvas_of(card)?.zoom(view.now);
                 let pose = self
                     .pose(*id, card, view.now)?
                     .shifted(displacement * f64::from(bounds.width()));
@@ -700,11 +678,58 @@ impl Overview {
                     slot,
                     settled: card.slot,
                     pose,
-                    painted: canvas.painted(),
-                    legible: canvas.zoom(view.now) >= LEGIBLE_ZOOM,
+                    zoom,
+                    legible: zoom >= LEGIBLE_ZOOM,
                 })
             })
             .collect()
+    }
+
+    /// Whether the card of `window` is pointed at, and then whether its close button is.
+    fn pointed(&self, window: WindowId) -> Option<bool> {
+        match self.hover {
+            Some(Hit::Close(pointed)) if pointed == window => Some(true),
+            Some(Hit::Window(pointed)) if pointed == window => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Paints the headers of `cards` that are new, changed or shown at another size. When too many are,
+    /// the ones painted longest ago come first, and those that only changed their size wait.
+    fn paint_headers(
+        &self,
+        renderer: &mut VulkanRenderer,
+        visuals: &mut OutputVisuals,
+        view: &View<'_>,
+        cards: &[ShownCard],
+    ) {
+        let mut changed = Vec::new();
+        let mut waiting = Vec::new();
+        for card in cards.iter().filter(|card| card.legible) {
+            let Some(managed) = view.windows.get(&card.window) else {
+                continue;
+            };
+            let part = Part::Header(card.window);
+            let header = Picture::Header {
+                title: managed.surface.metadata().0,
+                icon: crate::scene::title_bar_icon(managed).map(Icon),
+                close: self.pointed(card.window),
+            };
+            let resolution = view.resolution((card.settled.header().w, HEADER_HEIGHT), card.zoom);
+            let painted = visuals.pictures.get(&part);
+            if painted.is_some_and(|painted| painted.picture != header) {
+                changed.push((part, header, resolution));
+            } else if painted.is_none_or(|painted| painted.resolution != resolution) {
+                let frame = painted.map(|painted| painted.frame);
+                waiting.push((frame, (part, header, resolution)));
+            }
+        }
+        // Stable, so that the first cards come first among equals.
+        waiting.sort_by_key(|(frame, _)| *frame);
+        visuals.headers_wait = waiting.len() > HEADERS_PER_FRAME;
+        let next = waiting.into_iter().take(HEADERS_PER_FRAME);
+        changed.extend(next.map(|(_, header)| header));
+        visuals.paint_together(renderer, changed);
     }
 
     /// Every card, front to back: its header, its outline and its material. Cards don't overlap,
@@ -720,16 +745,12 @@ impl Overview {
         let progress = self.progress(view.now);
         let cards = self.shown_cards(view);
         let blur = view.blur.filter(|_| cards.len() <= MAX_BLURRED_CARDS);
+        self.paint_headers(renderer, visuals, view, &cards);
         for card in cards {
             let id = card.window;
-            let Some(managed) = view.windows.get(&id) else {
+            if !view.windows.contains_key(&id) {
                 continue;
-            };
-            let close = match self.hover {
-                Some(Hit::Close(pointed)) if pointed == id => Some(true),
-                Some(Hit::Window(pointed)) if pointed == id => Some(false),
-                _ => None,
-            };
+            }
             // Of a card in hand only the window is left.
             let lift = self
                 .hand
@@ -737,34 +758,10 @@ impl Overview {
                 .map_or(0.0, |hand| hand.lift(view.now));
             let shown = progress * (1.0 - lift);
             if card.legible {
-                let header = Picture::Header {
-                    title: managed.surface.metadata().0,
-                    icon: crate::scene::title_bar_icon(managed).map(Icon),
-                    close,
-                };
-                // Painted at their final size, so moving cards don't paint their text every frame.
-                elements.extend(visuals.picture(
-                    renderer,
-                    Part::Header(id),
-                    header,
-                    view.pixels(card.pose.apply(card.slot.header())),
-                    view.resolution((card.settled.header().w, HEADER_HEIGHT), card.painted),
-                    shown,
-                ));
+                let place = view.pixels(card.pose.apply(card.slot.header()));
+                elements.extend(visuals.show(Part::Header(id), place, shown));
             }
-            let outline = Picture::Card {
-                selected: (self.selected == Some(id)).then_some(self.accent.0),
-                pointed: close.is_some(),
-            };
             let frame = view.pixels(card.pose.apply(card.slot.frame));
-            elements.extend(visuals.picture(
-                renderer,
-                Part::Card(id),
-                outline,
-                frame,
-                view.resolution((card.settled.frame.w, card.settled.frame.h), card.painted),
-                shown,
-            ));
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "opacities and corner radii are f32"
@@ -772,6 +769,16 @@ impl Overview {
             let (radius, opacity) = (
                 view.placement.length(CARD_RADIUS) * card.pose.scale() as f32,
                 shown as f32,
+            );
+            let look = Look {
+                selected: (self.selected == Some(id)).then_some(self.accent.0),
+                pointed: self.pointed(id).is_some(),
+                scale: view.placement.scale.factor() * card.zoom,
+            };
+            elements.extend(
+                visuals
+                    .card_outlines
+                    .element(renderer, id, look, frame, opacity),
             );
             visuals.push_material(
                 renderer,
